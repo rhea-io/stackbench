@@ -40,6 +40,9 @@ type SocketOptionsHandler interface {
 	// OnCorkOptionSet is invoked when TCP_CORK is set for an endpoint.
 	OnCorkOptionSet(v bool)
 
+	// OnQuickAckSet is invoked when TCP_QUICKACK is set for an endpoint.
+	OnQuickAckSet(v bool)
+
 	// LastError is invoked when SO_ERROR is read for an endpoint.
 	LastError() Error
 
@@ -55,9 +58,10 @@ type SocketOptionsHandler interface {
 	OnSetSendBufferSize(v int64) (newSz int64)
 
 	// OnSetReceiveBufferSize is invoked by SO_RCVBUF and SO_RCVBUFFORCE. The
-	// handler can optionally return a callback which will be called after
-	// the buffer size is updated to newSz.
-	OnSetReceiveBufferSize(v, oldSz int64) (newSz int64, postSet func())
+	// handler validates/clamps v and commits the effective receive buffer size
+	// by invoking set once while holding any locks needed for atomic
+	// publication.
+	OnSetReceiveBufferSize(v int64, set func(int64))
 
 	// WakeupWriters is invoked when the send buffer size for an endpoint is
 	// changed. The handler notifies the writers if the send buffer size is
@@ -90,6 +94,9 @@ func (*DefaultSocketOptionsHandler) OnDelayOptionSet(bool) {}
 // OnCorkOptionSet implements SocketOptionsHandler.OnCorkOptionSet.
 func (*DefaultSocketOptionsHandler) OnCorkOptionSet(bool) {}
 
+// OnQuickAckSet implements SocketOptionsHandler.OnQuickAckSet.
+func (*DefaultSocketOptionsHandler) OnQuickAckSet(bool) {}
+
 // LastError implements SocketOptionsHandler.LastError.
 func (*DefaultSocketOptionsHandler) LastError() Error {
 	return nil
@@ -112,8 +119,8 @@ func (*DefaultSocketOptionsHandler) OnSetSendBufferSize(v int64) (newSz int64) {
 func (*DefaultSocketOptionsHandler) WakeupWriters() {}
 
 // OnSetReceiveBufferSize implements SocketOptionsHandler.OnSetReceiveBufferSize.
-func (*DefaultSocketOptionsHandler) OnSetReceiveBufferSize(v, oldSz int64) (newSz int64, postSet func()) {
-	return v, nil
+func (*DefaultSocketOptionsHandler) OnSetReceiveBufferSize(v int64, set func(int64)) {
+	set(v)
 }
 
 // GetAcceptConn implements SocketOptionsHandler.GetAcceptConn.
@@ -142,7 +149,9 @@ type SocketOptions struct {
 	// StackHandler is initialized at the creation time and will not change.
 	stackHandler StackHandler `state:"manual"`
 
-	// These fields are accessed and modified using atomic operations.
+	// The boolean option fields below are accessed atomically. Their setters
+	// pass field addresses through storeAtomicBool; checklocks cannot verify
+	// that helper's atomic operation at those call sites.
 
 	// broadcastEnabled determines whether datagram sockets are allowed to
 	// send packets to a broadcast address.
@@ -230,11 +239,16 @@ type SocketOptions struct {
 	// passing is enabled for IPv6.
 	ipv6RecvErrEnabled atomicbitops.Uint32
 
-	// errQueue is the per-socket error queue. It is protected by errQueueMu.
 	errQueueMu sync.Mutex `state:"nosave"`
-	errQueue   sockErrorList
+
+	// errQueue is the per-socket error queue.
+	//
+	// +checklocks:errQueueMu
+	errQueue sockErrorList
 
 	// bindToDevice determines the device to which the socket is bound.
+	//
+	// +checkatomic
 	bindToDevice atomicbitops.Int32
 
 	// getSendBufferLimits provides the handler to get the min, default and max
@@ -243,6 +257,8 @@ type SocketOptions struct {
 	getSendBufferLimits GetSendBufferLimits `state:"manual"`
 
 	// sendBufferSize determines the send buffer size for this socket.
+	//
+	// +checkatomic
 	sendBufferSize atomicbitops.Int64
 
 	// getReceiveBufferLimits provides the handler to get the min, default and
@@ -251,18 +267,34 @@ type SocketOptions struct {
 	getReceiveBufferLimits GetReceiveBufferLimits `state:"manual"`
 
 	// receiveBufferSize determines the receive buffer size for this socket.
+	//
+	// +checkatomic
 	receiveBufferSize atomicbitops.Int64
 
-	// mu protects the access to the below fields.
+	// rcvlowat specifies the minimum number of bytes which should be
+	// received to indicate the socket as readable.
+	//
+	// +checkatomic
+	rcvlowat atomicbitops.Int32
+
+	// experimentOptionValue is the value set for the IP option experiment header
+	// if it is not zero.
+	//
+	// +checkatomic
+	experimentOptionValue atomicbitops.Uint32
+
+	// mark is the mark value set for the socket.
+	//
+	// +checkatomic
+	mark atomicbitops.Uint32
+
 	mu sync.Mutex `state:"nosave"`
 
 	// linger determines the amount of time the socket should linger before
 	// close. We currently implement this option for TCP socket only.
+	//
+	// +checklocks:mu
 	linger LingerOption
-
-	// rcvlowat specifies the minimum number of bytes which should be
-	// received to indicate the socket as readable.
-	rcvlowat atomicbitops.Int32
 }
 
 // InitHandler initializes the handler. This must be called before using the
@@ -450,6 +482,7 @@ func (so *SocketOptions) GetQuickAck() bool {
 // SetQuickAck sets value for TCP_QUICKACK option.
 func (so *SocketOptions) SetQuickAck(v bool) {
 	storeAtomicBool(&so.quickAckEnabled, v)
+	so.handler.OnQuickAckSet(v)
 }
 
 // GetDelayOption gets inverted value for TCP_NODELAY option.
@@ -461,6 +494,14 @@ func (so *SocketOptions) GetDelayOption() bool {
 func (so *SocketOptions) SetDelayOption(v bool) {
 	storeAtomicBool(&so.delayOptionEnabled, v)
 	so.handler.OnDelayOptionSet(v)
+}
+
+// SetDelayOptionNoNotify sets inverted value for TCP_NODELAY option without
+// notifying the owning endpoint. It skips flushing any data held back by
+// Nagle's algorithm, so it is only safe on an endpoint that is not yet
+// connected, such as an accepted endpoint being initialized from its listener.
+func (so *SocketOptions) SetDelayOptionNoNotify(v bool) {
+	storeAtomicBool(&so.delayOptionEnabled, v)
 }
 
 // GetCorkOption gets value for TCP_CORK option.
@@ -490,6 +531,8 @@ func (so *SocketOptions) GetIPv4RecvError() bool {
 }
 
 // SetIPv4RecvError sets value for IP_RECVERR option.
+//
+// +checklocksexclude:so.errQueueMu
 func (so *SocketOptions) SetIPv4RecvError(v bool) {
 	storeAtomicBool(&so.ipv4RecvErrEnabled, v)
 	if !v {
@@ -503,6 +546,8 @@ func (so *SocketOptions) GetIPv6RecvError() bool {
 }
 
 // SetIPv6RecvError sets value for IPV6_RECVERR option.
+//
+// +checklocksexclude:so.errQueueMu
 func (so *SocketOptions) SetIPv6RecvError(v bool) {
 	storeAtomicBool(&so.ipv6RecvErrEnabled, v)
 	if !v {
@@ -525,6 +570,8 @@ func (*SocketOptions) GetOutOfBandInline() bool {
 func (*SocketOptions) SetOutOfBandInline(bool) {}
 
 // GetLinger gets value for SO_LINGER option.
+//
+// +checklocksexclude:so.mu
 func (so *SocketOptions) GetLinger() LingerOption {
 	so.mu.Lock()
 	linger := so.linger
@@ -533,10 +580,23 @@ func (so *SocketOptions) GetLinger() LingerOption {
 }
 
 // SetLinger sets value for SO_LINGER option.
+//
+// +checklocksexclude:so.mu
 func (so *SocketOptions) SetLinger(linger LingerOption) {
 	so.mu.Lock()
 	so.linger = linger
 	so.mu.Unlock()
+}
+
+// GetExperimentOptionValue gets value for the experiment IP option header.
+func (so *SocketOptions) GetExperimentOptionValue() uint16 {
+	v := so.experimentOptionValue.Load()
+	return uint16(v)
+}
+
+// SetExperimentOptionValue sets the value for the experiment IP option header.
+func (so *SocketOptions) SetExperimentOptionValue(v uint16) {
+	so.experimentOptionValue.Store(uint32(v))
 }
 
 // SockErrOrigin represents the constants for error origin.
@@ -625,6 +685,8 @@ type SockError struct {
 }
 
 // pruneErrQueue resets the queue.
+//
+// +checklocksexclude:so.errQueueMu
 func (so *SocketOptions) pruneErrQueue() {
 	so.errQueueMu.Lock()
 	so.errQueue.Reset()
@@ -633,6 +695,8 @@ func (so *SocketOptions) pruneErrQueue() {
 
 // DequeueErr dequeues a socket extended error from the error queue and returns
 // it. Returns nil if queue is empty.
+//
+// +checklocksexclude:so.errQueueMu
 func (so *SocketOptions) DequeueErr() *SockError {
 	so.errQueueMu.Lock()
 	defer so.errQueueMu.Unlock()
@@ -646,6 +710,8 @@ func (so *SocketOptions) DequeueErr() *SockError {
 
 // PeekErr returns the error in the front of the error queue. Returns nil if
 // the error queue is empty.
+//
+// +checklocksexclude:so.errQueueMu
 func (so *SocketOptions) PeekErr() *SockError {
 	so.errQueueMu.Lock()
 	defer so.errQueueMu.Unlock()
@@ -655,6 +721,8 @@ func (so *SocketOptions) PeekErr() *SockError {
 // QueueErr inserts the error at the back of the error queue.
 //
 // Preconditions: so.GetIPv4RecvError() or so.GetIPv6RecvError() is true.
+//
+// +checklocksexclude:so.errQueueMu
 func (so *SocketOptions) QueueErr(err *SockError) {
 	so.errQueueMu.Lock()
 	defer so.errQueueMu.Unlock()
@@ -662,6 +730,8 @@ func (so *SocketOptions) QueueErr(err *SockError) {
 }
 
 // QueueLocalErr queues a local error onto the local queue.
+//
+// +checklocksexclude:so.errQueueMu
 func (so *SocketOptions) QueueLocalErr(err Error, net NetworkProtocolNumber, info uint32, dst FullAddress, payload *buffer.View) {
 	so.QueueErr(&SockError{
 		Err:      err,
@@ -727,15 +797,13 @@ func (so *SocketOptions) ReceiveBufferLimits() (min, max int64) {
 // SetReceiveBufferSize sets the value of the SO_RCVBUF option, optionally
 // notifying the owning endpoint.
 func (so *SocketOptions) SetReceiveBufferSize(receiveBufferSize int64, notify bool) {
-	var postSet func()
 	if notify {
-		oldSz := so.receiveBufferSize.Load()
-		receiveBufferSize, postSet = so.handler.OnSetReceiveBufferSize(receiveBufferSize, oldSz)
+		so.handler.OnSetReceiveBufferSize(receiveBufferSize, func(sz int64) {
+			so.receiveBufferSize.Store(sz)
+		})
+		return
 	}
 	so.receiveBufferSize.Store(receiveBufferSize)
-	if postSet != nil {
-		postSet()
-	}
 }
 
 // GetRcvlowat gets value for SO_RCVLOWAT option.
@@ -755,4 +823,14 @@ func (so *SocketOptions) SetRcvlowat(rcvlowat int32) Error {
 // GetAcceptConn gets value for SO_ACCEPTCONN option.
 func (so *SocketOptions) GetAcceptConn() bool {
 	return so.handler.GetAcceptConn()
+}
+
+// GetMark gets value for SO_MARK option.
+func (so *SocketOptions) GetMark() uint32 {
+	return so.mark.Load()
+}
+
+// SetMark sets value for SO_MARK option.
+func (so *SocketOptions) SetMark(v uint32) {
+	so.mark.Store(v)
 }

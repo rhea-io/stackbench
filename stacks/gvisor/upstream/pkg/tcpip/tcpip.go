@@ -30,33 +30,42 @@ package tcpip
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/bits"
+	"net"
+	"net/netip"
 	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // Using the header package here would cause an import cycle.
 const (
-	ipv4AddressSize    = 4
-	ipv4ProtocolNumber = 0x0800
-	ipv6AddressSize    = 16
-	ipv6ProtocolNumber = 0x86dd
+	ipv4AddressSize = 4
+	ipv6AddressSize = 16
 )
 
-// Errors related to Subnet
+const (
+	// LinkAddressSize is the size of a MAC address.
+	LinkAddressSize = 6
+)
+
+// GVisorGSOMaxSize is a maximum allowed size of a software GSO segment.
+// This isn't a hard limit, because it is never set into packet headers.
+const GVisorGSOMaxSize = 1 << 16
+
+// Known IP address.
 var (
-	errSubnetLengthMismatch = errors.New("subnet length of address and mask differ")
-	errSubnetAddressMasked  = errors.New("subnet address has bits set outside the mask")
+	IPv4Zero = []byte{0, 0, 0, 0}
+	IPv6Zero = []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 )
 
 // ErrSaveRejection indicates a failed save due to unsupported networking state.
@@ -154,318 +163,101 @@ type Timer interface {
 	Reset(d time.Duration)
 }
 
-// Address is a byte slice cast as a string that represents the address of a
-// network node. Or, in the case of unix endpoints, it may represent a path.
+// Address is an IP address. Network interfaces are identified separately by
+// NICID; addresses passed to the stack must not contain zones.
 //
-// +stateify savable
-type Address struct {
-	addr   [16]byte
-	length int
+// Deprecated: Use netip.Addr.
+type Address = netip.Addr
+
+// Subnet is a network prefix.
+//
+// Deprecated: Use netip.Prefix.
+type Subnet = netip.Prefix
+
+// AddressWithPrefix is an address with its subnet prefix length.
+//
+// Deprecated: Use netip.Prefix.
+type AddressWithPrefix = netip.Prefix
+
+// AddrFrom4 converts addr to a netip.Addr.
+//
+// Deprecated: Use netip.AddrFrom4.
+func AddrFrom4(addr [4]byte) netip.Addr {
+	return netip.AddrFrom4(addr)
 }
 
-// AddrFrom4 converts addr to an Address.
-func AddrFrom4(addr [4]byte) Address {
-	ret := Address{
-		length: 4,
-	}
-	// It's guaranteed that copy will return 4.
-	copy(ret.addr[:], addr[:])
-	return ret
-}
-
-// AddrFrom4Slice converts addr to an Address. It panics if len(addr) != 4.
-func AddrFrom4Slice(addr []byte) Address {
-	if len(addr) != 4 {
+// AddrFrom4Slice converts addr to a netip.Addr. It panics if len(addr) != 4.
+//
+// Deprecated: Use netip.AddrFromSlice.
+func AddrFrom4Slice(addr []byte) netip.Addr {
+	address, ok := netip.AddrFromSlice(addr)
+	if !ok || !address.Is4() {
 		panic(fmt.Sprintf("bad address length for address %v", addr))
 	}
-	ret := Address{
-		length: 4,
-	}
-	// It's guaranteed that copy will return 4.
-	copy(ret.addr[:], addr)
-	return ret
+	return address
 }
 
-// AddrFrom16 converts addr to an Address.
-func AddrFrom16(addr [16]byte) Address {
-	ret := Address{
-		length: 16,
-	}
-	// It's guaranteed that copy will return 16.
-	copy(ret.addr[:], addr[:])
-	return ret
+// AddrFrom16 converts addr to a netip.Addr.
+//
+// Deprecated: Use netip.AddrFrom16.
+func AddrFrom16(addr [16]byte) netip.Addr {
+	return netip.AddrFrom16(addr)
 }
 
-// AddrFrom16Slice converts addr to an Address. It panics if len(addr) != 16.
-func AddrFrom16Slice(addr []byte) Address {
-	if len(addr) != 16 {
+// AddrFrom16Slice converts addr to a netip.Addr. It panics if len(addr) != 16.
+//
+// Deprecated: Use netip.AddrFromSlice.
+func AddrFrom16Slice(addr []byte) netip.Addr {
+	address, ok := netip.AddrFromSlice(addr)
+	if !ok || !address.Is6() {
 		panic(fmt.Sprintf("bad address length for address %v", addr))
 	}
-	ret := Address{
-		length: 16,
-	}
-	// It's guaranteed that copy will return 16.
-	copy(ret.addr[:], addr)
-	return ret
+	return address
 }
 
-// AddrFromSlice converts addr to an Address. It returns the Address zero value
+// AddrFromSlice converts addr to a netip.Addr. It returns the netip.Addr zero value
 // if len(addr) != 4 or 16.
-func AddrFromSlice(addr []byte) Address {
-	switch len(addr) {
-	case ipv4AddressSize:
-		return AddrFrom4Slice(addr)
-	case ipv6AddressSize:
-		return AddrFrom16Slice(addr)
-	}
-	return Address{}
-}
-
-// As4 returns a as a 4 byte array. It panics if the address length is not 4.
-func (a Address) As4() [4]byte {
-	if a.Len() != 4 {
-		panic(fmt.Sprintf("bad address length for address %v", a.addr))
-	}
-	return [4]byte(a.addr[:4])
-}
-
-// As16 returns a as a 16 byte array. It panics if the address length is not 16.
-func (a Address) As16() [16]byte {
-	if a.Len() != 16 {
-		panic(fmt.Sprintf("bad address length for address %v", a.addr))
-	}
-	return [16]byte(a.addr[:16])
-}
-
-// AsSlice returns a as a byte slice. Callers should be careful as it can
-// return a window into existing memory.
 //
-// +checkescape
-func (a *Address) AsSlice() []byte {
-	return a.addr[:a.length]
-}
-
-// BitLen returns the length in bits of a.
-func (a Address) BitLen() int {
-	return a.Len() * 8
-}
-
-// Len returns the length in bytes of a.
-func (a Address) Len() int {
-	return a.length
-}
-
-// WithPrefix returns the address with a prefix that represents a point subnet.
-func (a Address) WithPrefix() AddressWithPrefix {
-	return AddressWithPrefix{
-		Address:   a,
-		PrefixLen: a.BitLen(),
+// Deprecated: Use netip.AddrFromSlice.
+func AddrFromSlice(addr []byte) netip.Addr {
+	address, ok := netip.AddrFromSlice(addr)
+	if !ok {
+		return netip.Addr{}
 	}
+	return address
 }
 
-// Unspecified returns true if the address is unspecified.
-func (a Address) Unspecified() bool {
-	for _, b := range a.addr {
-		if b != 0 {
-			return false
-		}
-	}
-	return true
+// FullPrefix returns the address with a prefix that represents a point subnet.
+func FullPrefix(a netip.Addr) netip.Prefix {
+	return netip.PrefixFrom(a, a.BitLen())
 }
 
-// Equal returns whether a and other are equal. It exists for use by the cmp
-// library.
-func (a Address) Equal(other Address) bool {
-	return a == other
+// PrefixFrom returns a prefix with the given address and prefix length.
+//
+// Deprecated: Use netip.PrefixFrom.
+func PrefixFrom(a netip.Addr, prefixLen int) netip.Prefix {
+	return netip.PrefixFrom(a, prefixLen)
 }
 
 // MatchingPrefix returns the matching prefix length in bits.
 //
 // Panics if b and a have different lengths.
-func (a Address) MatchingPrefix(b Address) uint8 {
-	const bitsInAByte = 8
-
-	if a.Len() != b.Len() {
+func MatchingPrefix(a, b netip.Addr) uint8 {
+	if a.BitLen() != b.BitLen() {
 		panic(fmt.Sprintf("addresses %s and %s do not have the same length", a, b))
 	}
 
 	var prefix uint8
-	for i := 0; i < a.length; i++ {
-		aByte := a.addr[i]
-		bByte := b.addr[i]
-
-		if aByte == bByte {
-			prefix += bitsInAByte
-			continue
-		}
-
-		// Count the remaining matching bits in the byte from MSbit to LSBbit.
-		mask := uint8(1) << (bitsInAByte - 1)
-		for {
-			if aByte&mask == bByte&mask {
-				prefix++
-				mask >>= 1
-				continue
-			}
-
+	aBytes, bBytes := a.AsSlice(), b.AsSlice()
+	for i, aByte := range aBytes {
+		matching := bits.LeadingZeros8(aByte ^ bBytes[i])
+		prefix += uint8(matching)
+		if matching != 8 {
 			break
 		}
-
-		break
 	}
 
 	return prefix
-}
-
-// AddressMask is a bitmask for an address.
-//
-// +stateify savable
-type AddressMask struct {
-	mask string
-}
-
-// MaskFrom returns a Mask based on str.
-func MaskFrom(str string) AddressMask {
-	return AddressMask{mask: str}
-}
-
-// MaskFromBytes returns a Mask based on bs.
-func MaskFromBytes(bs []byte) AddressMask {
-	return AddressMask{mask: string(bs)}
-}
-
-// String implements Stringer.
-func (m AddressMask) String() string {
-	return fmt.Sprintf("%x", m.mask)
-}
-
-// AsSlice returns a as a byte slice. Callers should be careful as it can
-// return a window into existing memory.
-func (m *AddressMask) AsSlice() []byte {
-	return []byte(m.mask)
-}
-
-// BitLen returns the length of the mask in bits.
-func (m AddressMask) BitLen() int {
-	return len(m.mask) * 8
-}
-
-// Len returns the length of the mask in bytes.
-func (m AddressMask) Len() int {
-	return len(m.mask)
-}
-
-// Prefix returns the number of bits before the first host bit.
-func (m AddressMask) Prefix() int {
-	p := 0
-	for _, b := range []byte(m.mask) {
-		p += bits.LeadingZeros8(^b)
-	}
-	return p
-}
-
-// Equal returns whether m and other are equal. It exists for use by the cmp
-// library.
-func (m AddressMask) Equal(other AddressMask) bool {
-	return m == other
-}
-
-// Subnet is a subnet defined by its address and mask.
-type Subnet struct {
-	address Address
-	mask    AddressMask
-}
-
-// NewSubnet creates a new Subnet, checking that the address and mask are the same length.
-func NewSubnet(a Address, m AddressMask) (Subnet, error) {
-	if a.Len() != m.Len() {
-		return Subnet{}, errSubnetLengthMismatch
-	}
-	for i := 0; i < a.Len(); i++ {
-		if a.addr[i]&^m.mask[i] != 0 {
-			return Subnet{}, errSubnetAddressMasked
-		}
-	}
-	return Subnet{a, m}, nil
-}
-
-// String implements Stringer.
-func (s Subnet) String() string {
-	return fmt.Sprintf("%s/%d", s.ID(), s.Prefix())
-}
-
-// Contains returns true iff the address is of the same length and matches the
-// subnet address and mask.
-func (s *Subnet) Contains(a Address) bool {
-	if a.Len() != s.address.Len() {
-		return false
-	}
-	for i := 0; i < a.Len(); i++ {
-		if a.addr[i]&s.mask.mask[i] != s.address.addr[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// ID returns the subnet ID.
-func (s *Subnet) ID() Address {
-	return s.address
-}
-
-// Bits returns the number of ones (network bits) and zeros (host bits) in the
-// subnet mask.
-func (s *Subnet) Bits() (ones int, zeros int) {
-	ones = s.mask.Prefix()
-	return ones, s.mask.BitLen() - ones
-}
-
-// Prefix returns the number of bits before the first host bit.
-func (s *Subnet) Prefix() int {
-	return s.mask.Prefix()
-}
-
-// Mask returns the subnet mask.
-func (s *Subnet) Mask() AddressMask {
-	return s.mask
-}
-
-// Broadcast returns the subnet's broadcast address.
-func (s *Subnet) Broadcast() Address {
-	addrCopy := s.address
-	for i := 0; i < addrCopy.Len(); i++ {
-		addrCopy.addr[i] |= ^s.mask.mask[i]
-	}
-	return addrCopy
-}
-
-// IsBroadcast returns true if the address is considered a broadcast address.
-func (s *Subnet) IsBroadcast(address Address) bool {
-	// Only IPv4 supports the notion of a broadcast address.
-	if address.Len() != ipv4AddressSize {
-		return false
-	}
-
-	// Normally, we would just compare address with the subnet's broadcast
-	// address but there is an exception where a simple comparison is not
-	// correct. This exception is for /31 and /32 IPv4 subnets where all
-	// addresses are considered valid host addresses.
-	//
-	// For /31 subnets, the case is easy. RFC 3021 Section 2.1 states that
-	// both addresses in a /31 subnet "MUST be interpreted as host addresses."
-	//
-	// For /32, the case is a bit more vague. RFC 3021 makes no mention of /32
-	// subnets. However, the same reasoning applies - if an exception is not
-	// made, then there do not exist any host addresses in a /32 subnet. RFC
-	// 4632 Section 3.1 also vaguely implies this interpretation by referring
-	// to addresses in /32 subnets as "host routes."
-	return s.Prefix() <= 30 && s.Broadcast() == address
-}
-
-// Equal returns true if this Subnet is equal to the given Subnet.
-func (s Subnet) Equal(o Subnet) bool {
-	// If this changes, update Route.Equal accordingly.
-	return s == o
 }
 
 // NICID is a number that uniquely identifies a NIC.
@@ -489,8 +281,8 @@ const (
 	// PacketHost indicates a packet addressed to the local host.
 	PacketHost PacketType = iota
 
-	// PacketOtherHost indicates an outgoing packet addressed to
-	// another host caught by a NIC in promiscuous mode.
+	// PacketOtherHost indicates an incoming frame addressed to another
+	// host's link address.
 	PacketOtherHost
 
 	// PacketOutgoing for a packet originating from the local host
@@ -515,7 +307,7 @@ type FullAddress struct {
 	NIC NICID
 
 	// Addr is the network address.
-	Addr Address
+	Addr netip.Addr
 
 	// Port is the transport port.
 	//
@@ -610,7 +402,7 @@ type SendableControlMessages struct {
 type ReceivableControlMessages struct {
 	// Timestamp is the time that the last packet used to create the read data
 	// was received.
-	Timestamp time.Time `state:".(int64)"`
+	Timestamp time.Time
 
 	// HasInq indicates whether Inq is valid/set.
 	HasInq bool
@@ -690,6 +482,10 @@ type ReadOptions struct {
 	// NeedLinkPacketInfo indicates whether to return the link-layer information,
 	// if supported.
 	NeedLinkPacketInfo bool
+
+	// NeedRecvdExperimentOption indicates whether to return the experiment
+	// option value from the last received packet, if supported.
+	NeedReceivedExperimentOption bool
 }
 
 // ReadResult represents result for a successful Endpoint.Read.
@@ -710,6 +506,10 @@ type ReadResult struct {
 	// LinkPacketInfo is the link-layer information of the received packet if
 	// ReadOptions.NeedLinkPacketInfo is true.
 	LinkPacketInfo LinkPacketInfo
+
+	// ReceivedExperimentOption is the experiment option value from the last
+	// received packet if ReadOptions.NeedReceivedExperimentOption is true.
+	ReceivedExperimentOption uint16
 }
 
 // Endpoint is the interface implemented by transport protocols (e.g., tcp, udp)
@@ -822,7 +622,7 @@ type Endpoint interface {
 	// protocol-specific and is primarily used for diagnostics.
 	State() uint32
 
-	// ModerateRecvBuf should be called everytime data is copied to the user
+	// ModerateRecvBuf should be called every time data is copied to the user
 	// space. This allows for dynamic tuning of recv buffer space for a
 	// given socket.
 	//
@@ -927,9 +727,8 @@ const (
 
 	// MTUDiscoverOption is used to set/get the path MTU discovery setting.
 	//
-	// NOTE: Setting this option to any other value than PMTUDiscoveryDont
-	// is not supported and will fail as such, and getting this option will
-	// always return PMTUDiscoveryDont.
+	// The value controls whether the Don't Fragment (DF) bit is set on
+	// outgoing IPv4 packets.
 	MTUDiscoverOption
 
 	// MulticastTTLOption is used by SetSockOptInt/GetSockOptInt to control
@@ -974,6 +773,17 @@ const (
 	// IPv6Checksum is used to request the stack to populate and validate the IPv6
 	// checksum for transport level headers.
 	IPv6Checksum
+
+	// PacketMMapVersionOption is used to set the packet mmap version.
+	PacketMMapVersionOption
+
+	// PacketMMapReserveOption is the number of extra bytes reserved between
+	// the aligned packet mmap header and the payload.
+	PacketMMapReserveOption
+
+	// IPv6MulticastInterfaceOption is used to set/get the NIC used for
+	// IPv6 multicast Tx.
+	IPv6MulticastInterfaceOption
 )
 
 const (
@@ -988,10 +798,13 @@ const (
 	UseDefaultIPv6HopLimit = -1
 )
 
+// PMTUDStrategy is the kind of PMTUD to perform.
+type PMTUDStrategy int
+
 const (
 	// PMTUDiscoveryWant is a setting of the MTUDiscoverOption to use
 	// per-route settings.
-	PMTUDiscoveryWant int = iota
+	PMTUDiscoveryWant PMTUDStrategy = iota
 
 	// PMTUDiscoveryDont is a setting of the MTUDiscoverOption to disable
 	// path MTU discovery.
@@ -1025,6 +838,16 @@ type DefaultTTLOption uint8
 func (*DefaultTTLOption) isGettableNetworkProtocolOption() {}
 
 func (*DefaultTTLOption) isSettableNetworkProtocolOption() {}
+
+// AllowExternalLoopbackTrafficOption enables or disables acceptance of martian
+// loopback packets (packets with a loopback source or destination address
+// arriving on a non-loopback NIC). It mirrors Linux's
+// net.ipv4.conf.*.route_localnet.
+type AllowExternalLoopbackTrafficOption bool
+
+func (*AllowExternalLoopbackTrafficOption) isGettableNetworkProtocolOption() {}
+
+func (*AllowExternalLoopbackTrafficOption) isSettableNetworkProtocolOption() {}
 
 // GettableTransportProtocolOption is a marker interface for transport protocol
 // options that may be queried.
@@ -1084,6 +907,8 @@ func (*TCPDelayEnabled) isGettableTransportProtocolOption() {}
 func (*TCPDelayEnabled) isSettableTransportProtocolOption() {}
 
 // TCPSendBufferSizeRangeOption is the send buffer size range for TCP.
+//
+// +stateify savable
 type TCPSendBufferSizeRangeOption struct {
 	Min     int
 	Default int
@@ -1095,6 +920,8 @@ func (*TCPSendBufferSizeRangeOption) isGettableTransportProtocolOption() {}
 func (*TCPSendBufferSizeRangeOption) isSettableTransportProtocolOption() {}
 
 // TCPReceiveBufferSizeRangeOption is the receive buffer size range for TCP.
+//
+// +stateify savable
 type TCPReceiveBufferSizeRangeOption struct {
 	Min     int
 	Default int
@@ -1112,6 +939,17 @@ type TCPAvailableCongestionControlOption string
 func (*TCPAvailableCongestionControlOption) isGettableTransportProtocolOption() {}
 
 func (*TCPAvailableCongestionControlOption) isSettableTransportProtocolOption() {}
+
+// TCPDelayedACKEnabled enables delayed ACKs for TCP. It is enabled by
+// default.
+//
+// TODO: Remove this option and TCPStats.DelayedACKs once delayed ACKs have
+// run in production without issues.
+type TCPDelayedACKEnabled bool
+
+func (*TCPDelayedACKEnabled) isGettableTransportProtocolOption() {}
+
+func (*TCPDelayedACKEnabled) isSettableTransportProtocolOption() {}
 
 // TCPModerateReceiveBufferOption enables/disables receive buffer moderation
 // for TCP.
@@ -1156,6 +994,30 @@ func (*ICMPv6Filter) isGettableSocketOption() {}
 
 func (*ICMPv6Filter) isSettableSocketOption() {}
 
+// TpacketReq is the tpacket_req structure as described in
+// https://www.kernel.org/doc/Documentation/networking/packet_mmap.txt
+//
+// +stateify savable
+type TpacketReq struct {
+	TpBlockSize uint32
+	TpBlockNr   uint32
+	TpFrameSize uint32
+	TpFrameNr   uint32
+}
+
+func (*TpacketReq) isSettableSocketOption() {}
+
+// TpacketStats is the statistics for a packet_mmap ring buffer from
+// <linux/if_packet.h>.
+//
+// +stateify savable
+type TpacketStats struct {
+	Packets uint32
+	Dropped uint32
+}
+
+func (*TpacketStats) isGettableSocketOption() {}
+
 // EndpointState represents the state of an endpoint.
 type EndpointState uint8
 
@@ -1183,8 +1045,6 @@ const (
 )
 
 // TCPInfoOption is used by GetSockOpt to expose TCP statistics.
-//
-// TODO(b/64800844): Add and populate stat fields.
 type TCPInfoOption struct {
 	// RTT is the smoothed round trip time.
 	RTT time.Duration
@@ -1204,12 +1064,24 @@ type TCPInfoOption struct {
 	// SndCwnd is the congestion window, in packets.
 	SndCwnd uint32
 
+	// SndMss is the maximum TCP payload size, in bytes.
+	SndMss uint32
+
+	// TotalRetrans is the lifetime number of retransmitted TCP segments.
+	TotalRetrans uint32
+
 	// SndSsthresh is the threshold between slow start and congestion
 	// avoidance.
 	SndSsthresh uint32
 
 	// ReorderSeen indicates if reordering is seen in the endpoint.
 	ReorderSeen bool
+
+	// Timestamps is true if TCP timestamps were negotiated.
+	Timestamps bool
+
+	// SACKPermitted is true if selective acknowledgments were negotiated.
+	SACKPermitted bool
 }
 
 func (*TCPInfoOption) isGettableSocketOption() {}
@@ -1340,7 +1212,7 @@ func (*TCPSynRetriesOption) isSettableTransportProtocolOption() {}
 // default interface for multicast.
 type MulticastInterfaceOption struct {
 	NIC           NICID
-	InterfaceAddr Address
+	InterfaceAddr netip.Addr
 }
 
 func (*MulticastInterfaceOption) isGettableSocketOption() {}
@@ -1350,8 +1222,8 @@ func (*MulticastInterfaceOption) isSettableSocketOption() {}
 // MembershipOption is used to identify a multicast membership on an interface.
 type MembershipOption struct {
 	NIC           NICID
-	InterfaceAddr Address
-	MulticastAddr Address
+	InterfaceAddr netip.Addr
+	MulticastAddr netip.Addr
 }
 
 // AddMembershipOption identifies a multicast group to join on some interface.
@@ -1400,7 +1272,7 @@ const (
 	TCPTimeWaitReuseGlobal
 
 	// TCPTimeWaitReuseLoopbackOnly indicates reuse of port bound by endpoint in TIME-WAIT can
-	// only be reused if the connection was a connection over loopback. i.e src/dest addresses
+	// only be reused if the connection was a connection over loopback. i.e. src/dest addresses
 	// are loopback addresses.
 	TCPTimeWaitReuseLoopbackOnly
 )
@@ -1423,22 +1295,24 @@ type IPPacketInfo struct {
 	NIC NICID
 
 	// LocalAddr is the local address.
-	LocalAddr Address
+	LocalAddr netip.Addr
 
 	// DestinationAddr is the destination address found in the IP header.
-	DestinationAddr Address
+	DestinationAddr netip.Addr
 }
 
 // IPv6PacketInfo is the message structure for IPV6_PKTINFO.
 //
 // +stateify savable
 type IPv6PacketInfo struct {
-	Addr Address
+	Addr netip.Addr
 	NIC  NICID
 }
 
 // SendBufferSizeOption is used by stack.(Stack*).Option/SetOption to
 // get/set the default, min and max send buffer sizes.
+//
+// +stateify savable
 type SendBufferSizeOption struct {
 	// Min is the minimum size for send buffer.
 	Min int
@@ -1452,6 +1326,8 @@ type SendBufferSizeOption struct {
 
 // ReceiveBufferSizeOption is used by stack.(Stack*).Option/SetOption to
 // get/set the default, min and max receive buffer sizes.
+//
+// +stateify savable
 type ReceiveBufferSizeOption struct {
 	// Min is the minimum size for send buffer.
 	Min int
@@ -1490,26 +1366,36 @@ func GetStackReceiveBufferLimits(so StackHandler) ReceiveBufferSizeOption {
 // Route is a row in the routing table. It specifies through which NIC (and
 // gateway) sets of packets should be routed. A row is considered viable if the
 // masked target address matches the destination address in the row.
+//
+// +stateify savable
 type Route struct {
+	RouteEntry
+
 	// Destination must contain the target address for this row to be viable.
-	Destination Subnet
+	// The stack masks host bits when inserting the route into its table.
+	Destination netip.Prefix
 
 	// Gateway is the gateway to be used if this row is viable.
-	Gateway Address
+	Gateway netip.Addr
 
 	// NIC is the id of the nic to be used if this row is viable.
 	NIC NICID
 
 	// SourceHint indicates a preferred source address to use when NICs
 	// have multiple addresses.
-	SourceHint Address
+	SourceHint netip.Addr
+
+	// MTU is the maximum transmission unit to use for this route.
+	// If MTU is 0, this field is ignored and the MTU of the NIC for which this route
+	// is configured is used for egress packets.
+	MTU uint32
 }
 
 // String implements the fmt.Stringer interface.
 func (r Route) String() string {
 	var out strings.Builder
 	_, _ = fmt.Fprintf(&out, "%s", r.Destination)
-	if r.Gateway.length > 0 {
+	if r.Gateway.IsValid() {
 		_, _ = fmt.Fprintf(&out, " via %s", r.Gateway)
 	}
 	_, _ = fmt.Fprintf(&out, " nic %d", r.NIC)
@@ -1518,8 +1404,7 @@ func (r Route) String() string {
 
 // Equal returns true if the given Route is equal to this Route.
 func (r Route) Equal(to Route) bool {
-	// NOTE: This relies on the fact that r.Destination == to.Destination
-	return r.Destination.Equal(to.Destination) && r.Gateway == to.Gateway && r.NIC == to.NIC
+	return r.Destination.Masked() == to.Destination.Masked() && r.NIC == to.NIC
 }
 
 // TransportProtocolNumber is the number of a transport protocol.
@@ -1563,6 +1448,8 @@ func (s *StatCounter) String() string {
 }
 
 // A MultiCounterStat keeps track of two counters at once.
+//
+// +stateify savable
 type MultiCounterStat struct {
 	a *StatCounter
 	b *StatCounter
@@ -1587,6 +1474,8 @@ func (m *MultiCounterStat) IncrementBy(v uint64) {
 }
 
 // ICMPv4PacketStats enumerates counts for all ICMPv4 packet types.
+//
+// +stateify savable
 type ICMPv4PacketStats struct {
 	// LINT.IfChange(ICMPv4PacketStats)
 
@@ -1628,6 +1517,8 @@ type ICMPv4PacketStats struct {
 }
 
 // ICMPv4SentPacketStats collects outbound ICMPv4-specific stats.
+//
+// +stateify savable
 type ICMPv4SentPacketStats struct {
 	// LINT.IfChange(ICMPv4SentPacketStats)
 
@@ -1644,6 +1535,8 @@ type ICMPv4SentPacketStats struct {
 }
 
 // ICMPv4ReceivedPacketStats collects inbound ICMPv4-specific stats.
+//
+// +stateify savable
 type ICMPv4ReceivedPacketStats struct {
 	// LINT.IfChange(ICMPv4ReceivedPacketStats)
 
@@ -1656,6 +1549,8 @@ type ICMPv4ReceivedPacketStats struct {
 }
 
 // ICMPv4Stats collects ICMPv4-specific stats.
+//
+// +stateify savable
 type ICMPv4Stats struct {
 	// LINT.IfChange(ICMPv4Stats)
 
@@ -1669,6 +1564,8 @@ type ICMPv4Stats struct {
 }
 
 // ICMPv6PacketStats enumerates counts for all ICMPv6 packet types.
+//
+// +stateify savable
 type ICMPv6PacketStats struct {
 	// LINT.IfChange(ICMPv6PacketStats)
 
@@ -1726,6 +1623,8 @@ type ICMPv6PacketStats struct {
 }
 
 // ICMPv6SentPacketStats collects outbound ICMPv6-specific stats.
+//
+// +stateify savable
 type ICMPv6SentPacketStats struct {
 	// LINT.IfChange(ICMPv6SentPacketStats)
 
@@ -1742,6 +1641,8 @@ type ICMPv6SentPacketStats struct {
 }
 
 // ICMPv6ReceivedPacketStats collects inbound ICMPv6-specific stats.
+//
+// +stateify savable
 type ICMPv6ReceivedPacketStats struct {
 	// LINT.IfChange(ICMPv6ReceivedPacketStats)
 
@@ -1762,6 +1663,8 @@ type ICMPv6ReceivedPacketStats struct {
 }
 
 // ICMPv6Stats collects ICMPv6-specific stats.
+//
+// +stateify savable
 type ICMPv6Stats struct {
 	// LINT.IfChange(ICMPv6Stats)
 
@@ -1775,6 +1678,8 @@ type ICMPv6Stats struct {
 }
 
 // ICMPStats collects ICMP-specific stats (both v4 and v6).
+//
+// +stateify savable
 type ICMPStats struct {
 	// V4 contains the ICMPv4-specifics stats.
 	V4 ICMPv4Stats
@@ -1784,6 +1689,8 @@ type ICMPStats struct {
 }
 
 // IGMPPacketStats enumerates counts for all IGMP packet types.
+//
+// +stateify savable
 type IGMPPacketStats struct {
 	// LINT.IfChange(IGMPPacketStats)
 
@@ -1809,6 +1716,8 @@ type IGMPPacketStats struct {
 }
 
 // IGMPSentPacketStats collects outbound IGMP-specific stats.
+//
+// +stateify savable
 type IGMPSentPacketStats struct {
 	// LINT.IfChange(IGMPSentPacketStats)
 
@@ -1821,6 +1730,8 @@ type IGMPSentPacketStats struct {
 }
 
 // IGMPReceivedPacketStats collects inbound IGMP-specific stats.
+//
+// +stateify savable
 type IGMPReceivedPacketStats struct {
 	// LINT.IfChange(IGMPReceivedPacketStats)
 
@@ -1833,13 +1744,15 @@ type IGMPReceivedPacketStats struct {
 	ChecksumErrors *StatCounter
 
 	// Unrecognized is the number of unrecognized messages counted, these are
-	// silently ignored for forward-compatibilty.
+	// silently ignored for forward-compatibility.
 	Unrecognized *StatCounter
 
 	// LINT.ThenChange(network/ipv4/stats.go:multiCounterIGMPReceivedPacketStats)
 }
 
 // IGMPStats collects IGMP-specific stats.
+//
+// +stateify savable
 type IGMPStats struct {
 	// LINT.IfChange(IGMPStats)
 
@@ -1853,6 +1766,8 @@ type IGMPStats struct {
 }
 
 // IPForwardingStats collects stats related to IP forwarding (both v4 and v6).
+//
+// +stateify savable
 type IPForwardingStats struct {
 	// LINT.IfChange(IPForwardingStats)
 
@@ -1911,10 +1826,16 @@ type IPForwardingStats struct {
 	// successfully forwarded.
 	Errors *StatCounter
 
+	// OutgoingDeviceClosedForSend is the number of packets that were dropped due
+	// to the outgoing device being closed for send.
+	OutgoingDeviceClosedForSend *StatCounter
+
 	// LINT.ThenChange(network/internal/ip/stats.go:MultiCounterIPForwardingStats)
 }
 
 // IPStats collects IP-specific stats (both v4 and v6).
+//
+// +stateify savable
 type IPStats struct {
 	// LINT.IfChange(IPStats)
 
@@ -1997,6 +1918,8 @@ type IPStats struct {
 }
 
 // ARPStats collects ARP-specific stats.
+//
+// +stateify savable
 type ARPStats struct {
 	// LINT.IfChange(ARPStats)
 
@@ -2050,6 +1973,8 @@ type ARPStats struct {
 }
 
 // TCPStats collects TCP-specific stats.
+//
+// +stateify savable
 type TCPStats struct {
 	// ActiveConnectionOpenings is the number of connections opened
 	// successfully via Connect.
@@ -2167,6 +2092,9 @@ type TCPStats struct {
 	// SpuriousRTORecovery is the number of spurious RTOs.
 	SpuriousRTORecovery *StatCounter
 
+	// DelayedACKs is the number of ACKs sent by the delayed ACK timer.
+	DelayedACKs *StatCounter
+
 	// ForwardMaxInFlightDrop is the number of connection requests that are
 	// dropped due to exceeding the maximum number of in-flight connection
 	// requests.
@@ -2174,6 +2102,8 @@ type TCPStats struct {
 }
 
 // UDPStats collects UDP-specific stats.
+//
+// +stateify savable
 type UDPStats struct {
 	// PacketsReceived is the number of UDP datagrams received via
 	// HandlePacket.
@@ -2202,6 +2132,8 @@ type UDPStats struct {
 }
 
 // NICNeighborStats holds metrics for the neighbor table.
+//
+// +stateify savable
 type NICNeighborStats struct {
 	// LINT.IfChange(NICNeighborStats)
 
@@ -2223,6 +2155,8 @@ type NICNeighborStats struct {
 }
 
 // NICPacketStats holds basic packet statistics.
+//
+// +stateify savable
 type NICPacketStats struct {
 	// LINT.IfChange(NICPacketStats)
 
@@ -2237,8 +2171,10 @@ type NICPacketStats struct {
 
 // IntegralStatCounterMap holds a map associating integral keys with
 // StatCounters.
+//
+// +stateify savable
 type IntegralStatCounterMap struct {
-	mu sync.RWMutex
+	mu sync.RWMutex `state:"nosave"`
 	// +checklocks:mu
 	counterMap map[uint64]*StatCounter
 }
@@ -2289,6 +2225,8 @@ func (m *IntegralStatCounterMap) Increment(key uint64) {
 
 // A MultiIntegralStatCounterMap keeps track of two integral counter maps at
 // once.
+//
+// +stateify savable
 type MultiIntegralStatCounterMap struct {
 	a *IntegralStatCounterMap
 	b *IntegralStatCounterMap
@@ -2308,6 +2246,8 @@ func (m *MultiIntegralStatCounterMap) Increment(key uint64) {
 }
 
 // NICStats holds NIC statistics.
+//
+// +stateify savable
 type NICStats struct {
 	// LINT.IfChange(NICStats)
 
@@ -2353,6 +2293,8 @@ func (s NICStats) FillIn() NICStats {
 }
 
 // Stats holds statistics about the networking stack.
+//
+// +stateify savable
 type Stats struct {
 	// TODO(https://gvisor.dev/issues/5986): Make the DroppedPackets stat less
 	// ambiguous.
@@ -2529,82 +2471,6 @@ func clone(dst reflect.Value, src reflect.Value) {
 	}
 }
 
-// String implements the fmt.Stringer interface.
-func (a Address) String() string {
-	switch l := a.Len(); l {
-	case 4:
-		return fmt.Sprintf("%d.%d.%d.%d", int(a.addr[0]), int(a.addr[1]), int(a.addr[2]), int(a.addr[3]))
-	case 16:
-		// Find the longest subsequence of hexadecimal zeros.
-		start, end := -1, -1
-		for i := 0; i < a.Len(); i += 2 {
-			j := i
-			for j < a.Len() && a.addr[j] == 0 && a.addr[j+1] == 0 {
-				j += 2
-			}
-			if j > i+2 && j-i > end-start {
-				start, end = i, j
-			}
-		}
-
-		var b strings.Builder
-		for i := 0; i < a.Len(); i += 2 {
-			if i == start {
-				b.WriteString("::")
-				i = end
-				if end >= a.Len() {
-					break
-				}
-			} else if i > 0 {
-				b.WriteByte(':')
-			}
-			v := uint16(a.addr[i+0])<<8 | uint16(a.addr[i+1])
-			if v == 0 {
-				b.WriteByte('0')
-			} else {
-				const digits = "0123456789abcdef"
-				for i := uint(3); i < 4; i-- {
-					if v := v >> (i * 4); v != 0 {
-						b.WriteByte(digits[v&0xf])
-					}
-				}
-			}
-		}
-		return b.String()
-	default:
-		return fmt.Sprintf("%x", a.addr[:l])
-	}
-}
-
-// To4 converts the IPv4 address to a 4-byte representation.
-// If the address is not an IPv4 address, To4 returns the empty Address.
-func (a Address) To4() Address {
-	const (
-		ipv4len = 4
-		ipv6len = 16
-	)
-	if a.Len() == ipv4len {
-		return a
-	}
-	if a.Len() == ipv6len &&
-		isZeros(a.addr[:10]) &&
-		a.addr[10] == 0xff &&
-		a.addr[11] == 0xff {
-		return AddrFrom4Slice(a.addr[12:16])
-	}
-	return Address{}
-}
-
-// isZeros reports whether addr is all zeros.
-func isZeros(addr []byte) bool {
-	for _, b := range addr {
-		if b != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 // LinkAddress is a byte slice cast as a string that represents a link address.
 // It is typically a 6-byte MAC address.
 type LinkAddress string
@@ -2626,7 +2492,7 @@ func ParseMACAddress(s string) (LinkAddress, error) {
 	parts := strings.FieldsFunc(s, func(c rune) bool {
 		return c == ':' || c == '-'
 	})
-	if len(parts) != 6 {
+	if len(parts) != LinkAddressSize {
 		return "", fmt.Errorf("inconsistent parts: %s", s)
 	}
 	addr := make([]byte, 0, len(parts))
@@ -2640,78 +2506,36 @@ func ParseMACAddress(s string) (LinkAddress, error) {
 	return LinkAddress(addr), nil
 }
 
-// AddressWithPrefix is an address with its subnet prefix length.
-//
-// +stateify savable
-type AddressWithPrefix struct {
-	// Address is a network address.
-	Address Address
-
-	// PrefixLen is the subnet prefix length.
-	PrefixLen int
-}
-
-// String implements the fmt.Stringer interface.
-func (a AddressWithPrefix) String() string {
-	return fmt.Sprintf("%s/%d", a.Address, a.PrefixLen)
-}
-
-// Subnet converts the address and prefix into a Subnet value and returns it.
-func (a AddressWithPrefix) Subnet() Subnet {
-	addrLen := a.Address.length
-	if a.PrefixLen <= 0 {
-		return Subnet{
-			address: AddrFromSlice(bytes.Repeat([]byte{0}, addrLen)),
-			mask:    MaskFromBytes(bytes.Repeat([]byte{0}, addrLen)),
-		}
-	}
-	if a.PrefixLen >= addrLen*8 {
-		return Subnet{
-			address: a.Address,
-			mask:    MaskFromBytes(bytes.Repeat([]byte{0xff}, addrLen)),
-		}
-	}
-
-	sa := make([]byte, addrLen)
-	sm := make([]byte, addrLen)
-	n := uint(a.PrefixLen)
-	for i := 0; i < addrLen; i++ {
-		if n >= 8 {
-			sa[i] = a.Address.addr[i]
-			sm[i] = 0xff
-			n -= 8
-			continue
-		}
-		sm[i] = ^byte(0xff >> n)
-		sa[i] = a.Address.addr[i] & sm[i]
-		n = 0
-	}
-
-	// For extra caution, call NewSubnet rather than directly creating the Subnet
-	// value. If that fails it indicates a serious bug in this code, so panic is
-	// in order.
-	s, err := NewSubnet(AddrFromSlice(sa), MaskFromBytes(sm))
-	if err != nil {
-		panic("invalid subnet: " + err.Error())
-	}
-	return s
+// GetRandMacAddr returns a mac address that can be used for local virtual devices.
+func GetRandMacAddr() LinkAddress {
+	mac := make(net.HardwareAddr, LinkAddressSize)
+	rand.Read(mac) // Fill with random data.
+	mac[0] &^= 0x1 // Clear multicast bit.
+	mac[0] |= 0x2  // Set local assignment bit (IEEE802).
+	return LinkAddress(mac)
 }
 
 // ProtocolAddress is an address and the network protocol it is associated
 // with.
+//
+// +stateify savable
 type ProtocolAddress struct {
 	// Protocol is the protocol of the address.
 	Protocol NetworkProtocolNumber
 
 	// AddressWithPrefix is a network address with its subnet prefix length.
-	AddressWithPrefix AddressWithPrefix
+	AddressWithPrefix netip.Prefix
 }
 
 var (
-	// danglingEndpointsMu protects access to danglingEndpoints.
+	// Public dangling-endpoint helpers acquire this mutex themselves. Their
+	// caller exclusions cannot be exported reliably by checklocks because
+	// the guard is rooted in a private package global.
 	danglingEndpointsMu sync.Mutex
 
 	// danglingEndpoints tracks all dangling endpoints no longer owned by the app.
+	//
+	// +checklocks:danglingEndpointsMu
 	danglingEndpoints = make(map[Endpoint]struct{})
 )
 

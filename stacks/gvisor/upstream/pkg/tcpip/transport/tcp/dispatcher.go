@@ -18,7 +18,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand"
+	"runtime"
+	"time"
 
+	"golang.org/x/time/rate"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sleep"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -29,28 +33,42 @@ import (
 )
 
 // epQueue is a queue of endpoints.
+//
+// +stateify savable
 type epQueue struct {
-	mu   sync.Mutex
-	list endpointList
+	mu epQueueMutex `state:"nosave"`
+
+	// +checklocks:mu
+	list endpointList `state:"nosave"`
 }
 
-// enqueue adds e to the queue if the endpoint is not already on the queue.
-func (q *epQueue) enqueue(e *endpoint) {
+// enqueue reports whether it added e to this queue. An endpoint can be
+// pending on at most one processor.
+//
+// +checklocksexclude:q.mu
+// +checklocksexclude:e.pendingProcessingMu
+func (q *epQueue) enqueue(e *Endpoint) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	e.pendingProcessingMu.Lock()
 	defer e.pendingProcessingMu.Unlock()
 
 	if e.pendingProcessing {
-		return
+		return false
 	}
 	q.list.PushBack(e)
 	e.pendingProcessing = true
+	return true
 }
 
 // dequeue removes and returns the first element from the queue if available,
 // returns nil otherwise.
-func (q *epQueue) dequeue() *endpoint {
+//
+// The caller must not hold a queued endpoint's pendingProcessingMu. checklocks
+// cannot name that mutex through the endpoint obtained from the queue.
+//
+// +checklocksexclude:q.mu
+func (q *epQueue) dequeue() *Endpoint {
 	q.mu.Lock()
 	if e := q.list.Front(); e != nil {
 		q.list.Remove(e)
@@ -65,6 +83,8 @@ func (q *epQueue) dequeue() *endpoint {
 }
 
 // empty returns true if the queue is empty, false otherwise.
+//
+// +checklocksexclude:q.mu
 func (q *epQueue) empty() bool {
 	q.mu.Lock()
 	v := q.list.Empty()
@@ -73,21 +93,25 @@ func (q *epQueue) empty() bool {
 }
 
 // processor is responsible for processing packets queued to a tcp endpoint.
+//
+// +stateify savable
 type processor struct {
 	epQ              epQueue
-	sleeper          sleep.Sleeper
-	newEndpointWaker sleep.Waker
-	closeWaker       sleep.Waker
-	pauseWaker       sleep.Waker
-	pauseChan        chan struct{}
-	resumeChan       chan struct{}
+	sleeper          sleep.Sleeper `state:"nosave"`
+	newEndpointWaker sleep.Waker   `state:"nosave"`
+	closeWaker       sleep.Waker   `state:"nosave"`
+	pauseWaker       sleep.Waker   `state:"nosave"`
+	pauseChan        chan struct{} `state:"nosave"`
+	resumeChan       chan struct{} `state:"nosave"`
 }
 
 func (p *processor) close() {
 	p.closeWaker.Assert()
 }
 
-func (p *processor) queueEndpoint(ep *endpoint) {
+// +checklocksexclude:p.epQ.mu
+// +checklocksexclude:ep.pendingProcessingMu
+func (p *processor) queueEndpoint(ep *Endpoint) {
 	// Queue an endpoint for processing by the processor goroutine.
 	p.epQ.enqueue(ep)
 	p.newEndpointWaker.Assert()
@@ -97,7 +121,7 @@ func (p *processor) queueEndpoint(ep *endpoint) {
 // of its associated listening endpoint.
 //
 // +checklocks:ep.mu
-func deliverAccepted(ep *endpoint) bool {
+func deliverAccepted(ep *Endpoint) bool {
 	lEP := ep.h.listenEP
 	lEP.acceptMu.Lock()
 
@@ -129,10 +153,11 @@ func deliverAccepted(ep *endpoint) bool {
 
 // handleConnecting is responsible for TCP processing for an endpoint in one of
 // the connecting states.
-func handleConnecting(ep *endpoint) {
-	if !ep.TryLock() {
-		return
-	}
+//
+// +checklocksrelease:ep.mu
+// +checklocksexclude:ep.segmentQueue.mu
+// +checklocksexclude:ep.pendingProcessingMu
+func handleConnecting(ep *Endpoint) {
 	cleanup := func() {
 		ep.mu.Unlock()
 		ep.drainClosingSegmentQueue()
@@ -145,7 +170,7 @@ func handleConnecting(ep *endpoint) {
 		ep.mu.Unlock()
 		return
 	}
-	if err := ep.h.processSegments(); err != nil { // +checklocksforce:ep.h.ep.mu
+	if err := ep.h.processSegments(); err != nil {
 		// handshake failed. clean up the tcp endpoint and handshake
 		// state.
 		if lEP := ep.h.listenEP; lEP != nil {
@@ -172,11 +197,10 @@ func handleConnecting(ep *endpoint) {
 
 // handleConnected is responsible for TCP processing for an endpoint in one of
 // the connected states(StateEstablished, StateFinWait1 etc.)
-func handleConnected(ep *endpoint) {
-	if !ep.TryLock() {
-		return
-	}
-
+//
+// +checklocksrelease:ep.mu
+// +checklocksexclude:ep.segmentQueue.mu
+func handleConnected(ep *Endpoint) {
 	if !ep.EndpointState().connected() {
 		// If the endpoint has already transitioned out of a connected
 		// state then just return (only possible if it was closed or
@@ -208,7 +232,7 @@ func handleConnected(ep *endpoint) {
 // startTimeWait starts a new goroutine to handle TIME-WAIT.
 //
 // +checklocks:ep.mu
-func startTimeWait(ep *endpoint) {
+func startTimeWait(ep *Endpoint) {
 	// Disable close timer as we are now entering real TIME_WAIT.
 	if ep.finWait2Timer != nil {
 		ep.finWait2Timer.Stop()
@@ -221,11 +245,10 @@ func startTimeWait(ep *endpoint) {
 
 // handleTimeWait is responsible for TCP processing for an endpoint in TIME-WAIT
 // state.
-func handleTimeWait(ep *endpoint) {
-	if !ep.TryLock() {
-		return
-	}
-
+//
+// +checklocksrelease:ep.mu
+// +checklocksexclude:ep.segmentQueue.mu
+func handleTimeWait(ep *Endpoint) {
 	if ep.EndpointState() != StateTimeWait {
 		// If the endpoint has already transitioned out of a TIME-WAIT
 		// state then just return (only possible if it was closed or
@@ -249,12 +272,14 @@ func handleTimeWait(ep *endpoint) {
 	ep.mu.Unlock()
 }
 
+var warnRateLimiter = rate.NewLimiter(rate.Every(time.Second), 1)
+
 // handleListen is responsible for TCP processing for an endpoint in LISTEN
 // state.
-func handleListen(ep *endpoint) {
-	if !ep.TryLock() {
-		return
-	}
+//
+// +checklocksrelease:ep.mu
+// +checklocksexclude:ep.segmentQueue.mu
+func handleListen(ep *Endpoint) {
 	defer ep.mu.Unlock()
 
 	if ep.EndpointState() != StateListen {
@@ -270,9 +295,11 @@ func handleListen(ep *endpoint) {
 			break
 		}
 
-		// TODO(gvisor.dev/issue/4690): Better handle errors instead of
-		// silently dropping.
-		_ = ep.handleListenSegment(ep.listenCtx, s)
+		if err := ep.handleListenSegment(s); err != nil {
+			if warnRateLimiter.Allow() {
+				log.Warningf("tcp.Endpoint.handleListenSegment() failed for packet [nic=%d, source=%s, dest=%s, protocol=%d]: %v", s.pkt.NICID, s.pkt.Network().SourceAddress(), s.pkt.Network().DestinationAddress(), s.pkt.NetworkProtocolNumber, err)
+			}
+		}
 		s.DecRef()
 	}
 }
@@ -297,44 +324,73 @@ func (p *processor) start(wg *sync.WaitGroup) {
 				<-p.resumeChan
 			}
 		case w == &p.newEndpointWaker:
-			for {
-				ep := p.epQ.dequeue()
-				if ep == nil {
-					break
-				}
-				if ep.segmentQueue.empty() {
-					continue
-				}
-				switch state := ep.EndpointState(); {
-				case state.connecting():
-					handleConnecting(ep)
-				case state.connected() && state != StateTimeWait:
-					handleConnected(ep)
-				case state == StateTimeWait:
-					handleTimeWait(ep)
-				case state == StateListen:
-					handleListen(ep)
-				case state == StateError || state == StateClose:
-					// Try to redeliver any still queued
-					// packets to another endpoint or send a
-					// RST if it can't be delivered.
-					ep.mu.Lock()
-					if st := ep.EndpointState(); st == StateError || st == StateClose {
-						ep.drainClosingSegmentQueue()
-					}
-					ep.mu.Unlock()
-				default:
-					panic(fmt.Sprintf("unexpected tcp state in processor: %v", state))
-				}
-				// If there are more segments to process and the
-				// endpoint lock is not held by user then
-				// requeue this endpoint for processing.
-				if !ep.segmentQueue.empty() && !ep.isOwnedByUser() {
-					p.epQ.enqueue(ep)
-				}
+			for p.drainQueue() {
+				runtime.Gosched()
 			}
 		}
 	}
+}
+
+// drainQueue returns true if a requeued endpoint is still locked after the
+// endpoints ahead of it have had a turn.
+func (p *processor) drainQueue() bool {
+	var blocked *Endpoint
+	for ep := p.epQ.dequeue(); ep != nil; ep = p.epQ.dequeue() {
+		retrying := ep == blocked
+		if retrying {
+			blocked = nil
+		}
+		if ep.segmentQueue.empty() {
+			continue
+		}
+		acquired := processEndpoint(ep)
+		// UnlockUser queues the endpoint itself when a syscall holds it.
+		if ep.segmentQueue.empty() || ep.isOwnedByUser() {
+			continue
+		}
+		queued := p.epQ.enqueue(ep)
+		if !acquired {
+			if retrying {
+				return true
+			}
+			// Only our processor can dequeue an endpoint we inserted.
+			if blocked == nil && queued {
+				blocked = ep
+			}
+		}
+	}
+	return false
+}
+
+// processEndpoint reports whether it acquired the endpoint lock.
+func processEndpoint(ep *Endpoint) bool {
+	state := ep.EndpointState()
+	if state == StateError || state == StateClose {
+		// Try to redeliver any still queued packets to another endpoint
+		// or send a RST if they can't be delivered.
+		ep.mu.Lock()
+		if st := ep.EndpointState(); st == StateError || st == StateClose {
+			ep.drainClosingSegmentQueue()
+		}
+		ep.mu.Unlock()
+		return true
+	}
+	if !ep.TryLock() {
+		return false
+	}
+	switch {
+	case state.connecting():
+		handleConnecting(ep)
+	case state.connected() && state != StateTimeWait:
+		handleConnected(ep)
+	case state == StateTimeWait:
+		handleTimeWait(ep)
+	case state == StateListen:
+		handleListen(ep)
+	default:
+		panic(fmt.Sprintf("unexpected tcp state in processor: %v", state))
+	}
+	return true
 }
 
 // pause pauses the processor loop.
@@ -355,11 +411,13 @@ func (p *processor) resume() {
 // goroutines do full tcp processing. The processor is selected based on the
 // hash of the endpoint id to ensure that delivery for the same endpoint happens
 // in-order.
+//
+// +stateify savable
 type dispatcher struct {
 	processors []processor
-	wg         sync.WaitGroup
+	wg         sync.WaitGroup `state:"nosave"`
 	hasher     jenkinsHasher
-	mu         sync.Mutex
+	mu         dispatcherMutex `state:"nosave"`
 	// +checklocks:mu
 	paused bool
 	// +checklocks:mu
@@ -374,9 +432,18 @@ func (d *dispatcher) init(rng *rand.Rand, nProcessors int) {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
 	d.closed = false
 	d.processors = make([]processor, nProcessors)
 	d.hasher = jenkinsHasher{seed: rng.Uint32()}
+	d.startLocked()
+}
+
+// +checklocks:d.mu
+func (d *dispatcher) startLocked() {
+	if d.closed {
+		return
+	}
 	for i := range d.processors {
 		p := &d.processors[i]
 		p.sleeper.AddWaker(&p.newEndpointWaker)
@@ -390,6 +457,13 @@ func (d *dispatcher) init(rng *rand.Rand, nProcessors int) {
 		// that results in a heap-allocated function literal.
 		go p.start(&d.wg)
 	}
+}
+
+func (d *dispatcher) start() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.startLocked()
 }
 
 // close closes a dispatcher and its processors.
@@ -409,6 +483,11 @@ func (d *dispatcher) wait() {
 
 // queuePacket queues an incoming packet to the matching tcp endpoint and
 // also queues the endpoint to a processor queue for processing.
+//
+// The caller must not hold the target endpoint's segmentQueue.mu or
+// pendingProcessingMu, or the selected processor's queue mutex. checklocks
+// cannot name these locks through stackEP's interface type and the indexed
+// processor selection.
 func (d *dispatcher) queuePacket(stackEP stack.TransportEndpoint, id stack.TransportEndpointID, clock tcpip.Clock, pkt *stack.PacketBuffer) {
 	d.mu.Lock()
 	closed := d.closed
@@ -418,7 +497,7 @@ func (d *dispatcher) queuePacket(stackEP stack.TransportEndpoint, id stack.Trans
 		return
 	}
 
-	ep := stackEP.(*endpoint)
+	ep := stackEP.(*Endpoint)
 
 	s, err := newIncomingSegment(id, clock, pkt)
 	if err != nil {
@@ -491,6 +570,8 @@ func (d *dispatcher) resume() {
 }
 
 // jenkinsHasher contains state needed to for a jenkins hash.
+//
+// +stateify savable
 type jenkinsHasher struct {
 	seed uint32
 }
@@ -499,12 +580,12 @@ type jenkinsHasher struct {
 // algorithm.
 func (j jenkinsHasher) hash(id stack.TransportEndpointID) uint32 {
 	var payload [4]byte
-	binary.LittleEndian.PutUint16(payload[0:], id.LocalPort)
-	binary.LittleEndian.PutUint16(payload[2:], id.RemotePort)
+	binary.LittleEndian.PutUint16(payload[0:], id.Local.Port())
+	binary.LittleEndian.PutUint16(payload[2:], id.Remote.Port())
 
 	h := jenkins.Sum32(j.seed)
 	h.Write(payload[:])
-	h.Write(id.LocalAddress.AsSlice())
-	h.Write(id.RemoteAddress.AsSlice())
+	h.Write(id.Local.Addr().AsSlice())
+	h.Write(id.Remote.Addr().AsSlice())
 	return h.Sum32()
 }

@@ -28,6 +28,7 @@ package raw
 import (
 	"fmt"
 	"io"
+	"net/netip"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -47,7 +48,7 @@ type rawPacket struct {
 	// data holds the actual packet data, including any headers and
 	// payload.
 	data       *stack.PacketBuffer
-	receivedAt time.Time `state:".(int64)"`
+	receivedAt time.Time
 	// senderAddr is the network address of the sender.
 	senderAddr tcpip.FullAddress
 	packetInfo tcpip.IPPacketInfo
@@ -73,7 +74,7 @@ type endpoint struct {
 
 	// The following fields are initialized at creation time and are
 	// immutable.
-	stack       *stack.Stack `state:"manual"`
+	stack       *stack.Stack
 	transProto  tcpip.TransportProtocolNumber
 	waiterQueue *waiter.Queue
 	associated  bool
@@ -236,11 +237,13 @@ func (e *endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResult
 	}
 
 	pkt := e.rcvList.Front()
-	if !opts.Peek {
+	if opts.Peek {
+		pkt.data.IncRef()
+	} else {
 		e.rcvList.Remove(pkt)
-		defer pkt.data.DecRef()
 		e.rcvBufSize -= pkt.data.Data().Size()
 	}
+	defer pkt.data.DecRef()
 
 	e.rcvMu.Unlock()
 
@@ -294,7 +297,7 @@ func (e *endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResult
 		res.RemoteAddr = pkt.senderAddr
 	}
 
-	n, err := pkt.data.Data().ReadTo(dst, opts.Peek)
+	n, err := pkt.data.Data().ReadTo(dst, true /* peek */)
 	if n == 0 && err != nil {
 		return res, &tcpip.ErrBadBuffer{}
 	}
@@ -377,7 +380,7 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 	}
 
 	pkt := ctx.TryNewPacketBuffer(int(ctx.PacketInfo().MaxHeaderLength), payload.Clone())
-	if pkt.IsNil() {
+	if pkt == nil {
 		return 0, &tcpip.ErrWouldBlock{}
 	}
 	defer pkt.DecRef()
@@ -436,7 +439,7 @@ func (*endpoint) Accept(*tcpip.FullAddress) (tcpip.Endpoint, *waiter.Queue, tcpi
 
 // Bind implements tcpip.Endpoint.Bind.
 func (e *endpoint) Bind(addr tcpip.FullAddress) tcpip.Error {
-	return e.net.BindAndThen(addr, func(netProto tcpip.NetworkProtocolNumber, _ tcpip.Address) tcpip.Error {
+	return e.net.BindAndThen(addr, func(netProto tcpip.NetworkProtocolNumber, _ netip.Addr) tcpip.Error {
 		if !e.associated {
 			return nil
 		}
@@ -624,7 +627,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 		case transport.DatagramEndpointStateConnected:
 			// If connected, only accept packets from the remote address we
 			// connected to.
-			if info.ID.RemoteAddress != srcAddr {
+			if info.ID.Remote.Addr() != srcAddr {
 				return false
 			}
 
@@ -638,7 +641,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 			}
 
 			// If bound to an address, only accept data for that address.
-			if info.BindAddr != (tcpip.Address{}) && info.BindAddr != dstAddr {
+			if info.BindAddr != (netip.Addr{}) && info.BindAddr != dstAddr {
 				return false
 			}
 		default:

@@ -28,7 +28,7 @@ import (
 //
 // +stateify savable
 type Buffer struct {
-	data viewList `state:".([]byte)"`
+	data ViewList `state:".([]byte)"`
 	size int64
 }
 
@@ -191,7 +191,7 @@ func (b *Buffer) GrowTo(length int64, zero bool) {
 
 		// Zero the written section.
 		if zero {
-			clear(v.chunk.data[v.write : v.write+sz])
+			clear(v.availableSlice()[:sz])
 		}
 
 		// Advance the index.
@@ -235,7 +235,7 @@ func (b *Buffer) Prepend(src *View) error {
 		}
 		b.size += int64(n)
 		v.write = old
-		src.write = srcStart
+		src.write = src.read + srcStart
 
 		// If there's no more to be written, then we're done.
 		if src.Size() == 0 {
@@ -289,6 +289,26 @@ func (b *Buffer) Append(src *View) error {
 	return nil
 }
 
+// AppendCopy copies p to the end of b, filling the unused capacity of the last
+// chunk when b is its only owner. Any remaining bytes go in a new chunk of at
+// least minCap bytes, and AppendCopy returns that new chunk's capacity (0 if
+// no chunk was allocated).
+func (b *Buffer) AppendCopy(p []byte, minCap int) int {
+	if v := b.data.Back(); !v.Full() && !v.sharesChunk() {
+		n := copy(v.chunk.data[v.write:], p)
+		v.write += n
+		b.size += int64(n)
+		p = p[n:]
+	}
+	if len(p) == 0 {
+		return 0
+	}
+	v := NewView(max(len(p), minCap))
+	v.Write(p)
+	b.appendOwned(v)
+	return len(v.chunk.data)
+}
+
 func (b *Buffer) appendOwned(v *View) {
 	b.data.PushBack(v)
 	b.size += int64(v.Size())
@@ -318,8 +338,11 @@ func (b *Buffer) PullUp(offset, length int) (View, bool) {
 		if x := curr.Intersect(tgt); x.Len() == tgt.Len() {
 			// buf covers the whole requested target range.
 			sub := x.Offset(-curr.begin)
-			// Don't increment the reference count of the underlying chunk. Views
-			// returned by PullUp are explicitly unowned and read only
+			if v.sharesChunk() {
+				old := v.chunk
+				v.chunk = v.chunk.Clone()
+				old.DecRef()
+			}
 			new := View{
 				read:  v.read + sub.begin,
 				write: v.read + sub.end,
@@ -398,6 +421,12 @@ func (b *Buffer) Size() int64 {
 	return b.size
 }
 
+// AsViewList returns the ViewList backing b. Users may not save or modify the
+// ViewList returned.
+func (b *Buffer) AsViewList() ViewList {
+	return b.data
+}
+
 // Clone creates a copy-on-write clone of b. The underlying chunks are shared
 // until they are written to.
 func (b *Buffer) Clone() Buffer {
@@ -432,7 +461,17 @@ func (b *Buffer) Apply(fn func(*View)) {
 
 // SubApply applies fn to a given range of data in b. Any part of the range
 // outside of b is ignored.
+// SubApply calls fn on a length-byte range of views starting at offset.
 func (b *Buffer) SubApply(offset, length int, fn func(*View)) {
+	b.SubApplyUntil(offset, length, func(v *View) bool {
+		fn(v)
+		return true
+	})
+}
+
+// SubApplyUntil calls fn on a length-byte range of views starting at offset,
+// stopping early if fn returns false.
+func (b *Buffer) SubApplyUntil(offset, length int, fn func(*View) bool) {
 	for v := b.data.Front(); length > 0 && v != nil; v = v.Next() {
 		if offset >= v.Size() {
 			offset -= v.Size()
@@ -446,9 +485,12 @@ func (b *Buffer) SubApply(offset, length int, fn func(*View)) {
 		if length < d.Size() {
 			d.write = d.read + length
 		}
-		fn(d)
+		cont := fn(d)
 		length -= d.Size()
 		d.Release()
+		if !cont {
+			return
+		}
 	}
 }
 
@@ -476,7 +518,7 @@ func (b *Buffer) Checksum(offset int) uint16 {
 // operation completes.
 func (b *Buffer) Merge(other *Buffer) {
 	b.data.PushBackList(&other.data)
-	other.data = viewList{}
+	other.data = ViewList{}
 
 	// Adjust sizes.
 	b.size += other.size
@@ -486,6 +528,18 @@ func (b *Buffer) Merge(other *Buffer) {
 // WriteFromReader writes to the buffer from an io.Reader. A maximum read size
 // of MaxChunkSize is enforced to prevent allocating views from the heap.
 func (b *Buffer) WriteFromReader(r io.Reader, count int64) (int64, error) {
+	return b.WriteFromReaderAndLimitedReader(r, count, nil)
+}
+
+// WriteFromReaderAndLimitedReader is the same as WriteFromReader, but
+// optimized to avoid allocations if a LimitedReader is passed in.
+//
+// This function clobbers the values of lr.
+func (b *Buffer) WriteFromReaderAndLimitedReader(r io.Reader, count int64, lr *io.LimitedReader) (int64, error) {
+	if lr == nil {
+		lr = &io.LimitedReader{}
+	}
+
 	var done int64
 	for done < count {
 		vsize := count - done
@@ -493,8 +547,10 @@ func (b *Buffer) WriteFromReader(r io.Reader, count int64) (int64, error) {
 			vsize = MaxChunkSize
 		}
 		v := NewView(int(vsize))
-		lr := io.LimitedReader{R: r, N: vsize}
-		n, err := io.Copy(v, &lr)
+		lr.R = r
+		lr.N = vsize
+		n, err := io.Copy(v, lr)
+		lr.R = nil
 		b.Append(v)
 		done += n
 		if err == io.EOF {

@@ -1,5 +1,5 @@
 // Copyright 2018 The gVisor Authors.
-// Modified for StackBench; see upstream.json.
+//
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -18,18 +18,22 @@
 package fdbased
 
 import (
+	"fmt"
+
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/rawfile"
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/rawfile"
 	"gvisor.dev/gvisor/pkg/tcpip/link/stopfd"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // BufConfig defines the shape of the buffer used to read packets from the NIC.
+// The duplication of 256 is intended so that the sum of the elements can cover
+// the maximum packet size we expect to receive. See TestBufConfigMaxLength.
 var BufConfig = []int{128, 256, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768}
 
+// +stateify savable
 type iovecBuffer struct {
 	// buffer is the actual buffer that holds the packet contents. Some contents
 	// are reused across calls to pullBuffer if number of requested bytes is
@@ -41,7 +45,7 @@ type iovecBuffer struct {
 	// (skipsVnetHdr) then the first iovec points to a buffer for the vnet header
 	// which is stripped before the views are passed up the stack for further
 	// processing.
-	iovecs []unix.Iovec
+	iovecs []unix.Iovec `state:"nosave"`
 
 	// sizes is an array of buffer sizes for the underlying views. sizes is
 	// immutable.
@@ -49,6 +53,10 @@ type iovecBuffer struct {
 
 	// skipsVnetHdr is true if virtioNetHdr is to skipped.
 	skipsVnetHdr bool
+
+	// vnetHdr holds the virtioNetHdr of the last packet read if skipsVnetHdr
+	// is true.
+	vnetHdr [virtioNetHdrSize]byte
 
 	// pulledIndex is the index of the last []byte buffer pulled from the
 	// underlying buffer storage during a call to pullBuffers. It is -1
@@ -73,11 +81,9 @@ func newIovecBuffer(sizes []int, skipsVnetHdr bool) *iovecBuffer {
 func (b *iovecBuffer) nextIovecs() []unix.Iovec {
 	vnetHdrOff := 0
 	if b.skipsVnetHdr {
-		var vnetHdr [virtioNetHdrSize]byte
-		// The kernel adds virtioNetHdr before each packet, but
-		// we don't use it, so we allocate a buffer for it,
-		// add it in iovecs but don't add it in a view.
-		b.iovecs[0] = unix.Iovec{Base: &vnetHdr[0]}
+		// The kernel adds virtioNetHdr before each packet. Read it
+		// into vnetHdr rather than a view.
+		b.iovecs[0] = unix.Iovec{Base: &b.vnetHdr[0]}
 		b.iovecs[0].SetLen(virtioNetHdrSize)
 		vnetHdrOff++
 	}
@@ -94,13 +100,30 @@ func (b *iovecBuffer) nextIovecs() []unix.Iovec {
 	return b.iovecs
 }
 
-// pullBuffer extracts the enough underlying storage from b.buffer to hold n
-// bytes. It removes this storage from b.buffer, returns a new buffer
-// that holds the storage, and updates pulledIndex to indicate which part
-// of b.buffer's storage must be reallocated during the next call to
-// nextIovecs.
+// groSegmentSize returns the size of the TCP segments that the host coalesced
+// into the last packet read, or zero.
+func (b *iovecBuffer) groSegmentSize() uint16 {
+	if !b.skipsVnetHdr {
+		return 0
+	}
+	return groSegmentSize(b.vnetHdr[:])
+}
+
+// groSegmentSize returns the size of the TCP segments that the host coalesced
+// into a packet with the given virtioNetHdr, or zero.
+func groSegmentSize(vnetHdr []byte) uint16 {
+	switch vnetHdr[1] &^ _VIRTIO_NET_HDR_GSO_ECN {
+	case _VIRTIO_NET_HDR_GSO_TCPV4, _VIRTIO_NET_HDR_GSO_TCPV6:
+		// virtioNetHdr.gsoSize, in little-endian byte order.
+		return uint16(vnetHdr[4]) | uint16(vnetHdr[5])<<8
+	default:
+		return 0
+	}
+}
+
+// pullBuffer removes received payload views and returns them as a Buffer.
 func (b *iovecBuffer) pullBuffer(n int) buffer.Buffer {
-	var views []*buffer.View
+	var used int
 	c := 0
 	if b.skipsVnetHdr {
 		c += virtioNetHdrSize
@@ -114,19 +137,18 @@ func (b *iovecBuffer) pullBuffer(n int) buffer.Buffer {
 		c += v.Size()
 		if c >= n {
 			b.views[i].CapLength(v.Size() - (c - n))
-			views = append(views, b.views[:i+1]...)
+			used = i + 1
 			break
 		}
-	}
-	for i := range views {
-		b.views[i] = nil
 	}
 	if b.skipsVnetHdr {
 		// Exclude the size of the vnet header.
 		n -= virtioNetHdrSize
 	}
 	pulled := buffer.Buffer{}
-	for _, v := range views {
+	for i := range used {
+		v := b.views[i]
+		b.views[i] = nil
 		pulled.Append(v)
 	}
 	pulled.Truncate(int64(n))
@@ -134,16 +156,18 @@ func (b *iovecBuffer) pullBuffer(n int) buffer.Buffer {
 }
 
 func (b *iovecBuffer) release() {
-	for _, v := range b.views {
-		if v != nil {
-			v.Release()
-			v = nil
+	for i := range b.views {
+		if b.views[i] != nil {
+			b.views[i].Release()
+			b.views[i] = nil
 		}
 	}
 }
 
 // readVDispatcher uses readv() system call to read inbound packets and
 // dispatches them.
+//
+// +stateify savable
 type readVDispatcher struct {
 	stopfd.StopFD
 	// fd is the file descriptor used to send and receive packets.
@@ -175,56 +199,38 @@ func (d *readVDispatcher) release() {
 	d.buf.release()
 }
 
+func (d *readVDispatcher) close() {
+	d.StopFD.Close()
+}
+
 // dispatch reads one packet from the file descriptor and dispatches it.
-func (d *readVDispatcher) dispatch() (bool, tcpip.Error) {
-	n, err := rawfile.BlockingReadvUntilStopped(d.EFD, d.fd, d.buf.nextIovecs())
-	if n <= 0 || err != nil {
-		return false, err
+func (d *readVDispatcher) dispatch(processors *processorManager) (bool, tcpip.Error) {
+	n, errno := rawfile.BlockingReadvUntilStopped(d.EFD, d.fd, d.buf.nextIovecs())
+	if n <= 0 || errno != 0 {
+		return false, tcpip.TranslateErrno(errno)
 	}
 
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload: d.buf.pullBuffer(n),
 	})
 	defer pkt.DecRef()
-
-	var p tcpip.NetworkProtocolNumber
-	if d.e.hdrSize > 0 {
-		if !d.e.parseHeader(pkt) {
-			return false, nil
-		}
-		p = header.Ethernet(pkt.LinkHeader().Slice()).Type()
-	} else {
-		// We don't get any indication of what the packet is, so try to guess
-		// if it's an IPv4 or IPv6 packet.
-		// IP version information is at the first octet, so pulling up 1 byte.
-		h, ok := pkt.Data().PullUp(1)
-		if !ok {
-			return true, nil
-		}
-		switch header.IPVersion(h) {
-		case header.IPv4Version:
-			p = header.IPv4ProtocolNumber
-		case header.IPv6Version:
-			p = header.IPv6ProtocolNumber
-		default:
-			return true, nil
-		}
-	}
+	pkt.GROSegmentSize = d.buf.groSegmentSize()
 
 	d.e.mu.RLock()
-	dsp := d.e.dispatcher
+	addr := d.e.addr
 	d.e.mu.RUnlock()
-	if dsp == nil {
-		// Attach(nil) has stopped the endpoint; see gvisor.dev/issue/11456.
-		return false, nil
+	if !d.e.parseInboundHeader(pkt, addr) {
+		return true, nil
 	}
-	dsp.DeliverNetworkPacket(p, pkt)
-
+	processors.queuePacket(pkt, d.e.hdrSize > 0)
+	processors.wakeReady()
 	return true, nil
 }
 
 // recvMMsgDispatcher uses the recvmmsg system call to read inbound packets and
 // dispatches them.
+//
+// +stateify savable
 type recvMMsgDispatcher struct {
 	stopfd.StopFD
 	// fd is the file descriptor used to send and receive packets.
@@ -240,7 +246,16 @@ type recvMMsgDispatcher struct {
 	// reference an array of iovecs in the iovecs field defined above.  This
 	// array is passed as the parameter to recvmmsg call to retrieve
 	// potentially more than 1 packet per unix.
-	msgHdrs []rawfile.MMsgHdr
+	msgHdrs []rawfile.MMsgHdr `state:"nosave"`
+
+	// pkts is reused to avoid allocations.
+	pkts stack.PacketBufferList
+
+	// emptyIsEOF is true if a zero-length message means that the peer
+	// closed the connection. This is true only for connection-oriented
+	// sockets. On other sockets, such as SOCK_DGRAM, a zero-length message
+	// is a valid empty datagram.
+	emptyIsEOF bool
 }
 
 const (
@@ -250,21 +265,27 @@ const (
 )
 
 func newRecvMMsgDispatcher(fd int, e *endpoint) (linkDispatcher, error) {
+	sockType, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
+	if err != nil {
+		return nil, fmt.Errorf("unix.GetsockoptInt(%d, SOL_SOCKET, SO_TYPE) = %v", fd, err)
+	}
 	stopFD, err := stopfd.New()
 	if err != nil {
 		return nil, err
 	}
 	d := &recvMMsgDispatcher{
-		StopFD:  stopFD,
-		fd:      fd,
-		e:       e,
-		bufs:    make([]*iovecBuffer, MaxMsgsPerRecv),
-		msgHdrs: make([]rawfile.MMsgHdr, MaxMsgsPerRecv),
+		StopFD:     stopFD,
+		fd:         fd,
+		e:          e,
+		bufs:       make([]*iovecBuffer, MaxMsgsPerRecv),
+		msgHdrs:    make([]rawfile.MMsgHdr, MaxMsgsPerRecv),
+		emptyIsEOF: sockType == unix.SOCK_SEQPACKET || sockType == unix.SOCK_STREAM,
 	}
 	skipsVnetHdr := d.e.gsoKind == stack.HostGSOSupported
 	for i := range d.bufs {
 		d.bufs[i] = newIovecBuffer(BufConfig, skipsVnetHdr)
 	}
+
 	return d, nil
 }
 
@@ -272,11 +293,20 @@ func (d *recvMMsgDispatcher) release() {
 	for _, iov := range d.bufs {
 		iov.release()
 	}
+	// dispatch treats a nonzero Iovlen as an already prepared header, so clear
+	// it to make the next dispatch rebuild the iovecs from fresh views.
+	for k := range d.msgHdrs {
+		d.msgHdrs[k].Msg.Iovlen = 0
+	}
+}
+
+func (d *recvMMsgDispatcher) close() {
+	d.StopFD.Close()
 }
 
 // recvMMsgDispatch reads more than one packet at a time from the file
 // descriptor and dispatches it.
-func (d *recvMMsgDispatcher) dispatch() (bool, tcpip.Error) {
+func (d *recvMMsgDispatcher) dispatch(processors *processorManager) (bool, tcpip.Error) {
 	// Fill message headers.
 	for k := range d.msgHdrs {
 		if d.msgHdrs[k].Msg.Iovlen > 0 {
@@ -289,62 +319,46 @@ func (d *recvMMsgDispatcher) dispatch() (bool, tcpip.Error) {
 		d.msgHdrs[k].Msg.SetIovlen(iovLen)
 	}
 
-	nMsgs, err := rawfile.BlockingRecvMMsgUntilStopped(d.EFD, d.fd, d.msgHdrs)
-	if nMsgs == -1 || err != nil {
-		return false, err
+	nMsgs, errno := rawfile.BlockingRecvMMsgUntilStopped(d.EFD, d.fd, d.msgHdrs)
+	if errno != 0 {
+		return false, tcpip.TranslateErrno(errno)
 	}
-	// Process each of received packets.
-	// Keep a list of packets so we can DecRef outside of the loop.
-	var pkts stack.PacketBufferList
-
-	d.e.mu.RLock()
-	dsp := d.e.dispatcher
-	d.e.mu.RUnlock()
-	if dsp == nil {
-		// Attach(nil) has stopped the endpoint; see gvisor.dev/issue/11456.
+	if nMsgs == -1 {
 		return false, nil
 	}
 
-	defer func() { pkts.DecRef() }()
+	// Process each of received packets.
+
+	d.e.mu.RLock()
+	addr := d.e.addr
+	d.e.mu.RUnlock()
+
+	defer d.pkts.Reset()
+
 	for k := 0; k < nMsgs; k++ {
 		n := int(d.msgHdrs[k].Len)
+		if n == 0 && d.emptyIsEOF {
+			// A zero-length message indicates end of stream on a
+			// connection-oriented socket (such as SOCK_SEQPACKET). Deliver
+			// the packets received before it and stop.
+			processors.wakeReady()
+			return false, &tcpip.ErrClosedForReceive{}
+		}
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: d.bufs[k].pullBuffer(n),
 		})
-		pkts.PushBack(pkt)
+		pkt.GROSegmentSize = d.bufs[k].groSegmentSize()
+		d.pkts.PushBack(pkt)
 
 		// Mark that this iovec has been processed.
 		d.msgHdrs[k].Msg.Iovlen = 0
 
-		var p tcpip.NetworkProtocolNumber
-		if d.e.hdrSize > 0 {
-			hdr, ok := pkt.LinkHeader().Consume(d.e.hdrSize)
-			if !ok {
-				return false, nil
-			}
-			p = header.Ethernet(hdr).Type()
-		} else {
-			// We don't get any indication of what the packet is, so try to guess
-			// if it's an IPv4 or IPv6 packet.
-			// IP version information is at the first octet, so pulling up 1 byte.
-			h, ok := pkt.Data().PullUp(1)
-			if !ok {
-				// Skip this packet.
-				continue
-			}
-			switch header.IPVersion(h) {
-			case header.IPv4Version:
-				p = header.IPv4ProtocolNumber
-			case header.IPv6Version:
-				p = header.IPv6ProtocolNumber
-			default:
-				// Skip this packet.
-				continue
-			}
+		if d.e.parseInboundHeader(pkt, addr) {
+			pkt.RXChecksumValidated = d.e.caps&stack.CapabilityRXChecksumOffload != 0
+			processors.queuePacket(pkt, d.e.hdrSize > 0)
 		}
-
-		dsp.DeliverNetworkPacket(p, pkt)
 	}
+	processors.wakeReady()
 
 	return true, nil
 }

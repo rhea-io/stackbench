@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sleep"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/link/qdisc"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -29,7 +30,7 @@ var _ stack.QueueingDiscipline = (*discipline)(nil)
 
 const (
 	// BatchSize is the number of packets to write in each syscall. It is 47
-	// because when GvisorGSO is in use then a single 65KB TCP segment can get
+	// because when GVisorGSO is in use then a single 65KB TCP segment can get
 	// split into 46 segments of 1420 bytes and a single 216 byte segment.
 	BatchSize = 47
 
@@ -41,8 +42,10 @@ const (
 // queueDispatchers. All outgoing packets are consistently hashed to a single
 // underlying queue using the PacketBuffer.Hash if set, otherwise all packets
 // are queued to the first queue to avoid reordering in case of missing hash.
+//
+// +stateify savable
 type discipline struct {
-	wg          sync.WaitGroup
+	wg          sync.WaitGroup `state:"nosave"`
 	dispatchers []queueDispatcher
 
 	closed atomicbitops.Int32
@@ -51,15 +54,17 @@ type discipline struct {
 // queueDispatcher is responsible for dispatching all outbound packets in its
 // queue. It will also smartly batch packets when possible and write them
 // through the lower LinkWriter.
+//
+// +stateify savable
 type queueDispatcher struct {
 	lower stack.LinkWriter
 
-	mu sync.Mutex
+	mu queueDispatcherMutex `state:"nosave"`
 	// +checklocks:mu
-	queue packetBufferCircularList
+	queue qdisc.PacketBufferCircularList
 
-	newPacketWaker sleep.Waker
-	closeWaker     sleep.Waker
+	newPacketWaker sleep.Waker `state:"nosave"`
+	closeWaker     sleep.Waker `state:"nosave"`
 }
 
 // New creates a new fifo queuing discipline with the n queues with maximum
@@ -74,7 +79,7 @@ func New(lower stack.LinkWriter, n int, queueLen int) stack.QueueingDiscipline {
 	for i := range d.dispatchers {
 		qd := &d.dispatchers[i]
 		qd.lower = lower
-		qd.queue.init(queueLen)
+		qd.queue.Init(queueLen)
 
 		d.wg.Add(1)
 		go func() {
@@ -97,19 +102,19 @@ func (qd *queueDispatcher) dispatchLoop() {
 		case &qd.newPacketWaker:
 		case &qd.closeWaker:
 			qd.mu.Lock()
-			for p := qd.queue.removeFront(); !p.IsNil(); p = qd.queue.removeFront() {
+			for p := qd.queue.RemoveFront(); p != nil; p = qd.queue.RemoveFront() {
 				p.DecRef()
 			}
-			qd.queue.decRef()
+			qd.queue.DecRef()
 			qd.mu.Unlock()
 			return
 		default:
 			panic("unknown waker")
 		}
 		qd.mu.Lock()
-		for pkt := qd.queue.removeFront(); !pkt.IsNil(); pkt = qd.queue.removeFront() {
+		for pkt := qd.queue.RemoveFront(); pkt != nil; pkt = qd.queue.RemoveFront() {
 			batch.PushBack(pkt)
-			if batch.Len() < BatchSize && !qd.queue.isEmpty() {
+			if batch.Len() < BatchSize && !qd.queue.IsEmpty() {
 				continue
 			}
 			qd.mu.Unlock()
@@ -133,9 +138,13 @@ func (d *discipline) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
 	}
 	qd := &d.dispatchers[int(pkt.Hash)%len(d.dispatchers)]
 	qd.mu.Lock()
-	haveSpace := qd.queue.hasSpace()
+	if d.closed.Load() == qDiscClosed {
+		qd.mu.Unlock()
+		return &tcpip.ErrClosedForSend{}
+	}
+	haveSpace := qd.queue.HasSpace()
 	if haveSpace {
-		qd.queue.pushBack(pkt.IncRef())
+		qd.queue.PushBack(pkt.IncRef())
 	}
 	qd.mu.Unlock()
 	if !haveSpace {
