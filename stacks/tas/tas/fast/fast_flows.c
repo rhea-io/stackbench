@@ -67,9 +67,16 @@ static void flow_tx_segment(struct dataplane_context *ctx,
     struct network_buf_handle *nbh, struct flextcp_pl_flowst *fs,
     uint32_t seq, uint32_t ack, uint32_t rxwnd, uint16_t payload,
     uint32_t payload_pos, uint32_t ts_echo, uint32_t ts_my, uint8_t fin);
+#ifdef NETSTACKBENCH_FIXED
+static void flow_tx_ack(struct dataplane_context *ctx, uint32_t seq,
+    uint32_t ack, uint32_t rxwnd, uint8_t rx_scale, uint32_t echo_ts,
+    uint32_t my_ts, struct network_buf_handle *nbh,
+    struct tcp_timestamp_opt *ts_opt);
+#else
 static void flow_tx_ack(struct dataplane_context *ctx, uint32_t seq,
     uint32_t ack, uint32_t rxwnd, uint32_t echo_ts, uint32_t my_ts,
     struct network_buf_handle *nbh, struct tcp_timestamp_opt *ts_opt);
+#endif
 static void flow_reset_retransmit(struct flextcp_pl_flowst *fs);
 
 static inline void tcp_checksums(struct network_buf_handle *nbh,
@@ -286,7 +293,12 @@ int fast_flows_packet(struct dataplane_context *ctx,
   uint8_t *payload;
   uint32_t rx_bump = 0, tx_bump = 0, rx_pos, rtt;
   int no_permanent_sp = 0;
+#ifdef NETSTACKBENCH_FIXED
+  uint16_t tcp_extra_hlen;
+  uint32_t trim_start, trim_end;
+#else
   uint16_t tcp_extra_hlen, trim_start, trim_end;
+#endif
   uint16_t flow_id = fs - fp_state->flowst;
   int trigger_ack = 0, fin_bump = 0;
 #ifdef NETSTACKBENCH_FIXED
@@ -509,8 +521,8 @@ int fast_flows_packet(struct dataplane_context *ctx,
   /* An ACK that others have overtaken acknowledges less, or as much with a
    * smaller window: a peer doesn't take back what it has offered. */
   if (valid_rxack && (tx_bump > 0 ||
-        f_beui16(p->tcp.wnd) > fs->rx_remote_avail)) {
-    fs->rx_remote_avail = f_beui16(p->tcp.wnd);
+        ((uint32_t) f_beui16(p->tcp.wnd) << fs->tx_scale) > fs->rx_remote_avail)) {
+    fs->rx_remote_avail = (uint32_t) f_beui16(p->tcp.wnd) << fs->tx_scale;
   }
 #else
   fs->rx_remote_avail = f_beui16(p->tcp.wnd);
@@ -646,6 +658,9 @@ unlock:
   /* if we need to send an ack, also send packet to TX pipeline to do so */
   if (trigger_ack) {
     flow_tx_ack(ctx, fs->tx_next_seq, fs->rx_next_seq, fs->rx_avail,
+#ifdef NETSTACKBENCH_FIXED
+        fs->rx_scale,
+#endif
         fs->tx_next_ts, ts, nbh, opts->ts);
   }
 
@@ -771,7 +786,12 @@ int fast_flows_bump(struct dataplane_context *ctx, uint32_t flow_id,
 
   /* receive buffer freed up from empty, need to send out a window update, if
    * we're not sending anyways. */
+#ifdef NETSTACKBENCH_FIXED
+  if (new_avail == 0 && (rx_avail_prev >> fs->rx_scale) == 0 &&
+      (fs->rx_avail >> fs->rx_scale) != 0) {
+#else
   if (new_avail == 0 && rx_avail_prev == 0 && fs->rx_avail != 0) {
+#endif
     flow_tx_segment(ctx, nbh, fs, fs->tx_next_seq, fs->rx_next_seq,
         fs->rx_avail, 0, 0, fs->tx_next_ts, ts, 0);
     ret = 0;
@@ -930,7 +950,11 @@ static void flow_tx_segment(struct dataplane_context *ctx,
   p->tcp.seqno = t_beui32(seq);
   p->tcp.ackno = t_beui32(ack);
   TCPH_HDRLEN_FLAGS_SET(&p->tcp, 5 + optlen / 4, TCP_PSH | TCP_ACK | fin_fl);
+#ifdef NETSTACKBENCH_FIXED
+  p->tcp.wnd = t_beui16(MIN(0xFFFFU, rxwnd >> fs->rx_scale));
+#else
   p->tcp.wnd = t_beui16(MIN(0xFFFF, rxwnd));
+#endif
   p->tcp.chksum = 0;
   p->tcp.urgp = t_beui16(0);
 
@@ -969,9 +993,16 @@ static void flow_tx_segment(struct dataplane_context *ctx,
   tx_send(ctx, nbh, 0, hdrs_len + payload);
 }
 
+#ifdef NETSTACKBENCH_FIXED
+static void flow_tx_ack(struct dataplane_context *ctx, uint32_t seq,
+    uint32_t ack, uint32_t rxwnd, uint8_t rx_scale, uint32_t echots,
+    uint32_t myts, struct network_buf_handle *nbh,
+    struct tcp_timestamp_opt *ts_opt)
+#else
 static void flow_tx_ack(struct dataplane_context *ctx, uint32_t seq,
     uint32_t ack, uint32_t rxwnd, uint32_t echots, uint32_t myts,
     struct network_buf_handle *nbh, struct tcp_timestamp_opt *ts_opt)
+#endif
 {
   struct pkt_tcp *p;
   struct eth_addr eth;
@@ -1013,7 +1044,11 @@ static void flow_tx_ack(struct dataplane_context *ctx, uint32_t seq,
   p->tcp.seqno = t_beui32(seq);
   p->tcp.ackno = t_beui32(ack);
   TCPH_HDRLEN_FLAGS_SET(&p->tcp, TCPH_HDRLEN(&p->tcp), TCP_ACK | ecn_flags);
+#ifdef NETSTACKBENCH_FIXED
+  p->tcp.wnd = t_beui16(MIN(0xFFFFU, rxwnd >> rx_scale));
+#else
   p->tcp.wnd = t_beui16(MIN(0xFFFF, rxwnd));
+#endif
   p->tcp.urgp = t_beui16(0);
 
   /* fill in timestamp option */

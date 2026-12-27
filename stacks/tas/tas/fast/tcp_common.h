@@ -119,9 +119,15 @@ static inline int tcp_valid_rxseq(struct flextcp_pl_flowst *fs,
  *
  * @return 0 if packet should be processed, != 0 to drop.
  */
+#ifdef NETSTACKBENCH_FIXED
+static inline int tcp_trim_rxbuf(struct flextcp_pl_flowst *fs,
+    uint32_t pkt_seq, uint32_t pkt_bytes, uint32_t *trim_start,
+    uint32_t *trim_end)
+#else
 static inline int tcp_trim_rxbuf(struct flextcp_pl_flowst *fs,
     uint32_t pkt_seq, uint16_t pkt_bytes, uint16_t *trim_start,
     uint16_t *trim_end)
+#endif
 {
   uint32_t pseq_a = pkt_seq, pseq_b = pkt_seq + pkt_bytes;
   uint32_t sseq_a = fs->rx_next_seq, sseq_b = fs->rx_next_seq + fs->rx_avail;

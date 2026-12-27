@@ -71,6 +71,10 @@ struct backlog_slot {
 struct tcp_opts {
   struct tcp_mss_opt *mss;
   struct tcp_timestamp_opt *ts;
+#ifdef NETSTACKBENCH_FIXED
+  struct tcp_window_scale_opt *window_scale;
+  uint8_t window_scale_shift;
+#endif
 };
 
 static int conn_arp_done(struct connection *conn);
@@ -95,8 +99,13 @@ static void listener_packet(struct listener *l, const struct pkt_tcp *p,
 static void listener_accept(struct listener *l);
 
 static inline uint16_t port_alloc(void);
+#ifdef NETSTACKBENCH_FIXED
+static inline int send_control(const struct connection *conn, uint16_t flags,
+    int ts_opt, uint32_t ts_echo, uint16_t mss_opt, int wscale_opt);
+#else
 static inline int send_control(const struct connection *conn, uint16_t flags,
     int ts_opt, uint32_t ts_echo, uint16_t mss_opt);
+#endif
 static inline int send_reset(const struct pkt_tcp *p,
     const struct tcp_opts *opts);
 static inline int parse_options(const struct pkt_tcp *p, uint16_t len,
@@ -414,7 +423,11 @@ int tcp_close(struct connection *conn)
   conn->local_seq = tx_seq;
 
   if (!tx_c || !rx_c) {
+#ifdef NETSTACKBENCH_FIXED
+    send_control(conn, TCP_RST, 0, 0, 0, -1);
+#else
     send_control(conn, TCP_RST, 0, 0, 0);
+#endif
   }
 
   cc_conn_remove(conn);
@@ -467,7 +480,11 @@ void tcp_timeout(struct timeout *to, enum timeout_type type)
   conn_timeout_arm(c, TO_TCP_HANDSHAKE);
 
   /* re-send SYN packet */
+#ifdef NETSTACKBENCH_FIXED
+  send_control(c, TCP_SYN | TCP_ECE | TCP_CWR, 1, 0, TCP_MSS, c->rx_win_scale);
+#else
   send_control(c, TCP_SYN | TCP_ECE | TCP_CWR, 1, 0, TCP_MSS);
+#endif
 }
 
 static void conn_packet(struct connection *c, const struct pkt_tcp *p,
@@ -501,8 +518,14 @@ static void conn_packet(struct connection *c, const struct pkt_tcp *p,
       ecn_flags = TCP_ECE;
     }
 
+#ifdef NETSTACKBENCH_FIXED
+    send_control(c, TCP_SYN | TCP_ACK | ecn_flags, 1,
+        f_beui32(opts->ts->ts_val), TCP_MSS,
+        c->win_scale_enabled ? (int) c->rx_win_scale : -1);
+#else
     send_control(c, TCP_SYN | TCP_ACK | ecn_flags, 1,
         f_beui32(opts->ts->ts_val), TCP_MSS);
+#endif
   } else if (c->status == CONN_OPEN &&
       (TCPH_FLAGS(&p->tcp) & TCP_SYN) == TCP_SYN)
   {
@@ -512,7 +535,11 @@ static void conn_packet(struct connection *c, const struct pkt_tcp *p,
   {
    /* silently ignore a FIN for an already closed connection: TODO figure out
     * why necessary*/
+#ifdef NETSTACKBENCH_FIXED
+    send_control(c, TCP_ACK, 1, 0, 0, -1);
+#else
     send_control(c, TCP_ACK, 1, 0, 0);
+#endif
   } else {
     fprintf(stderr, "tcp_packet: unexpected connection state %u\n", c->status);
   }
@@ -530,7 +557,12 @@ static int conn_arp_done(struct connection *conn)
   conn_timeout_arm(conn, TO_TCP_HANDSHAKE);
 
   /* send SYN */
+#ifdef NETSTACKBENCH_FIXED
+  send_control(conn, TCP_SYN | TCP_ECE | TCP_CWR, 1, 0, TCP_MSS,
+      conn->rx_win_scale);
+#else
   send_control(conn, TCP_SYN | TCP_ECE | TCP_CWR, 1, 0, TCP_MSS);
+#endif
 
   CONN_DEBUG0(conn, "SYN SENT\n");
   return 0;
@@ -565,6 +597,17 @@ static int conn_syn_sent_packet(struct connection *c, const struct pkt_tcp *p,
     c->flags |= NICIF_CONN_ECN;
   }
 
+#ifdef NETSTACKBENCH_FIXED
+  if (opts->window_scale != NULL) {
+    c->tx_win_scale = opts->window_scale_shift;
+    c->win_scale_enabled = 1;
+  } else {
+    c->tx_win_scale = 0;
+    c->rx_win_scale = 0;
+    c->win_scale_enabled = 0;
+  }
+#endif
+
   cc_conn_init(c);
 
   c->comp.q = &conn_async_q;
@@ -574,6 +617,9 @@ static int conn_syn_sent_packet(struct connection *c, const struct pkt_tcp *p,
   if (nicif_connection_add(c->db_id, c->remote_mac, c->local_ip, c->local_port,
         c->remote_ip, c->remote_port, c->rx_buf - (uint8_t *) tas_shm,
         c->rx_len, c->tx_buf - (uint8_t *) tas_shm, c->tx_len,
+#ifdef NETSTACKBENCH_FIXED
+        c->rx_win_scale, c->tx_win_scale, f_beui16(p->tcp.wnd),
+#endif
         c->remote_seq, c->local_seq, c->opaque, c->flags, c->cc_rate,
         c->fn_core, c->flow_group, &c->flow_id)
       != 0)
@@ -587,7 +633,11 @@ static int conn_syn_sent_packet(struct connection *c, const struct pkt_tcp *p,
   c->status = CONN_OPEN;
 
   /* send ACK */
+#ifdef NETSTACKBENCH_FIXED
+  send_control(c, TCP_ACK, 1, c->syn_ts, 0, -1);
+#else
   send_control(c, TCP_ACK, 1, c->syn_ts, 0);
+#endif
 
   CONN_DEBUG0(c, "conn_syn_sent_packet: ACK sent\n");
 
@@ -607,7 +657,12 @@ static int conn_reg_synack(struct connection *c)
   }
 
   /* send ACK */
+#ifdef NETSTACKBENCH_FIXED
+  send_control(c, TCP_SYN | TCP_ACK | ecn_flags, 1, c->syn_ts, TCP_MSS,
+      c->win_scale_enabled ? (int) c->rx_win_scale : -1);
+#else
   send_control(c, TCP_SYN | TCP_ACK | ecn_flags, 1, c->syn_ts, TCP_MSS);
+#endif
 
   appif_accept_conn(c, 0);
 
@@ -662,6 +717,16 @@ static inline struct connection *conn_alloc(void)
   conn->tx_buf = (uint8_t *) tas_shm + off_tx;
   conn->tx_len = config.tcp_txbuf_len;
   conn->to_armed = 0;
+#ifdef NETSTACKBENCH_FIXED
+  conn->rx_win_scale = 0;
+  while (conn->rx_win_scale < 14 &&
+      (0xFFFFU << conn->rx_win_scale) < conn->rx_len)
+  {
+    conn->rx_win_scale++;
+  }
+  conn->tx_win_scale = 0;
+  conn->win_scale_enabled = 0;
+#endif
 
   return conn;
 }
@@ -936,6 +1001,17 @@ static void listener_accept(struct listener *l)
     c->flags |= NICIF_CONN_ECN;
   }
 
+#ifdef NETSTACKBENCH_FIXED
+  if (opts.window_scale != NULL) {
+    c->tx_win_scale = opts.window_scale_shift;
+    c->win_scale_enabled = 1;
+  } else {
+    c->tx_win_scale = 0;
+    c->rx_win_scale = 0;
+    c->win_scale_enabled = 0;
+  }
+#endif
+
   cc_conn_init(c);
 
   c->status = CONN_REG_SYNACK;
@@ -947,6 +1023,9 @@ static void listener_accept(struct listener *l)
   if (nicif_connection_add(c->db_id, c->remote_mac, c->local_ip, c->local_port,
         c->remote_ip, c->remote_port, c->rx_buf - (uint8_t *) tas_shm,
         c->rx_len, c->tx_buf - (uint8_t *) tas_shm, c->tx_len,
+#ifdef NETSTACKBENCH_FIXED
+        c->rx_win_scale, c->tx_win_scale, f_beui16(p->tcp.wnd),
+#endif
         c->remote_seq, c->local_seq + 1, c->opaque, c->flags, c->cc_rate,
         c->fn_core, c->flow_group, &c->flow_id)
       != 0)
@@ -970,12 +1049,20 @@ out:
 static inline int send_control_raw(uint64_t remote_mac, uint32_t remote_ip,
     uint16_t remote_port, uint16_t local_port, uint32_t local_seq,
     uint32_t remote_seq, uint16_t flags, int ts_opt, uint32_t ts_echo,
+#ifdef NETSTACKBENCH_FIXED
+    uint16_t mss_opt, int wscale_opt, uint16_t wnd)
+#else
     uint16_t mss_opt)
+#endif
 {
   uint32_t new_tail;
   struct pkt_tcp *p;
   struct tcp_mss_opt *opt_mss;
   struct tcp_timestamp_opt *opt_ts;
+#ifdef NETSTACKBENCH_FIXED
+  struct tcp_window_scale_opt *opt_wscale;
+  uint16_t off_wscale;
+#endif
   uint8_t optlen;
   uint16_t len, off_ts, off_mss;
 
@@ -985,6 +1072,10 @@ static inline int send_control_raw(uint64_t remote_mac, uint32_t remote_ip,
   optlen += (mss_opt ? sizeof(*opt_mss) : 0);
   off_ts = optlen;
   optlen += (ts_opt ? sizeof(*opt_ts) : 0);
+#ifdef NETSTACKBENCH_FIXED
+  off_wscale = optlen;
+  optlen += (wscale_opt >= 0 ? sizeof(*opt_wscale) : 0);
+#endif
   optlen = (optlen + 3) & ~3;
   len = sizeof(*p) + optlen;
 
@@ -1017,9 +1108,19 @@ static inline int send_control_raw(uint64_t remote_mac, uint32_t remote_ip,
   p->tcp.seqno = t_beui32(local_seq);
   p->tcp.ackno = t_beui32(remote_seq);
   TCPH_HDRLEN_FLAGS_SET(&p->tcp, 5 + optlen / 4, flags);
+#ifdef NETSTACKBENCH_FIXED
+  p->tcp.wnd = t_beui16(wnd);
+#else
   p->tcp.wnd = t_beui16(11680); /* TODO */
+#endif
   p->tcp.chksum = 0;
   p->tcp.urgp = t_beui16(0);
+
+#ifdef NETSTACKBENCH_FIXED
+  if (optlen > 0) {
+    memset(p + 1, 0, optlen);
+  }
+#endif
 
   /* if requested: add mss option */
   if (mss_opt) {
@@ -1032,12 +1133,25 @@ static inline int send_control_raw(uint64_t remote_mac, uint32_t remote_ip,
   /* if requested: add timestamp option */
   if (ts_opt) {
     opt_ts = (struct tcp_timestamp_opt *) ((uint8_t *) (p + 1) + off_ts);
+#ifndef NETSTACKBENCH_FIXED
     memset(opt_ts, 0, optlen);
+#endif
     opt_ts->kind = TCP_OPT_TIMESTAMP;
     opt_ts->length = sizeof(*opt_ts);
     opt_ts->ts_val = t_beui32(0);
     opt_ts->ts_ecr = t_beui32(ts_echo);
   }
+
+#ifdef NETSTACKBENCH_FIXED
+  /* if requested: add window scale option */
+  if (wscale_opt >= 0) {
+    opt_wscale = (struct tcp_window_scale_opt *)
+        ((uint8_t *) (p + 1) + off_wscale);
+    opt_wscale->kind = TCP_OPT_WINDOW_SCALE;
+    opt_wscale->length = sizeof(*opt_wscale);
+    opt_wscale->shift = (uint8_t) wscale_opt;
+  }
+#endif
 
   /* calculate header checksums */
   p->ip.chksum = rte_ipv4_cksum((void *) &p->ip);
@@ -1048,6 +1162,23 @@ static inline int send_control_raw(uint64_t remote_mac, uint32_t remote_ip,
   return 0;
 }
 
+#ifdef NETSTACKBENCH_FIXED
+static inline int send_control(const struct connection *conn, uint16_t flags,
+    int ts_opt, uint32_t ts_echo, uint16_t mss_opt, int wscale_opt)
+{
+  uint16_t wnd;
+
+  /* RFC 7323 section 2.2: SYN and SYN-ACK window fields are unscaled. */
+  if ((flags & TCP_SYN) != 0) {
+    wnd = MIN(0xFFFFU, conn->rx_len);
+  } else {
+    wnd = MIN(0xFFFFU, conn->rx_len >> conn->rx_win_scale);
+  }
+  return send_control_raw(conn->remote_mac, conn->remote_ip, conn->remote_port,
+      conn->local_port, conn->local_seq, conn->remote_seq, flags, ts_opt,
+      ts_echo, mss_opt, wscale_opt, wnd);
+}
+#else
 static inline int send_control(const struct connection *conn, uint16_t flags,
     int ts_opt, uint32_t ts_echo, uint16_t mss_opt)
 {
@@ -1055,6 +1186,7 @@ static inline int send_control(const struct connection *conn, uint16_t flags,
       conn->local_port, conn->local_seq, conn->remote_seq, flags, ts_opt,
       ts_echo, mss_opt);
 }
+#endif
 
 static inline int send_reset(const struct pkt_tcp *p,
     const struct tcp_opts *opts)
@@ -1071,7 +1203,11 @@ static inline int send_reset(const struct pkt_tcp *p,
   memcpy(&remote_mac, &p->eth.src, ETH_ADDR_LEN);
   return send_control_raw(remote_mac, f_beui32(p->ip.src), f_beui16(p->tcp.src),
       f_beui16(p->tcp.dest), f_beui32(p->tcp.ackno), f_beui32(p->tcp.seqno) + 1,
+#ifdef NETSTACKBENCH_FIXED
+      TCP_RST | TCP_ACK, ts_opt, ts_val, 0, -1, 11680);
+#else
       TCP_RST | TCP_ACK, ts_opt, ts_val, 0);
+#endif
 }
 
 static inline int parse_options(const struct pkt_tcp *p, uint16_t len,
@@ -1084,6 +1220,10 @@ static inline int parse_options(const struct pkt_tcp *p, uint16_t len,
 
   opts->ts = NULL;
   opts->mss = NULL;
+#ifdef NETSTACKBENCH_FIXED
+  opts->window_scale = NULL;
+  opts->window_scale_shift = 0;
+#endif
 
   /* whole header not in buf */
   if (TCPH_HDRLEN(&p->tcp) < 5 || opts_len > (len - sizeof(*p))) {
@@ -1120,6 +1260,25 @@ static inline int parse_options(const struct pkt_tcp *p, uint16_t len,
         }
 
         opts->ts = (struct tcp_timestamp_opt *) (opt + off);
+#ifdef NETSTACKBENCH_FIXED
+      } else if (opt_kind == TCP_OPT_WINDOW_SCALE) {
+        if (opt_len != sizeof(struct tcp_window_scale_opt) ||
+            opt_avail < sizeof(struct tcp_window_scale_opt)) {
+          fprintf(stderr, "parse_options: window scale option size wrong "
+              "(expect %zu got %u)\n", sizeof(struct tcp_window_scale_opt),
+              opt_len);
+          return -1;
+        }
+
+        opts->window_scale = (struct tcp_window_scale_opt *) (opt + off);
+        /* RFC 7323 section 2.3: log a shift above 14 and use 14 */
+        opts->window_scale_shift = opts->window_scale->shift;
+        if (opts->window_scale_shift > 14) {
+          fprintf(stderr, "parse_options: window scale shift %u above 14, "
+              "using 14\n", opts->window_scale_shift);
+          opts->window_scale_shift = 14;
+        }
+#endif
       }
     }
     off += opt_len;

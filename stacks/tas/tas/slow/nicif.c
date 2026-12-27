@@ -178,6 +178,9 @@ int nicif_appctx_add(uint16_t appid, uint32_t db, uint64_t *rxq_base,
 int nicif_connection_add(uint32_t db, uint64_t mac_remote, uint32_t ip_local,
     uint16_t port_local, uint32_t ip_remote, uint16_t port_remote,
     uint64_t rx_base, uint32_t rx_len, uint64_t tx_base, uint32_t tx_len,
+#ifdef NETSTACKBENCH_FIXED
+    uint8_t rx_scale, uint8_t tx_scale, uint16_t remote_wnd,
+#endif
     uint32_t remote_seq, uint32_t local_seq, uint64_t app_opaque,
     uint32_t flags, uint32_t rate, uint32_t fn_core, uint16_t flow_group,
     uint32_t *pf_id)
@@ -229,7 +232,13 @@ int nicif_connection_add(uint32_t db, uint64_t mac_remote, uint32_t ip_local,
   fs->rx_avail = rx_len;
   fs->rx_next_pos = 0;
   fs->rx_next_seq = remote_seq;
+#ifdef NETSTACKBENCH_FIXED
+  fs->rx_remote_avail = remote_wnd;
+  fs->rx_scale = rx_scale;
+  fs->tx_scale = tx_scale;
+#else
   fs->rx_remote_avail = rx_len; /* XXX */
+#endif
 
   fs->tx_sent = 0;
   fs->tx_next_pos = 0;

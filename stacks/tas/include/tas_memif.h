@@ -279,8 +279,17 @@ struct flextcp_pl_flowst {
   uint32_t rx_next_seq;
   /** Bytes available in remote end for received segments */
   uint32_t rx_remote_avail;
+#ifdef NETSTACKBENCH_FIXED
+  /** Duplicate ack count */
+  uint16_t rx_dupack_cnt;
+  /** Window scale shift we advertised (at most 14, RFC 7323) */
+  uint8_t rx_scale;
+  /** Window scale shift the peer advertised (at most 14, RFC 7323) */
+  uint8_t tx_scale;
+#else
   /** Duplicate ack count */
   uint32_t rx_dupack_cnt;
+#endif
 
 #ifdef FLEXNIC_PL_OOO_RECV
   /* Start of interval of out-of-order received data */
@@ -316,6 +325,10 @@ struct flextcp_pl_flowst {
 
 // 128
 } __attribute__((packed, aligned(64)));
+
+#ifdef NETSTACKBENCH_FIXED
+STATIC_ASSERT(sizeof(struct flextcp_pl_flowst) == 128, flowst_size);
+#endif
 
 #define FLEXNIC_PL_FLOWHTE_VALID  (1 << 31)
 #define FLEXNIC_PL_FLOWHTE_POSSHIFT 29

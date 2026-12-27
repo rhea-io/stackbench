@@ -420,12 +420,23 @@ static inline void dctcp_rate_update(struct connection *c,
   }
 
   /* calculate actual rate */
+#ifdef NETSTACKBENCH_FIXED
+  /* More than 536,870 bytes in one interval don't fit 32 bits as bits/ms */
+  if (c->cc_last_ts != 0) {
+    act_rate = MIN((uint64_t) c_ackb * 8 * 1000 / (cur_ts - c->cc_last_ts),
+        UINT32_MAX);
+  } else {
+    act_rate = 0;
+  }
+  cc->act_rate = ((uint64_t) 7 * cc->act_rate + act_rate) / 8;
+#else
   if (c->cc_last_ts != 0) {
     act_rate = c_ackb * 8 * 1000 / (cur_ts - c->cc_last_ts);
   } else {
     act_rate = 0;
   }
   cc->act_rate = (7 * cc->act_rate + act_rate) / 8;
+#endif
   act_rate = (act_rate >= cc->act_rate ? act_rate : cc->act_rate);
 
   /* clamp rate to actually used rate * 1.2 */

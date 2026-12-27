@@ -130,3 +130,27 @@ target_link_libraries(tas_epollout_full_test PRIVATE
     Threads::Threads
 )
 add_test(NAME tas_epollout_full COMMAND tas_epollout_full_test)
+
+# RFC 7323 TCP window scaling for 32 MiB per direction across slow, CC & fast paths.
+add_executable(tas_window_scale_32m_test
+    tas_unit/window_scale_32m.c
+    ../tas/slow/packetmem.c
+    ../tas/slow/nicif.c
+    ../tas/slow/tcp.c
+    ../tas/slow/cc.c
+    ../tas/fast/fast_flows.c
+)
+target_include_directories(tas_window_scale_32m_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tas/include
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_compile_options(tas_window_scale_32m_test PRIVATE
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_COMPILE_OPTIONS>
+    -UNDEBUG
+)
+target_link_libraries(tas_window_scale_32m_test PRIVATE
+    tas_utils
+    Threads::Threads
+)
+add_test(NAME tas_window_scale_32m COMMAND tas_window_scale_32m_test)
