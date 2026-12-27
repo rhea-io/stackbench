@@ -90,8 +90,26 @@ const maxBufferSize = 64 << 20
 // another: it starts at netstack's 1 MiB, and auto-tuning grows it.
 var tunedSendBuffer = tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultSendBufferSize, Max: tcp.MaxBufferSize}
 
-// sendBuffer is the range newStack gives every TCP send buffer.
-var sendBuffer = tunedSendBuffer
+// tunedReceiveBuffer is the range of every TCP receive buffer beside a send buffer that
+// setSendBuffer set, unless setReceiveBuffer sets another: it starts at netstack's 1 MiB,
+// and auto-tuning grows it. With neither set, netstack's own 32 MiB is the maximum.
+var tunedReceiveBuffer = tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultReceiveBufferSize, Max: maxBufferSize}
+
+// sendBuffer and receiveBuffer are the ranges newStack gives every TCP buffer.
+var (
+	sendBuffer    = tunedSendBuffer
+	receiveBuffer = tunedReceiveBuffer
+)
+
+// bufferSize reads the size of a send or receive buffer, which kind names.
+func bufferSize(kind, text string) (int, int) {
+	size, err := strconv.ParseUint(text, 10, 31)
+	if err != nil || size < tcp.MinBufferSize || size > maxBufferSize {
+		fmt.Fprintf(os.Stderr, "gvisor: %s buffer %q is not a number of bytes from %d to %d\n", kind, text, tcp.MinBufferSize, maxBufferSize)
+		return 0, -int(syscall.EINVAL)
+	}
+	return int(size), 0
+}
 
 // fixedSendBuffer is the range that holds every TCP send buffer at the size text
 // names, in bytes. An accepted connection starts at Default (endpoint.go:874-877):
@@ -100,12 +118,16 @@ var sendBuffer = tunedSendBuffer
 // goes above it. Netstack counts only payload against a send buffer
 // (endpoint.go:1545-1546, 1628), so the size is what an application can hand over.
 func fixedSendBuffer(text string) (tcpip.TCPSendBufferSizeRangeOption, int) {
-	size, err := strconv.ParseUint(text, 10, 31)
-	if err != nil || size < tcp.MinBufferSize || size > maxBufferSize {
-		fmt.Fprintf(os.Stderr, "gvisor: send buffer %q is not a number of bytes from %d to %d\n", text, tcp.MinBufferSize, maxBufferSize)
-		return tcpip.TCPSendBufferSizeRangeOption{}, -int(syscall.EINVAL)
-	}
-	return tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: int(size), Max: int(size)}, 0
+	size, n := bufferSize("send", text)
+	return tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: size, Max: size}, n
+}
+
+// fixedReceiveBuffer is the range that holds every TCP receive buffer at the size text
+// names, in bytes, whatever auto-tuning or SO_RCVBUF asks for (endpoint.go:1421-1423).
+// The peer is offered half of it (endpoint.go:69-72, 1319-1321).
+func fixedReceiveBuffer(text string) (tcpip.TCPReceiveBufferSizeRangeOption, int) {
+	size, n := bufferSize("receive", text)
+	return tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: size, Max: size}, n
 }
 
 // setSendBuffer gives the next stack's TCP send buffers their range.
@@ -119,13 +141,23 @@ func setSendBuffer(send tcpip.TCPSendBufferSizeRangeOption) int {
 	return 0
 }
 
+// setReceiveBuffer gives the next stack's TCP receive buffers their range.
+func setReceiveBuffer(receive tcpip.TCPReceiveBufferSizeRangeOption) int {
+	registry.Lock()
+	defer registry.Unlock()
+	if registry.s != nil || registry.stopping {
+		return -int(syscall.EBUSY)
+	}
+	receiveBuffer = receive
+	return 0
+}
+
 func newStack(probe tcp.TCPProbeFunc) (*stack.Stack, int) {
 	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocolProbe(probe)}, HandleLocal: true})
-	if sendBuffer == tunedSendBuffer {
+	if sendBuffer == tunedSendBuffer && receiveBuffer == tunedReceiveBuffer {
 		return s, 0
 	}
-	send := sendBuffer
-	receive := tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultReceiveBufferSize, Max: maxBufferSize}
+	send, receive := sendBuffer, receiveBuffer
 	for _, option := range []struct {
 		what  string
 		value tcpip.SettableTransportProtocolOption

@@ -225,20 +225,97 @@ func TestSendBuffer(t *testing.T) {
 	}
 }
 
-// A send buffer that is no number of bytes netstack can give is refused with a message.
-func TestMalformedSendBuffer(t *testing.T) {
-	for _, text := range []string{"", "32M", "-33554432", "+33554432", " 33554432", "33554432 ", "0x2000000", "1e6", "4095", "67108865", "4294967296", "99999999999999999999"} {
-		var n int
-		stderr := captureStderr(t, func() { _, n = fixedSendBuffer(text) })
-		want := fmt.Sprintf("gvisor: send buffer %q is not a number of bytes from 4096 to 67108864\n", text)
-		if n != -int(syscall.EINVAL) || stderr != want {
-			t.Fatalf("fixedSendBuffer(%q) = %d, stderr %q; want EINVAL and %q", text, n, stderr, want)
+// A buffer size that is no number of bytes netstack can give is refused with a message.
+func TestMalformedBuffers(t *testing.T) {
+	fixed := map[string]func(text string) (size, maximum, n int){
+		"send":    func(text string) (int, int, int) { b, n := fixedSendBuffer(text); return b.Default, b.Max, n },
+		"receive": func(text string) (int, int, int) { b, n := fixedReceiveBuffer(text); return b.Default, b.Max, n },
+	}
+	for kind, fixed := range fixed {
+		for _, text := range []string{"", "32M", "-33554432", "+33554432", " 33554432", "33554432 ", "0x2000000", "1e6", "4095", "67108865", "4294967296", "99999999999999999999"} {
+			var n int
+			stderr := captureStderr(t, func() { _, _, n = fixed(text) })
+			want := fmt.Sprintf("gvisor: %s buffer %q is not a number of bytes from 4096 to 67108864\n", kind, text)
+			if n != -int(syscall.EINVAL) || stderr != want {
+				t.Fatalf("%s buffer %q: %d, stderr %q; want EINVAL and %q", kind, text, n, stderr, want)
+			}
+		}
+		for _, size := range []int{4096, 67108864} {
+			if got, maximum, n := fixed(fmt.Sprint(size)); n != 0 || got != size || maximum != size {
+				t.Fatalf("%s buffer %d: %d to %d, %d", kind, size, got, maximum, n)
+			}
 		}
 	}
-	for _, size := range []int{4096, 67108864} {
-		if got, n := fixedSendBuffer(fmt.Sprint(size)); n != 0 || got.Default != size || got.Max != size {
-			t.Fatalf("fixedSendBuffer(%d) = %+v, %d", size, got, n)
-		}
+}
+
+// A fixed receive buffer stays at its size. While the application doesn't read, its peer
+// gets half of the size across and no more, so with 128 KiB never more than 64 KiB is
+// under way. The peer's window opens again as the application reads: many times the
+// buffer arrives, and neither that nor a request of 32 MiB makes the buffer grow.
+// Without it a connection takes half of netstack's 1 MiB, and the buffer grows.
+func TestReceiveBuffer(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fixed string
+		size  int
+	}{
+		{"default", "", tcp.DefaultReceiveBufferSize},
+		{"64 KiB", "65536", 64 << 10},
+		{"128 KiB", "131072", 128 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.fixed != "" {
+				fixed, n := fixedReceiveBuffer(tc.fixed)
+				if n != 0 {
+					t.Fatal(n)
+				}
+				if n := setReceiveBuffer(fixed); n != 0 {
+					t.Fatal(n)
+				}
+				t.Cleanup(func() { receiveBuffer = tunedReceiveBuffer })
+			}
+			setup(t)
+			if n := setReceiveBuffer(tunedReceiveBuffer); n != -int(syscall.EBUSY) {
+				t.Fatalf("setReceiveBuffer with a stack running: %d, want EBUSY", n)
+			}
+			c, _, s, server := pair(t)
+			size := func() int {
+				t.Helper()
+				v, n := getIntOption(server, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+				if n != 0 {
+					t.Fatal(n)
+				}
+				return v
+			}
+			if got := size(); got != tc.size {
+				t.Fatalf("accepted SO_RCVBUF %d, want %d", got, tc.size)
+			}
+			sent := fillSendBuffer(t, c)
+			unread, e := server.ep.GetSockOptInt(tcpip.ReceiveQueueSizeOption)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if unread > tc.size/2 || unread < tc.size/4 {
+				t.Fatalf("%d B reached a reader that doesn't read, want half of its buffer of %d", unread, tc.size)
+			}
+			buf := make([]byte, 1<<20)
+			for got := 0; got < 8<<20; {
+				if n := send(c, [][]byte{buf}, syscall.MSG_DONTWAIT); n > 0 {
+					sent += int(n)
+				}
+				if n := receive(s, [][]byte{buf}, 0); n > 0 {
+					got += int(n)
+				} else {
+					t.Fatalf("%d after %d B of %d", n, got, sent)
+				}
+			}
+			if n := setIntOption(server, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 32<<20); n != 0 {
+				t.Fatal(n)
+			}
+			if got := size(); (got > tc.size) != (tc.fixed == "") {
+				t.Fatalf("SO_RCVBUF %d after 8 MiB and a request of 32 MiB, which started at %d", got, tc.size)
+			}
+		})
 	}
 }
 
@@ -248,15 +325,24 @@ func TestReportSizes(t *testing.T) {
 	if n != 0 {
 		t.Fatal(n)
 	}
-	t.Cleanup(func() { sendBuffer = tunedSendBuffer })
+	small, n := fixedReceiveBuffer("131072")
+	if n != 0 {
+		t.Fatal(n)
+	}
+	t.Cleanup(func() { sendBuffer, receiveBuffer = tunedSendBuffer, tunedReceiveBuffer })
 	for _, tc := range []struct {
-		send tcpip.TCPSendBufferSizeRangeOption
-		want string
+		send    tcpip.TCPSendBufferSizeRangeOption
+		receive tcpip.TCPReceiveBufferSizeRangeOption
+		want    string
 	}{
-		{fixed, "gvisor sizes: rx_queue_frames=none send_buffer=33554432 send_buffer_max=33554432 receive_buffer=1048576 receive_buffer_max=67108864 receive_window_max=33554432\n"},
-		{tunedSendBuffer, "gvisor sizes: rx_queue_frames=none send_buffer=1048576 send_buffer_max=4194304 receive_buffer=1048576 receive_buffer_max=33554432 receive_window_max=16777216\n"},
+		{tunedSendBuffer, small, "gvisor sizes: rx_queue_frames=none send_buffer=1048576 send_buffer_max=4194304 receive_buffer=131072 receive_buffer_max=131072 receive_window_max=65536\n"},
+		{fixed, tunedReceiveBuffer, "gvisor sizes: rx_queue_frames=none send_buffer=33554432 send_buffer_max=33554432 receive_buffer=1048576 receive_buffer_max=67108864 receive_window_max=33554432\n"},
+		{tunedSendBuffer, tunedReceiveBuffer, "gvisor sizes: rx_queue_frames=none send_buffer=1048576 send_buffer_max=4194304 receive_buffer=1048576 receive_buffer_max=33554432 receive_window_max=16777216\n"},
 	} {
 		if n := setSendBuffer(tc.send); n != 0 {
+			t.Fatal(n)
+		}
+		if n := setReceiveBuffer(tc.receive); n != 0 {
 			t.Fatal(n)
 		}
 		s, n := newStack(nil)

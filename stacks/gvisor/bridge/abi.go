@@ -124,6 +124,18 @@ func gvisor_set_send_buffer(bytes *C.char) C.int {
 	return C.int(setSendBuffer(send))
 }
 
+//export gvisor_set_receive_buffer
+func gvisor_set_receive_buffer(bytes *C.char) C.int {
+	receive := tunedReceiveBuffer
+	if bytes != nil {
+		var e int
+		if receive, e = fixedReceiveBuffer(C.GoString(bytes)); e != 0 {
+			return C.int(e)
+		}
+	}
+	return C.int(setReceiveBuffer(receive))
+}
+
 //export gvisor_fini
 func gvisor_fini() C.int { return C.int(fini()) }
 

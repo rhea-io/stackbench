@@ -15,6 +15,10 @@ extern "C" {
  * holds from its start on, all of them payload. NULL is the default, 1 MiB that
  * grows with the congestion window to 4 MiB. */
 int gvisor_set_send_buffer(char *bytes);
+/* The same for its receive buffer. Netstack offers half of it to the peer as window.
+ * NULL is the default, 1 MiB that grows with what the application reads to 32 MiB,
+ * or to 64 MiB with a send buffer set. */
+int gvisor_set_receive_buffer(char *bytes);
 int gvisor_init(char *device, char *address, char *gateway);
 int gvisor_fini(void);
 int gvisor_socket(int domain, int type, int protocol);
