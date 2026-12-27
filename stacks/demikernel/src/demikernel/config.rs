@@ -484,6 +484,14 @@ impl Config {
         self.int_env_or_option(inetstack_config::MSS, Self::inetstack_config)
     }
 
+    pub fn tcp_buffer_size<T: TryFrom<i64>>(&self, name: &str) -> Result<Option<T>, Fail> {
+        let section = &self.0[inetstack_config::SECTION_NAME];
+        match section[name] {
+            Yaml::BadValue => Ok(None),
+            _ => Self::get_int_option(section, name).map(Some),
+        }
+    }
+
     pub fn tcp_checksum_offload(&self) -> Result<bool, Fail> {
         Self::get_bool_option(self.inetstack_config()?, inetstack_config::TCP_CHECKSUM_OFFLOAD)
     }

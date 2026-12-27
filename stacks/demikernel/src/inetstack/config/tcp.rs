@@ -23,6 +23,7 @@ pub struct TcpConfig {
     handshake_retries: usize,
     handshake_timeout: Duration,
     receive_window_size: u16,
+    send_buffer_size: Option<u32>,
     /// Scaling Factor for Window Size
     window_scale: u8,
     ack_delay_timeout: Duration,
@@ -42,6 +43,18 @@ impl TcpConfig {
             assert!(value >= MIN_MSS);
             assert!(value <= MAX_MSS);
             options.advertised_mss = value;
+        }
+        if let Some(value) = config.tcp_buffer_size("receive_window_size")? {
+            assert!(value > 0);
+            options.receive_window_size = value;
+        }
+        if let Some(value) = config.tcp_buffer_size("window_scale")? {
+            assert!(usize::from(value) <= crate::inetstack::consts::MAX_WINDOW_SCALE);
+            options.window_scale = value;
+        }
+        if let Some(value) = config.tcp_buffer_size("send_buffer_size")? {
+            assert!((u16::MAX as u32..=1 << 30).contains(&value));
+            options.send_buffer_size = Some(value);
         }
         if let Ok(value) = config.tcp_checksum_offload() {
             options.rx_checksum_offload = value;
@@ -65,6 +78,10 @@ impl TcpConfig {
 
     pub fn get_receive_window_size(&self) -> u16 {
         self.receive_window_size
+    }
+
+    pub fn get_send_buffer_size(&self) -> Option<u32> {
+        self.send_buffer_size
     }
 
     pub fn get_window_scale(&self) -> u8 {
@@ -95,6 +112,7 @@ impl Default for TcpConfig {
             handshake_retries: 5,
             handshake_timeout: TCP_HANDSHAKE_TIMEOUT,
             receive_window_size: 0xffff,
+            send_buffer_size: None,
             ack_delay_timeout: TCP_ACK_DELAY_TIMEOUT,
             window_scale: 0,
             rx_checksum_offload: false,

@@ -238,8 +238,14 @@ impl Sender {
         // If the user is done sending (i.e. has called close on this connection), then they shouldn't be sending.
         debug_assert!(cb.sender.fin_seq_no.is_none());
 
-        // TODO: We need to fix this the correct way: limit our send buffer size to the amount we're willing to buffer.
-        if cb.sender.unsent_queue.len() > UNSENT_QUEUE_CUTOFF - 1 {
+        if let Some(limit) = cb.tcp_config.get_send_buffer_size() {
+            // Count both unsent and unacknowledged data. An empty push sends FIN.
+            let held = u32::from(cb.sender.unsent_next_seq_no - cb.sender.send_unacked.get());
+            let len: usize = bufs.iter().map(DemiBuffer::len).sum();
+            if len > limit.saturating_sub(held) as usize {
+                return Err(Fail::new(libc::EBUSY, "send buffer full"));
+            }
+        } else if cb.sender.unsent_queue.len() > UNSENT_QUEUE_CUTOFF - 1 {
             return Err(Fail::new(libc::EBUSY, "too many packets to send"));
         }
 
