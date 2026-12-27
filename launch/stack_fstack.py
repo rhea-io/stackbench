@@ -1,5 +1,8 @@
 """F-Stack in a cell: one owner and EAL in the application. SPDK raises only the socket limits;
-all applications use the native packet pool. The library writes a primary record outside EAL's directory."""
+all applications use the native packet pool. The library writes a primary record outside EAL's directory.
+
+The small applications have 64 KiB each way, fixed: the SYN-ACK offers the peer 65,535 bytes, later segments up to
+65,536. The mbufs of either buffer may take 72 KiB (maxsockbuf), which answers written in small pieces reach first."""
 from parts import EalStack, written
 
 

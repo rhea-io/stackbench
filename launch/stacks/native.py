@@ -918,6 +918,12 @@ stat_print = {MTCP_PORT}
         # v2.0 config.ini, except SPDK needs 32 MiB per direction (limited to 8/9 of maxsockbuf).
         buffers = 16777216 if server.buffers is None else server.buffers
         maxsockbuf = buffers if server.buffers is None else 2 * buffers
+        sendspace, recvspace, auto = 16384, 8192, 1
+        if server.buffers == 64 << 10:
+            # The small applications' connections start at this size and keep it. maxsockbuf is the least that allows
+            # it: with more, tcp_mss() rounds both buffers up to whole segments, and with the scale of 9 that 16 MiB
+            # give, every ACK rounds the window up to 512 bytes (tcp_output.c), so that small segments never fill it.
+            sendspace, recvspace, auto, maxsockbuf = buffers, buffers, 0, buffers * 9 // 8
         config = write("fstack.ini", f'''[dpdk]
 lcore_mask={1 << target[0]:x}
 channel=4
@@ -964,13 +970,13 @@ net.add_addr_allfibs=1
 net.link.ether.inet.maxhold=5
 net.inet.tcp.fast_finwait2_recycle=1
 net.inet.tcp.finwait2_timeout=5000
-net.inet.tcp.sendspace=16384
-net.inet.tcp.recvspace=8192
+net.inet.tcp.sendspace={sendspace}
+net.inet.tcp.recvspace={recvspace}
 net.inet.tcp.cc.algorithm=cubic
 net.inet.tcp.sendbuf_max={buffers}
 net.inet.tcp.recvbuf_max={buffers}
-net.inet.tcp.sendbuf_auto=1
-net.inet.tcp.recvbuf_auto=1
+net.inet.tcp.sendbuf_auto={auto}
+net.inet.tcp.recvbuf_auto={auto}
 net.inet.tcp.sendbuf_inc=16384
 net.inet.tcp.sack.enable=1
 net.inet.tcp.blackhole=1
