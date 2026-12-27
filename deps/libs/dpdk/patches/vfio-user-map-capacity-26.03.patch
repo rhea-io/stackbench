@@ -1,0 +1,12 @@
+Caladan's external RX pool alone spans 599 2 MiB pages. Fragmentation can
+exhaust the 256 user-map records before the pool, let alone clients, is mapped.
+Keep registration, hotplug replay and unmap semantics intact; allow 4096
+ranges per container. This is a range count, not a guaranteed byte capacity.
+
+--- a/lib/eal/linux/eal_vfio.c
++++ b/lib/eal/linux/eal_vfio.c
+@@ -33,3 +33,3 @@
+  */
+-#define EAL_VFIO_MAX_USER_MEM_MAPS 256
++#define EAL_VFIO_MAX_USER_MEM_MAPS 4096
+ struct user_mem_map {
