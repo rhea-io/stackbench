@@ -17,50 +17,12 @@
     }
    ]
   },
-  "PacketMMap RX ring frames": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "Set for equal resources: 1,024 frames, as every stack's receive ring, as 32 blocks of runsc's 32-frame block. The port's own ring belongs to the kernel's driver. Not runsc's 32 frames: that ring dropped 11.1% of RX frames (tp_drops 133,704 / 1,206,142, run 6ef010bf).",
-   "cites": [
-    {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/link/fdbased/mmap.go",
-     "regex": "^// runsc's 32-frame PacketMMap ring dropped 11\\.1% of RX frames \\(tp_drops 133,704 / 1,206,142, run 6ef010bf\\)$"
-    },
-    {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/link/fdbased/mmap.go",
-     "regex": "^// size set for equal resources: 1,024 frames, as every stack's receive ring$"
-    }
-   ]
-  },
-  "TCP send/receive buffer maximum": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "User ruling (buf32): 32 MiB effective TCP buffers. The maximum is 64 MiB because an SO_SNDBUF/SO_RCVBUF request is doubled as Linux does and netstack advertises half the receive buffer as its window, so a 32 MiB request takes a 64 MiB buffer and a 32 MiB window; under a 32 MiB maximum it would be clamped to a 16 MiB window. Min and Default stay upstream's.",
-   "cites": [
-    {
-     "file": "stacks/gvisor/bridge/core.go",
-     "regex": "^// doubles the request as Linux does, so a 32 MiB request takes a 64 MiB$"
-    },
-    {
-     "file": "stacks/gvisor/bridge/core.go",
-     "regex": "^// buffer, and netstack advertises half the receive buffer as its window$"
-    },
-    {
-     "file": "stacks/gvisor/bridge/core.go",
-     "regex": "^\\s*receive := tcpip\\.TCPReceiveBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: tcp\\.DefaultReceiveBufferSize, Max: maxBufferSize\\}$"
-    }
-   ]
-  },
   "TCP send buffer (SPDK's launcher)": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "Set for equal resources: 32 MiB per SPDK connection each way. An accepted connection takes the protocol's Default, not its listener's SO_SNDBUF, so GVISOR_SEND_BUFFER sets Default and Max: the buffer starts at 32 MiB, and SO_SNDBUF, which the bridge doubles, and auto-tuning stay at it. Netstack counts only payload against it. Without the variable, for every other application, it starts at upstream's 1 MiB and is tuned up to the maximum.",
+   "text": "SPDK requests 32 MiB per connection in each direction. An accepted socket starts at the protocol default rather than inheriting its listener's SO_SNDBUF, so the launcher sets GVISOR_SEND_BUFFER to start it at 32 MiB instead of 1 MiB.",
    "cites": [
     {
      "file": "launch/stacks/native.py",
@@ -73,6 +35,10 @@
     {
      "file": "stacks/gvisor/bridge/core.go",
      "regex": "^\\s*return tcpip\\.TCPSendBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: int\\(size\\), Max: int\\(size\\)\\}, 0$"
+    },
+    {
+     "file": "stacks/gvisor/bridge/abi.go",
+     "regex": "if send, e = fixedSendBuffer\\(C.GoString\\(bytes\\)\\); e != 0 \\{"
     }
    ]
   },
@@ -97,7 +63,7 @@
    "modes": [
     "native"
    ],
-   "text": "Harness topology: the server runs on its owners' CPUs alone (a plugin's server takes the target role, the owners, unless it names another), and GOMAXPROCS is their count. That is the count runsc gives it: runsc sets GOMAXPROCS to the sandbox's CPU count, by default the CPUs the process may run on. netstack starts as many TCP processor goroutines.",
+   "text": "The launcher sets GOMAXPROCS to the number of server workers. runsc sets the base to the sandbox CPU count, falling back to runtime.NumCPU(). The TCP dispatcher uses that base, or runtime.GOMAXPROCS(0) when no base was set.",
    "cites": [
     {
      "file": "tests/harness/plugin.py",
@@ -108,46 +74,16 @@
      "regex": "^    \"\"\"CPU roles in the 17-vCPU guest: target \\(the server's owners\\), helper \\(the$"
     },
     {
-     "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
+     "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go",
      "regex": "^\\s*args\\.NumCPU = runtime\\.NumCPU\\(\\)$"
     },
     {
      "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
-     "regex": "p\\.dispatcher\\.init\\(s\\.InsecureRNG\\(\\), runtime\\.GOMAXPROCS\\(0\\)\\)"
-    }
-   ]
-  },
-  "patch: segments RACK marked lost are not in flight": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "e631d566: RFC 6675's SetPipe and RFC 8985 5.2: a segment marked lost is not in flight. The bridge's egress queue of 1,000 packets, runsc's, overflows and drops a burst, which now is repaired within a few round trips of the first timeout (bridge/recovery_test.go). SPDK over a veth pair, 16 connections: the slowest request went from 9.9-15.9 to 0.6-1.2 s and the timeouts from 588-727 to 26-29. Operations fell from 1,564-1,834 to 1,221-1,546 per second and the p50 rose from 13-30 to 32-50 ms, because about 9 of the 16 connections no longer stand still.",
-   "cites": [
-    {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/snd.go",
-     "regex": "^\\s*// 5\\.2\\), even if the scoreboard has too few SACKs for IsLost\\(\\)\\.\\n\\s*if s1\\.lost \\{\\n\\s*continue$"
+     "regex": "p\\.dispatcher\\.init\\(s\\.InsecureRNG\\(\\), gomaxprocs\\.Base\\(\\)\\)"
     },
     {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/segment.go",
-     "regex": "^\\s*t\\.lost = s\\.lost$"
-    }
-   ]
-  },
-  "patch: a write that sends nothing leaves the loss probe's timer running": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "c787cb44, our own fix: RFC 8985 7.2 starts the probe's timer after new data was sent or acknowledged, and so does Linux's tcp_write_xmit(). Without it a connection whose window is full of lost segments stands still for as long as the application goes on writing (bridge/loss_probe_test.go). Knot and h2o over a veth pair, 256 connections, 22,000 requests per second, at most 1,024 open on each: the longest stop went from 12.2-12.9 to 0.3-0.7 s and the p99 from 5.7-8.6 s to 102-160 ms. The served rate and the p50 stayed the same within the spread of the runs.",
-   "cites": [
-    {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/snd.go",
-     "regex": "^\\s*if dataSent \\|\\| \\(!s\\.probeTimer\\.enabled\\(\\) && !s\\.resendTimer\\.enabled\\(\\)\\) \\{\\n\\s*s\\.schedulePTO\\(\\)$"
-    },
-    {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/snd.go",
-     "regex": "^\\s*\\} else if s\\.shouldSchedulePTO\\(\\) \\{$"
+     "file": "stacks/gvisor/upstream/pkg/gomaxprocs/gomaxprocs.go",
+     "regex": "if base == 0 \\{\\n\\s*return runtime\\.GOMAXPROCS\\(0\\)"
     }
    ]
   },
@@ -169,7 +105,7 @@
     "native",
     "render"
    ],
-   "text": "Port-necessary: an owner that polls with timeout 0 and never waits (SPDK's reactor) keeps Go's P, one per owner, between its calls, and netstack's goroutines get it only when sysmon takes it, after 10 ms or more. The shim gives it up after each empty poll (runtime.Gosched, 5 us). On one CPU over a veth pair SPDK went from 415-497 to 1,829-1,894 operations of 128 KiB per second. Polls that wait or return events are unchanged.",
+   "text": "An owner that polls with timeout zero can keep Go's processor between calls, leaving Netstack waiting for the scheduler. After an empty nonblocking poll the shim calls runtime.Gosched() so ready goroutines can run. Polls that wait or return events do not yield.",
    "cites": [
     {
      "file": "frameworks/socket-mux/src/gvisor.c",
@@ -181,20 +117,49 @@
     }
    ]
   },
-  "PACKET_IGNORE_OUTGOING on the AF_PACKET socket": {
+  "TCP receive buffer maximum with GVISOR_SEND_BUFFER": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "Kept (user ruling). The bridge's packet socket takes ETH_P_ALL, so the kernel loops every frame sent on the NIC, the bridge's own included, back to it, and fdbased's dispatcher has no packet-type filter: without the option the bridge's own TX frames would land in its RX ring, taking ring space and receive work. The option (the setsockopt line) keeps the bridge's own TX frames out of its AF_PACKET RX ring; no wire effect.",
+   "text": "When GVISOR_SEND_BUFFER selects a fixed send buffer, the bridge also raises the receive maximum to 64 MiB. SPDK requests 32 MiB with SO_RCVBUF. The bridge doubles that request, and Netstack can advertise half the buffer as its window.",
    "cites": [
     {
-     "file": "stacks/gvisor/bridge/lifecycle.go",
-     "regex": "^\\s*protocol := int\\(\\(uint16\\(unix\\.ETH_P_ALL\\)<<8\\)"
+     "file": "stacks/gvisor/bridge/core.go",
+     "regex": "^// An explicit 32 MiB receive window needs twice that in buffer space\\.$"
     },
     {
-     "file": "stacks/gvisor/bridge/lifecycle.go",
-     "regex": "^\\s*if err = unix\\.SetsockoptInt\\(fd, unix\\.SOL_PACKET, unix\\.PACKET_IGNORE_OUTGOING, 1\\); err != nil \\{$"
+     "file": "stacks/gvisor/bridge/core.go",
+     "regex": "if sendBuffer == tunedSendBuffer \\{\\n\\s*return s, 0\\n\\s*\\}"
+    },
+    {
+     "file": "stacks/gvisor/bridge/core.go",
+     "regex": "^\\s*receive := tcpip\\.TCPReceiveBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: tcp\\.DefaultReceiveBufferSize, Max: maxBufferSize\\}$"
+    },
+    {
+     "file": "stacks/gvisor/bridge/options.go",
+     "regex": "so\\.SetReceiveBufferSize\\(min\\(max\\(int64\\(value\\)\\*2, minimum\\), maximum\\), true\\)"
+    }
+   ]
+  },
+  "TCP send buffer maximum (SPDK's launcher)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "SPDK budgets 32 MiB of payload per connection for sends. Setting the maximum to the same value as the initial size keeps auto-tuning and SO_SNDBUF from exceeding that budget.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^\\s*native\\.env\\[\"GVISOR_SEND_BUFFER\"\\] = str\\(server\\.buffers\\)$"
+    },
+    {
+     "file": "stacks/gvisor/bridge/core.go",
+     "regex": "^\\s*return tcpip\\.TCPSendBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: int\\(size\\), Max: int\\(size\\)\\}, 0$"
+    },
+    {
+     "file": "stacks/gvisor/bridge/core.go",
+     "regex": "^// auto-tuning .* nor an SO_SNDBUF that setIntOption doubles$"
     }
    ]
   }

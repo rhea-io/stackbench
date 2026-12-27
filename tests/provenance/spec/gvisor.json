@@ -2,10 +2,10 @@
  "stack": "gvisor",
  "pins": [
   {
-   "upstream": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db",
+   "upstream": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2",
    "file": "stacks/gvisor/source-provenance.json",
    "regex": "\"commit\": \"([0-9a-f]{40})\"",
-   "value": "d272e9e5524ddd39132d71d4d1adee26d72426db"
+   "value": "40ea6580c3f705e90fcbbb72399abedc889cb2c2"
   }
  ],
  "vendored": [
@@ -21,7 +21,7 @@
     "regex": "fdbased\\.Options\\{.*RXChecksumOffload: (true)\\}"
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/config/flags.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/config/flags.go",
     "regex": "flagSet\\.Bool\\(\"rx-checksum-offload\", (\\w+),"
    },
    "observation": "no runtime observation"
@@ -29,13 +29,13 @@
   {
    "setting": "gVisor software GSO",
    "category": "arguable",
-   "category_note": "TX segmentation inside netstack (CPU per byte), not on the wire",
+   "category_note": "Netstack segments in software when the device does not provide GSO; the bridge requires device GSO off",
    "our": {
     "file": "stacks/gvisor/bridge/lifecycle.go",
-    "regex": "fdbased\\.Options\\{.*GSOMaxSize: stack\\.GvisorGSOMaxSize, GvisorGSOEnabled: (true),"
+    "regex": "fdbased\\.Options\\{.*GSOMaxSize: tcpip\\.GVisorGSOMaxSize, GVisorGSOEnabled: (\\w+),"
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/config/flags.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/config/flags.go",
     "regex": "flagSet\\.Bool\\(\"software-gso\", (\\w+),"
    },
    "observation": "no runtime observation"
@@ -43,38 +43,37 @@
   {
    "setting": "fdbased PacketDispatchMode (RX dispatcher)",
    "category": "arguable",
-   "category_note": "RX syscall path (CPU per frame); runsc picks PacketMMap on host kernels >= 5.6",
+   "category_note": "RX syscall path and batching; neither side uses a packet ring",
    "our": {
     "file": "stacks/gvisor/bridge/lifecycle.go",
-    "regex": "^\\s*if major > 5 \\|\\| major == 5 && minor >= 6 \\{\\n\\s*return fdbased\\.(PacketMMap), nil$"
+    "regex": "PacketDispatchMode: fdbased\\.(\\w+),"
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/network.go",
-    "regex": "^\\s*dispatchMode = fdbased\\.(PacketMMap)$"
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/network.go",
+    "regex": "^\\s*dispatchMode := fdbased\\.(\\w+)$"
    },
    "observation": "no runtime observation"
   },
   {
-   "setting": "PacketMMap RX ring frames",
-   "category": "H",
+   "setting": "NIC delivery to packet sockets (DeliverLinkPackets)",
+   "category": "S",
    "our": {
-    "file": "stacks/gvisor/upstream/pkg/tcpip/link/fdbased/mmap.go",
-    "regex": "^\\s*tpBlockSize\\s*=\\s*tpFrameSize \\* (\\d+)\\n\\s*tpBlockNR\\s*=\\s*(\\d+)\\n\\s*tpFrameNR\\s*=\\s*\\(tpBlockSize \\* tpBlockNR\\) / tpFrameSize$",
-    "map": {
-     "32, 32": "1024"
+    "file": "stacks/gvisor/bridge/lifecycle.go",
+    "absent": "DeliverLinkPackets",
+    "default": {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/stack/stack.go",
+     "regex": "^\\s*DeliverLinkPackets (bool)$",
+     "map": {
+      "bool": "false"
+     }
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/pkg/tcpip/link/fdbased/mmap.go",
-    "regex": "^\\s*tpBlockSize\\s*=\\s*tpFrameSize \\* (\\d+)\\n\\s*tpBlockNR\\s*=\\s*(\\d+)\\n\\s*tpFrameNR\\s*=\\s*\\(tpBlockSize \\* tpBlockNR\\) / tpFrameSize$",
-    "map": {
-     "32, 1": "32"
-    }
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/network.go",
+    "regex": "^\\s*DeliverLinkPackets:\\s+(\\w+),$"
    },
-   "observation": {
-    "key": "server log 'gvisor sizes: rx_queue_frames=%d'",
-    "checked": "unchecked"
-   }
+   "observation": "no runtime observation",
+   "category_note": "The NIC can also deliver incoming and outgoing frames to packet sockets inside Netstack."
   },
   {
    "setting": "netstack egress QDisc",
@@ -88,8 +87,8 @@
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/config/flags.go",
-    "regex": "queueingDisciplinePtr\\((\\w+)\\), \\\"qdisc\\\""
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/config/flags.go",
+    "regex": "queueingDisciplinePtr\\((\\w+)\\), flagQDisc,"
    },
    "observation": "no runtime observation"
   },
@@ -101,8 +100,8 @@
     "regex": "^const packetBufSize = (.+)$[\\s\\S]*\\{unix\\.SO_RCVBUFFORCE, unix\\.SO_RCVBUF, \"rcv\", \"SO_RCVBUF\"\\}"
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/sandbox/network.go",
-    "regex": "^\\s*const bufSize = (\\S+ << \\d+)"
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/sandbox/network.go",
+    "regex": "^func createSocket\\([\\s\\S]*?const bufSize = (\\S+ << \\d+)[\\s\\S]*?unix\\.SO_RCVBUFFORCE, bufSize\\)"
    },
    "observation": {
     "key": "server log 'gvisor: packet socket SO_RCVBUF=%d'",
@@ -117,8 +116,8 @@
     "regex": "^const packetBufSize = (.+)$[\\s\\S]*\\{unix\\.SO_SNDBUFFORCE, unix\\.SO_SNDBUF, \"snd\", \"SO_SNDBUF\"\\}"
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/sandbox/network.go",
-    "regex": "^\\s*const bufSize = (\\S+ << \\d+)[\\s\\S]*unix\\.SO_SNDBUFFORCE, bufSize\\)"
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/sandbox/network.go",
+    "regex": "^func createSocket\\([\\s\\S]*?const bufSize = (\\S+ << \\d+)[\\s\\S]*?unix\\.SO_SNDBUFFORCE, bufSize\\)"
    },
    "observation": {
     "key": "server log 'gvisor: packet socket SO_SNDBUF=%d'",
@@ -128,14 +127,21 @@
   {
    "setting": "Host NIC TSO/GSO (segmentation before AF_PACKET)",
    "category": "arguable",
-   "category_note": "NIC state outside netstack; decides who segments",
+   "category_note": "runsc uses device GSO when available; the bridge requires both TSO and GSO off",
    "our": {
     "file": "launch/stacks/platform.py",
-    "regex": "^GVISOR_OFFLOADS = \\((\"tso\", \"gso\"), \"gro\", \"lro\"\\)$"
+    "regex": "^GVISOR_OFFLOADS = \\((\"tso\", \"gso\"), \"gro\", \"lro\"\\)$",
+    "map": {
+     "\"tso\", \"gso\"": "off"
+    }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/sandbox/network.go",
-    "absent": "SIOCETHTOOL|ethtool"
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/config/flags.go",
+    "regex": "flagSet\\.Bool\\(\"gso\", (\\w+),",
+    "map": {
+     "true": "use GSO if available",
+     "false": "off"
+    }
    },
    "observation": {
     "key": "guest ethtool -k of the server VF (ethtool-offloads phase)",
@@ -148,10 +154,13 @@
    "category_note": "NIC state outside netstack; decides what netstack receives",
    "our": {
     "file": "launch/stacks/platform.py",
-    "regex": "^GVISOR_OFFLOADS = \\(\"tso\", \"gso\", (\"gro\", \"lro\")\\)$"
+    "regex": "^GVISOR_OFFLOADS = \\(\"tso\", \"gso\", (\"gro\", \"lro\")\\)$",
+    "map": {
+     "\"gro\", \"lro\"": "off"
+    }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/sandbox/network.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/sandbox/network.go",
     "absent": "SIOCETHTOOL|ethtool"
    },
    "observation": {
@@ -174,28 +183,28 @@
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/config/flags.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/config/flags.go",
     "regex": "flagSet\\.Bool\\(\"tx-checksum-offload\", (\\w+),"
    },
    "observation": "no runtime observation"
   },
   {
-   "setting": "netstack GRO (NICOptions.GROTimeout)",
+   "setting": "netstack GRO (fdbased.Options.GRO)",
    "category": "S",
    "our": {
     "file": "stacks/gvisor/bridge/lifecycle.go",
-    "absent": "GROTimeout",
+    "absent": "\\bGRO:",
     "default": {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/stack/stack.go",
-     "regex": "^\\s*// GROTimeout specifies the GRO timeout\\. (Zero) bypasses GRO\\.$",
+     "file": "stacks/gvisor/upstream/pkg/tcpip/link/fdbased/endpoint.go",
+     "regex": "^\\s*GRO (bool)$",
      "map": {
-      "Zero": "0"
+      "bool": "false"
      }
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/config/flags.go",
-    "regex": "flagSet\\.Duration\\(\"gvisor-gro\", (\\d+),"
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/config/flags.go",
+    "regex": "flagSet\\.Bool\\(\"gvisor-gro\", (\\w+),"
    },
    "observation": "no runtime observation"
   },
@@ -203,12 +212,37 @@
    "setting": "TCP SACK",
    "category": "S",
    "our": {
-    "file": "stacks/gvisor/bridge/core.go",
-    "regex": "tcpip\\.TCPSACKEnabled\\((\\w+)\\)"
+    "file": "stacks/gvisor/bridge/*[!t].go",
+    "absent": "TCPSACKEnabled",
+    "default": {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
+     "regex": "^\\s*sackEnabled:\\s+(\\w+),$"
+    }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go",
     "regex": "opt := tcpip\\.TCPSACKEnabled\\((\\w+)\\)"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TCP delayed ACKs",
+   "category": "S",
+   "our": {
+    "file": "stacks/gvisor/bridge/*[!t].go",
+    "absent": "TCPDelayedACKEnabled",
+    "default": {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
+     "regex": "^\\s*delayedACK:\\s+(\\w+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/config/flags.go",
+    "regex": "tcpDelayedACKPtr\\((\\w+)\\), \"tcp-delayed-ack\"",
+    "map": {
+     "TCPDelayedACKEnabled": "true",
+     "TCPDelayedACKDisabled": "false"
+    }
    },
    "observation": "no runtime observation"
   },
@@ -224,44 +258,14 @@
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go",
     "absent": "TCPRecovery",
     "default": {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
-     "regex": "^\\s*recovery:\\s+tcpip\\.(\\w+),$"
+     "regex": "^\\s*recovery:\\s+tcpip\\.(\\w+),$",
+     "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/protocol.go"
     }
    },
    "observation": "no runtime observation"
-  },
-  {
-   "setting": "patch: segments RACK marked lost are not in flight",
-   "category": "S",
-   "our": {
-    "manual": "patched (e631d566)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream google/gvisor d272e9e, and still its tree of 2026-12-22: SetPipe() counts them as in flight, and a split segment's rest loses the mark; after a timeout the lost data fills the congestion window and each further one or two segments wait for a timeout of their own, 200 ms or more"
-  },
-  {
-   "setting": "patch: a write that sends nothing leaves the loss probe's timer running",
-   "category": "S",
-   "our": {
-    "manual": "patched (c787cb44)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream google/gvisor d272e9e, and still its tree of 2026-12-26: postXmit() restarts the loss probe's timer and stops the retransmission timer after every write, also when the congestion window, full of lost segments, let nothing go; with writes closer together than the probe timeout neither timer fires until they end"
   },
   {
    "setting": "TCP congestion control",
@@ -271,15 +275,15 @@
     "absent": "CongestionControlOption",
     "default": {
      "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
-     "regex": "^\\s*congestionControl:\\s+(\\w+),$"
+     "regex": "return newProtocol\\(s, (\\w+), probe\\)"
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go",
     "absent": "CongestionControlOption",
     "default": {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
-     "regex": "^\\s*congestionControl:\\s+(\\w+),$"
+     "regex": "return newProtocol\\(s, (\\w+), nil\\)\\n\\}\\n\\n// NewProtocolProbe",
+     "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/protocol.go"
     }
    },
    "observation": "no runtime observation"
@@ -296,27 +300,50 @@
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go",
     "regex": "tcpip\\.TCPModerateReceiveBufferOption\\((\\w+)\\)"
    },
    "observation": "no runtime observation"
   },
   {
-   "setting": "TCP send/receive buffer maximum",
+   "setting": "TCP send buffer maximum (Netstack default)",
    "category": "S",
    "our": {
-    "file": "stacks/gvisor/bridge/core.go",
-    "regex": "^const maxBufferSize = (.+)$"
+    "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
+    "regex": "^\\s*MaxBufferSize = (.+?) //"
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
-    "absent": "BufferSizeRangeOption",
-    "default": {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
-     "regex": "^\\s*MaxBufferSize = (.+?) //"
-    }
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/protocol.go",
+    "regex": "^\\s*MaxBufferSize = (.+?) //"
    },
    "observation": "no runtime observation"
+  },
+  {
+   "setting": "TCP receive buffer maximum (Netstack default)",
+   "category": "S",
+   "our": {
+    "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
+    "regex": "^\\s*MaxReceiveBufferSize = (.+?) //"
+   },
+   "stock": {
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/protocol.go",
+    "regex": "^\\s*MaxReceiveBufferSize = (.+?) //"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TCP receive buffer cap by sandbox memory",
+   "category": "S",
+   "our": {
+    "file": "stacks/gvisor/bridge/*[!t].go",
+    "absent": "MaximumTotalMemoryBytes|/\\s*128\\b"
+   },
+   "stock": {
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go",
+    "regex": "if mem := usage\\.MaximumTotalMemoryBytes; mem > 0 \\{[\\s\\S]*?opt\\.Max = int\\((.+)\\)$"
+   },
+   "observation": "no runtime observation",
+   "category_note": "For a positive memory limit, runsc clamps memory/128 between 4 and 32 MiB. The bridge does not apply this cap."
   },
   {
    "setting": "TCP send buffer (SPDK's launcher)",
@@ -326,17 +353,39 @@
     "regex": "^    buffers = (.+)$"
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
-    "absent": "BufferSizeRangeOption",
-    "default": {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
-     "regex": "^\\s*DefaultSendBufferSize = (.+?) //"
-    }
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/protocol.go",
+    "regex": "^\\s*DefaultSendBufferSize = (.+?) //"
    },
    "observation": {
-    "key": "server log 'gvisor sizes: send_buffer=%d send_buffer_max=%d'",
+    "key": "server log 'send_buffer=%d send_buffer_max=%d'",
     "checked": "unchecked"
    }
+  },
+  {
+   "setting": "TCP send buffer maximum (SPDK's launcher)",
+   "category": "S",
+   "our": {
+    "file": "launch/app_spdk.py",
+    "regex": "^    buffers = (.+)$"
+   },
+   "stock": {
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/protocol.go",
+    "regex": "^\\s*MaxBufferSize = (.+?) //"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TCP receive buffer maximum with GVISOR_SEND_BUFFER",
+   "category": "S",
+   "our": {
+    "file": "stacks/gvisor/bridge/core.go",
+    "regex": "^const maxBufferSize = (.+)$"
+   },
+   "stock": {
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/protocol.go",
+    "regex": "^\\s*MaxReceiveBufferSize = (.+?) //"
+   },
+   "observation": "no runtime observation"
   },
   {
    "setting": "TCP TIME_WAIT timeout",
@@ -350,11 +399,11 @@
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go",
     "absent": "TCPTimeWaitTimeoutOption",
     "default": {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
-     "regex": "^\\s*DefaultTCPTimeWaitTimeout = (.+)$"
+     "regex": "^\\s*DefaultTCPTimeWaitTimeout = (.+)$",
+     "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/protocol.go"
     }
    },
    "observation": "no runtime observation"
@@ -371,11 +420,11 @@
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go",
     "absent": "TCPMinRTOOption|TCPMaxRTOOption",
     "default": {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/snd.go",
-     "regex": "^\\s*MinRTO = (.+)$[\\s\\S]*?^\\s*MaxRTO = (.+)$"
+     "regex": "^\\s*MinRTO = (.+)$[\\s\\S]*?^\\s*MaxRTO = (.+)$",
+     "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/snd.go"
     }
    },
    "observation": "no runtime observation"
@@ -385,18 +434,18 @@
    "category": "S",
    "our": {
     "file": "stacks/gvisor/bridge/*[!t].go",
-    "absent": "TCPSynCountOption",
+    "absent": "TCPSynRetriesOption|TCPSynCountOption",
     "default": {
      "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
      "regex": "^\\s*DefaultSynRetries = (\\d+)$"
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
-    "absent": "TCPSynCountOption",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go",
+    "absent": "TCPSynRetriesOption|TCPSynCountOption",
     "default": {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
-     "regex": "^\\s*DefaultSynRetries = (\\d+)$"
+     "regex": "^\\s*DefaultSynRetries = (\\d+)$",
+     "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/protocol.go"
     }
    },
    "observation": "no runtime observation"
@@ -416,14 +465,14 @@
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go",
     "absent": "TCPDelayEnabled",
     "default": {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
      "regex": "^\\s*delayEnabled\\s+(bool)$",
      "map": {
       "bool": "false"
-     }
+     },
+     "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/protocol.go"
     }
    },
    "observation": "no runtime observation"
@@ -440,7 +489,7 @@
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/pkg/sentry/socket/netstack/netstack.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/sentry/socket/netstack/netstack.go",
     "regex": "^const DefaultTTL = (\\d+)$"
    },
    "observation": "no runtime observation"
@@ -454,7 +503,7 @@
     "regex": "fdbased\\.Options\\{.*MTU: uint32\\((mtu)\\)"
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/sandbox/network.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/sandbox/network.go",
     "regex": "^\\s*MTU:\\s+(iface\\.MTU),$"
    },
    "differs": false,
@@ -472,10 +521,31 @@
     }
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/config/flags.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/config/flags.go",
     "regex": "flagSet\\.Int\\(\"num-network-channels\", (\\d+),"
    },
    "observation": "no runtime observation"
+  },
+  {
+   "setting": "fdbased receive processors per channel",
+   "category": "S",
+   "our": {
+    "file": "stacks/gvisor/bridge/lifecycle.go",
+    "absent": "ProcessorsPerChannel",
+    "default": {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/link/fdbased/endpoint.go",
+     "regex": "^\\s*ProcessorsPerChannel (int)$",
+     "map": {
+      "int": "0"
+     }
+    }
+   },
+   "stock": {
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/config/flags.go",
+    "regex": "flagSet\\.Int\\(\"network-processors-per-channel\", (\\d+),"
+   },
+   "observation": "no runtime observation",
+   "category_note": "Zero selects the base GOMAXPROCS divided by the channel count, with at least one processor per channel."
   },
   {
    "setting": "GOMAXPROCS (also netstack TCP processor goroutines)",
@@ -486,8 +556,8 @@
     "regex": "GOMAXPROCS=(str\\(workers\\))"
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
-    "regex": "^\\s*runtime\\.GOMAXPROCS\\((args\\.NumCPU)\\)$"
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go",
+    "regex": "^\\s*gomaxprocs\\.SetBase\\((args\\.NumCPU)\\)$"
    },
    "rhea": {
     "setting": "GOMAXPROCS",
@@ -502,15 +572,28 @@
    }
   },
   {
-   "setting": "PACKET_IGNORE_OUTGOING on the AF_PACKET socket",
-   "category": "arguable",
-   "category_note": "keeps the bridge's own TX off its RX (CPU), no wire effect",
+   "setting": "Go module minimum version",
+   "category": "S",
    "our": {
-    "file": "stacks/gvisor/bridge/lifecycle.go",
-    "regex": "unix\\.PACKET_IGNORE_OUTGOING, (\\d+)\\)"
+    "file": "stacks/gvisor/go.mod",
+    "regex": "^go (\\S+)$"
    },
    "stock": {
-    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/sandbox/network.go",
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/go.mod",
+    "regex": "^go (\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "PACKET_IGNORE_OUTGOING on the AF_PACKET socket",
+   "category": "arguable",
+   "category_note": "Neither side sets the packet socket option that suppresses outgoing frames",
+   "our": {
+    "file": "stacks/gvisor/bridge/lifecycle.go",
+    "absent": "PACKET_IGNORE_OUTGOING"
+   },
+   "stock": {
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/sandbox/network.go",
     "absent": "PACKET_IGNORE_OUTGOING"
    },
    "observation": "no runtime observation"

@@ -15,6 +15,16 @@
   "card": "c349"
  },
  {
+  "stack": "gvisor",
+  "setting": "TCP receive buffer cap by sandbox memory",
+  "card": "c254"
+ },
+ {
+  "stack": "gvisor",
+  "setting": "NIC delivery to packet sockets (DeliverLinkPackets)",
+  "card": "c254"
+ },
+ {
   "stack": "ix",
   "setting": "send_buffer -> TCP_SND_BUF",
   "card": "c363",

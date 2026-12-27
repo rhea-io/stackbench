@@ -39,37 +39,129 @@
   "sha256": "0cff60b3eba666b86a0ce0661b4aa61a5bd08d4d2a70daa3dedf668cd0e07655",
   "upstream_sha256": "74d31ec37c2aea261f5d87cfd904cdb9d10714e4aa0181032c57eef4323a5447"
  },
- "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/pkg/sentry/socket/netstack/netstack.go": {
+ "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/go.mod": {
   "lines": [
    [
-    305,
-    310
+    1,
+    3
    ]
   ],
-  "sha256": "7c6c3c2cd106087024fc781129439ba1a54cdb95ecbdfe583b7d750705e4ca6d",
-  "upstream_sha256": "0a757249f4e24e23f8619ab59b6e15b7ebdd2ac90ca92e966972a5c9eaa584c1"
+  "sha256": "cc8715623b1de001e05798633b5543aaa5d09a9184e9ea6836746cdaa8a00ba8",
+  "upstream_sha256": "1afdf5bcc74a60cc72df71957c26afa49d620032a0213bc0ae25c0c5b778a3ed"
  },
- "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/pkg/tcpip/link/fdbased/mmap.go": {
+ "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/sentry/socket/netstack/netstack.go": {
   "lines": [
    [
-    54,
-    57
+    355,
+    357
    ]
   ],
-  "sha256": "67f39a5154762d2e0fa52808ebbae24abb48f794a6f49b4e8ab4ac2d19769db8",
-  "upstream_sha256": "24f0f98ad6d082438d3d571b733745b806e40e3b75cfaafb1fea09209de03509"
+  "sha256": "213da665c6e1ca3ed3b245e7f6393aba567d2ce5395d4da7a974aecea3cff938",
+  "upstream_sha256": "83b68560db7e75c382d1a9a3e529418c570136c1d106a94c9a401e9809f11bf6"
  },
- "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go": {
-  "sha256": "4c7e677eb76a0fea47fcd1593436359793f9959cfe96214062f260ff122ac0d2"
+ "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/protocol.go": {
+  "lines": [
+   [
+    43,
+    60
+   ],
+   [
+    70,
+    76
+   ],
+   [
+    107,
+    107
+   ],
+   [
+    624,
+    639
+   ],
+   [
+    659,
+    688
+   ]
+  ],
+  "sha256": "f1ccdda86261c187039c08fcc1aad136bff745175479a1c825eebc34cd993edf",
+  "upstream_sha256": "96dbd3e3f4b48bea183995893ac53ddf7f05102e14a694e07abcc63f4cd12371"
  },
- "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/network.go": {
-  "sha256": "a280978db337cf58031bcff265c8b9dc777332ba25018f27ea6396f8306efc01"
+ "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/snd.go": {
+  "lines": [
+   [
+    32,
+    36
+   ]
+  ],
+  "sha256": "df8d16c5166fe8e801ff6577292b6a1a4ee483e514d661bbd8d40769bd941de5",
+  "upstream_sha256": "f7916a30fa8dafaa9d2be4079ec8905a681078a015c23ff824eb722a8798b51b"
  },
- "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/config/flags.go": {
-  "sha256": "106a59fa1859698055bde1c1c1ce356bd2d220ed15482363ab7252185dde3879"
+ "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go": {
+  "lines": [
+   [
+    742,
+    746
+   ],
+   [
+    897,
+    903
+   ],
+   [
+    2531,
+    2611
+   ]
+  ],
+  "sha256": "6e2039f41b240fb805c5016822566bc56e0e742b13308e66915ee21902b0df76",
+  "upstream_sha256": "fbb681bdd782391f8aba31c817c2c5e838f0bd4ac668b226969fb31f4279a2af"
  },
- "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/sandbox/network.go": {
-  "sha256": "71d1447d0bd5c20ae7325091e41d14012a775d909512995b839092e7ce67501c"
+ "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/network.go": {
+  "lines": [
+   [
+    164,
+    172
+   ],
+   [
+    189,
+    203
+   ],
+   [
+    224,
+    246
+   ]
+  ],
+  "sha256": "f3a081a1b43e9608ef6fc8ff9a3eb3dbcf5f487573c813792c7a7b3e9f54a018",
+  "upstream_sha256": "1b0819e2e30078f1ea7bc62a97eb09dac97524aa2dfcd98aafed75cdf1e36b16"
+ },
+ "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/config/flags.go": {
+  "lines": [
+   [
+    51,
+    53
+   ],
+   [
+    187,
+    198
+   ]
+  ],
+  "sha256": "451a80bc29a32f76d99dea116963c27dd58c8e9e2ec392c9a6562049b36133d4",
+  "upstream_sha256": "8a2c87f095b9f8c218c980a106242aa5d00a8a30c49f39acd7df7e224e177496"
+ },
+ "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/sandbox/network.go": {
+  "lines": [
+   [
+    530,
+    547
+   ],
+   [
+    662,
+    686
+   ],
+   [
+    903,
+    964
+   ]
+  ],
+  "sha256": "542da2bec679ef52c6d5a4479c81df27143255c7b4e47e1cc9b9c622a1db113d",
+  "upstream_sha256": "13ffdbd47a66dbfcb6581e81d410002ae1d47b0f2b24094b919d2a9b94ce2e81"
  },
  "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c": {
   "lines": [
