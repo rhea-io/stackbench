@@ -17,6 +17,7 @@ Authors' release: [v2.0](https://github.com/F-Stack/f-stack/tree/v2.0). Settings
 | I1 | Build a library with shared DPDK | ✓ | ✓ | [b110e0a](https://github.com/rhea-io/stackbench/commit/b110e0ad0) |
 | I2 | Give the network card the same queue capacity as the other stacks | ✓ | ✓ | [a030e09](https://github.com/rhea-io/stackbench/commit/a030e09b7) |
 | I3 | Let one application thread drive the network loop | ✓ | ✓ | [27b87cc](https://github.com/rhea-io/stackbench/commit/27b87cc54) |
+| I4 | Build with Clang as well as GCC | ✓ | ✓ | [8aab6b6](https://github.com/rhea-io/stackbench/commit/8aab6b6bc) |
 | **Improvements** | none | | | |
 
 ## Fixes
@@ -155,6 +156,11 @@ We ran the same tests on both versions on one machine. They called F-Stack direc
 - **Reason:** the application needs control back after each poll, but F-Stack's loop runs until stopped. Stopping before the next scheduled send can leave replies waiting.
 - **Change:** let one thread run a single pass in the authors' packet and timer order. Check eligibility on first entry, check ownership on every pass and submit queued packets once before cleanup.
 - **Commit:** [27b87cc](https://github.com/rhea-io/stackbench/commit/27b87cc54)
+
+### I4 · Build with Clang as well as GCC
+- **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. Clang rejects a few of the authors' options and warns about sources that GCC accepts.
+- **Change:** in the build files, for Clang alone, leave out three optimization options and two built-in macros, turn off two warnings that are off for GCC too, and keep six further warnings nonfatal, each by its name. The authors' sources are unchanged, and GCC's machine code is the same as before.
+- **Commit:** [8aab6b6](https://github.com/rhea-io/stackbench/commit/8aab6b6bc)
 
 ## Improvements
 
