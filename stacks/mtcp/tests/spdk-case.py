@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+# Copyright (c) 2025-2026 Minhu Wang
+# SPDX-License-Identifier: MIT
+"""Run spdk-case.c on both versions of mTCP. A case with a message is a fault: the original must fail it with that
+message, or the authors' code no longer shows it and the repair can go."""
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+TESTS = Path(__file__).resolve().parent
+SOURCE = TESTS.parent / "mtcp/src"
+# The card, the pools and the way out are the test's; core.c is part of spdk-case.c.
+FILES = ("addr_pool api config cpu debug eventpoll fhash pipe rss socket tcp_in tcp_out tcp_rb_frag_queue "
+         "tcp_ring_buffer tcp_sb_queue tcp_send_buffer tcp_stream tcp_stream_queue tcp_util timer").split()
+CASES = {
+    "steady": None,
+    "away": None,
+    "one-lost": None,
+    "two-lost": None,
+    "update-lost": None,
+    "edge": None,
+    "edge-64-kib": None,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cc", default="gcc")
+    parser.add_argument("--dpdk", type=Path, required=True)
+    args = parser.parse_args()
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="mtcp-spdk-case-") as directory:
+        for version in ("original", "fixed"):
+            subprocess.run([args.cc, "-std=gnu11", "-fgnu89-inline", "-O2", "-w", "-DNDEBUG", "-DDISABLE_PSIO",
+                            "-DDISABLE_NETMAP", "-DALLOW_EXPERIMENTAL_API",
+                            *(["-DNETSTACKBENCH_FIXED"] if version == "fixed" else []),
+                            *(f"-I{path}" for path in (SOURCE / "include", SOURCE, TESTS.parent / "util/include",
+                                                       args.dpdk / "include")),
+                            TESTS / "spdk-case.c", *(SOURCE / f"{name}.c" for name in FILES),
+                            "-ffunction-sections", "-Wl,--gc-sections,--wrap=rand_r",
+                            "-lgmp", "-lm", "-lpthread", "-o", f"{directory}/{version}"], check=True)
+            for case, fault in CASES.items():
+                run = subprocess.run([f"{directory}/{version}", case], cwd=directory, text=True, timeout=100,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                said = run.stdout.strip()
+                print(f"{version:8} {case:18} {said}", flush=True)
+                if version == "original" and fault:
+                    if run.returncode != 1 or not re.match(fault, said):
+                        print(f"  the authors' code no longer shows this fault: expected {fault!r}")
+                        failed = True
+                elif run.returncode:
+                    failed = True
+    return failed
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -71,6 +71,12 @@ let
         cmake --build build -j
       '';
 
+      # A simulated client on both versions, whichever this one is.
+      doCheck = true;
+      checkPhase = ''
+        python3 tests/spdk-case.py --cc "$CC" --dpdk ${custom_dpdk}
+      '';
+
       installPhase = ''
         cmake --install build
       '' + pkgs.lib.optionalString local_dev ''
