@@ -1,7 +1,8 @@
 """The Linux socket-mux mtd under pipelined requests, one owner on loopback: answers to requests that arrive
 together leave together, as upstream's, and none is kept while its client waits for it: a request split over
 two packets behind whole ones, the end of the client's stream, an invalid request, answers past mtd's output
-buffer, clients that close with requests open or stop reading, and mtd's stop under load.
+buffer, clients that close with requests open or stop reading, more ready connections than one wait returns,
+and mtd's stop under load.
 
 Runs in the plugin's sandbox test (tests.benchmarks.masstree.selftest), which sets MASSTREE_VARIANT; skipped
 elsewhere.
@@ -197,6 +198,33 @@ class PipelineTest(unittest.TestCase):
                     received += data
             self.assertEqual(answer, [seq, client.GET + 1, value(seq % self.KEYS, 8000)], f"answer {seq}")
         self.assertEqual(i, len(received))
+        self.stop()
+
+    def test_every_ready_connection_gets_its_turn(self):
+        # The 256 connections of the workload, all ready at once: three waits of at most 100 events. The first 100
+        # stay ready, each with more requests than mtd's 20 KiB input buffer takes. The first one writes how many
+        # turns it has had, and each of the last 156 reads that in its only request.
+        connections = [self.connect() for _ in range(256)]
+        busy, waiting, count = connections[1:100], connections[100:], 2000
+        burst = b"".join(get(seq, seq % self.KEYS) for seq in range(count))
+        self.assertGreater(len(burst), 20 << 10)
+        os.kill(self.server.pid, signal.SIGSTOP)
+        connections[0].sock.sendall(b"".join(client.pack([seq, client.REPLACE, b"turns", b"%d" % (seq + 1)])
+                                             for seq in range(count)))
+        for c in busy:
+            c.sock.sendall(burst)
+        for c in waiting:
+            c.sock.sendall(client.pack([0, client.GET, b"turns"]))
+        os.kill(self.server.pid, signal.SIGCONT)
+        self.assertEqual([int(c.receive()[2]) for c in waiting], [2] * 100 + [3] * 56)
+        # the same requests on each of them, so the same answers
+        streams = []
+        for c in busy:
+            c.sock.shutdown(socket.SHUT_WR)
+            streams.append(b"".join(iter(lambda: c.sock.recv(1 << 20), b"")))
+        self.assertEqual(len(set(streams)), 1)
+        busy[0].buffer = streams[0]
+        self.check(busy[0], range(count))
         self.stop()
 
     def test_the_stop_while_a_client_does_not_read(self):
