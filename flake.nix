@@ -239,19 +239,23 @@
         native = stacksFor null false;
         inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack rdma;
 
+        fixedStacks = [ "fstack" ];
+        fixedNames = map (stack: "${stack}-fixed") fixedStacks;
         # Everything a run builds, of one build type (libs.buildType: the run's
         # one switch, tests/run.py --build-type): the stacks, frameworks,
         # benchmarks and the live test framework, of one CPU's stacks (stacksFor).
-        tree = { libs, evalsync, ix, mtcp, tas, caladan, seastar, iip, vpp, fstack, gvisor, demikernel, ntcpStack, rdma, symbols }: build_type:
+        tree = inputs@{ libs, evalsync, ix, mtcp, tas, caladan, seastar, iip, vpp, fstack, gvisor, demikernel, ntcpStack, rdma, symbols, fixed ? false }: build_type:
           let
             # Independent network interfaces share only executor support.
-            stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel build_type; };
+            stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel build_type fixedStacks; };
             socket-mux = import ./frameworks/socket-mux {
               inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor rdma stack-executor build_type;
+              defaultFixed = fixed;
               ntcp = ntcpStack;
             };
             libevent-mux = import ./frameworks/libevent-mux {
               inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor build_type;
+              defaultFixed = fixed;
               ntcp = ntcpStack;
             };
 
@@ -279,8 +283,10 @@
             # The programs of a benchmark table, recorded with perf: benchmarks.<application>.<stack>'s
             # bin/<program>.
             tablePrograms = { masstree = "mtd"; memcached = "memcached"; h2o = "h2o"; spdk = "nvmf_tgt_userspace"; knot = "knot-bench"; };
-            tableStacks = [ "linux" "gvisor" "ntcp" "caladan" "seastar" "fstack" "mtcp" "iip" "demikernel" "ix" "tas" "vpp" ];
-            measuredPrograms = { inherit masstree memcached h2o spdk knot; };
+            tableStacks = [ "linux" "gvisor" "ntcp" "caladan" "seastar" "fstack" "mtcp" "iip" "demikernel" "ix" "tas" "vpp" ] ++ fixedNames;
+            fixedPrograms = (tree (inputs // { fixed = true; }) build_type).lib;
+            measuredPrograms = lib.mapAttrs (app: variants: variants // lib.genAttrs fixedNames
+              (name: fixedPrograms.${app}.${lib.removeSuffix "-fixed" name})) { inherit masstree memcached h2o spdk knot; };
             # The same compilation supplies the normal server and all 30 other links. Only the
             # server target gets the launcher, including when CMake builds clients and tests too.
             orders = builtins.mapAttrs (app: program:
@@ -326,7 +332,7 @@
             # sides must be built on the same host.
             symbolsTree = tree symbols build_type;
             benchmarks-symbols = builtins.mapAttrs
-              (app: program: pkgs.lib.genAttrs tableStacks (stack: withSources stack (symbolsTree.lib.${app}.${stack}.overrideAttrs (final: old: {
+              (app: program: pkgs.lib.genAttrs tableStacks (stack: withSources (lib.removeSuffix "-fixed" stack) (symbolsTree.lib.measuredPrograms.${app}.${stack}.overrideAttrs (final: old: {
                 postFixup = (old.postFixup or "") + ''
                   elf=$out/bin/.${program}-wrapped
                   [ -e $elf ] || elf=$out/bin/${program}
@@ -532,7 +538,7 @@
             manticore = import ./benchmarks/manticore { inherit pkgs libs evalsync socket-mux build_type; };
             clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux build_type; };
 
-            launch = import ./launch { inherit pkgs evalsync orders workloads; benchmarks = measuredPrograms; };
+            launch = import ./launch { inherit pkgs evalsync orders workloads fixedNames; benchmarks = measuredPrograms; };
 
             # Live test framework (NixOS guest, host tools, self-tests); xylem built
             # for the tree's CPU (libs.native.march: "native" is its packages.default)
@@ -617,7 +623,7 @@
             };
 
             lib = {
-              inherit stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot haproxy;
+              inherit measuredPrograms stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot haproxy;
             };
           };
 
@@ -651,6 +657,7 @@
           };
         };
 
+        checks.fstack-fixed = import ./tests/selftest/fstack-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
         # packages must contain only derivations (for nix flake check)
         packages = {
           workloads-table = pkgs.writeText "workloads.md" (lib.concatMapStrings table ([ "common" ] ++ apps));
