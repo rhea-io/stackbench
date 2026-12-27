@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build src/iip.c with iip's TCP, DPDK's mbufs and a software port and put a
-backlog on it (iip-backlog.c). Needs iip.pc, numactl and a C compiler ($CC), as
+backlog on it (iip-backlog.c). Needs iip.pc and a C compiler ($CC), as
 in the package's development environment. EAL starts without PCI devices and
 hugepages, but reads the host's CPU topology, which Nix's build sandbox lacks.
 
@@ -52,7 +52,7 @@ def main():
                         "-I", str(TESTS.parent / "include"),
                         "-I", str(FRAMEWORKS / "stack-executor/include"),
                         str(TESTS / "iip-backlog.c"), "-o", str(binary),
-                        *config("--libs"), "-lnuma"], check=True)
+                        *config("--libs")], check=True)
         # LeakSanitizer needs ptrace, which a container may refuse.
         done = subprocess.run([str(binary), *([args.test] if args.test else [])], timeout=600,
                               env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})

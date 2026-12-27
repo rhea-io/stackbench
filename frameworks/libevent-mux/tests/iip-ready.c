@@ -18,8 +18,8 @@ struct event { int fd; short events; };
 struct list { struct event e[FDS]; int n; };
 static struct list active[BASES];
 static struct event_base bases[BASES];
-static struct iip_tcp_conn conns[LEM_SLOTS];
-static struct workspace workspace;
+static struct ii_tcp_conn conns[LEM_SLOTS];
+static struct iip_workspace workspace;
 void evmap_io_active_(struct event_base *base, evutil_socket_t fd, short events)
 {
     struct list *l = &active[base - bases];
@@ -34,7 +34,7 @@ static int open_connection(void)
     struct handle *h = lookup(fd);
     h->kind = CONNECTION;
     h->conn = &conns[fd];
-    h->conn->state = __IIP_TCP_STATE_ESTABLISHED;
+    h->conn->state = II_TCP_STATE_ESTABLISHED;
     return fd;
 }
 static void close_connection(int fd)

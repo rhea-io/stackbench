@@ -47,8 +47,7 @@ let
       stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
       # These occupy three CPUs: their polling threads count their useful time (deps/useful-cpu).
       usefulCpu = builtins.elem backend [ "tas" "caladan" "vpp" ];
-      deps = [ executor ] ++ pkgs.lib.optional (raw != null) raw
-        ++ pkgs.lib.optional (backend == "iip") pkgs.numactl;
+      deps = [ executor ] ++ pkgs.lib.optional (raw != null) raw;
       record = libs.buildType.follows {
         checked = !profiling;
         inherit build_type profiling;

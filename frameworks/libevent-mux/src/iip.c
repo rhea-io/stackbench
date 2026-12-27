@@ -16,7 +16,6 @@
 #include <getopt.h>
 #include <limits.h>
 #include <netinet/tcp.h>
-#include <numa.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -27,34 +26,57 @@
 #include <time.h>
 #include <unistd.h>
 
-#define mem_alloc_local numa_alloc_local
-#define mem_free numa_free
-#define __iip_memcpy memcpy
-#define __iip_memset memset
-#define __iip_memcmp memcmp
-#define __iip_memmove memmove
-#define __iip_assert assert
+/* Unread segments that stay in their mbufs, two each; past it their payload is
+ * copied. TCP's window alone bounds what a connection may leave unread. */
+#define LEM_RX_LIMIT 8192
+#define IIP_DPDK_APP_MBUFS (2 * LEM_RX_LIMIT)
 #define IIP_OPS_DEBUG_PRINTF(...) ((void)0)
-/* Free PBs a newly arriving out-of-order segment may not take
- * (ooo_pb_reserve, below). */
-static uint32_t ooo_pb_reserve(void);
-#define IIP_CONF_TCP_OOO_PB_RESERVE ooo_pb_reserve()
-/* Include the real protocol engine before its native DPDK implementation. */
+#define IIP_TCP_CONN_STRUCT_EXTRA void *opaque
+
+/* Include the real DPDK backend and protocol engine in the authors' order. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
-#ifdef LEM_IIP_SELFTEST
-#define iip_ops_l2_flush selftest_flush
-#endif
+#define SKIP_IOSUB_IMPLEMENTATION
+#include <iip-dpdk/main.c>
+#undef SKIP_IOSUB_IMPLEMENTATION
+
+#define SKIP_IIP_IMPLEMENTATION
 #include <iip/main.c>
-#ifdef LEM_IIP_SELFTEST
-#undef iip_ops_l2_flush
-#endif
+#undef SKIP_IIP_IMPLEMENTATION
+
+static void iip_ops_util_now_ns(uint32_t t[3], void *opaque);
 static void *__app_init(int, char *const *);
 static void *__app_thread_init(void *, uint16_t, void *);
 static void __app_loop(void *, uint8_t [], uint32_t, uint32_t *, void *);
 static uint8_t __app_should_stop(void *);
 static void __app_exit(void *);
+#define SKIP_IOSUB_DEFINITION
 #include <iip-dpdk/main.c>
+#undef SKIP_IOSUB_DEFINITION
+
+static bool on_tcp_accept(uint32_t dst_ipv4_be, struct ii_pb *pb, uint8_t l4_hdr_off);
+static int on_tcp_accepted(struct ii_tcp_conn *conn, void *opaque);
+static int on_tcp_payload(struct ii_tcp_conn *conn, struct ii_pb *pb, void *opaque);
+static void on_tcp_acked(struct ii_tcp_conn *conn);
+static int on_tcp_close_wait(struct ii_tcp_conn *conn);
+static int on_tcp_closed(struct ii_tcp_conn *conn);
+#define IIP_OPS_TCP_CONN_INIT() do { II_TCP_CONN(conn_id).opaque = NULL; } while (0)
+#define IIP_OPS_TCP_ACCEPT() do { iip_ret_bool = on_tcp_accept(dst_ipv4_be, pb_id, l4_hdr_off); } while (0)
+#define IIP_OPS_TCP_ACCEPTED() do { iip_ret_int = on_tcp_accepted(conn_id, opaque); } while (0)
+#define IIP_OPS_TCP_PAYLOAD() do { iip_ret_int = on_tcp_payload(conn_id, pb_id, opaque); } while (0)
+#define IIP_OPS_TCP_ACKED() do { on_tcp_acked(conn_id); } while (0)
+#define IIP_OPS_TCP_STATE_CLOSE_WAIT() do { iip_ret_int = on_tcp_close_wait(conn_id); } while (0)
+#define IIP_OPS_TCP_CLOSED() do { iip_ret_int = on_tcp_closed(conn_id); } while (0)
+#ifdef LEM_IIP_SELFTEST
+static int selftest_flush(void *opaque);
+#define dpdk_iip_ops_ethernet_flush selftest_flush
+#endif
+#define SKIP_IIP_DEFINITION
+#include <iip/main.c>
+#undef SKIP_IIP_DEFINITION
+#ifdef LEM_IIP_SELFTEST
+#undef dpdk_iip_ops_ethernet_flush
+#endif
 #pragma GCC diagnostic pop
 /* The engine above keeps iip.pc's assertions (its -UNDEBUG); the adapter's own
  * code below follows the build type's NDEBUG, as every other adapter does. */
@@ -64,20 +86,8 @@ static void __app_exit(void *);
 #endif
 
 #define LEM_SLOTS 1024
-#define LEM_TX_LIMIT 64
-/* Unread segments that stay in their mbufs, two each; past it their payload is
- * copied. TCP's window alone bounds what a connection may leave unread. */
-#define LEM_RX_LIMIT 8192
-/* An empty PB pool is an assert in iip. Each sent PB can need a second one:
- * native SACK recovery clones every unSACKed sent PB in one run. A write is
- * admitted while that many stay free for the PBs held, plus three urgent
- * control PBs per connection, for 512 of them, and one RX burst. */
-#define TX_CONTROL_CONNS (NUM_NETSTACK_TCP_CONN < 512 ? NUM_NETSTACK_TCP_CONN : 512)
-#define TX_CONTROL_PBS (3 * TX_CONTROL_CONNS + ETH_RX_BATCH)
-/* Segments beyond a gap leave all of that free, and as much as TX_SHARE_PBS
- * writes need: iip drops the others, as if lost. Otherwise peers that never
- * send what is missing would keep every connection from writing. */
-#define TX_SHARE_PBS 1024
+/* Combined tx_ring and sent_ring capacity demanded by ii_tcp_conn_xmit_queued_data. */
+#define LEM_TX_LIMIT (II_CONF_TCP_RING_SLOT_LEN - 1)
 /* A dispatch takes one burst of ETH_RX_BATCH frames, with a request each a
  * short pass. But the application serves every ready connection before it comes
  * back, and many requests of each once they have piled up: milliseconds, which
@@ -120,7 +130,7 @@ struct handle {
     enum kind kind;
     int next_free, error; /* Sticky terminal failure for existing I/O guards. */
     int pending_error;   /* Clear-on-read SO_ERROR, independent of close intent. */
-    struct iip_tcp_conn *conn;
+    struct ii_tcp_conn *conn;
     struct io_opaque *io;
     struct sockaddr_in local, peer;
     struct rx_packet *rx_head, *rx_tail;
@@ -128,7 +138,7 @@ struct handle {
     struct handle *close_next;
     struct interest *interests;
     unsigned pending, backlog, tx_pending;
-    bool bound, eof, close_queued, orphan;
+    bool bound, eof, close_queued, orphan, nodelay;
     struct linger linger;
 };
 struct owner {
@@ -142,7 +152,6 @@ struct owner {
     struct native_base *bases;
     struct handle *closing;
     unsigned rx_count; /* unread segments in mbufs, <= LEM_RX_LIMIT */
-    unsigned tx_pbs; /* native PBs held by unACKed writes: all tx_pending */
     size_t work;       /* of reads and writes since the last receive (SYNC_WORK) */
     uint64_t sync_due; /* when the last receive is SYNC_GAP_NS ago */
     int free_head, orphan_free;
@@ -184,11 +193,9 @@ static struct handle *lookup(int fd)
     return &current->handles[fd];
 }
 static int number(struct handle *h) { return (int)(h - current->handles); }
-static uint32_t ooo_pb_reserve(void)
-{
-    unsigned used = current->tx_pbs, left = used < TX_SHARE_PBS ? TX_SHARE_PBS - used : 0;
-    return used + 2 * left + TX_CONTROL_PBS;
-}
+static unsigned free_pbs(struct iip_workspace *w) { return II_CONF_POOL_NUM_PB - w->pbs.used_cnt; }
+static unsigned tx_used(struct ii_tcp_conn *c)
+{ return ii_pb_ring_num_used(&c->tx_ring) + ii_pb_ring_num_used(&c->sent_ring); }
 static struct handle *allocate(enum kind kind)
 {
     if (!current || current->stopping) { fail(EPERM); return NULL; }
@@ -216,15 +223,9 @@ static bool mbufs_above(struct rte_mempool *pool, unsigned n)
 }
 static bool capacity(struct handle *h)
 {
-    struct workspace *w = current->engine.workspace;
-    return h->io && w->pool.p_cnt > 64 &&
+    struct iip_workspace *w = current->engine.workspace;
+    return h->io && free_pbs(w) > 64 &&
         mbufs_above(pktmbuf_pool[h->io->socketid], 64);
-}
-/* For a write: after its PB, one free PB for each one held and the control PBs. */
-static bool tx_capacity(struct handle *h)
-{
-    struct workspace *w = current->engine.workspace;
-    return w->pool.p_cnt > current->tx_pbs + 1 + TX_CONTROL_PBS && capacity(h);
 }
 static short readiness(struct handle *h)
 {
@@ -236,7 +237,8 @@ static short readiness(struct handle *h)
     if (h->eof) events |= EV_CLOSED;
     /* Pool pressure may produce a spurious writable level; write still checks
      * the actual pools. Poll runs on every dispatch, including writable loops. */
-    if (h->conn && h->conn->state == __IIP_TCP_STATE_ESTABLISHED &&
+    if (h->conn && (h->conn->state == II_TCP_STATE_ESTABLISHED ||
+                    h->conn->state == II_TCP_STATE_CLOSE_WAIT) &&
         h->tx_pending < LEM_TX_LIMIT) events |= EV_WRITE;
     return events;
 }
@@ -314,26 +316,28 @@ static void queue_close(struct handle *h)
     h->close_next = current->closing;
     current->closing = h;
 }
-static struct handle *listener(void *m, void *opaque)
+static struct handle *listener(uint32_t dst_ip_be, uint16_t dst_port_be)
 {
-    void *data = iip_ops_pkt_get_data(m, opaque);
-    uint16_t slot = current->listeners[ntohs(PB_TCP(data)->dst_be)];
+    uint16_t slot = current->listeners[ntohs(dst_port_be)];
     if (!slot) return NULL;
     struct handle *h = &current->handles[slot - 1];
     return h->kind == LISTENER && (!h->local.sin_addr.s_addr ||
-        h->local.sin_addr.s_addr == PB_IP4(data)->dst_be) ? h : NULL;
+        h->local.sin_addr.s_addr == dst_ip_be) ? h : NULL;
 }
-static uint8_t iip_ops_tcp_accept(void *mem, void *m, void *opaque)
+static bool on_tcp_accept(uint32_t dst_ipv4_be, struct ii_pb *pb, uint8_t l4_hdr_off)
 {
-    struct workspace *w = mem;
-    struct handle *h = listener(m, opaque);
+    struct iip_workspace *w = current ? current->engine.workspace : NULL;
+    if (!w) return false;
+    struct handle *h = listener(dst_ipv4_be, ii_extract_tcp_dst_be(&pb->part_pkt[0].head[l4_hdr_off]));
     return !current->stopping && h && h->pending < h->backlog &&
-        current->free_head >= 0 && w->pool.conn[0] && w->pool.p_cnt > 64;
+        current->free_head >= 0 && w->tcp_conns.used_cnt < II_CONF_POOL_NUM_TCP_CONN &&
+        free_pbs(w) > 64;
 }
-static void *iip_ops_tcp_accepted(void *mem, void *conn, void *m, void *opaque)
+static int on_tcp_accepted(struct ii_tcp_conn *conn, void *opaque)
 {
-    (void)mem;
-    struct handle *l = listener(m, opaque);
+    uint32_t local_ip_be = htonl(conn->src_ip[0]);
+    uint16_t local_port_be = htons(conn->src_port);
+    struct handle *l = listener(local_ip_be, local_port_be);
     struct handle *h = allocate(CONNECTION);
     if (!h) {
         assert(current->orphan_free >= 0);
@@ -345,12 +349,17 @@ static void *iip_ops_tcp_accepted(void *mem, void *conn, void *m, void *opaque)
         h->local.sin_family = h->peer.sin_family = AF_INET;
     }
     h->conn = conn;
-    if (l) h->linger = l->linger;
+    conn->opaque = h;
+    if (l) {
+        h->linger = l->linger;
+        h->nodelay = l->nodelay;
+        if (h->nodelay) conn->flags |= II_TCP_CONN_FLAGS_NAGLE_DISABLED;
+    }
     h->io = ((void **)opaque)[0];
-    h->local.sin_addr.s_addr = h->conn->local_ip4_be;
-    h->local.sin_port = h->conn->local_port_be;
-    h->peer.sin_addr.s_addr = h->conn->peer_ip4_be;
-    h->peer.sin_port = h->conn->peer_port_be;
+    h->local.sin_addr.s_addr = local_ip_be;
+    h->local.sin_port = local_port_be;
+    h->peer.sin_addr.s_addr = htonl(conn->dst_ip[0]);
+    h->peer.sin_port = htons(conn->dst_port);
     if (h->orphan || !l || l->pending >= l->backlog) {
         h->kind = CLOSING;
         queue_close(h);
@@ -361,36 +370,52 @@ static void *iip_ops_tcp_accepted(void *mem, void *conn, void *m, void *opaque)
         l->pending++;
         ready(l);
     }
-    return h;
+    return 0;
 }
-static void *iip_ops_tcp_connected(void *mem, void *conn, void *m, void *opaque)
+static bool copy_payload(const struct ii_pb *pb, uint32_t skip, char *dst, uint32_t length)
 {
-    (void)mem; (void)conn; (void)m; (void)opaque;
-    return NULL; /* Outgoing connects are not exposed. */
+    uint32_t copied = 0;
+    for (uint16_t i = 0; i < pb->cnt && copied < length; ++i) {
+        const uint8_t *ip = &pb->part_pkt[i].head[II_ETH_HDR_LEN];
+        uint16_t ihl = ii_extract_ipv4_hdr_len(ip), tot = ii_extract_ipv4_tot_len(ip);
+        if (tot < ihl) return false;
+        uint32_t frag_len = (uint32_t)(tot - ihl);
+        if (skip >= frag_len) { skip -= frag_len; continue; }
+        uint32_t take = frag_len - skip;
+        if (take > length - copied) take = length - copied;
+        const void *src = rte_pktmbuf_read(pb->part_pkt[i].p, II_ETH_HDR_LEN + ihl + skip,
+                                           take, dst + copied);
+        if (!src) return false;
+        if (src != dst + copied) memcpy(dst + copied, src, take);
+        copied += take;
+        skip = 0;
+    }
+    return copied == length;
 }
-static void iip_ops_tcp_payload(void *mem, void *conn, void *m, void *app,
-                                uint16_t head, uint16_t tail, void *opaque)
+static int on_tcp_payload(struct ii_tcp_conn *conn, struct ii_pb *pb, void *opaque)
 {
-    (void)mem; (void)conn;
-    struct handle *h = app;
-    if (!h || app == conn || h->kind == CLOSING || h->error) return;
-    void *data = iip_ops_pkt_get_data(m, opaque);
-    unsigned length = PB_TCP_PAYLOAD_LEN(data);
-    if ((unsigned)head + tail > length) { h->error = h->pending_error = EPROTO; queue_close(h); ready(h); return; }
-    uint32_t offset = (uintptr_t)PB_TCP_PAYLOAD(data) - (uintptr_t)data + head;
-    length -= head + tail;
-    bool pin = current->rx_count < LEM_RX_LIMIT;
+    struct handle *h = conn->opaque;
+    if (!h || h->kind == CLOSING || h->error) return 0;
+    if (!pb->cnt || pb->cnt > II_CONF_IPV4_FRAG_CNT_MAX ||
+        pb->tcp.inc_head > pb->tcp.payload_len ||
+        pb->tcp.dec_tail > pb->tcp.payload_len - pb->tcp.inc_head) {
+        h->error = h->pending_error = EPROTO; queue_close(h); ready(h); return 0;
+    }
+    uint32_t length = pb->tcp.payload_len - pb->tcp.inc_head - pb->tcp.dec_tail;
+    if (!length) return 0;
+    uint32_t skip = ii_pb_tcp_hdr_len(pb) + pb->tcp.inc_head;
+    uint32_t offset = II_ETH_HDR_LEN + ii_extract_ipv4_hdr_len(&pb->part_pkt[0].head[II_ETH_HDR_LEN]) + skip;
+    bool pin = pb->cnt == 1 && current->rx_count < LEM_RX_LIMIT;
     struct rx_packet *p = malloc(sizeof(*p) + (pin ? 0 : length));
-    struct rte_mbuf *clone = p && pin ? iip_ops_pkt_clone(m, opaque) : NULL;
-    const void *copied = p && !pin ? rte_pktmbuf_read(m, offset, length, p->data) : NULL;
+    struct rte_mbuf *clone = p && pin ? dpdk_iip_ops_pkt_clone(pb->part_pkt[0].p, opaque) : NULL;
+    bool copied = p && !pin && copy_payload(pb, skip, p->data, length);
     if (!clone && !copied) {
         free(p);
-        h->error = h->pending_error = ENOBUFS;
+        h->error = h->pending_error = (!p || pin) ? ENOBUFS : EPROTO;
         queue_close(h);
         ready(h);
-        return;
+        return 0;
     }
-    if (copied && copied != p->data) memcpy(p->data, copied, length);
     p->next = NULL;
     p->mbuf = clone;
     p->offset = clone ? offset : 0;
@@ -400,45 +425,45 @@ static void iip_ops_tcp_payload(void *mem, void *conn, void *m, void *app,
     h->rx_tail = p;
     if (clone) current->rx_count++;
     ready(h);
+    return 0;
 }
-static void iip_ops_tcp_acked(void *mem, void *conn, void *m, void *app, void *opaque)
+static void on_tcp_acked(struct ii_tcp_conn *conn)
 {
-    (void)mem; (void)conn; (void)m; (void)opaque;
-    struct handle *h = app;
-    if (!h || app == conn) return;
-    if (h->tx_pending) {
-        assert(current->tx_pbs);
-        h->tx_pending--;
-        current->tx_pbs--;
-    }
+    struct handle *h = conn->opaque;
+    if (!h) return;
+    if (h->tx_pending) h->tx_pending--;
     ready(h); /* Native engine, not the application, releases acknowledged TX. */
 }
-static void iip_ops_tcp_closed(void *conn, uint8_t local_mac[], uint32_t local_ip,
-    uint16_t local_port, uint8_t peer_mac[], uint32_t peer_ip, uint16_t peer_port,
-    void *app, void *opaque)
+static int on_tcp_close_wait(struct ii_tcp_conn *conn)
 {
-    (void)local_mac; (void)local_ip; (void)local_port;
-    (void)peer_mac; (void)peer_ip; (void)peer_port; (void)opaque;
-    struct handle *h = app;
-    if (!h || app == conn) return; /* Half-open connections never acquired app ownership. */
+    struct handle *h = conn->opaque;
+    if (!h) return 0;
+    h->eof = true;
+    if (h->kind == CLOSING) queue_close(h);
+    else ready(h);
+    return 0;
+}
+static int on_tcp_closed(struct ii_tcp_conn *conn)
+{
+    struct handle *h = conn->opaque;
+    if (!h) return 0; /* Half-open connections never acquired app ownership. */
+    conn->opaque = NULL;
     h->conn = NULL;
     h->eof = true;
-    /* iip gave up on a peer that stopped answering: not an orderly end. */
-    if (!h->error && (((struct iip_tcp_conn *)conn)->flags & __IIP_TCP_CONN_FLAGS_TIMED_OUT))
-        h->error = h->pending_error = ETIMEDOUT;
+    /* Classify non-orderly end: peer reset or R2 retransmission exhaustion. */
+    if (!h->error) {
+        if (conn->flags & II_TCP_CONN_FLAGS_CLOSE_RST)
+            h->error = h->pending_error = ECONNRESET;
+        else if (conn->retrans_r2 && conn->retrans_cnt >= conn->retrans_r2 &&
+                 ii_seq_ordered(conn->acked_seq, conn->sent_seq))
+            h->error = h->pending_error = ETIMEDOUT;
+    }
     /* iip frees the PBs of what the peer never acknowledged without a callback. */
-    assert(current->tx_pbs >= h->tx_pending);
-    current->tx_pbs -= h->tx_pending;
     h->tx_pending = 0;
     if (h->kind == CLOSING && !h->close_queued) release(h);
     else ready(h);
+    return 0;
 }
-static void iip_ops_udp_payload(void *mem, void *m, void *opaque)
-{ (void)mem; (void)m; (void)opaque; }
-static void iip_ops_arp_reply(void *mem, void *m, void *opaque)
-{ (void)mem; (void)m; (void)opaque; }
-static void iip_ops_icmp_reply(void *mem, void *m, void *opaque)
-{ (void)mem; (void)m; (void)opaque; }
 static void *__app_init(int argc, char *const *argv)
 { (void)argc; (void)argv; return NULL; }
 static void *__app_thread_init(void *mem, uint16_t core, void *opaque)
@@ -461,9 +486,12 @@ static void __app_loop(void *mem, uint8_t mac[], uint32_t ip, uint32_t *next, vo
                 p = &h->close_next;
                 continue;
             }
-        } else if (h->conn && h->conn->state == __IIP_TCP_STATE_ESTABLISHED) {
-            if (h->io != ((void **)opaque)[0] || !capacity(h)) { p = &h->close_next; continue; }
-            iip_tcp_close(current->engine.workspace, h->conn, opaque);
+        } else if (h->conn && (h->conn->state == II_TCP_STATE_ESTABLISHED ||
+                               h->conn->state == II_TCP_STATE_CLOSE_WAIT)) {
+            if (h->io != ((void **)opaque)[0] || tx_used(h->conn) >= LEM_TX_LIMIT ||
+                !capacity(h) || iip_tcp_close(current->engine.workspace, h->conn, opaque)) {
+                p = &h->close_next; continue;
+            }
         }
         *p = h->close_next;
         h->close_next = NULL;
@@ -530,10 +558,10 @@ static int abort_remaining(void)
         if (h->kind != CLOSING || h->conn->opaque != h || !io ||
             io->portid >= RTE_MAX_ETHPORTS || io != &io_opaque[queue][io->portid] ||
             io->queueid != queue || io->socketid >= RTE_MAX_LCORE || !pktmbuf_pool[io->socketid] ||
-            h->conn->local_ip4_be != ip4_addr_be[io->portid] ||
-            memcmp(h->conn->local_mac, ports_eth_addr[io->portid].addr_bytes, 6))
+            htonl(h->conn->src_ip[0]) != ip4_addr_be[io->portid] ||
+            memcmp(h->conn->src_mac, ports_eth_addr[io->portid].addr_bytes, 6))
             return -EINVAL;
-        if (h->conn->state == __IIP_TCP_STATE_CLOSED) continue;
+        if (h->conn->state == II_TCP_STATE_CLOSED) continue;
         use_io(h);
         int rc = iip_tcp_abort(current->engine.workspace, h->conn, current->engine.opaque);
         if (rc == IIP_TCP_ABORT_NO_MEMORY) result = -ENOMEM;
@@ -703,13 +731,10 @@ int lem_fcntl(int fd, int cmd, ...)
 }
 /* REUSEPORT acknowledges independent per-RSS-owner listener namespaces, not
  * POSIX global multi-listener sharing; same-owner duplicate binds still fail.
- * Native TCP queues sends immediately and has no Nagle coalescing. Both
- * properties are intrinsic: nonzero enables, zero cannot disable them.
  * RX readability has a fixed one-byte threshold; RCVLOWAT accepts only 1. */
 static bool intrinsic_option(int level, int option)
 {
-    return (level == SOL_SOCKET && (option == SO_REUSEPORT || option == SO_RCVLOWAT)) ||
-        (level == IPPROTO_TCP && option == TCP_NODELAY);
+    return level == SOL_SOCKET && (option == SO_REUSEPORT || option == SO_RCVLOWAT);
 }
 int lem_getsockopt(int fd, int level, int name, void *value, socklen_t *len)
 {
@@ -719,6 +744,14 @@ int lem_getsockopt(int fd, int level, int name, void *value, socklen_t *len)
         if (!value || !len) return fail(EFAULT);
         if (*len < sizeof(int)) return fail(EINVAL);
         int enabled = 1;
+        memcpy(value, &enabled, sizeof(enabled));
+        *len = sizeof(enabled);
+        return 0;
+    }
+    if (level == IPPROTO_TCP && name == TCP_NODELAY) {
+        if (!value || !len) return fail(EFAULT);
+        if (*len < sizeof(int)) return fail(EINVAL);
+        int enabled = h->nodelay ? 1 : 0;
         memcpy(value, &enabled, sizeof(enabled));
         *len = sizeof(enabled);
         return 0;
@@ -759,6 +792,18 @@ int lem_setsockopt(int fd, int level, int name, const void *value, socklen_t len
         int enabled;
         memcpy(&enabled, value, sizeof(enabled));
         return (name == SO_RCVLOWAT ? enabled == 1 : enabled != 0) ? 0 : fail(EOPNOTSUPP);
+    }
+    if (level == IPPROTO_TCP && name == TCP_NODELAY) {
+        if (!value) return fail(EFAULT);
+        if (len < sizeof(int)) return fail(EINVAL);
+        int enabled;
+        memcpy(&enabled, value, sizeof(enabled));
+        h->nodelay = enabled != 0;
+        if (h->conn) {
+            if (h->nodelay) h->conn->flags |= II_TCP_CONN_FLAGS_NAGLE_DISABLED;
+            else h->conn->flags &= ~II_TCP_CONN_FLAGS_NAGLE_DISABLED;
+        }
+        return 0;
     }
     if (level != SOL_SOCKET || name != SO_LINGER) return fail(ENOPROTOOPT);
     if (!value) return fail(EFAULT);
@@ -812,18 +857,18 @@ ssize_t lem_read(int fd, void *buf, size_t len)
         size_t n = p->length < len - done ? p->length : len - done;
         const void *src = p->mbuf ? rte_pktmbuf_read(p->mbuf, p->offset, n, (char *)buf + done)
                                   : p->data + p->offset;
-        if (!src) return done ? (ssize_t)done : fail(EIO);
+        if (!src) { if (!done) return fail(EIO); break; }
         if (src != (char *)buf + done) memcpy((char *)buf + done, src, n);
         done += n; p->offset += n; p->length -= n;
         if (!p->length) {
             h->rx_head = p->next;
             if (!h->rx_head) h->rx_tail = NULL;
-            if (h->conn) {
-                use_io(h);
-                iip_tcp_rxbuf_consumed(current->engine.workspace, h->conn, 1, current->engine.opaque);
-            }
             rx_free(p);
         }
+    }
+    if (done && h->conn) {
+        use_io(h);
+        iip_tcp_rxbuf_consumed(current->engine.workspace, h->conn, (uint32_t)done, current->engine.opaque);
     }
     current->work += done;
     ready(h);
@@ -834,14 +879,20 @@ static inline ssize_t write_packet(struct handle *h, const struct iovec *iov, si
     if (!len) return 0;
     receive_between();
     if (h->error) return fail(h->error);
-    if (!h->conn || h->conn->state != __IIP_TCP_STATE_ESTABLISHED) return fail(EPIPE);
-    if (h->tx_pending >= LEM_TX_LIMIT || !tx_capacity(h)) return fail(EAGAIN);
+    if (!h->conn || (h->conn->state != II_TCP_STATE_ESTABLISHED &&
+                     h->conn->state != II_TCP_STATE_CLOSE_WAIT))
+        return fail(EPIPE);
+    if (h->tx_pending >= LEM_TX_LIMIT || tx_used(h->conn) >= LEM_TX_LIMIT || !capacity(h))
+        return fail(EAGAIN);
+    uint16_t opt = (II_CONF_TCP_OPT_TS_OK &&
+                    (h->conn->flags & II_TCP_CONN_FLAGS_OPT_SET_TS)) ? 12 : 0;
+    uint16_t payload = 0;
+    if (ii_tcp_ipv4_ethernet_emss(h->conn, opt, &payload) != IIP_ERR_OK || !payload)
+        return fail(EINVAL);
     use_io(h);
-    struct rte_mbuf *m = iip_ops_pkt_alloc(current->engine.opaque);
+    struct rte_mbuf *m = dpdk_iip_ops_pkt_alloc(current->engine.opaque);
     if (!m) return fail(EAGAIN);
-    /* Match iip_tcp_send's data segment so one write consumes one PB. */
-    size_t payload = (h->conn->mss < 536 ? 536 : h->conn->mss) -
-        __iip_round_up(IIP_CONF_TCP_TIMESTAMP_ENABLE ? 10 : 0, 4);
+    /* Match iip's effective MSS so one write consumes one PB and stays on zero-copy TX. */
     size_t n = len < payload ? len : payload;
     char *dst = rte_pktmbuf_append(m, n);
     if (!dst) { rte_pktmbuf_free(m); return fail(ENOBUFS); }
@@ -852,11 +903,11 @@ static inline ssize_t write_packet(struct handle *h, const struct iovec *iov, si
         dst += part;
         left -= part;
     }
-    /* State and pool preflight matter: native send returns zero even when it
-     * silently ignores a non-ESTABLISHED connection, and asserts on shortage. */
-    iip_tcp_send(current->engine.workspace, h->conn, m, 0, current->engine.opaque);
+    if (iip_tcp_send(current->engine.workspace, h->conn, &m, 1, current->engine.opaque)) {
+        rte_pktmbuf_free(m);
+        return fail(EAGAIN);
+    }
     h->tx_pending++;
-    current->tx_pbs++;
     current->work += n;
     ready(h);
     return n;
@@ -1017,17 +1068,24 @@ int lem_backend_listener(struct event_base *base, int fd, struct stack_worker *w
 
 #ifdef LEM_IIP_SELFTEST
 /* NIC-free regression of adapter bookkeeping and borrowed native mbuf lifetime.
- * Link with real libevent, DPDK, numactl and stack_exec_iip.c; no network mocks. */
+ * Link with real libevent, DPDK and stack_exec_iip.c; no network mocks. */
 #include <sched.h>
+static void init_workspace_pools(struct iip_workspace *w)
+{
+    memset(w, 0, sizeof(*w));
+    for (uint32_t i = 0; i < II_CONF_POOL_NUM_PB; ++i) w->pbs.queue[i] = i;
+    for (uint32_t i = 0; i < II_CONF_POOL_NUM_TCP_CONN; ++i) w->tcp_conns.queue[i] = i;
+}
 static void intrinsic_options(void)
 {
     int fd = lem_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     assert(fd >= 0);
     lookup(fd)->error = lookup(fd)->pending_error = EIO;
-    const int levels[] = {SOL_SOCKET, IPPROTO_TCP, SOL_SOCKET};
-    const int options[] = {SO_REUSEPORT, TCP_NODELAY, SO_RCVLOWAT};
-    for (unsigned i = 0; i < 3; ++i) {
+    static const int levels[] = {SOL_SOCKET, SOL_SOCKET, IPPROTO_TCP};
+    static const int options[] = {SO_REUSEPORT, SO_RCVLOWAT, TCP_NODELAY};
+    for (unsigned i = 0; i < 2; ++i) {
         int level = levels[i], option = options[i], value = -1;
+        assert(option == SO_REUSEPORT || option == SO_RCVLOWAT);
         socklen_t len = sizeof(value);
         assert(!lem_getsockopt(fd, level, option, &value, &len));
         assert(value == 1 && len == sizeof(value));
@@ -1062,6 +1120,25 @@ static void intrinsic_options(void)
     }
     int value = 1;
     socklen_t len = sizeof(value);
+    /* TCP_NODELAY toggles native Nagle (off by default). */
+    assert(!lem_getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, &len) && !value && len == sizeof(value));
+    const int nodelay_vals[] = {1, 2, -7, 0};
+    for (unsigned j = 0; j < 4; ++j) {
+        assert(!lem_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay_vals[j], sizeof(int)));
+        value = -1;
+        len = sizeof(value) + 1;
+        assert(!lem_getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, &len));
+        assert(value == (nodelay_vals[j] != 0) && len == sizeof(value));
+    }
+    assert(lem_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, NULL, sizeof(value)) == -1 && errno == EFAULT);
+    assert(lem_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, sizeof(value) - 1) == -1 && errno == EINVAL);
+    assert(lem_getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, NULL, &len) == -1 && errno == EFAULT);
+    assert(lem_getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, NULL) == -1 && errno == EFAULT);
+    len = sizeof(value) - 1;
+    assert(lem_getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, &len) == -1 && errno == EINVAL);
+    len = sizeof(value);
+    assert(lem_setsockopt(fd, SOL_SOCKET, TCP_NODELAY, &value, len) == -1 && errno == ENOPROTOOPT);
+    assert(lem_getsockopt(fd, SOL_SOCKET, TCP_NODELAY, &value, &len) == -1 && errno == ENOPROTOOPT);
     /* Intrinsic option queries must not consume the pending socket error. */
     assert(!lem_getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &len) && value == EIO);
     assert(!lem_getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &len) && !value);
@@ -1106,32 +1183,36 @@ static void intrinsic_options(void)
     }
 }
 
-
-
-
-
-
 /* Only the NIC sink is substituted: native TCP, allocation and callbacks run.
  * Small batches stay below DPDK's eager ETH_TX_BATCH flush threshold. */
 static unsigned shutdown_resets[2];
-static void selftest_flush(void *opaque)
+static int selftest_flush(void *opaque)
 {
     struct io_opaque *io = ((void **)opaque)[0];
     for (unsigned i = 0; i < io->eth.tx.cnt; ++i) {
         struct rte_mbuf *m = io->eth.tx.m[i];
-        void *data = iip_ops_pkt_get_data(m, opaque);
-        shutdown_resets[io->portid] += !!PB_TCP_HDR_HAS_RST(data);
-        assert(!rte_ipv4_cksum((struct rte_ipv4_hdr *)PB_IP4(data)));
+        const uint8_t *data = rte_pktmbuf_mtod(m, const uint8_t *);
+        const struct rte_ipv4_hdr *ip = (const void *)(data + II_ETH_HDR_LEN);
+        const struct rte_tcp_hdr *tcp = (const void *)(data + II_ETH_HDR_LEN + (ip->version_ihl & 0x0fU) * 4U);
+        shutdown_resets[io->portid] += !!(tcp->tcp_flags & RTE_TCP_RST_FLAG);
+        assert(!rte_ipv4_cksum(ip));
         rte_pktmbuf_free(m);
     }
     io->eth.tx.cnt = 0;
+    return 0;
+}
+static void shutdown_tick(struct iip_workspace *w, void *opaque)
+{
+    uint32_t t[3];
+    iip_ops_util_now_ns(t, opaque);
+    w->now_ms = t[1] * 1000UL + t[2] / 1000000UL;
 }
 static void shutdown_poll(unsigned port)
 {
     current->engine.opaque[0] = &io_opaque[0][port];
+    shutdown_tick(current->engine.workspace, current->engine.opaque);
     uint32_t next;
-    iip_run(current->engine.workspace, ports_eth_addr[port].addr_bytes,
-            ip4_addr_be[port], NULL, 0, &next, current->engine.opaque);
+    iip_run(current->engine.workspace, NULL, 0, &next, current->engine.opaque);
     __app_loop(current->engine.workspace, ports_eth_addr[port].addr_bytes,
                ip4_addr_be[port], &next, current->engine.opaque);
 }
@@ -1140,14 +1221,17 @@ static void shutdown_peer(unsigned port, unsigned peer, uint32_t seq, uint32_t a
 {
     void *opaque = current->engine.opaque;
     ((void **)opaque)[0] = &io_opaque[0][port];
-    struct rte_mbuf *m = iip_ops_pkt_alloc(opaque);
+    shutdown_tick(current->engine.workspace, opaque);
+    struct rte_mbuf *m = dpdk_iip_ops_pkt_alloc(opaque);
     assert(m);
     unsigned len = payload ? strlen(payload) : 0;
     uint8_t *data = (void *)rte_pktmbuf_append(m, 54 + len);
     assert(data);
     memset(data, 0, 54 + len);
     uint8_t peer_mac[] = {2, 0, 0, 0, 0, 9};
-    iip_ops_l2_hdr_craft(m, peer_mac, ports_eth_addr[port].addr_bytes, htons(0x0800), opaque);
+    memcpy(data, ports_eth_addr[port].addr_bytes, 6);
+    memcpy(data + 6, peer_mac, 6);
+    data[12] = 0x08;
     struct rte_ipv4_hdr *ip = (void *)(data + 14);
     struct rte_tcp_hdr *tcp = (void *)(data + 34);
     ip->version_ihl = 0x45;
@@ -1166,18 +1250,21 @@ static void shutdown_peer(unsigned port, unsigned peer, uint32_t seq, uint32_t a
     if (len) memcpy(data + 54, payload, len);
     ip->hdr_checksum = rte_ipv4_cksum(ip);
     tcp->cksum = rte_ipv4_udptcp_cksum(ip, tcp);
-    void *packets[] = {m};
+    struct rte_mbuf *packets[] = {m};
     uint32_t next;
-    iip_run(current->engine.workspace, ports_eth_addr[port].addr_bytes,
-            ip->dst_addr, packets, 1, &next, opaque);
+    iip_run(current->engine.workspace, packets, 1, &next, opaque);
 }
-static struct iip_tcp_conn *shutdown_syn(unsigned port, unsigned peer)
+static struct ii_tcp_conn *shutdown_syn(unsigned port, unsigned peer)
 {
     shutdown_peer(port, peer, 100, 0, RTE_TCP_SYN_FLAG, NULL);
-    struct workspace *w = current->engine.workspace;
-    struct iip_tcp_conn *c = w->tcp.conns[0];
-    while (c && c->peer_port_be != htons(peer)) c = c->next[0];
-    assert(c && c->state == __IIP_TCP_STATE_ESTABLISHED);
+    struct iip_workspace *w = current->engine.workspace;
+    struct ii_tcp_conn *c = NULL;
+    for (uint16_t i = 0; i < w->tcp.used_conns.cnt; ++i) {
+        struct ii_tcp_conn *cand = &w->tcp_conns.array[w->tcp.used_conns.conn_id[i]];
+        if (cand->dst_port == peer) { c = cand; break; }
+    }
+    assert(c && c->state == II_TCP_STATE_SYN_RECVD && !c->opaque);
+    assert(c->buf.capacity == IIP_CONF_TCP_RX_BUF_CAPACITY);
     return c;
 }
 static void shutdown_case(bool graceful, bool reserve)
@@ -1190,34 +1277,25 @@ static void shutdown_case(bool graceful, bool reserve)
     for (int i = 0; i < NUM_NETSTACK_TCP_CONN; ++i) current->orphans[i].next_free = i + 1;
     current->orphans[NUM_NETSTACK_TCP_CONN - 1].next_free = -1;
     iip_dpdk_engine_init(&current->engine, NULL);
-    struct workspace *w = current->engine.workspace;
+    struct iip_workspace *w = current->engine.workspace;
     for (unsigned port = 0; port < 2; ++port) {
         io_opaque[0][port] = (struct io_opaque){.portid = port};
         ip4_addr_be[port] = htonl(0x0a000001 + port);
         memcpy(ports_eth_addr[port].addr_bytes, "\2\0\0\0\0\1", 6);
         ports_eth_addr[port].addr_bytes[5] += port;
+        io_opaque[0][port].ipv4_addr_be = ip4_addr_be[port];
+        memcpy(io_opaque[0][port].ethernet_addr, ports_eth_addr[port].addr_bytes, 6);
         shutdown_resets[port] = 0;
     }
     int listener = lem_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(8080)};
     assert(listener >= 0 && !lem_bind(listener, (struct sockaddr *)&addr, sizeof(addr)));
     assert(!lem_listen(listener, 8));
-    struct iip_tcp_conn *c;
-    if (reserve) {
-        /* Bootstrap a native half-open before exhausting application slots;
-         * the real ACK processing must assign its reserve/orphan callback owner. */
-        c = w->pool.conn[0];
-        __iip_dequeue_obj(w->pool.conn, c, 0);
-        __iip_tcp_conn_init(w, c, ports_eth_addr[0].addr_bytes, ip4_addr_be[0], htons(8080),
-            ports_eth_addr[1].addr_bytes, htonl(0x0a000009), htons(12000), __IIP_TCP_STATE_SYN_RECVD,
-            current->engine.opaque);
-        c->seq_next_expected = 101;
-        c->ack_seq_be = htonl(101);
-    } else c = shutdown_syn(0, 12000);
+    struct ii_tcp_conn *c = shutdown_syn(0, 12000);
     int fillers[LEM_SLOTS], filled = 0;
     if (reserve)
         while ((fillers[filled] = lem_socket(AF_INET, SOCK_STREAM, 0)) >= 0) ++filled;
-    shutdown_peer(0, 12000, 101, ntohl(c->seq_be), RTE_TCP_ACK_FLAG, NULL);
+    shutdown_peer(0, 12000, 101, c->seq, RTE_TCP_ACK_FLAG, NULL);
     struct handle *h = c->opaque;
     assert(h && h->conn == c && !h->linger.l_onoff);
     if (reserve) {
@@ -1227,15 +1305,21 @@ static void shutdown_case(bool graceful, bool reserve)
         assert(lem_accept(listener, NULL, NULL) == number(h));
     }
     if (graceful) {
-        shutdown_peer(0, 12000, 101, ntohl(c->seq_be), RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG, NULL);
-        assert(c->state == __IIP_TCP_STATE_LAST_ACK);
+        shutdown_peer(0, 12000, 101, c->seq, RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG, "last");
+        assert(c->state == II_TCP_STATE_CLOSE_WAIT && h->eof);
+        char tail[8] = {0};
+        assert(lem_read(number(h), tail, sizeof(tail)) == 4 && !memcmp(tail, "last", 4));
+        assert(lem_read(number(h), tail, sizeof(tail)) == 0);
         assert(!lem_close(number(h)));
-        shutdown_peer(0, 12000, 102, ntohl(c->seq_be), RTE_TCP_ACK_FLAG, NULL);
+        shutdown_poll(0);
+        assert(c->state == II_TCP_STATE_LAST_ACK);
+        shutdown_poll(0);
+        shutdown_peer(0, 12000, 106, c->seq, RTE_TCP_ACK_FLAG, NULL);
         shutdown_poll(0);
         assert(!h->conn && h->kind == FREE && !shutdown_resets[0]);
     } else {
         if (!reserve) {
-            shutdown_peer(0, 12000, 101, ntohl(c->seq_be), RTE_TCP_ACK_FLAG, "abcdef");
+            shutdown_peer(0, 12000, 101, c->seq, RTE_TCP_ACK_FLAG, "abcdef");
             char bytes[2];
             assert(lem_read(number(h), bytes, 2) == 2 && !memcmp(bytes, "ab", 2));
             assert(h->rx_head); /* Partial RX must be discarded by normal close. */
@@ -1244,16 +1328,17 @@ static void shutdown_case(bool graceful, bool reserve)
         }
         shutdown_poll(0);
         shutdown_poll(0); /* Send the deferred LEM FIN before its peer ACK. */
-        assert(c->state == __IIP_TCP_STATE_FIN_WAIT1);
-        shutdown_peer(0, 12000, reserve ? 101 : 107, ntohl(c->seq_be), RTE_TCP_ACK_FLAG, NULL);
-        assert(c->state == __IIP_TCP_STATE_FIN_WAIT2 && h->kind == CLOSING);
+        assert(c->state == II_TCP_STATE_FIN_WAIT1);
+        shutdown_peer(0, 12000, reserve ? 101 : 107, c->seq, RTE_TCP_ACK_FLAG, NULL);
+        assert(c->state == II_TCP_STATE_FIN_WAIT2 && h->kind == CLOSING);
         assert(!h->rx_head && !h->linger.l_onoff);
         shutdown_poll(0);
         assert(iip_dpdk_engine_destroy(&current->engine) == -EBUSY);
         assert(!shutdown_resets[0] && h->conn == c); /* Graceful drain cannot finish. */
         struct handle *pending = NULL;
         if (!reserve) {
-            struct iip_tcp_conn *other = shutdown_syn(1, 12002);
+            struct ii_tcp_conn *other = shutdown_syn(1, 12002);
+            shutdown_peer(1, 12002, 101, other->seq, RTE_TCP_ACK_FLAG, NULL);
             pending = other->opaque; /* Still on the listener's accept list. */
             assert(pending && pending->kind == CONNECTION && pending->conn == other);
             assert(!lem_close(listener));
@@ -1275,7 +1360,7 @@ static void shutdown_case(bool graceful, bool reserve)
             assert(stack_exec_backend_thread_fini() == -EINVAL);
             assert(now_ns() - start >= 5000000000ULL && now_ns() - start < 10000000000ULL);
             assert(!current && owners[core] == owner && owner->engine.workspace == w);
-            assert(h->conn == c && c->state == __IIP_TCP_STATE_FIN_WAIT2);
+            assert(h->conn == c && c->state == II_TCP_STATE_FIN_WAIT2);
             current = owner; /* Test-only recovery; production retains the failed owner. */
         }
         h->io = &io_opaque[0][1];
@@ -1285,40 +1370,31 @@ static void shutdown_case(bool graceful, bool reserve)
         assert(abort_remaining() == -EINVAL);
         c->opaque = h;
         uint8_t state = c->state;
-        c->state = 0;
+        c->state = II_TCP_STATE_LAST_ACK + 1;
         assert(abort_remaining() == -EINVAL);
         c->state = state;
-        /* Actual PB depletion, then mbuf/header and clone allocation failures. */
-        unsigned available_pb = w->pool.p_cnt;
-        struct pb *held_pb[NUM_NETSTACK_PB];
-        unsigned n = 0;
-        while (w->pool.p[0]) {
-            held_pb[n] = w->pool.p[0];
-            __iip_dequeue_obj(w->pool.p, held_pb[n], 0);
-            ++n;
-            --w->pool.p_cnt;
-        }
-        assert(abort_remaining() == -ENOMEM && h->conn == c && c->state == state);
-        while (n) iip_add_pb(w, held_pb[--n]);
+        /* Actual mbuf allocation failure keeps the connection live. */
+        unsigned available_pb = free_pbs(w);
         struct rte_mbuf *held[256];
+        unsigned n = 0;
         while ((held[n] = rte_pktmbuf_alloc(pktmbuf_pool[0]))) ++n;
         assert(abort_remaining() == -ENOMEM && h->conn == c && c->state == state);
         assert(iip_dpdk_engine_destroy(&current->engine) == -EBUSY);
-        rte_pktmbuf_free(held[--n]);
-        assert(abort_remaining() == -ENOMEM && w->pool.p_cnt == available_pb);
+        assert(free_pbs(w) == available_pb);
         while (n) rte_pktmbuf_free(held[--n]);
         if (reserve) queue_close(h);
         current->engine.opaque[0] = &io_opaque[0][1];
         assert(!abort_remaining());
         assert(io_opaque[0][1].eth.tx.cnt == (pending ? 1 : 0));
-        if (pending) assert(pending->conn->state == __IIP_TCP_STATE_CLOSED);
-        assert(c->state == __IIP_TCP_STATE_CLOSED && h->conn == c && h->kind == CLOSING);
+        if (pending) assert(pending->conn->state == II_TCP_STATE_CLOSED);
+        assert(c->state == II_TCP_STATE_CLOSED && h->conn == c && h->kind == CLOSING);
         assert(io_opaque[0][0].eth.tx.cnt == 1);
-        void *opaque = current->engine.opaque;
-        void *rst = iip_ops_pkt_get_data(io_opaque[0][0].eth.tx.m[0], opaque);
-        assert(PB_TCP_HDR_HAS_RST(rst) && PB_TCP_HDR_HAS_ACK(rst));
-        assert(PB_TCP(rst)->seq_be == c->seq_be && PB_TCP(rst)->ack_seq_be == c->ack_seq_be);
-        assert(PB_IP4(rst)->src_be == ip4_addr_be[0]);
+        const uint8_t *rst = rte_pktmbuf_mtod(io_opaque[0][0].eth.tx.m[0], const uint8_t *);
+        const struct rte_ipv4_hdr *rip = (const void *)(rst + II_ETH_HDR_LEN);
+        const struct rte_tcp_hdr *rtcp = (const void *)(rst + II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL);
+        assert((rtcp->tcp_flags & (RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG)) == (RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG));
+        assert(ntohl(rtcp->sent_seq) == c->sent_seq && ntohl(rtcp->recv_ack) == c->ack_seq);
+        assert(rip->src_addr == ip4_addr_be[0]);
         assert(!abort_remaining() && io_opaque[0][0].eth.tx.cnt == 1);
         assert(iip_dpdk_engine_destroy(&current->engine) == -EBUSY); /* Callback still owed. */
         shutdown_poll(0);
@@ -1329,7 +1405,7 @@ static void shutdown_case(bool graceful, bool reserve)
         assert(!abort_remaining()); /* No stale native handle after callback. */
     }
     if (listener >= 0) assert(!lem_close(listener));
-    assert(w->pool.p_cnt == NUM_NETSTACK_PB && rte_mempool_full(pktmbuf_pool[0]));
+    assert(free_pbs(w) == II_CONF_POOL_NUM_PB && rte_mempool_full(pktmbuf_pool[0]));
     assert(!current->closing && !current->rx_count && !current->bases);
     unsigned free_count = 0, orphan_count = 0;
     for (int i = current->free_head; i >= 0; i = current->handles[i].next_free)
@@ -1338,20 +1414,18 @@ static void shutdown_case(bool graceful, bool reserve)
         assert(current->orphans[i].kind == FREE && ++orphan_count <= NUM_NETSTACK_TCP_CONN);
     assert(free_count == LEM_SLOTS && orphan_count == NUM_NETSTACK_TCP_CONN);
     /* An unrepresented native half-open remains busy: no generic native teardown. */
-    struct iip_tcp_conn *unowned = w->pool.conn[0];
-    __iip_dequeue_obj(w->pool.conn, unowned, 0);
-    __iip_tcp_conn_init(w, unowned, ports_eth_addr[0].addr_bytes, ip4_addr_be[0], htons(8080),
-        ports_eth_addr[1].addr_bytes, htonl(0x0a000009), htons(12001), __IIP_TCP_STATE_SYN_RECVD,
-        current->engine.opaque);
+    current->stopping = false;
+    int probe_listener = lem_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    assert(probe_listener >= 0 && !lem_bind(probe_listener, (struct sockaddr *)&addr, sizeof(addr)));
+    assert(!lem_listen(probe_listener, 8));
+    struct ii_tcp_conn *unowned = shutdown_syn(0, 12001);
+    assert(!lem_close(probe_listener));
     current->stopping = true;
     assert(!abort_remaining() && iip_dpdk_engine_destroy(&current->engine) == -EBUSY);
-    shutdown_peer(0, 12001, unowned->seq_next_expected, ntohl(unowned->seq_be), RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG, NULL);
-    assert(!w->tcp.conns[0]);
+    shutdown_peer(0, 12001, unowned->seq_next_expected, unowned->seq, RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG, NULL);
+    assert(!w->tcp.used_conns.cnt);
     /* Fragment ownership is likewise left to the native engine. */
-    struct pb *fragment = w->pool.p[0];
-    __iip_dequeue_obj(w->pool.p, fragment, 0);
-    --w->pool.p_cnt;
-    __iip_enqueue_obj(w->queue.ip4_rx_fragment, fragment, 0);
+    w->ipv4_frag[0].cnt = 1;
     assert(!abort_remaining() && iip_dpdk_engine_destroy(&current->engine) == -EBUSY);
     if (reserve) {
         struct owner *owner = current;
@@ -1360,11 +1434,10 @@ static void shutdown_case(bool graceful, bool reserve)
         assert(stack_exec_backend_thread_fini() == -EBUSY);
         assert(now_ns() - start >= 6000000000ULL && now_ns() - start < 11000000000ULL);
         assert(!current && owners[rte_lcore_id()] == owner && owner->engine.workspace == w);
-        assert(w->queue.ip4_rx_fragment[0] == fragment);
+        assert(w->ipv4_frag[0].cnt == 1);
         current = owner;
     }
-    __iip_dequeue_obj(w->queue.ip4_rx_fragment, fragment, 0);
-    iip_add_pb(w, fragment);
+    w->ipv4_frag[0].cnt = 0;
     owners[rte_lcore_id()] = current;
     assert(!stack_exec_backend_thread_fini());
     assert(!current && !owners[rte_lcore_id()] && !iip_dpdk_engine_active[rte_lcore_id()]);
@@ -1402,15 +1475,14 @@ static void lay_mbufs(struct rte_mempool *pool, unsigned own, unsigned ring, uns
  * pool than it takes to know that there are enough. */
 static void mbuf_reserve(void)
 {
-    struct workspace *w = calloc(1, sizeof(*w));
-    static struct pb packets[TX_CONTROL_PBS + 128]; /* PBs are never short here. */
+    struct iip_workspace *w = calloc(1, sizeof(*w));
     struct rte_mempool *saved = pktmbuf_pool[0], *pool;
     pktmbuf_pool[0] = pool = rte_pktmbuf_pool_create("lem-iip-reserve", 1023, 256, 0,
                                                      RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
-    struct iip_tcp_conn conn;
     struct io_opaque io = { 0 };
     uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
     assert(!current && w && pool);
+    init_workspace_pools(w);
     current = calloc(1, sizeof(*current));
     assert(current);
     for (int i = 0; i < LEM_SLOTS; ++i) current->handles[i].next_free = i + 1;
@@ -1419,13 +1491,16 @@ static void mbuf_reserve(void)
     current->engine.lcore_id = rte_lcore_id();
     current->engine.opaque[0] = &io;
     void *opaque = current->engine.opaque;
-    for (unsigned i = 0; i < RTE_DIM(packets); ++i) iip_add_pb(w, &packets[i]);
-    __iip_tcp_conn_init(w, &conn, mac, htonl(0x0a000001), htons(8080), mac, htonl(0x0a000009),
-                        htons(12003), __IIP_TCP_STATE_ESTABLISHED, opaque);
+    struct ii_tcp_conn *conn = NULL;
+    assert(ii_alloc_tcp_conn(&w->tcp_conns, &conn) == IIP_ERR_OK);
+    ii_ipv4_tcp_conn_init(w, conn, mac, htonl(0x0a000001), htons(8080), mac, htonl(0x0a000009),
+                          htons(12003), 0);
+    conn->state = II_TCP_STATE_ESTABLISHED;
     struct handle *h = allocate(CONNECTION);
     assert(h);
     int fd = number(h);
-    h->conn = &conn;
+    h->conn = conn;
+    conn->opaque = h;
     h->io = &io;
     struct rte_mempool_ops *ops = rte_mempool_get_ops(pool->ops_index);
     ring_count = ops->get_count;
@@ -1436,17 +1511,20 @@ static void mbuf_reserve(void)
         for (unsigned i = 0; i < RTE_DIM(parts); ++i)
             for (unsigned j = 0; j < RTE_DIM(parts); ++j) {
                 unsigned own = parts[i], ring = parts[j], sent = 0;
-                /* A write takes two mbufs, never from another lcore's cache. */
+                /* A write takes one mbuf, never from another lcore's cache. */
                 if (own + ring > total || own + ring < 6) continue;
                 lay_mbufs(pool, own, ring, total - own - ring);
                 assert(capacity(h) == (total > 64));
                 while (lem_write(fd, "x", 1) == 1) ++sent;
-                assert(errno == EAGAIN && sent == (total > 64 ? (total - 64 + 1) / 2 : 0));
-                assert(h->tx_pending == sent && rte_mempool_avail_count(pool) == total - 2 * sent);
-                for (struct pb *p; (p = conn.head[1][0]);) {
-                    iip_ops_tcp_acked(w, &conn, p->ack_cb_pkt, h, opaque);
-                    __iip_dequeue_obj(conn.head[1], p, 0);
-                    __iip_free_pb(w, p, opaque);
+                unsigned expect = total > 64 ? total - 64 : 0;
+                if (expect > LEM_TX_LIMIT) expect = LEM_TX_LIMIT;
+                assert(errno == EAGAIN && sent == expect);
+                assert(h->tx_pending == sent && rte_mempool_avail_count(pool) == total - sent);
+                while (ii_pb_ring_num_used(&conn->tx_ring)) {
+                    uint16_t idx;
+                    assert(ii_pb_ring_pull(&conn->tx_ring, &idx) == IIP_ERR_OK);
+                    on_tcp_acked(conn);
+                    assert(ii_free_pb_and_pkt(w, &w->pbs.array[idx], opaque) == IIP_ERR_OK);
                 }
                 assert(!h->tx_pending && rte_mempool_avail_count(pool) == total);
                 ++cases;
@@ -1464,7 +1542,8 @@ static void mbuf_reserve(void)
     lay_mbufs(pool, 0, pool->size, 0);
     h->conn = NULL;
     assert(!lem_close(fd));
-    assert(w->pool.p_cnt == RTE_DIM(packets) && rte_mempool_full(pool));
+    assert(ii_free_tcp_conn(&w->tcp_conns, conn) == IIP_ERR_OK);
+    assert(free_pbs(w) == II_CONF_POOL_NUM_PB && rte_mempool_full(pool));
     rte_mempool_free(pool);
     pktmbuf_pool[0] = saved;
     free(current);
@@ -1489,7 +1568,9 @@ int main(void)
                                            RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
     assert(pktmbuf_pool[0]);
     struct owner *w = calloc(1, sizeof(*w));
-    assert(w);
+    struct iip_workspace *workspace = calloc(1, sizeof(*workspace));
+    assert(w && workspace);
+    init_workspace_pools(workspace);
     current = w;
     w->engine.lcore_id = rte_lcore_id();
     for (int i = 0; i < LEM_SLOTS; ++i) w->handles[i].next_free = i + 1;
@@ -1506,30 +1587,31 @@ int main(void)
     assert(!lem_bind(listener_fd, (struct sockaddr *)&addr, sizeof(addr)));
     assert(!lem_listen(listener_fd, 512));
     assert(!lem_fcntl(listener_fd, F_SETFL, lem_fcntl(listener_fd, F_GETFL) | O_NONBLOCK));
-    void *opaque = w->engine.opaque; /* PB_* macros use the native opaque. */
-    struct rte_mbuf *syn = rte_pktmbuf_alloc(pktmbuf_pool[0]);
-    assert(syn);
-    void *syn_data = rte_pktmbuf_append(syn, 54);
-    assert(syn_data);
-    memset(syn_data, 0, 54);
-    PB_IP4(syn_data)->vl = 0x45;
-    PB_TCP(syn_data)->dst_be = addr.sin_port;
-    struct iip_tcp_conn conn = { .state = __IIP_TCP_STATE_ESTABLISHED,
-        .local_port_be = addr.sin_port };
-    struct handle *h = iip_ops_tcp_accepted(NULL, &conn, syn, w->engine.opaque);
-    assert(h);
+    struct io_opaque io = { .socketid = 0 };
+    w->engine.workspace = workspace;
+    w->engine.opaque[0] = &io;
+    void *opaque = w->engine.opaque;
+    struct ii_tcp_conn *conn = NULL;
+    assert(ii_alloc_tcp_conn(&workspace->tcp_conns, &conn) == IIP_ERR_OK);
+    uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
+    ii_ipv4_tcp_conn_init(workspace, conn, mac, 0, addr.sin_port, mac, htonl(0x0a000009), htons(12000), 0);
+    conn->state = II_TCP_STATE_ESTABLISHED;
+    assert(!on_tcp_accepted(conn, opaque));
+    struct handle *h = conn->opaque;
+    assert(h && (conn->flags & II_TCP_CONN_FLAGS_NAGLE_DISABLED));
     int fd = number(h);
     assert(lem_accept(listener_fd, NULL, NULL) == fd);
-    rte_pktmbuf_free(syn);
     assert(!lem_close(listener_fd));
-    conn.rx_buf_cnt.used = 1;
-    struct io_opaque io = { .socketid = 0 };
-    struct workspace workspace = { 0 };
-    h->conn = &conn; h->io = &io;
     enabled = 0;
     socklen_t option_len = sizeof(enabled);
     assert(!lem_getsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &enabled, &option_len) && enabled == 1);
     assert(!lem_getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, &option_len) && enabled == 1);
+    enabled = 0;
+    assert(!lem_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)));
+    assert(!(conn->flags & II_TCP_CONN_FLAGS_NAGLE_DISABLED));
+    enabled = 1;
+    assert(!lem_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)));
+    assert(conn->flags & II_TCP_CONN_FLAGS_NAGLE_DISABLED);
     /* SPDK accept setup: nonblocking fd, inherited linger, low water 1. */
     int flags = lem_fcntl(fd, F_GETFL, 0);
     assert(flags >= 0 && !lem_fcntl(fd, F_SETFL, flags | O_NONBLOCK));
@@ -1540,8 +1622,6 @@ int main(void)
     assert(!lem_setsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &enabled, sizeof(enabled)));
     enabled = 0;
     assert(!lem_getsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &enabled, &option_len) && enabled == 1);
-    w->engine.workspace = &workspace;
-    w->engine.opaque[0] = &io;
     struct event_base base = { 0 }, other = { 0 };
     base.evbase = lem_backend_init(&base);
     other.evbase = lem_backend_init(&other);
@@ -1553,37 +1633,79 @@ int main(void)
     current = NULL;
     assert(lem_backend_add(&base, fd, 0, EV_READ, NULL) == -1 && errno == EPERM);
     current = w;
+    /* Single-packet trimmed RX: zero-copy clone + byte credit batching. */
     struct rte_mbuf *m = rte_pktmbuf_alloc(pktmbuf_pool[0]);
     assert(m);
-    unsigned header = sizeof(struct rte_ether_hdr) + sizeof(struct iip_ip4_hdr) + sizeof(struct iip_tcp_hdr);
-    void *data = rte_pktmbuf_append(m, header + 6);
+    unsigned header = II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + II_TCP_HDR_LEN_MINIMAL;
+    uint8_t *data = (void *)rte_pktmbuf_append(m, header + 6);
     assert(data);
     memset(data, 0, header + 6);
-    PB_IP4(data)->vl = 0x45;
-    PB_IP4(data)->len_be = htons(sizeof(struct iip_ip4_hdr) + sizeof(struct iip_tcp_hdr) + 6);
-    PB_TCP_HDR_SET_LEN(data, 5);
-    memcpy(PB_TCP_PAYLOAD(data), "abcdef", 6);
-    iip_ops_tcp_payload(&workspace, &conn, m, h, 1, 1, opaque);
-    assert(conn.rx_buf_cnt.used == 1 && w->rx_count == 1);
+    data[II_ETH_HDR_LEN] = 0x45;
+    data[II_ETH_HDR_LEN + 2] = 0;
+    data[II_ETH_HDR_LEN + 3] = 46;
+    memcpy(data + header, "abcdef", 6);
+    struct ii_pb pb = { 0 };
+    pb.cnt = 1;
+    pb.part_pkt[0].p = m;
+    memcpy(pb.part_pkt[0].head, data, header);
+    pb.part_pkt[0].head_len = header;
+    pb.tcp.flags = 5U << 12;
+    pb.tcp.payload_len = 6;
+    pb.tcp.inc_head = 1;
+    pb.tcp.dec_tail = 1;
+    conn->buf.used += 4;
+    assert(!on_tcp_payload(conn, &pb, opaque));
+    assert(conn->buf.used == 4 && w->rx_count == 1);
     assert(rte_mbuf_refcnt_read(m) == 2);
     rte_pktmbuf_free(m); /* Native owner releases its borrowed original. */
     char buffer[8] = { 0 };
     assert(lem_read(fd, buffer, 2) == 2 && !memcmp(buffer, "bc", 2));
-    assert(conn.rx_buf_cnt.used == 1 && w->rx_count == 1);
+    assert(conn->buf.adv_cnt == 2 && w->rx_count == 1);
     assert(lem_read(fd, buffer, sizeof(buffer)) == 2 && !memcmp(buffer, "de", 2));
-    assert(!conn.rx_buf_cnt.used && !w->rx_count);
+    assert(conn->buf.adv_cnt == 4 && !w->rx_count);
     assert(!((struct native_base *)base.evbase)->ready);
     assert(lem_read(fd, buffer, 1) == -1 && errno == EAGAIN);
+    /* Two-fragment IPv4 RX payload with inc_head/dec_tail. */
+    struct rte_mbuf *f0 = rte_pktmbuf_alloc(pktmbuf_pool[0]);
+    struct rte_mbuf *f1 = rte_pktmbuf_alloc(pktmbuf_pool[0]);
+    assert(f0 && f1);
+    uint8_t *d0 = (void *)rte_pktmbuf_append(f0, header + 4);
+    uint8_t *d1 = (void *)rte_pktmbuf_append(f1, II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + 4);
+    assert(d0 && d1);
+    memset(d0, 0, header + 4);
+    memset(d1, 0, II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + 4);
+    d0[II_ETH_HDR_LEN] = 0x45; d0[II_ETH_HDR_LEN + 3] = 44;
+    memcpy(d0 + header, "WXYZ", 4);
+    d1[II_ETH_HDR_LEN] = 0x45; d1[II_ETH_HDR_LEN + 3] = 24;
+    memcpy(d1 + II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL, "0123", 4);
+    struct ii_pb fpb = { 0 };
+    fpb.cnt = 2;
+    fpb.part_pkt[0].p = f0; memcpy(fpb.part_pkt[0].head, d0, header); fpb.part_pkt[0].head_len = header;
+    fpb.part_pkt[1].p = f1; memcpy(fpb.part_pkt[1].head, d1, II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL);
+    fpb.part_pkt[1].head_len = II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL;
+    fpb.tcp.flags = 5U << 12;
+    fpb.tcp.payload_len = 8;
+    fpb.tcp.inc_head = 2;
+    fpb.tcp.dec_tail = 1;
+    conn->buf.used += 5;
+    assert(!on_tcp_payload(conn, &fpb, opaque));
+    assert(!w->rx_count);
+    rte_pktmbuf_free(f0);
+    rte_pktmbuf_free(f1);
+    assert(lem_read(fd, buffer, sizeof(buffer)) == 5 && !memcmp(buffer, "YZ012", 5));
+    assert(conn->buf.adv_cnt == 9);
     /* A real clone allocation failure must remain terminal after SO_ERROR is
      * consumed. Drive only the between-run hook: no NIC poll or transmit. */
     m = rte_pktmbuf_alloc(pktmbuf_pool[0]);
     assert(m);
-    data = rte_pktmbuf_append(m, header + 6);
+    data = (void *)rte_pktmbuf_append(m, header + 6);
     assert(data);
     memset(data, 0, header + 6);
-    PB_IP4(data)->vl = 0x45;
-    PB_IP4(data)->len_be = htons(sizeof(struct iip_ip4_hdr) + sizeof(struct iip_tcp_hdr) + 6);
-    PB_TCP_HDR_SET_LEN(data, 5);
+    data[II_ETH_HDR_LEN] = 0x45;
+    data[II_ETH_HDR_LEN + 3] = 46;
+    pb.part_pkt[0].p = m;
+    memcpy(pb.part_pkt[0].head, data, header);
+    pb.tcp.inc_head = pb.tcp.dec_tail = 0;
     struct rte_mbuf *held[127];
     unsigned held_count = 0;
     while ((held[held_count] = rte_pktmbuf_alloc(pktmbuf_pool[0]))) {
@@ -1591,7 +1713,8 @@ int main(void)
     }
     assert(!rte_mempool_avail_count(pktmbuf_pool[0]));
     assert(!w->rx_count && !h->error);
-    iip_ops_tcp_payload(&workspace, &conn, m, h, 0, 0, opaque);
+    conn->buf.used += 6;
+    assert(!on_tcp_payload(conn, &pb, opaque));
     assert(h->error == ENOBUFS && h->pending_error == ENOBUFS);
     assert(!h->rx_head && !w->rx_count && rte_mbuf_refcnt_read(m) == 1);
     assert(h->close_queued && w->closing == h && !h->close_next);
@@ -1613,60 +1736,63 @@ int main(void)
     assert(lem_write(fd, "x", 1) == -1 && errno == ENOBUFS);
     assert(lem_read(fd, buffer, 1) == -1 && errno == ENOBUFS);
 
-    struct pb packets[65] = { 0 };
-    for (unsigned i = 0; i < 64; ++i) iip_add_pb(&workspace, &packets[i]);
+    /* Deferred FIN waits for both free PBs (> 64) and combined TX ring (< 7). */
+    workspace->pbs.used_cnt = II_CONF_POOL_NUM_PB - 64;
     uint32_t next;
     for (unsigned i = 0; i < 2; ++i) {
-        __app_loop(&workspace, conn.local_mac, conn.local_ip4_be, &next, opaque);
+        __app_loop(workspace, conn->src_mac, htonl(conn->src_ip[0]), &next, opaque);
         assert(!next && h->close_queued && w->closing == h);
-        assert(conn.state == __IIP_TCP_STATE_ESTABLISHED && !conn.head[1][0]);
+        assert(conn->state == II_TCP_STATE_ESTABLISHED && !tx_used(conn));
     }
     while (held_count) rte_pktmbuf_free(held[--held_count]);
     assert(rte_mempool_avail_count(pktmbuf_pool[0]) == 126);
     /* RX and writes stay terminal even after mbuf pressure is relieved. */
-    iip_ops_tcp_payload(&workspace, &conn, m, h, 0, 0, opaque);
+    conn->buf.used += 6;
+    assert(!on_tcp_payload(conn, &pb, opaque));
     assert(!h->rx_head && !w->rx_count && rte_mbuf_refcnt_read(m) == 1);
     assert(!h->pending_error && h->error == ENOBUFS);
-    __app_loop(&workspace, conn.local_mac, conn.local_ip4_be, &next, opaque);
-    assert(h->close_queued && w->closing == h && !conn.head[1][0]);
-    iip_add_pb(&workspace, &packets[64]);
+    __app_loop(workspace, conn->src_mac, htonl(conn->src_ip[0]), &next, opaque);
+    assert(h->close_queued && w->closing == h && !tx_used(conn));
+    workspace->pbs.used_cnt = II_CONF_POOL_NUM_PB - 65;
     assert(capacity(h));
+    /* Full 7-slot combined ring also defers FIN. */
+    conn->sent_ring.head = LEM_TX_LIMIT;
+    __app_loop(workspace, conn->src_mac, htonl(conn->src_ip[0]), &next, opaque);
+    assert(h->close_queued && w->closing == h && conn->state == II_TCP_STATE_ESTABLISHED);
+    conn->sent_ring.head = 0;
     assert(lem_write(fd, "x", 1) == -1 && errno == ENOBUFS);
-    uint32_t seq = ntohl(conn.seq_be);
-    __app_loop(&workspace, conn.local_mac, conn.local_ip4_be, &next, opaque);
+    uint32_t seq = conn->seq;
+    __app_loop(workspace, conn->src_mac, htonl(conn->src_ip[0]), &next, opaque);
     assert(!h->close_queued && !w->closing && !h->close_next);
-    assert(conn.state == __IIP_TCP_STATE_FIN_WAIT1);
-    struct pb *fin = conn.head[1][0];
-    assert(fin && fin == conn.head[1][1] && !fin->next[0]);
-    assert(PB_TCP_HDR_HAS_FIN(fin->buf) && PB_TCP_HDR_HAS_ACK(fin->buf));
-    assert(!PB_TCP_PAYLOAD_LEN(fin->buf));
-    assert(ntohl(conn.seq_be) == seq + 1 && conn.fin_ack_seq_be == conn.seq_be);
-    assert(workspace.pool.p_cnt == 64);
+    assert(conn->state == II_TCP_STATE_FIN_WAIT1);
+    assert(ii_pb_ring_num_used(&conn->tx_ring) == 1);
+    assert(conn->seq == seq + 1 && conn->fin_ack_seq == conn->seq);
+    assert(free_pbs(workspace) == 64);
     for (unsigned i = 0; i < 2; ++i) {
-        __app_loop(&workspace, conn.local_mac, conn.local_ip4_be, &next, opaque);
-        assert(conn.head[1][0] == fin && conn.head[1][1] == fin);
-        assert(ntohl(conn.seq_be) == seq + 1 && workspace.pool.p_cnt == 64);
+        __app_loop(workspace, conn->src_mac, htonl(conn->src_ip[0]), &next, opaque);
+        assert(ii_pb_ring_num_used(&conn->tx_ring) == 1 && conn->seq == seq + 1 && free_pbs(workspace) == 64);
     }
-    __iip_dequeue_obj(conn.head[1], fin, 0);
-    __iip_free_pb(&workspace, fin, opaque);
-    assert(workspace.pool.p_cnt == 65);
-    while (workspace.pool.p[0]) {
-        struct pb *p = workspace.pool.p[0];
-        __iip_dequeue_obj(workspace.pool.p, p, 0);
-        --workspace.pool.p_cnt;
-    }
-    assert(!workspace.pool.p_cnt && !workspace.pool.p[1]);
+    uint16_t fin_idx;
+    assert(ii_pb_ring_pull(&conn->tx_ring, &fin_idx) == IIP_ERR_OK);
+    struct ii_pb *fin = &workspace->pbs.array[fin_idx];
+    assert((fin->tcp.flags & (II_TCP_FLAG_FIN | II_TCP_FLAG_ACK)) == (II_TCP_FLAG_FIN | II_TCP_FLAG_ACK));
+    assert(!fin->tcp.payload_len);
+    assert(ii_free_pb(&workspace->pbs, fin) == IIP_ERR_OK);
+    assert(free_pbs(workspace) == 65);
     rte_pktmbuf_free(m);
     assert(rte_mempool_full(pktmbuf_pool[0]));
     /* iip closes a connection whose peer stopped answering without a FIN: an
      * error for reads, writes and SO_ERROR, unless one was there before. */
-    conn.state = __IIP_TCP_STATE_CLOSED;
-    conn.flags |= __IIP_TCP_CONN_FLAGS_TIMED_OUT;
-    iip_ops_tcp_closed(&conn, NULL, 0, 0, NULL, 0, 0, h, opaque);
-    assert(!h->conn && h->error == ENOBUFS && !h->pending_error);
-    h->error = 0; h->eof = false; h->conn = &conn; h->tx_pending = w->tx_pbs = 1;
-    iip_ops_tcp_closed(&conn, NULL, 0, 0, NULL, 0, 0, h, opaque);
-    assert(!h->conn && !h->tx_pending && !w->tx_pbs);
+    conn->state = II_TCP_STATE_CLOSED;
+    conn->retrans_cnt = conn->retrans_r2;
+    conn->acked_seq = 100;
+    conn->sent_seq = 107;
+    assert(!on_tcp_closed(conn));
+    assert(!h->conn && !conn->opaque && h->error == ENOBUFS && !h->pending_error);
+    /* R2 timeout with unacked sent data reports ETIMEDOUT. */
+    h->error = 0; h->eof = false; h->conn = conn; conn->opaque = h; h->tx_pending = 1;
+    assert(!on_tcp_closed(conn));
+    assert(!h->conn && !conn->opaque && !h->tx_pending);
     assert(readiness(h) == (EV_READ | EV_WRITE | EV_CLOSED));
     assert(((struct native_base *)base.evbase)->ready);
     assert(((struct native_base *)other.evbase)->ready);
@@ -1676,12 +1802,21 @@ int main(void)
     assert(!lem_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &error_len) && !error);
     assert(readiness(h) == (EV_READ | EV_CLOSED));
     assert(lem_read(fd, buffer, 1) == -1 && errno == ETIMEDOUT);
-    h->error = 0; /* Restore the existing EOF/descriptor cleanup checks. */
-    h->eof = false; h->conn = &conn; conn.flags = 0;
+    /* Peer reset reports ECONNRESET. */
+    h->error = 0; h->eof = false; h->conn = conn; conn->opaque = h;
+    conn->flags |= II_TCP_CONN_FLAGS_CLOSE_RST;
+    assert(!on_tcp_closed(conn));
+    assert(!h->conn && !conn->opaque && h->error == ECONNRESET && h->pending_error == ECONNRESET);
+    assert(lem_read(fd, buffer, 1) == -1 && errno == ECONNRESET);
+    assert(lem_write(fd, "x", 1) == -1 && errno == ECONNRESET);
+    assert(!lem_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &error_len) && error == ECONNRESET);
+    /* An orderly end reports EOF with no error. */
+    h->error = 0; h->eof = false; h->conn = conn; conn->opaque = h;
+    conn->flags = 0; conn->retrans_cnt = 0; conn->acked_seq = conn->sent_seq;
     struct linger linger = { .l_onoff = 1, .l_linger = 0 };
     assert(!lem_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)));
-    iip_ops_tcp_closed(&conn, NULL, 0, 0, NULL, 0, 0, h, opaque); /* An orderly end. */
-    assert(!h->conn && !h->error && !h->pending_error);
+    assert(!on_tcp_closed(conn));
+    assert(!h->conn && !conn->opaque && !h->error && !h->pending_error);
     assert(((struct native_base *)base.evbase)->ready);
     assert(lem_read(fd, buffer, 1) == 0);
     assert(!lem_close(fd));
@@ -1692,8 +1827,9 @@ int main(void)
     lem_backend_dealloc(&other);
     assert(!w->bases);
     assert(iip_dpdk_engine_destroy(&w->engine) == -EBUSY);
-    assert(w->engine.workspace == &workspace);
+    assert(w->engine.workspace == workspace);
     w->engine.workspace = NULL;
+    free(workspace);
     current = NULL;
     free(w);
     assert(rte_mempool_full(pktmbuf_pool[0]));
@@ -1705,7 +1841,7 @@ int main(void)
     rte_mempool_free(pktmbuf_pool[0]);
     pktmbuf_pool[0] = NULL;
     assert(!rte_eal_cleanup());
-    puts("iip intrinsic options, same-owner bind, linger, frontend ownership, LT lists, RX clone/drain, sticky SO_ERROR, deferred native FIN and busy preflight passed");
+    puts("iip intrinsic options, TCP_NODELAY, same-owner bind, linger, frontend ownership, LT lists, RX clone/frag/drain, sticky SO_ERROR, deferred native FIN, ETIMEDOUT/ECONNRESET and busy preflight passed");
     return 0;
 }
 #endif

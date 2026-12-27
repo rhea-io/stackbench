@@ -29,11 +29,12 @@ int adapter_clock(clockid_t id, struct timespec *t)
 }
 
 enum { FRAMES = 65536, PEERS = 256 };
-struct peer { uint32_t seq, ack; unsigned resets, segments; int fd; };
+struct peer { uint32_t seq, ack; unsigned resets, fins, segments; int fd; };
 static struct rte_mbuf *arriving[FRAMES];
 static unsigned first, last;
 static struct peer peers[PEERS];
 static unsigned reported, least_free;
+static short last_events[LEM_SLOTS];
 static unsigned advertised = 1460, expected;
 static unsigned char answer_bytes[1500];
 size_t __sanitizer_get_current_allocated_bytes(void); /* AddressSanitizer's */
@@ -53,13 +54,13 @@ static uint16_t prepare_frames(void *queue, struct rte_mbuf **m, uint16_t n)
 static uint16_t send_frames(void *queue, struct rte_mbuf **m, uint16_t n)
 {
     (void)queue;
-    unsigned pbs = ((struct workspace *)current->engine.workspace)->pool.p_cnt;
+    unsigned pbs = free_pbs(current->engine.workspace);
     if (pbs < least_free) least_free = pbs;
     for (uint16_t i = 0; i < n; ++i) {
         const struct rte_tcp_hdr *tcp = rte_pktmbuf_mtod_offset(m[i], const struct rte_tcp_hdr *, 34);
         struct peer *p = &peers[ntohs(tcp->dst_port) - 10000];
         uint32_t end = ntohl(tcp->sent_seq) + rte_pktmbuf_pkt_len(m[i]) - 34 - (tcp->data_off >> 4) * 4 +
-            !!(tcp->tcp_flags & RTE_TCP_SYN_FLAG);
+            !!(tcp->tcp_flags & RTE_TCP_SYN_FLAG) + !!(tcp->tcp_flags & RTE_TCP_FIN_FLAG);
         assert(p < peers + PEERS);
         if (expected) {
             unsigned offset = 34 + (tcp->data_off >> 4) * 4;
@@ -69,6 +70,7 @@ static uint16_t send_frames(void *queue, struct rte_mbuf **m, uint16_t n)
             expected = 0;
         }
         p->resets += !!(tcp->tcp_flags & RTE_TCP_RST_FLAG);
+        p->fins += !!(tcp->tcp_flags & RTE_TCP_FIN_FLAG);
         p->segments++;
         if (tcp->tcp_flags & RTE_TCP_SYN_FLAG || (int32_t)(end - p->ack) > 0) p->ack = end;
         rte_pktmbuf_free(m[i]);
@@ -76,7 +78,11 @@ static uint16_t send_frames(void *queue, struct rte_mbuf **m, uint16_t n)
     return n;
 }
 void evmap_io_active_(struct event_base *base, evutil_socket_t fd, short events)
-{ (void)base; (void)fd; (void)events; ++reported; }
+{
+    (void)base;
+    if (fd >= 0 && fd < LEM_SLOTS) last_events[fd] |= events;
+    ++reported;
+}
 int stack_worker_listen_epoll(struct stack_worker *worker, int fd, int epoll)
 { (void)worker; (void)fd; (void)epoll; return 0; }
 
@@ -170,17 +176,22 @@ static void start(unsigned connections)
         assert(!lem_backend_add(&base, fd, 0, EV_READ, NULL));
     }
 }
-static struct workspace *workspace(void) { return current->engine.workspace; }
+static struct iip_workspace *workspace(void) { return current->engine.workspace; }
 /* Every connection is as it was, and nothing is held any more. */
 static void stop(unsigned connections)
 {
     for (unsigned i = 0; i < connections; ++i) {
         char byte;
-        frame(i, RTE_TCP_ACK_FLAG, peers[i].seq, 0, peers[i].ack, 0);
-        dispatch_all();
+        /* Drain both sent_ring and any Nagle-held PBs waiting in tx_ring. */
+        for (unsigned k = 0; k < 16; ++k) {
+            uint32_t before = peers[i].ack;
+            frame(i, RTE_TCP_ACK_FLAG, peers[i].seq, 0, before, 0);
+            dispatch_all();
+            if (peers[i].ack == before) break;
+        }
         assert(!peers[i].resets && lem_read(peers[i].fd, &byte, 1) == -1 && errno == EAGAIN);
     }
-    assert(workspace()->pool.p_cnt == NUM_NETSTACK_PB && !current->rx_count);
+    assert(free_pbs(workspace()) == II_CONF_POOL_NUM_PB && !current->rx_count);
     assert(rte_mempool_full(pktmbuf_pool[0]));
     struct linger linger = {1, 0};
     for (unsigned i = 0; i < connections; ++i) {
@@ -190,12 +201,9 @@ static void stop(unsigned connections)
     assert(!lem_close(listening));
     dispatch_all();
     lem_backend_dealloc(&base);
-    struct workspace *w = workspace();
-    assert(!w->tcp.conns[0] && !w->tcp.closed_conns[0] && w->pool.p_cnt == NUM_NETSTACK_PB);
-    for (struct pb *p; (p = w->pool.p[0]);) { w->pool.p[0] = p->next[0]; rte_free(p); }
-    for (struct iip_tcp_conn *c; (c = w->pool.conn[0]);) { w->pool.conn[0] = c->next[0]; rte_free(c); }
-    rte_free(w);
-    iip_dpdk_engine_active[rte_lcore_id()] = 0;
+    struct iip_workspace *w = workspace();
+    assert(!w->tcp.used_conns.cnt && !w->tcp_conns.used_cnt && !w->pbs.used_cnt);
+    assert(!iip_dpdk_engine_destroy(&current->engine));
     assert(rte_mempool_full(pktmbuf_pool[0]));
     free(current);
     current = NULL;
@@ -228,8 +236,8 @@ static void beyond_a_gap(void)
         dispatch();
     }
     dispatch_all();
-    unsigned held = NUM_NETSTACK_PB - workspace()->pool.p_cnt;
-    assert(held > 2000);
+    unsigned held = II_CONF_POOL_NUM_PB - free_pbs(workspace());
+    assert(held > 0 && held <= CONNECTIONS * (II_CONF_TCP_RING_SLOT_LEN - 1));
     /* The one without a gap: a request, its answer, 200 times. */
     for (unsigned k = 0; k < 200; ++k) {
         struct peer *p = &peers[CONNECTIONS];
@@ -260,15 +268,18 @@ static void beyond_a_gap(void)
 }
 
 /* Every connection has as many sends without an ACK as it is let, and then
- * learns that all but the last are lost: iip's recovery takes a second packet
- * buffer for each of them at once. */
+ * learns that they are lost: fast retransmit recovers them without running out
+ * of packet buffers. */
 static void lost_sends(void)
 {
     enum { CONNECTIONS = 200 };
     start(CONNECTIONS);
+    int nodelay = 1;
+    for (unsigned i = 0; i < CONNECTIONS; ++i)
+        assert(!lem_setsockopt(peers[i].fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)));
     unsigned sent[CONNECTIONS] = {0}, all = 0;
     /* ACKs open the congestion windows. */
-    for (unsigned round = 1; round <= 64; round += round < 8 ? 1 : 8) {
+    for (unsigned round = 1; round <= 7; ++round) {
         for (unsigned i = 0; i < CONNECTIONS; ++i) {
             for (unsigned k = 0; k < round; ++k) assert(lem_write(peers[i].fd, "x", 1) == 1);
             for (unsigned k = 0; k < round; ++k) {
@@ -287,18 +298,18 @@ static void lost_sends(void)
             else assert(errno == EAGAIN);
     }
     dispatch_all();
-    assert(all > 1000);
+    assert(all == CONNECTIONS * LEM_TX_LIMIT);
     unsigned before = 0, resent = 0;
     for (unsigned i = 0; i < CONNECTIONS; ++i) before += peers[i].segments;
-    least_free = NUM_NETSTACK_PB;
-    for (unsigned k = 0; k < 4; ++k)
+    least_free = II_CONF_POOL_NUM_PB;
+    for (unsigned k = 0; k < 3; ++k)
         for (unsigned i = 0; i < CONNECTIONS; ++i)
-            if (peers[i].ack - una[i] > 1) frame(i, RTE_TCP_ACK_FLAG, 0, 0, una[i], peers[i].ack - 1);
+            if (peers[i].ack - una[i] > 1) frame(i, RTE_TCP_ACK_FLAG, 0, 0, una[i], 0);
     dispatch_all();
     for (unsigned i = 0; i < CONNECTIONS; ++i) resent += peers[i].segments;
     resent -= before;
     unsigned least = least_free;
-    assert(resent > all / 2);
+    assert(resent >= CONNECTIONS);
     for (unsigned k = 0; k < 200; ++k) {
         for (unsigned i = 0; i < CONNECTIONS; ++i) frame(i, RTE_TCP_ACK_FLAG, 0, 0, peers[i].ack, 0);
         dispatch_all();
@@ -400,7 +411,7 @@ static void long_pass(void)
     for (unsigned i = 0; i < CONNECTIONS; ++i) assert(read_all(i, got[i]) == peers[i].seq);
     dispatch_all();
     /* A reset that iip takes in within the read or the write itself. The adapter
-     * reports it as the end of the stream. */
+     * reports ECONNRESET. */
     for (unsigned i = CONNECTIONS; i < CONNECTIONS + 2; ++i) {
         frame(i, RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG, 0, 0, peers[i].ack, 0);
         stopped += 1000000;
@@ -409,7 +420,7 @@ static void long_pass(void)
             n = i == CONNECTIONS ? lem_read(peers[i].fd, bytes, SIZE) : lem_write(peers[i].fd, answer, 1);
             assert(first == last || n == 1 || (n == -1 && errno == EAGAIN));
         }
-        assert(i == CONNECTIONS ? !n : n == -1 && errno == EPIPE);
+        assert(n == -1 && errno == ECONNRESET);
         assert(!lem_close(peers[i].fd));
         dispatch_all();
     }
@@ -431,15 +442,15 @@ static void gathered(void)
         int fd = peers[0].fd;
         struct iovec parts[] = {{answer_bytes, 17}, {0}, {answer_bytes + 17, sizes[i] - 17}};
         struct msghdr msg = {.msg_iov = parts, .msg_iovlen = 3};
-        unsigned available = workspace()->pool.p_cnt;
+        unsigned available = free_pbs(workspace());
         fail_alloc = 1;
         assert(lem_sendmsg(fd, &msg, 0) == -1 && errno == EAGAIN);
         fail_alloc = 0;
-        assert(workspace()->pool.p_cnt == available);
-        unsigned limit = advertised - (IIP_CONF_TCP_TIMESTAMP_ENABLE ? 12 : 0);
+        assert(free_pbs(workspace()) == available);
+        unsigned limit = advertised < 1360 - 40 ? advertised : 1360 - 40;
         expected = sizes[i] < limit ? sizes[i] : limit;
         assert(lem_sendmsg(fd, &msg, 0) == expected);
-        assert(workspace()->pool.p_cnt == available - 1);
+        assert(free_pbs(workspace()) == available - 1);
         unsigned before = peers[0].segments;
         dispatch_all();
         assert(!expected && peers[0].segments == before + 1);
@@ -451,6 +462,111 @@ static void gathered(void)
         stop(1);
     }
     advertised = 1460;
+}
+
+/* Required stream-end, backpressure, wakeup, deferred-FIN, timeout and reset
+ * behaviour, plus 256 concurrent connections and 1024-entry ring depth. */
+static void close_lifecycle(void)
+{
+    assert(NUM_RX_DESC == 1024 && NUM_TX_DESC == 1024);
+    /* 256 concurrent connections accepted through the backlog. */
+    start(PEERS);
+    stop(PEERS);
+
+    stopped = now_ns();
+    start(4);
+    int nodelay = 1;
+    for (unsigned i = 0; i < 4; ++i)
+        assert(!lem_setsockopt(peers[i].fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)));
+
+    /* 0: Peer closes with payload on FIN: last bytes delivered before EOF. */
+    frame(0, RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG, 0, 12, peers[0].ack, 0);
+    dispatch_all();
+    uint8_t buf[16];
+    assert(lem_read(peers[0].fd, buf, sizeof(buf)) == 12);
+    for (unsigned k = 0; k < 12; ++k) assert(buf[k] == pattern(0, k));
+    assert(lem_read(peers[0].fd, buf, sizeof(buf)) == 0);
+    assert(!lem_close(peers[0].fd));
+    dispatch_all();
+    assert(peers[0].fins == 1);
+    frame(0, RTE_TCP_ACK_FLAG, 13, 0, peers[0].ack, 0);
+    dispatch_all();
+
+    /* 4: 3rd handshake ACK carries payload + FIN: last bytes delivered before EOF. */
+    frame(4, RTE_TCP_SYN_FLAG, 0, 0, 0, 0);
+    dispatch_all();
+    frame(4, RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG, 0, 9, peers[4].ack, 0);
+    dispatch_all();
+    peers[4].fd = lem_accept(listening, NULL, NULL);
+    assert(peers[4].fd >= 0);
+    assert(lem_read(peers[4].fd, buf, sizeof(buf)) == 9);
+    for (unsigned k = 0; k < 9; ++k) assert(buf[k] == pattern(4, k));
+    assert(lem_read(peers[4].fd, buf, sizeof(buf)) == 0);
+    assert(!lem_close(peers[4].fd));
+    dispatch_all();
+    assert(peers[4].fins == 1);
+    frame(4, RTE_TCP_ACK_FLAG, 10, 0, peers[4].ack, 0);
+    dispatch_all();
+
+    /* 1: Send backpressure -> EAGAIN -> EV_WRITE wakeup -> closing waits for all accepted bytes. */
+    assert(!lem_backend_add(&base, peers[1].fd, EV_READ, EV_WRITE, NULL));
+    uint32_t una1 = peers[1].ack;
+    for (unsigned k = 0; k < LEM_TX_LIMIT; ++k)
+        assert(lem_write(peers[1].fd, "abcdef", 6) == 6);
+    assert(lem_write(peers[1].fd, "Z", 1) == -1 && errno == EAGAIN);
+    memset(last_events, 0, sizeof(last_events));
+    dispatch_all();
+    assert(!(last_events[peers[1].fd] & EV_WRITE));
+    /* Peer ACKs first 6 bytes -> room appears and EV_WRITE wakes. */
+    frame(1, RTE_TCP_ACK_FLAG, 0, 0, una1 + 6, 0);
+    memset(last_events, 0, sizeof(last_events));
+    dispatch_all();
+    assert(last_events[peers[1].fd] & EV_WRITE);
+    /* Fill the 7th slot again, then close: FIN must wait until room opens and all bytes are sent. */
+    assert(lem_write(peers[1].fd, "Z", 1) == 1);
+    assert(!lem_close(peers[1].fd));
+    dispatch_all();
+    assert(!peers[1].fins); /* All 7 slots occupied: FIN deferred. */
+    frame(1, RTE_TCP_ACK_FLAG, 0, 0, peers[1].ack, 0);
+    dispatch_all();
+    assert(peers[1].fins == 1 && peers[1].ack == una1 + LEM_TX_LIMIT * 6 + 1 + 1);
+    frame(1, RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG, 0, 0, peers[1].ack, 0);
+    dispatch_all();
+
+    /* 2: Unanswered sends exhaust R2 retries -> ETIMEDOUT. */
+    assert(lem_write(peers[2].fd, "timeout", 7) == 7);
+    dispatch_all();
+    for (unsigned step = 0; step < 30; ++step) {
+        stopped += 65000000000ULL; /* > max RTO */
+        dispatch();
+        if (lem_read(peers[2].fd, buf, 1) == -1 && errno == ETIMEDOUT) break;
+    }
+    assert(lem_read(peers[2].fd, buf, 1) == -1 && errno == ETIMEDOUT);
+    assert(lem_write(peers[2].fd, "x", 1) == -1 && errno == ETIMEDOUT);
+    int err = 0;
+    socklen_t elen = sizeof(err);
+    assert(!lem_getsockopt(peers[2].fd, SOL_SOCKET, SO_ERROR, &err, &elen) && err == ETIMEDOUT);
+    assert(!lem_close(peers[2].fd));
+
+    /* 3: Peer reset -> ECONNRESET. */
+    frame(3, RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG, 0, 0, peers[3].ack, 0);
+    dispatch_all();
+    assert(lem_read(peers[3].fd, buf, 1) == -1 && errno == ECONNRESET);
+    assert(lem_write(peers[3].fd, "x", 1) == -1 && errno == ECONNRESET);
+    assert(!lem_getsockopt(peers[3].fd, SOL_SOCKET, SO_ERROR, &err, &elen) && err == ECONNRESET);
+    assert(!lem_close(peers[3].fd));
+
+    /* Let peer 1 TIME_WAIT expire (2 * MSL) so workspace drains completely. */
+    stopped += (uint64_t)(IIP_CONF_TCP_MSL_SEC * 2 + 2) * 1000000000ULL;
+    dispatch_all();
+    assert(!lem_close(listening));
+    lem_backend_dealloc(&base);
+    assert(!iip_dpdk_engine_destroy(&current->engine));
+    assert(rte_mempool_full(pktmbuf_pool[0]));
+    free(current);
+    current = NULL;
+    stopped = 0;
+    puts("close_lifecycle: pass");
 }
 
 int main(int argc, char **argv)
@@ -480,7 +596,7 @@ int main(int argc, char **argv)
     memcpy(ports_eth_addr[0].addr_bytes, "\2\0\0\0\0\1", 6);
     static const struct { const char *name; void (*run)(void); } tests[] = {
         {"beyond_a_gap", beyond_a_gap}, {"lost_sends", lost_sends}, {"unread", unread},
-        {"long_pass", long_pass}, {"gathered", gathered},
+        {"long_pass", long_pass}, {"gathered", gathered}, {"close_lifecycle", close_lifecycle},
     };
     unsigned ran = 0;
     for (unsigned i = 0; i < sizeof(tests) / sizeof(*tests); ++i)
