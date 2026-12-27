@@ -1125,9 +1125,10 @@ net.inet.tcp.hpts.maxsleep=51200
             max_connections=max(NTCP_MAX_CONNECTIONS, server.connections), status=native.status)
             | (dict(residence=True) if native.residence else {})
             | ({} if native.autocorking else dict(autocorking=False))
-            # The shim doubles SO_*BUF requests after clamping and halves only receive memory for the window
-            # (stacks/ntcp/src/owner.rs:489-496,529-533), so wmem_max is half the desired send payload.
-            | ({} if server.buffers is None else dict(rmem_max=server.buffers, wmem_max=server.buffers // 2))
+            # Only SPDK requests SO_*BUF: the shim doubles a clamped request, then halves receive memory.
+            | ({} if server.buffers is None else
+               dict(send_capacity=server.buffers, receive_capacity=server.buffers) if server.buffers == 64 << 10 else
+               dict(rmem_max=server.buffers, wmem_max=server.buffers // 2))
             | (dict(devargs=NICS[server.driver]["devargs"], eal_args=list(NICS[server.driver]["eal_args"]))
                if server.driver is not None else {})
             | shim) + "\n")
