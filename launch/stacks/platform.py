@@ -21,7 +21,7 @@ from . import (DPDK, HUGEPAGE_MOUNTS, PREFIX, RDMA_MODULES, SERVER_ADDRESS, Stac
                hugepages as stack_hugepages, native_owners, require)
 from .native import MTCP_NAMESPACE, MTCP_PORT
 
-GVISOR_OFFLOADS = ("tso", "gso", "gro", "lro")
+GVISOR_OFFLOADS = ("lro",)
 OFFLOAD_FEATURES = {"tso": "tcp-segmentation-offload", "gso": "generic-segmentation-offload",
                     "gro": "generic-receive-offload", "lro": "large-receive-offload", "tx": "tx-checksumming"}
 CALADAN_SYSCTLS = ("vm.max_map_count=16777216", "kernel.shm_rmid_forced=1")
@@ -213,8 +213,8 @@ def server_interface(stack, owners, guest, interface):
     """The server VF's queues and offloads, while it still has its kernel address."""
     guest.call(["ethtool", "-L", interface, "combined", str(native_owners(stack, owners))], "ethtool-queues")
     if stack == "gvisor":
-        # The stack under test must process wire-sized segments; host aggregation would move
-        # per-packet work into the host kernel, outside the measured stack.
+        # TSO, GSO and GRO stay as they are, as with the authors' sandbox. LRO names the size of the
+        # packets it joined only as an average (mlx5), and the stack reckons with that size.
         offloads_off(guest, interface, GVISOR_OFFLOADS)
 
 

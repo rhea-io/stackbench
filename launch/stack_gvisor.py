@@ -2,8 +2,10 @@
 interface, at the interface's MTU, so it needs no hugepages and no module.
 
 The kernel driver keeps the port and the kernel sees every frame too: the interface must have no IPv4 address ("shared"),
-or the kernel answers the clients' SYNs with resets. The library refuses an interface with TSO, GSO, GRO or LRO on
-(stacks/gvisor/bridge/lifecycle.go checkOffloads()). It names no count of retransmitted segments.
+or the kernel answers the clients' SYNs with resets. The library refuses an interface with LRO on
+(stacks/gvisor/bridge/lifecycle.go checkOffloads()). If the interface's GSO is on, the stack hands it large segments;
+the line "gvisor gso: by=host max_size=N" says so when it starts, by=software that the stack cuts them itself. It names
+no count of retransmitted segments.
 
 By default, Netstack limits each TCP connection to a 4 MiB send buffer and a 32 MiB receive buffer.
 Setting GVISOR_SEND_BUFFER fixes the initial and maximum send buffer size and raises the receive limit to 64 MiB.
