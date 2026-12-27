@@ -40,7 +40,7 @@ MANAGER_SECONDS, KILL_SECONDS, COUNT_SECONDS = 20, 10, 10
 POLL = 0.2
 # The output's fields and a process's, with their types; the output needs REQUIRED, a process every one.
 OUTPUT = dict(nic=str, processes=list, modules=list, files=dict, offloads=list, dummy=str, leftovers=list,
-              retransmits=list, ring_losses=list)
+              retransmits=list, ring_losses=list, settings=dict)
 REQUIRED = ("nic", "processes")
 PROCESS = dict(name=str, argv=list, env=dict, cpus=list, ready=dict, stop=str)
 READY = dict(evalsync=bool, log=str, exec=list, exit=int)

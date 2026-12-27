@@ -292,6 +292,13 @@ class SpdkOnCaladanTest(CaladanHost):
         super().setUp()
         self.pages(CALADAN_PAGES, 16)
 
+    def test_settings(self):
+        found = self.output("caladan", cpus=[1, 2, 3], **LOAD, app=dict(blocks=8192), stack=dict(datapath="iokernel"))
+        app = dict(CELL["workload"], threads=1, blocks=8192, max_queue_depth=128, max_io_size=131072)
+        self.assertEqual(found["settings"], dict(
+            app={key: dict(value=value, source="passed") for key, value in app.items()},
+            stack=dict(datapath=dict(value="iokernel", source="passed"), modules=dict(value="", source="passed"))))
+
     def test_on_caladan(self):
         found = self.launch("caladan", cpus=[1, 2, 3], **LOAD)
         self.assertEqual(found["leftovers"], [*self.LEFTOVERS, SPDK_EAL])

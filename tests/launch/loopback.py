@@ -174,7 +174,8 @@ def launched(program, app, cpus, directory, rdma, **changes):
     output = json.loads(found.stdout)
     print(json.dumps(given), found.stdout, sep="\n")
     # the VM has loaded its own modules
-    assert output["nic"] == "kernel" and set(output) - ({"modules"} if rdma else {"ring_losses"}) == {"nic", "processes"}, output
+    expected = {"nic", "processes", "settings"}
+    assert output["nic"] == "kernel" and set(output) - ({"modules"} if rdma else {"ring_losses"}) == expected, output
     (process,) = output["processes"]
     assert process["ready"] == {"evalsync": True}, process
     return process

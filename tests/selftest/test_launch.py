@@ -61,6 +61,7 @@ class Host(unittest.TestCase):
 
     def launch(self, on="linux", **changes):
         output = self.output(on, **changes)
+        self.assertEqual(set(output.pop("settings")), {"app", "stack"})
         if on != "rdma":
             argv = output.pop("ring_losses")
             self.assertTrue(type(argv) is list and argv and all(type(word) is str for word in argv))
@@ -191,6 +192,12 @@ class LaunchTest(Host):
                                      "app, stack")):
             with self.subTest(text=text), self.assertRaisesRegex(StackError, message):
                 launch.launch(CELL, text)
+
+    def test_settings(self):
+        found = self.output(cpus=[1, 2], app=dict(threads=2), port=7000, connections=32)
+        self.assertEqual(found["settings"], dict(stack={}, app=dict(
+            threads=dict(value=2, source="passed"), logging=dict(value=False, source="passed"),
+            port=dict(value=7000, source="passed"), connections=dict(value=32, source="passed"))))
 
     def test_workload_keywords(self):
         for workload, error in ((dict(port=2117, connections=256), "missing.*logging"),

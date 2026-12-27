@@ -92,7 +92,8 @@ class LaunchedCaseTest(CaseTestBase):
         return record
 
     def test_the_plugins_client_phase_runs_against_the_launchers_server(self):
-        record = self.launch(owners=2, code="pathlib.Path(given['dir'], 'app.conf').write_text('x')")
+        settings = dict(app=dict(threads=dict(value=2, source="passed")), stack={})
+        record = self.launch(owners=2, settings=settings, code="pathlib.Path(given['dir'], 'app.conf').write_text('x')")
         self.assertTrue(record["passed"], record)
         self.assertEqual(self.plugin.events, ["prepare", "launched app", "client", "verdict", "cleanup"])
         found = record["launcher"]
@@ -100,6 +101,7 @@ class LaunchedCaseTest(CaseTestBase):
             dir=str(self.tmp / "work/launcher"), address="127.0.0.1", prefix=24, peers=["127.0.0.1"], port=7007,
             connections=256, mtu=1500, cpus=list(range(9)), nic=dict(interface="enp0s3", pci="0000:00:03.0",
                                                              driver="mlx5_core"), app=dict(threads=2, bdev="malloc"), stack={}))
+        self.assertEqual(found["output"]["settings"], settings)
         self.assertEqual(found["output"]["processes"][0]["name"], "app")
         app, = found["processes"]
         self.assertEqual((app["name"], app["stop"], app["exit_status"], app["cpus"]), ("app", "SIGTERM", 0, [0]))

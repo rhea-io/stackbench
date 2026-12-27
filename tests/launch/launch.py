@@ -163,6 +163,11 @@ def launch(cell, text, root=Path("/")):
     host = stack.host(given, configured)
     if name in ("linux", "gvisor"):
         host["ring_losses"] = ring_losses(reported, "rx_out_of_buffer:", cell["ethtool"], "-S", nic["interface"])
+    app_settings = cell["workload"] | given["app"] | dict(port=app.port, connections=app.connections)
+    host["settings"] = {
+        group: {key: dict(value=value, source="passed") for key, value in values.items()}
+        for group, values in (("app", app_settings), ("stack", given["stack"]))
+    }
     leftovers = [*host.get("leftovers", ()), *app.leftovers]
     return host | (dict(leftovers=leftovers) if leftovers else {}) | dict(processes=[
         *stack.before(given, configured),
