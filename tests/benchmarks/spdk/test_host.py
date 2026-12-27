@@ -160,7 +160,7 @@ class PlanTest(unittest.TestCase):
         # on Linux SPDK's own EAL takes 3 GiB of hugepages; on ntcp and TAS SPDK allocates from the stack's
         self.assertEqual((linux["guest_mib"], linux["hugepages_mib"], linux["namespace_mib"]), (32768, 3072, 1024))
         self.assertEqual((ntcp["hugepages_mib"], ntcp["spdk_own_mib"]), (8192, 0))
-        self.assertEqual(tas["hugepages_mib"], 8192 + 8192)
+        self.assertEqual(tas["hugepages_mib"], 8192)
         cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], everything=True)
         self.assertEqual({(case.stack, *PLUGIN.hugepages(case).items()) for case in cases},
                          {(stack, *([(2048, 1536)] if stack in ("linux", "gvisor", "caladan", "vpp") else []))

@@ -156,10 +156,10 @@ FIXED_RECEIVE_BUFFERS = {
 # these with the sources as well.
 CAPPED_RECEIVE_BUFFERS = {
     "tas": dict(maximum=1 << 20, errno="ENOMEM",
-                maximum_by="tas_setsockopt's limit (stacks/tas lib/sockets/control.c:937)",
-                size=1 << 20,
-                by="tcp_rxbuf_len's default, the ring of every connection, tas-dp's arguments naming none (stacks/tas "
-                   "tas/config.c:626)"),
+                maximum_by="tas_setsockopt's limit (stacks/tas lib/sockets/control.c:810)",
+                size=64 << 10,
+                by="tas-dp's --tcp-rxbuf-len (stacks.native.configure()), the ring of every connection (stacks/tas "
+                   "tas/config.c:327)"),
     "fstack": dict(maximum=14913080, errno="ENOBUFS",
                    maximum_by="fstack.ini's kern.ipc.maxsockbuf less the mbufs' overhead "
                               "(stacks/fstack freebsd/kern/uipc_sockbuf.c:66)",

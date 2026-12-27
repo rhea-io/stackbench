@@ -140,15 +140,15 @@ class RootsAndKernelTest(unittest.TestCase):
     def test_hugepages_by_kernel_parameters(self):
         self.assertEqual(stacks.kernel_params("linux"), ())
         self.assertEqual(stacks.kernel_params("gvisor"), ())
-        self.assertEqual(stacks.kernel_params("vpp"), ("hugepagesz=2M", "hugepages=4096"))
-        self.assertEqual(stacks.kernel_params("tas"), ("hugepagesz=2M", "hugepages=4096", "hugepagesz=1G", "hugepages=8"))
+        for stack in ("vpp", "tas"):
+            self.assertEqual(stacks.kernel_params(stack), ("hugepagesz=2M", "hugepages=4096"))
         for stack in ("ix", "mtcp"):
             self.assertEqual(stacks.kernel_params(stack)[2:], ("hugepagesz=1G", "hugepages=2"))
         self.assertEqual(stacks.kernel_params("ntcp"), ("hugepagesz=2M", "hugepages=4096"))
         # those a server takes itself come on top
         self.assertEqual(stacks.kernel_params("linux", {2048: 1536}), ("hugepagesz=2M", "hugepages=1536"))
         self.assertEqual(stacks.kernel_params("tas", {2048: 1536}),
-                         ("hugepagesz=2M", "hugepages=5632", "hugepagesz=1G", "hugepages=8"))
+                         ("hugepagesz=2M", "hugepages=5632"))
         self.assertEqual(stacks.kernel_params("vpp"), ("hugepagesz=2M", "hugepages=4096"))
 
 
@@ -2113,7 +2113,8 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn("USE_JUMBO", self.render("demikernel")[0].env)
         self.assertEqual(json.loads(self.render("ntcp", mtu=9000)[1]["ntcp.json"])["mtu"], 9000)
         self.assertIn("\nhost_mtu 9000\n", self.render("caladan", mtu=9000)[1]["runtime.config"])
-        self.assertIn("--mtu=9000", self.render("tas", mtu=9000)[0].daemon.argv)
+        with self.assertRaisesRegex(stacks.StackError, "tas runs at MTU 1500, not 9000"):
+            self.render("tas", mtu=9000)
         self.assertEqual(self.render("iip", mtu=9000)[0].args[-4:], ["-e", "0", "-m", "9000"])
         # named only where it is not the stack's own
         self.assertNotIn("-m", self.render("iip")[0].args)

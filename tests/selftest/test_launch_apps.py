@@ -88,7 +88,7 @@ class BufferTest(AppHost):
                     options = dict(modules=str(self.tmp / "modules")) if stack == "caladan" else {}
                     output = self.output(stack, cpus=[1, 2, 3], stack=options)
                     app = output["settings"]["app"]
-                    if stack in ("linux", "gvisor", "ntcp"):
+                    if stack in ("linux", "gvisor", "ntcp", "tas"):
                         self.assertEqual(app["buffers"], dict(value=65536, source="passed"))
                         if stack == "ntcp":
                             config = json.loads((self.dir / "ntcp.json").read_text())

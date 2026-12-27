@@ -1028,7 +1028,7 @@ class WindowsTest(unittest.TestCase):
         judge, capped = self.judge_buffers, guest_module.CAPPED_RECEIVE_BUFFERS
         took = "utcp buffers: source port 1 owner 0 requested 2097152 SO_RCVBUF 1048576 (errno 0) SO_SNDBUF 1048576 (errno 0)\n"
         self.assertEqual({stack: (kind["maximum"], kind["size"], kind["errno"]) for stack, kind in capped.items()},
-                         dict(tas=(1 << 20, 1 << 20, "ENOMEM"), fstack=(14913080, 8192, "ENOBUFS")))
+                         dict(tas=(1 << 20, 64 << 10, "ENOMEM"), fstack=(14913080, 8192, "ENOBUFS")))
         for stack, kind in capped.items():
             with self.subTest(stack=stack):
                 # A refusal of a size above the maximum is allowed only if the kept buffer suffices.
@@ -1093,7 +1093,7 @@ BUFFER_SIZES = {"caladan": ("runtime/net/tcp.h", r"^#define TCP_DEFAULT_WIN\s+(\
                 "iip": ("iip/main.c", r"^#define IIP_CONF_TCP_RX_BUF_BYTES\s+\((\d+)U\)"),
                 "demikernel": ("src/rust/runtime/network/config/tcp.rs", r"^ +receive_window_size: (0x\w+),$"),
                 "mtcp": ("mtcp/core.c", r"RBManagerCreate\(mtcp, (CONFIG\.rcvbuf_size), "),
-                "tas": ("tas/config.c", r"^  c->tcp_rxbuf_len = ([\d *]+);$"),
+                "tas": ("tas/config.c", r"parse_int64\(optarg, &(c->tcp_rxbuf_len)\)"),
                 "fstack": ("config.ini", r"^net\.inet\.tcp\.recvspace=(\d+)$")}
 # And each maximum of CAPPED_RECEIVE_BUFFERS (F-Stack's of its constants).
 BUFFER_MAXIMA = {"tas": ("lib/sockets/control.c", r"^    if \(res <= ([\d *]+)\) \{$"),
@@ -1187,14 +1187,14 @@ class ReceiveBuffersSourceTest(unittest.TestCase):
                 self.assertIn(place, buffer["by"])
                 if stack == "mtcp":
                     value = re.search(r"^rcvbuf = (\d+)$", configured[stack], re.M)[1]
+                elif stack == "tas":
+                    value = re.search(r"^--tcp-rxbuf-len=(\d+)$", configured[stack], re.M)[1]
                 self.assertEqual(c_bytes(value), buffer["size"])
         # the defaults hold: the configurations set none
         self.assertNotIn("fifo-size", configured["vpp"])
         self.assertNotRegex(configured["demikernel"], "receive_window_size|window_scale")
         self.assertEqual(re.findall(r"^ +window_scale: (\d+),$", self.source("demikernel", BUFFER_SIZES["demikernel"][0]),
                                     re.M), ["0"])
-        self.assertIn("--ip-addr=", configured["tas"])
-        self.assertNotIn("--tcp-rxbuf-len", configured["tas"])
         self.assertEqual(re.findall(r"^net\.inet\.tcp\.recvspace=(\d+)$", configured["fstack"], re.M), ["8192"])
         self.assertEqual(re.findall(r"^kern\.ipc\.maxsockbuf=(\d+)$", configured["fstack"], re.M), ["16777216"])
 
@@ -1830,8 +1830,8 @@ class WholeCaseTest(unittest.TestCase):
                 ("-fixed", dict(fixed=dict(linux=fixed)), 65535, None),
                 ("-fixed-below", dict(fixed=dict(linux=dict(fixed, size=33343))), 33343,
                  "receive buffer of 33343 bytes is below the 33344 SPDK's transport asked for"),
-                ("-capped", dict(capped=dict(linux=capped)), 1 << 20, None),
-                ("-capped-within", dict(capped=dict(linux=dict(capped, maximum=2 << 20))), 1 << 20,
+                ("-capped", dict(capped=dict(linux=capped)), 64 << 10, None),
+                ("-capped-within", dict(capped=dict(linux=dict(capped, maximum=2 << 20))), 64 << 10,
                  "linux was asked for 2097152 bytes and takes up to 2097152")):
             with self.subTest(run=run):
                 record, _ = self.run_case("linux-1", dict(FAKE_RCVBUF_REFUSED="1"), run=run, **tables)

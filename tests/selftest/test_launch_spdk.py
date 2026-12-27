@@ -198,9 +198,12 @@ class SpdkOnEveryStackTest(AppHost):
         return super().given(**LOAD | dict(mtu=self.mtu) | changes)
 
     def on_each(self, check):
-        """<check>(stack) for every stack with a launcher, at an MTU of 1500, the campaign's, and at 9000."""
+        """<check>(stack) for every stack with a launcher, at an MTU of 1500, the campaign's, and at 9000
+        (except TAS, which runs at MTU 1500 only)."""
         for self.mtu in (1500, 9000):
             for stack in STACKS:
+                if stack == "tas" and self.mtu != 1500:
+                    continue
                 with self.subTest(stack=stack, mtu=self.mtu):
                     check(stack)
 
