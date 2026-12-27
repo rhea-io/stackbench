@@ -3870,7 +3870,11 @@ static enum iip_rc ii_tcp_loss_detected(IIP_TCP_CONN_P conn_id)
 		II_TCP_CONN(conn_id).cc.ssthresh = 2;
 	II_TCP_CONN(conn_id).cc.win = 1;
 	II_TCP_CONN(conn_id).cc.acked_bytes = 0;
+#ifdef NETSTACKBENCH_FIXED
+	II_TCP_CONN(conn_id).sent_seq_when_loss_detected = II_TCP_CONN(conn_id).sent_seq;
+#else
 	II_TCP_CONN(conn_id).sent_seq_when_loss_detected = II_TCP_CONN(conn_id).seq;
+#endif
 	II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_PEER_RX_FAILED;
 	return IIP_ERR_OK;
 }
@@ -3944,15 +3948,26 @@ static enum iip_rc ii_tcp_conn_update_info(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, 
 	if (valid_ack == 2 /* advance */) {
 		II_TCP_CONN(conn_id).retrans_cnt = 0;
 		II_TCP_CONN(conn_id).acked_seq = II_PB(pb_id).tcp.ack_seq;
+#ifdef NETSTACKBENCH_FIXED
+		ii_extent_queue_shrink(&II_TCP_CONN(conn_id).sack, II_TCP_CONN(conn_id).acked_seq); /* before the next segment's SACK */
+#endif
 		II_TCP_CONN(conn_id).dup_ack_received = 0;
 		if (II_TCP_CONN(conn_id).cc.ssthresh > II_TCP_CONN(conn_id).cc.win)
 			II_TCP_CONN(conn_id).cc.win = (II_TCP_CONN(conn_id).cc.win < 65535U ? II_TCP_CONN(conn_id).cc.win + 1 : II_TCP_CONN(conn_id).cc.win);
 		if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED) {
+#ifdef NETSTACKBENCH_FIXED
+			if (!ii_seq_ordered(II_PB(pb_id).tcp.ack_seq, II_TCP_CONN(conn_id).sent_seq_when_loss_detected)) {
+				II_TCP_CONN(conn_id).flags &= ~(II_TCP_CONN_FLAGS_PEER_RX_FAILED | II_TCP_CONN_FLAGS_RETRANSMIT);
+				II_TCP_CONN(conn_id).cc.ssthresh = II_TCP_CONN(conn_id).cc.win;
+			}
+			II_TCP_CONN(conn_id).retx_bytes = 0; /* what was resent has arrived */
+#else
 			if (II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).sent_seq_when_loss_detected || ii_seq_ordered(II_PB(pb_id).tcp.ack_seq, II_TCP_CONN(conn_id).sent_seq_when_loss_detected)) {
 				II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_PEER_RX_FAILED;
 				II_TCP_CONN(conn_id).cc.ssthresh = II_TCP_CONN(conn_id).cc.win;
 				II_TCP_CONN(conn_id).retx_bytes = 0;
 			}
+#endif
 		}
 	}
 	if (!out_of_order && valid_ack /* advance or same */ && ii_seq_ordered(II_TCP_CONN(conn_id).acked_seq, II_TCP_CONN(conn_id).seq))
@@ -5777,6 +5792,14 @@ static enum iip_rc ii_tcp_conn_tx_space(IIP_TCP_CONN_P conn_id, uint32_t *space)
 					*space = win - on_wire;
 			}
 		}
+#ifdef NETSTACKBENCH_FIXED
+		if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED)
+				|| !(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_RETRANSMIT)) { /* new data: all unacknowledged bytes use up the peer's window */
+			uint32_t unacked = II_TCP_CONN(conn_id).sent_seq - II_TCP_CONN(conn_id).acked_seq, left = flow_win > unacked ? flow_win - unacked : 0;
+			if (*space > left)
+				*space = left;
+		}
+#endif
 		return IIP_ERR_OK;
 	}
 }
