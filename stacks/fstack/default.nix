@@ -56,11 +56,15 @@ let
           # tcp_addoptions() reads them only for TOF_TS; for haswell and broadwell, gcc's SLP
           # vectorizer makes one vector of the two, initialized before the again: loop from
           # their unset values, and warns uninitialized. That file's stays a warning as well.
+          # tcp_stacks/rack.c's rack_cong_signal() sets ssthresh_enter and cwnd_enter only outside
+          # recovery, and reads them only if in_rec_at_entry says that it was outside; for
+          # broadwell, gcc warns uninitialized all the same. That file's stays a warning, too.
           # MK_SSP=no: no mk/kern.mk -fstack-protector, as the build rule has hardening off
           # (deps/libs/native's wrapper hook fails a compile with it).
           make -C lib -j "$NIX_BUILD_CORES" libfstack.a CC=gcc MK_SSP=no \
             --eval='ff_ini_parser.o: HOST_CFLAGS += -Wno-error=stringop-truncation' \
             --eval='tcp_output.o: CFLAGS += -Wno-error=uninitialized' \
+            --eval='rack.o: CFLAGS += -Wno-error=uninitialized' \
             '${if build_type == "Debug" then "DEBUG" else "CONF_CFLAGS"}=${flags}${pkgs.lib.optionalString fixed fixedFlag}'
           runHook postBuild
         '';
