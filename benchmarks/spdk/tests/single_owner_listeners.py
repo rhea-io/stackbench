@@ -140,7 +140,8 @@ int main(void) {
 
 spdk = r'''
 enum { MUX_BACKEND_LINUX, MUX_BACKEND_DEMIKERNEL, MUX_BACKEND_SEASTAR,
-       MUX_BACKEND_VPP, MUX_BACKEND_FSTACK, MUX_BACKEND_GVISOR, MUX_BACKEND_OTHER };
+       MUX_BACKEND_VPP, MUX_BACKEND_TAS, MUX_BACKEND_FSTACK, MUX_BACKEND_GVISOR,
+       MUX_BACKEND_OTHER };
 static int mux_backend;
 #define MAX_TMPBUF 1024
 #define PORTNUMLEN 32
@@ -223,7 +224,7 @@ int main(void) {
         check(-1, false, false, SO_REUSEPORT); /* UINT_MAX/unknown is not single owner. */
         check(1, false, true, SO_REUSEPORT);
     }
-    puts("PASS SPDK unit: native Catnip/Seastar/VPP close; other backends require abortive linger; owner/NODELAY/bind guards preserved");
+    puts("PASS SPDK unit: native Catnip/Seastar/VPP/TAS close; other backends require abortive linger; owner/NODELAY/bind guards preserved");
 }
 '''
 
