@@ -241,13 +241,13 @@
  "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/tcp_ring_buffer.c": {
   "sha256": "e214ca5ebb5b99efd15692c17a0055ea3f011637d1129dba0dc9d4ffc26729f2"
  },
- "ntcp-eec9028ce02b954d531b7f99f09ef87d4ec21861/crates/adapters/ntcp-native/src/config.rs": {
+ "ntcp-c9835253afc7dec9a90dd939a665a2811a14d840/crates/adapters/ntcp-native/src/config.rs": {
   "sha256": "5daaebc858be0c0be7add5972d7c7ab631dfb5f0a81be20ce766cbfdcc530215"
  },
- "ntcp-eec9028ce02b954d531b7f99f09ef87d4ec21861/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs": {
+ "ntcp-c9835253afc7dec9a90dd939a665a2811a14d840/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs": {
   "sha256": "d6772516b94ea93d8268eb3d24083baef90ac3bc35471c945ae8cc35af83dc69"
  },
- "ntcp-eec9028ce02b954d531b7f99f09ef87d4ec21861/crates/io/ntcp-io-dpdk/src/host.rs": {
+ "ntcp-c9835253afc7dec9a90dd939a665a2811a14d840/crates/io/ntcp-io-dpdk/src/host.rs": {
   "lines": [
    [
     248,
@@ -257,7 +257,7 @@
   "sha256": "91d88f6b398cfda79a2b918a7488e8a5c03c061f62f03e6cdb15b6c1b9b37a77",
   "upstream_sha256": "bd5540d6d2428d32ff95be10705606dc9885e300ecbefba7c6a1770f38eccda0"
  },
- "ntcp-eec9028ce02b954d531b7f99f09ef87d4ec21861/crates/io/ntcp-io-dpdk/src/native.rs": {
+ "ntcp-c9835253afc7dec9a90dd939a665a2811a14d840/crates/io/ntcp-io-dpdk/src/native.rs": {
   "lines": [
    [
     25,
@@ -267,7 +267,7 @@
   "sha256": "64f571db06bcd830f79b8a6dfab22dd5d0b91a6c1b0d3a2bf5bc134fb1e7bae0",
   "upstream_sha256": "755e8b000a84d1f03d1deb12f2f75ff00f544cbf09ad3640e7e32bc683805d37"
  },
- "ntcp-eec9028ce02b954d531b7f99f09ef87d4ec21861/crates/stacks/ntcp/src/connection.rs": {
+ "ntcp-c9835253afc7dec9a90dd939a665a2811a14d840/crates/stacks/ntcp/src/connection.rs": {
   "lines": [
    [
     409,
@@ -279,9 +279,9 @@
    ]
   ],
   "sha256": "ba9d4af2875b2ca62df19adb089fa67d2f9d3ed563c0e9c0b58e2fd5a0fb14b1",
-  "upstream_sha256": "7152e71df8d4883a578a8fe1281a2bf7976e0170e8ac1a264b908bf6ce110ca2"
+  "upstream_sha256": "bf31f9f07a509413354bc29ca189506a7d98779461d96fbf39e1706b1f058e43"
  },
- "ntcp-eec9028ce02b954d531b7f99f09ef87d4ec21861/crates/stacks/ntcp/src/endpoint.rs": {
+ "ntcp-c9835253afc7dec9a90dd939a665a2811a14d840/crates/stacks/ntcp/src/endpoint.rs": {
   "lines": [
    [
     910,
