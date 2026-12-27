@@ -1,5 +1,6 @@
 {
  "stack": "iip",
+ "note": "Stock is the import commit 0f6a6ac5fe979975fbf9ee97bf5958f44897ce56 (iip cd9daa337d891c49c2fe031abdf9239a0ee38063, iip-dpdk 803247a8db927634672151aafae7cb35f54b1c89).",
  "vendored": [
   "stacks/iip/"
  ],
@@ -12,14 +13,14 @@
     "regex": "^#define NUM_RX_DESC \\((\\d+)\\)$"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
     "regex": "^#define NUM_RX_DESC \\((\\d+)\\)$"
    },
    "observation": {
-    "key": "server log 'configuring port %u with %d queues (tx %u rx %u)'",
+    "key": "server log 'iip: port %u: RX ring %u, TX ring %u, %u mbufs of %u bytes, LRO %s'",
     "checked": "unchecked"
    },
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 128"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 128"
   },
   {
    "setting": "NIC TX descriptors per queue (NUM_TX_DESC)",
@@ -29,106 +30,110 @@
     "regex": "^#define NUM_TX_DESC (\\w+)$"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
     "regex": "^#define NUM_TX_DESC (\\w+)$"
    },
    "differs": true,
    "differs_note": "NUM_RX_DESC on both: 1024 against 128",
    "observation": {
-    "key": "server log 'configuring port %u with %d queues (tx %u rx %u)'",
+    "key": "server log 'iip: port %u: RX ring %u, TX ring %u, %u mbufs of %u bytes, LRO %s'",
     "checked": "unchecked"
    },
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: NUM_RX_DESC"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: NUM_RX_DESC"
   },
   {
    "setting": "mbuf pool entries per socket",
    "category": "H",
    "our": {
     "file": "stacks/iip/main.c",
-    "regex": "uint32_t nb_mbufs = (ring_mbufs \\+ owner_mbufs \\+ app_mbufs);"
+    "regex": "uint32_t mem_size = (RTE_MAX\\([^;]+;\\n\\s*mem_size \\+= \\(II_CONF_POOL_NUM_PB \\+ IIP_DPDK_APP_MBUFS\\) \\* socket_core_cnt\\[i\\]);"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
-    "regex": "rte_pktmbuf_pool_create\\(mempool_name,\\s*(RTE_MAX\\(.+?, 8192U\\)),"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
+    "regex": "uint32_t mem_size = (RTE_MAX\\([^;]+);"
    },
    "observation": {
-    "key": "server log 'mbuf pool for socket %u: %u entries'",
+    "key": "server log 'create mbuf pool for socket %u (%u cores, %u mbufs, cache cnt %u)'",
     "checked": "unchecked"
    },
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: RTE_MAX(rte_eth_dev_count_avail() * rte_lcore_count() * (NUM_RX_DESC + NUM_TX_DESC) * 2, 8192U)"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: RTE_MAX((NUM_RX_DESC + NUM_TX_DESC + 512) * 2 * socket_core_cnt[i], 8192U)"
   },
   {
    "setting": "mbuf pool per-lcore cache",
    "category": "H",
    "our": {
     "file": "stacks/iip/main.c",
-    "regex": "rte_pktmbuf_pool_create\\(mempool_name,\\s*.+,\\s*(\\d+), 0,\\s*0xffff"
+    "regex": "uint32_t cache_size = (\\d+);"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
-    "regex": "rte_pktmbuf_pool_create\\(mempool_name,\\s*.+,\\s*(\\d+), 0,\\s*0xffff"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
+    "regex": "uint32_t cache_size = (\\d+);"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 512"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 512"
   },
   {
    "setting": "mbuf data room",
    "category": "H",
    "our": {
     "file": "stacks/iip/main.c",
-    "regex": "rte_pktmbuf_pool_create\\(mempool_name,\\s*.+,\\s*\\d+, 0,\\s*(0xffff) /\\* large buffer \\*/"
+    "regex": "mem_size, cache_size, 0,\\n\\s*(0xffff) /\\* large buffer \\*/"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
-    "regex": "rte_pktmbuf_pool_create\\(mempool_name,\\s*.+,\\s*\\d+, 0,\\s*(0xffff) /\\* large buffer \\*/"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
+    "regex": "mem_size, cache_size, 0,\\n\\s*(0xffff) /\\* large buffer \\*/"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 0xffff"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 0xffff"
   },
   {
-   "setting": "iip packet-buffer pool per engine (NUM_NETSTACK_PB)",
+   "setting": "iip packet-buffer pool per engine (II_CONF_POOL_NUM_PB)",
    "category": "H",
    "our": {
     "file": "stacks/iip/main.c",
-    "regex": "^#define NUM_NETSTACK_PB \\((\\d+)\\)$"
+    "regex": "^#define II_CONF_POOL_NUM_PB (\\w+)$",
+    "map": {
+     "NUM_NETSTACK_PB": "8192"
+    }
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
-    "regex": "^#define NUM_NETSTACK_PB \\((\\d+)\\)$"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "^#define II_CONF_POOL_NUM_PB \\((\\d+)\\)$"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 8192"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 512 in iip/main.c (backend defined unused NUM_NETSTACK_PB=8192)"
   },
   {
-   "setting": "TCP connection slots per engine (NUM_NETSTACK_TCP_CONN)",
+   "setting": "TCP connection slots per engine (II_CONF_POOL_NUM_TCP_CONN)",
    "category": "arguable",
    "category_note": "table size; no wire effect below the limit",
    "our": {
     "file": "stacks/iip/main.c",
-    "regex": "^#define NUM_NETSTACK_TCP_CONN \\((\\d+)\\)$"
+    "regex": "^#define II_CONF_POOL_NUM_TCP_CONN (\\w+)$",
+    "map": {
+     "NUM_NETSTACK_TCP_CONN": "512"
+    }
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
-    "regex": "^#define NUM_NETSTACK_TCP_CONN \\((\\d+)\\)$"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "^#define II_CONF_POOL_NUM_TCP_CONN \\((\\d+)\\)$"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 512",
-   "differs": "fact",
-   "differs_note": "a fact, not a deviation: our vendored tree's slot count"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 64 in iip/main.c (backend defined unused NUM_NETSTACK_TCP_CONN=512)"
   },
   {
    "setting": "RX/TX burst size (ETH_RX_BATCH / ETH_TX_BATCH)",
    "category": "H",
    "our": {
     "file": "stacks/iip/main.c",
-    "regex": "^#define ETH_RX_BATCH \\((\\d+)\\)\\n#define ETH_TX_BATCH \\((\\d+)\\)$"
+    "regex": "^#define ETH_RX_BATCH \\((\\d+)\\)\\n#endif\\n#ifndef ETH_TX_BATCH\\n#define ETH_TX_BATCH (\\w+)$"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
-    "regex": "^#define ETH_RX_BATCH \\((\\d+)\\)\\n#define ETH_TX_BATCH \\((\\d+)\\)$"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
+    "regex": "^#define ETH_RX_BATCH \\((\\d+)\\)\\n#endif\\n#ifndef ETH_TX_BATCH\\n#define ETH_TX_BATCH (\\w+)$"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 32, 32"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 32, ETH_RX_BATCH"
   },
   {
    "setting": "queue count per port",
@@ -141,7 +146,7 @@
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep (diff-verified)",
+   "differs_note": "same rte_lcore_count() queue setup",
    "observation": "no runtime observation"
   },
   {
@@ -149,14 +154,14 @@
    "category": "H",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "f\"0,\\{server\\.address\\}\", \"-e\", \"(\\d+)\"\\]"
+    "regex": "f\\\"0,\\{server\\.address\\}\\\", \\\"-e\\\", \\\"(\\d+)\\\"\\]"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
-    "regex": "^static int32_t __iosub_max_epoll_wait_ms = (\\d+);"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
+    "regex": "^static int32_t __iosub_max_epoll_wait_ms = (\\d+);$"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 0",
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 0",
    "render": {
     "role": "server",
     "key": "-e"
@@ -167,48 +172,74 @@
    "category": "S",
    "our": {
     "file": "launch/stacks/native.py",
-    "absent": "^(?!.*\\(\\[\\] if server\\.mtu == MTU else \\[\"-m\", str\\(server\\.mtu\\)\\]\\)).*\"-m\""
+    "absent": "^(?!.*\\(\\[\\] if server\\.mtu == MTU else \\[\\\"-m\\\", str\\(server\\.mtu\\)\\]\\)).*\\\"-m\\\""
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
     "absent": "rxmode\\.mtu"
    },
    "differs": false,
-   "differs_note": "neither passes -m nor sets rxmode.mtu: the ethdev default (1500)",
+   "differs_note": "neither passes -m nor sets rxmode.mtu at the default MTU (1500)",
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: unset"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: unset"
   },
   {
-   "setting": "advertised/clamp MSS (IIP_CONF_TCP_OPT_MSS)",
+   "setting": "packet buffer capacity (IIP_OPS_PKT_GET_CAPACITY)",
    "category": "S",
    "our": {
-    "file": "frameworks/socket-mux/src/iip.c",
-    "regex": "^#define IIP_CONF_TCP_OPT_MSS (iip_tcp_mss)$"
+    "file": "stacks/iip/main.c",
+    "regex": "^#define IIP_OPS_PKT_GET_CAPACITY\\(\\) do \\{ iip_ret_len = ([^;]+); \\} while \\(0\\)$"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_OPT_MSS\\s+\\((\\w+)\\)"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
+    "regex": "^#define IIP_OPS_PKT_GET_CAPACITY\\(\\) do \\{ iip_ret_len = ([^;]+); \\} while \\(0\\)$"
    },
-   "differs": false,
-   "differs_note": "iip_tcp_mss starts at iip's 1460 and becomes MTU - 40 (1460 at 1500)",
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 1460U"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 1500 (omits Ethernet header)"
+  },
+  {
+   "setting": "initial MSS (IIP_CONF_TCP_INIT_MSS)",
+   "category": "S",
+   "our": {
+    "file": "stacks/iip/iip/main.c",
+    "regex": "^#define IIP_CONF_TCP_INIT_MSS \\((\\d+)\\)$"
+   },
+   "stock": {
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "^#define IIP_CONF_TCP_INIT_MSS \\((\\d+)\\)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 1460"
+  },
+  {
+   "setting": "TCP path MTU (conn->path_mtu)",
+   "category": "S",
+   "our": {
+    "file": "stacks/iip/iip/main.c",
+    "regex": "II_TCP_CONN\\(conn_id\\)\\.path_mtu = (\\d+);"
+   },
+   "stock": {
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "II_TCP_CONN\\(conn_id\\)\\.path_mtu = (\\d+);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 1360"
   },
   {
    "setting": "TSO segment size (tso_segsz)",
    "category": "S",
    "our": {
     "file": "stacks/iip/main.c",
-    "regex": "tso_segsz = (iip_dpdk_mtu) - \\(PB_IP4.*PB_TCP_HDR_LEN"
+    "regex": "RTE_MBUF_F_TX_TCP_SEG;[\\s\\S]*?tso_segsz = (iip_dpdk_mtu) - l3_hdr_len - l4_hdr_len;"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
-    "regex": "tso_segsz = (1500) - \\(PB_IP4.*PB_TCP_HDR_LEN"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
+    "regex": "RTE_MBUF_F_TX_TCP_SEG;[\\s\\S]*?tso_segsz = (1500) - l3_hdr_len - l4_hdr_len;"
    },
    "differs": false,
-   "differs_note": "iip_dpdk_mtu is 1500 at the default MTU (2c0a24ca)",
+   "differs_note": "iip_dpdk_mtu starts at RTE_ETHER_MTU (1500) unless -m sets jumbo MTU",
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 1500"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 1500"
   },
   {
    "setting": "RSS hash types",
@@ -221,38 +252,23 @@
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep (diff-verified)",
+   "differs_note": "unchanged from import",
    "observation": "no runtime observation"
-  },
-  {
-   "setting": "RX offload RSS_HASH requested",
-   "category": "arguable",
-   "category_note": "hash metadata per packet; CPU only",
-   "our": {
-    "file": "stacks/iip/main.c",
-    "regex": "dev_info\\.rx_offload_capa & (RTE_ETH_RX_OFFLOAD_RSS_HASH);"
-   },
-   "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
-    "regex": "dev_info\\.rx_offload_capa & (RTE_ETH_RX_OFFLOAD_RSS_HASH);"
-   },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: unset"
   },
   {
    "setting": "RX checksum offload request",
    "category": "arguable",
    "category_note": "who validates checksums; CPU only",
    "our": {
-    "manual": "RTE_ETH_RX_OFFLOAD_CHECKSUM & capa"
+    "file": "stacks/iip/main.c",
+    "regex": "nic_conf\\[portid\\]\\.rxmode\\.offloads \\|= (RTE_ETH_RX_OFFLOAD_CHECKSUM & dev_info\\.rx_offload_capa);"
    },
    "stock": {
-    "manual": "all CHECKSUM bits if any capa bit"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
+    "regex": "nic_conf\\[portid\\]\\.rxmode\\.offloads \\|= (RTE_ETH_RX_OFFLOAD_CHECKSUM);"
    },
-   "chosen_or_inherited": "chosen",
-   "differs": false,
-   "differs_note": "equal when the NIC has every checksum bit (unverified for the VF)",
-   "observation": "no runtime observation"
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: requests all RTE_ETH_RX_OFFLOAD_CHECKSUM bits if any bit is supported"
   },
   {
    "setting": "RX checksum verdict when NIC flag is neither GOOD nor BAD",
@@ -260,21 +276,22 @@
    "category_note": "RX validity on the CPU path",
    "our": {
     "file": "stacks/iip/main.c",
-    "regex": "if \\(m->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_BAD\\)\\n\\s*return 0;\\n[\\s\\S]*?return (rte_ipv4_udptcp_cksum_verify)\\(ip,",
+    "regex": "return \\(\\(m->ol_flags & (RTE_MBUF_F_RX_L4_CKSUM_GOOD)\\) \\? true : false\\);",
     "map": {
-     "rte_ipv4_udptcp_cksum_verify": "software verify (6116145b)"
+     "RTE_MBUF_F_RX_L4_CKSUM_GOOD": "GOOD bit only, else checksum-fail"
     }
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
-    "regex": "^\\s*return \\(\\(\\(\\(struct rte_mbuf \\*\\) m\\)->ol_flags & (RTE_MBUF_F_RX_L4_CKSUM_GOOD)\\) \\? 1 : 0\\);$",
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
+    "regex": "return \\(\\(m->ol_flags & (RTE_MBUF_F_RX_L4_CKSUM_GOOD)\\) \\? true : false\\);",
     "map": {
      "RTE_MBUF_F_RX_L4_CKSUM_GOOD": "GOOD bit only, else checksum-fail"
     }
    },
    "differs": "fact",
    "differs_note": "a fact, not a deviation: our vendored tree's checksum branch",
-   "observation": "no runtime observation"
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: GOOD bit only, else checksum-fail"
   },
   {
    "setting": "RX LRO",
@@ -282,13 +299,13 @@
    "category_note": "NIC aggregation",
    "our": {
     "file": "stacks/iip/main.c",
-    "regex": "^#define IIP_DPDK_RX_LRO \\((\\d)\\)$",
+    "regex": "printf\\(\\\"RX LRO: (off)\\\\n\\\"\\);",
     "map": {
-     "0": "off"
+     "off": "off"
     }
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
     "regex": "rxmode\\.offloads \\|= (RTE_ETH_RX_OFFLOAD_TCP_LRO);$",
     "map": {
      "RTE_ETH_RX_OFFLOAD_TCP_LRO": "on if capa"
@@ -298,7 +315,7 @@
     "key": "server log 'iip: port %u: RX ring %u, TX ring %u, %u mbufs of %u bytes, LRO %s'",
     "checked": "unchecked"
    },
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: on if capa"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: on if capa"
   },
   {
    "setting": "TX multi-seg offload",
@@ -311,7 +328,7 @@
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep (diff-verified)",
+   "differs_note": "unchanged from import",
    "observation": "no runtime observation"
   },
   {
@@ -325,7 +342,7 @@
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep (diff-verified)",
+   "differs_note": "unchanged from import",
    "observation": "no runtime observation"
   },
   {
@@ -339,8 +356,23 @@
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep (diff-verified)",
+   "differs_note": "unchanged from import",
    "observation": "no runtime observation"
+  },
+  {
+   "setting": "TX TCP checksum IPv4 metadata",
+   "category": "arguable",
+   "category_note": "mbuf header lengths for hardware L4 checksum offload",
+   "our": {
+    "file": "stacks/iip/main.c",
+    "regex": "m->ol_flags \\|= (RTE_MBUF_F_TX_TCP_CKSUM \\| RTE_MBUF_F_TX_IPV4);"
+   },
+   "stock": {
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/main.c",
+    "regex": "m->ol_flags \\|= (RTE_MBUF_F_TX_TCP_CKSUM);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: sets RTE_MBUF_F_TX_TCP_CKSUM without TX_IPV4 or l2_len/l3_len"
   },
   {
    "setting": "TX TCP TSO offload",
@@ -353,7 +385,7 @@
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep (diff-verified)",
+   "differs_note": "unchanged from import",
    "observation": "no runtime observation"
   },
   {
@@ -362,7 +394,7 @@
    "category_note": "DMA addressing; no wire effect",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "\"--main-lcore\", str\\(target\\[0\\]\\), \"-a\", server\\.pci, \"--iova-mode\", \"(\\w+)\""
+    "regex": "\\\"--main-lcore\\\", str\\(target\\[0\\]\\), \\\"-a\\\", server\\.pci, \\\"--iova-mode\\\", \\\"(\\w+)\\\""
    },
    "stock": {
     "none": "EAL's default: the vendored tree passes no EAL options"
@@ -370,166 +402,187 @@
    "differs": "fact",
    "differs_note": "a fact, not a deviation: the EAL addressing our port runs with",
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: unset",
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: unset",
    "render": {
     "role": "server",
     "key": "--iova-mode"
    }
   },
   {
-   "setting": "window scale (IIP_CONF_TCP_OPT_WS)",
+   "setting": "window scale (my_ws)",
    "category": "S",
    "our": {
     "file": "stacks/iip/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_OPT_WS\\s+\\((\\w+)\\)"
+    "regex": "II_TCP_CONN\\(conn_id\\)\\.flags \\|= II_TCP_CONN_FLAGS_OPT_WS;\\n\\s*II_TCP_CONN\\(conn_id\\)\\.my_ws = (\\d+);\\n\\s*II_TCP_CONN\\(conn_id\\)\\.ws ="
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_OPT_WS\\s+\\((\\w+)\\)"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "II_TCP_CONN\\(conn_id\\)\\.flags \\|= II_TCP_CONN_FLAGS_OPT_WS;\\n\\s*II_TCP_CONN\\(conn_id\\)\\.my_ws = (\\d+);\\n\\s*II_TCP_CONN\\(conn_id\\)\\.ws ="
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 7U"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 7"
   },
   {
-   "setting": "SACK permitted (IIP_CONF_TCP_OPT_SACK_OK)",
+   "setting": "SACK permitted (II_CONF_TCP_OPT_SACK_OK)",
    "category": "S",
    "our": {
     "file": "stacks/iip/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_OPT_SACK_OK\\s+\\((\\w+)\\)"
+    "regex": "^#define II_CONF_TCP_OPT_SACK_OK \\((\\d+)\\)$"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_OPT_SACK_OK\\s+\\((\\w+)\\)"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "^#define II_CONF_TCP_OPT_SACK_OK \\((\\d+)\\)$"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 1U"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 1"
   },
   {
-   "setting": "timestamps (IIP_CONF_TCP_TIMESTAMP_ENABLE)",
+   "setting": "timestamps (II_CONF_TCP_OPT_TS_OK)",
    "category": "S",
    "our": {
     "file": "stacks/iip/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_TIMESTAMP_ENABLE\\s+\\((\\w+)\\)"
+    "regex": "^#define II_CONF_TCP_OPT_TS_OK \\((\\d+)\\)$"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_TIMESTAMP_ENABLE\\s+\\((\\w+)\\)"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "^#define II_CONF_TCP_OPT_TS_OK \\((\\d+)\\)$"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 1"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 1"
   },
   {
-   "setting": "receive window segments (IIP_CONF_TCP_RX_BUF_CNT)",
+   "setting": "default receive window (IIP_CONF_TCP_RX_BUF_CAPACITY)",
    "category": "S",
    "our": {
     "file": "stacks/iip/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_RX_BUF_BYTES\\s+\\((\\w+)\\)"
+    "regex": "^#define IIP_CONF_TCP_RX_BUF_CAPACITY \\((0x[0-9a-fA-F]+)\\)$"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_RX_BUF_CNT\\s+\\((\\w+)\\)"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "^#define IIP_CONF_TCP_RX_BUF_CAPACITY \\((0x[0-9a-fA-F]+)\\)$"
    },
-   "differs": true,
-   "differs_note": "ours is bytes (IIP_CONF_TCP_RX_BUF_CNT is IIP_CONF_TCP_RX_BUF_BYTES over the connection's MSS, rounded up), stock's a fixed segment count",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 512U"
+   "observation": {
+    "key": "server log 'iip: a connection holds %zu bytes to send and %u received'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 0x100000 (1 MiB)"
   },
   {
-   "setting": "initial cwnd (IIP_CONF_TCP_WIN_INIT)",
+   "setting": "small-application receive window (IIP_SOCKET_BUFFERS)",
    "category": "S",
    "our": {
-    "file": "stacks/iip/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_WIN_INIT\\s+\\((\\w+)\\)"
+    "file": "launch/launch.py",
+    "regex": "if buffers == (64 << 10) and name not in \\([^)]*\\\"iip\\\"\\):",
+    "map": {
+     "64 << 10": "65536 (receive only; send stays 7-slot ring)"
+    }
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_WIN_INIT\\s+\\((\\w+)\\)"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "^#define IIP_CONF_TCP_RX_BUF_CAPACITY \\((0x[0-9a-fA-F]+)\\)$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 1"
+   "observation": {
+    "key": "server log 'iip: a connection holds %zu bytes to send and %u received'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 1 MiB receive window; no send-buffer size setting"
   },
   {
-   "setting": "initial ssthresh (IIP_CONF_TCP_SSTHRESH_INIT)",
+   "setting": "send queue slots per connection (II_CONF_TCP_RING_SLOT_LEN)",
    "category": "S",
    "our": {
     "file": "stacks/iip/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_SSTHRESH_INIT\\s+\\((\\w+)\\)"
+    "regex": "^#define II_CONF_TCP_RING_SLOT_LEN \\((\\d+)\\)$"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_SSTHRESH_INIT\\s+\\((\\w+)\\)"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "^#define II_CONF_TCP_RING_SLOT_LEN \\((\\d+)\\)$"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 256"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 8 (7 usable slots)"
+  },
+  {
+   "setting": "initial cwnd (cc.win)",
+   "category": "S",
+   "our": {
+    "file": "stacks/iip/iip/main.c",
+    "regex": "rtt\\.rttvar = 0;\\n\\s*II_TCP_CONN\\(conn_id\\)\\.cc\\.win = (\\d+);"
+   },
+   "stock": {
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "rtt\\.rttvar = 0;\\n\\s*II_TCP_CONN\\(conn_id\\)\\.cc\\.win = (\\d+);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 10"
+  },
+  {
+   "setting": "initial ssthresh (cc.ssthresh)",
+   "category": "S",
+   "our": {
+    "file": "stacks/iip/iip/main.c",
+    "regex": "cc\\.win = 10;\\n\\s*II_TCP_CONN\\(conn_id\\)\\.cc\\.ssthresh = (\\d+);"
+   },
+   "stock": {
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "cc\\.win = 10;\\n\\s*II_TCP_CONN\\(conn_id\\)\\.cc\\.ssthresh = (\\d+);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 65535"
   },
   {
    "setting": "MSL seconds (IIP_CONF_TCP_MSL_SEC)",
    "category": "S",
    "our": {
     "file": "stacks/iip/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_MSL_SEC\\s+\\((\\w+)\\)"
+    "regex": "^#define IIP_CONF_TCP_MSL_SEC \\((\\d+)\\)"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_MSL_SEC\\s+\\((\\w+)\\)"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "^#define IIP_CONF_TCP_MSL_SEC \\((\\d+)\\)"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 1"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 1"
   },
   {
-   "setting": "max retransmissions (IIP_CONF_TCP_RETRANS_CNT)",
+   "setting": "max retransmissions (retrans_r1 / retrans_r2)",
    "category": "S",
    "our": {
     "file": "stacks/iip/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_RETRANS_CNT\\s+\\((\\w+)\\)"
+    "regex": "retrans_r1 = (\\d+);\\n\\s*II_TCP_CONN\\(conn_id\\)\\.retrans_r2 = (\\d+);"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_RETRANS_CNT\\s+\\((\\w+)\\)"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "retrans_r1 = (\\d+);\\n\\s*II_TCP_CONN\\(conn_id\\)\\.retrans_r2 = (\\d+);"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 4"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 3, 12"
   },
   {
-   "setting": "IPv4 TTL (IIP_CONF_IP4_TTL)",
+   "setting": "IPv4 TTL",
    "category": "S",
    "our": {
     "file": "stacks/iip/iip/main.c",
-    "regex": "^#define IIP_CONF_IP4_TTL\\s+\\((\\w+)\\)"
+    "regex": "^\\s*(64), proto,$"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
-    "regex": "^#define IIP_CONF_IP4_TTL\\s+\\((\\w+)\\)"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "^\\s*(64), proto,$"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 64"
-  },
-  {
-   "setting": "RTO",
-   "category": "S",
-   "our": {
-    "manual": "(srtt + 4*rttvar) x 200 ms tick"
-   },
-   "stock": {
-    "manual": "same"
-   },
-   "chosen_or_inherited": "inherited",
-   "differs": false,
-   "differs_note": "sweep (unchanged hunks)",
-   "observation": "no runtime observation"
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 64"
   },
   {
    "setting": "Nagle / TCP_NODELAY",
    "category": "S",
    "our": {
-    "manual": "none; NODELAY accepted as intrinsic (3826ee57)"
+    "manual": "enabled by default; TCP_NODELAY toggles II_TCP_CONN_FLAGS_NAGLE_DISABLED"
    },
    "stock": {
-    "manual": "no Nagle code"
+    "manual": "enabled by default; II_TCP_CONN_FLAGS_NAGLE_DISABLED disables"
    },
-   "chosen_or_inherited": "chosen",
+   "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "neither coalesces",
+   "differs_note": "adapters expose iip's own Nagle flag without changing its default",
    "observation": "no runtime observation"
   },
   {
@@ -541,203 +594,13 @@
     "regex": "^#define IIP_CONF_TCP_CONN_HT_SIZE\\s+\\((\\w+)\\)"
    },
    "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
     "regex": "^#define IIP_CONF_TCP_CONN_HT_SIZE\\s+\\((\\w+)\\)"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 829",
+   "upstream_note": "upstream iip cd9daa33 / iip-dpdk 803247a8: 829",
    "differs": "fact",
    "differs_note": "a fact, not a deviation: our vendored tree's bucket count"
-  },
-  {
-   "setting": "patch: reopen TIME_WAIT 4-tuple on new SYN (ISS bump)",
-   "category": "S",
-   "our": {
-    "manual": "patched (65df12c4)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation"
-  },
-  {
-   "setting": "patch: fast recovery at >= 3 dup ACKs per RX batch",
-   "category": "S",
-   "our": {
-    "manual": "patched (a9be1013)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation"
-  },
-  {
-   "setting": "patch: reject ACK of unsent data; deliver in-order payload with stale ACK",
-   "category": "S",
-   "our": {
-    "manual": "patched (34234a70)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation"
-  },
-  {
-   "setting": "patch: resend a timed-out segment beyond the peer's window",
-   "category": "S",
-   "our": {
-    "manual": "patched (63d7685f)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4: holds the resend back and counts it as sent, so four unsent resends close the connection"
-  },
-  {
-   "setting": "patch: a refused segment's answers keep the connection open",
-   "category": "S",
-   "our": {
-    "manual": "patched (386cca40)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4: clears retrans_cnt only for an ACK that moves the window or acknowledges data, so a peer that answers four resends with a closed window is given up on"
-  },
-  {
-   "setting": "patch: window probe with nothing in flight (persist timer)",
-   "category": "S",
-   "our": {
-    "manual": "patched (9668466b)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4: has no persist timer: only a window update resumes sending, and a lost one hangs the connection for ever"
-  },
-  {
-   "setting": "patch: a connection given up on is reported as timed out",
-   "category": "S",
-   "our": {
-    "manual": "patched (3f14b0cc)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4: calls the closed callback as after a FIN, so the application reads an orderly end of stream; it sends the peer no reset, and neither do we"
-  },
-  {
-   "setting": "patch: sequence of the reset for an unknown connection",
-   "category": "S",
-   "our": {
-    "manual": "patched (b22ea915)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4: resets at its own initial sequence, which the peer ignores"
-  },
-  {
-   "setting": "patch: the reset for a refused SYN acknowledges it",
-   "category": "S",
-   "our": {
-    "manual": "patched (fe44640e)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4: resets without the ACK bit and at its own initial sequence; a peer in SYN-SENT ignores that and tries again until it times out"
-  },
-  {
-   "setting": "patch: no reset in answer to a reset",
-   "category": "S",
-   "our": {
-    "manual": "patched (72ca5aa6)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4: answers a reset for a connection it doesn't have with one of its own, so two iip engines reset each other without end"
-  },
-  {
-   "setting": "patch: our FIN waits for what the embedder still holds",
-   "category": "S",
-   "our": {
-    "file": "stacks/iip/iip/main.c",
-    "regex": "&& !\\((IIP_CONF_TCP_HOLD_FIN)\\(conn\\)\\)$"
-   },
-   "stock": {
-    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
-    "absent": "HOLD_FIN"
-   },
-   "observation": "no runtime observation"
-  },
-  {
-   "setting": "patch: malformed SACK option rejected; SACK sentinel handling",
-   "category": "S",
-   "our": {
-    "manual": "in the import (fad6ffb4)"
-   },
-   "stock": {
-    "manual": "the same"
-   },
-   "chosen_or_inherited": "inherited",
-   "differs": false,
-   "differs_note": "part of the vendored tree's import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4: without it (stacks/iip/tests/rollback/sack-bounds.patch)"
-  },
-  {
-   "setting": "patch: retransmit/duplicate-ACK logic gated on sent-unacked sequence space",
-   "category": "S",
-   "our": {
-    "manual": "in the import (fad6ffb4)"
-   },
-   "stock": {
-    "manual": "the same"
-   },
-   "chosen_or_inherited": "inherited",
-   "differs": false,
-   "differs_note": "part of the vendored tree's import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4: without it (stacks/iip/tests/rollback/sent-unacked-loss.patch)"
   },
   {
    "setting": "bytes per iip_tcp_send (tx_chunk)",
@@ -745,52 +608,32 @@
    "category_note": "segment sizes on the wire follow the writes",
    "our": {
     "file": "frameworks/socket-mux/src/iip.c",
-    "regex": "^    size_t chunk = (tx_chunk\\(s->conn\\));$",
+    "regex": "return (ii_tcp_ipv4_ethernet_emss\\(conn, opt, &emss\\)) == IIP_ERR_OK \\? emss : 0;",
     "map": {
-     "tx_chunk(s->conn)": "one full segment: the connection's MSS less the timestamp option (1448 at MTU 1500, 8948 at 9000)"
+     "ii_tcp_ipv4_ethernet_emss(conn, opt, &emss)": "one full segment: effective MSS for path_mtu 1360 (1308 with TS, 1320 without)"
     }
    },
    "stock": {
     "none": "no shim in the vendored tree"
    },
    "differs": true,
-   "differs_note": "a shim chunk size; upstream's application writes more and iip or TSO cuts the segments",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 63488"
+   "differs_note": "a shim chunk size; one segment per PB on zero-copy TX",
+   "observation": "no runtime observation"
   },
   {
-   "setting": "PSH flag per write",
-   "category": "arguable",
-   "category_note": "a header bit; receiver delivery",
-   "our": {
-    "file": "frameworks/socket-mux/src/iip.c",
-    "regex": "iip_tcp_send\\(current->engine\\.workspace, s->conn, m, (next \\? 0 : 0x08) /\\* PSH \\*/,",
-    "map": {
-     "next ? 0 : 0x08": "on the call's last PB only"
-    }
-   },
-   "stock": {
-    "none": "no shim in the vendored tree; a Linux socket write pushes once, on the last segment it accepted (tcp_sendmsg's tcp_push)"
-   },
-   "differs": false,
-   "differs_note": "a shim behaviour: PSH on the last PB of each write, as Linux's tcp_sendmsg pushes",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream bench-iip a93f859: bench-iip: PSH only on a message's last packet"
-  },
-  {
-   "setting": "pending writes per socket before EAGAIN (TX_LIMIT)",
+   "setting": "pending writes per socket before EAGAIN (TX_RING_MAX)",
    "category": "H",
    "our": {
     "file": "frameworks/socket-mux/src/iip.c",
-    "regex": "^#define TX_LIMIT (\\d+)$"
+    "regex": "^#define TX_RING_MAX \\((.+)\\)$"
    },
    "stock": {
-    "none": "no shim in the vendored tree"
+    "excerpt": "iip-import-0f6a6ac5fe979975fbf9ee97bf5958f44897ce56/iip/main.c",
+    "regex": "^#define II_CONF_TCP_RING_SLOT_LEN \\((\\d+)\\)$"
    },
-   "differs": true,
-   "differs_note": "a shim limit",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream bench-iip a93f859: bench-iip sends directly"
+   "differs": false,
+   "differs_note": "II_CONF_TCP_RING_SLOT_LEN - 1U (7) matches iip's own 8-slot ring capacity",
+   "observation": "no runtime observation"
   },
   {
    "setting": "send buffer and window per connection (SPDK's launcher)",
@@ -800,10 +643,10 @@
     "regex": "^    buffers = (.+)$"
    },
    "stock": {
-    "none": "iip has no send buffer: its caller keeps what iip's packet buffers don't take"
+    "none": "iip has a 1 MiB default receive window and no send buffer beyond its 7-slot ring"
    },
    "differs": true,
-   "differs_note": "32 MiB each way for SPDK alone; the other applications keep TX_LIMIT's segments and iip's window",
+   "differs_note": "launcher passes IIP_SOCKET_BUFFERS=33554432 for SPDK; iip takes no more than its 1 MiB default and keeps the authors' limits",
    "chosen_or_inherited": "chosen",
    "observation": {
     "key": "server log 'iip: a connection holds %zu bytes to send and %u received'",
@@ -811,19 +654,18 @@
    }
   },
   {
-   "setting": "TX admission reserve (TX_CONTROL_PBS)",
+   "setting": "TX admission reserve (free PBs and mbufs)",
    "category": "H",
    "our": {
     "file": "frameworks/socket-mux/src/iip.c",
-    "regex": "^#define TX_CONTROL_PBS \\((.+)\\)$"
+    "regex": "free_pbs\\(w\\) > (\\d+) && mbufs_above\\(pktmbuf_pool\\[io->socketid\\], (\\d+)\\);"
    },
    "stock": {
     "none": "no shim in the vendored tree"
    },
    "differs": true,
    "differs_note": "a shim reserve",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream bench-iip a93f859: bench-iip has none"
+   "observation": "no runtime observation"
   },
   {
    "setting": "RX zero-copy bound (RX_HOLD_MBUFS)",
@@ -880,8 +722,7 @@
    },
    "differs": "n/a",
    "differs_note": "a shim table",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream bench-iip a93f859: bench-iip has no socket table"
+   "observation": "no runtime observation"
   }
  ]
 }
