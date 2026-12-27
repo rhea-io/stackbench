@@ -65,6 +65,8 @@ struct sim_peer {
 
     int established, wnd_known, got_fin, got_rst, refused;
     uint32_t fin_seq;
+    uint32_t rst_seq; /* of IX's latest reset */
+    unsigned rsts;
     /* Counted where IX emits them. */
     unsigned data_segs, fin_segs, fin_data_segs, fin_early_segs;
     unsigned max_data_seg; /* bytes of IX's largest data segment */

@@ -112,21 +112,25 @@ let
             $CC $common $dp -c $f -o "''${f//\//_}.o"
           done
           for f in sockets/sock.c sockets/events.c sockets/epoll.c sockets/fd.c sockets/socket.c \
-                   tests/sim_kern.c tests/partial_recv.c; do
+                   tests/sim_kern.c; do
             $CC $common $sock -c $f -o "''${f//\//_}.o"
           done
-          $CC -fsanitize=address,undefined -no-pie -o partial_recv *.o $(pkg-config --libs libdpdk) -lm -lpthread
+          for t in partial_recv client_close; do
+            $CC $common $sock -no-pie -o $t tests/$t.c *.o $(pkg-config --libs libdpdk) -lm -lpthread
+          done
           runHook postBuild
         '';
         doCheck = true;
         checkPhase = ''
           runHook preCheck
-          ASAN_OPTIONS=detect_leaks=0 ./partial_recv | tee partial_recv.log
+          export ASAN_OPTIONS=detect_leaks=0
+          ./partial_recv | tee partial_recv.log
+          ./client_close | tee client_close.log
           runHook postCheck
         '';
         installPhase = ''
           runHook preInstall
-          install -Dm644 partial_recv.log -t $out
+          install -Dm644 partial_recv.log client_close.log -t $out
           runHook postInstall
         '';
       };

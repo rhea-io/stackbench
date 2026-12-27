@@ -428,7 +428,6 @@ static void mark_dead(struct tcpapi_pcb *api, unsigned long cookie, int cause)
 	}
 
 	api->alive = false;
-	api->pcb = NULL;
 }
 
 static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
@@ -489,6 +488,11 @@ static void on_err(void *arg, err_t err)
 		mark_dead(api, cookie, TCP_DEAD_RST);
 	else if (err == ERR_CLSD)
 		mark_dead(api, cookie, TCP_DEAD_FIN);
+	else
+		return;
+	/* lwIP frees the PCB now. After a FIN (on_recv()) it stays, for
+	 * bsys_tcp_close() to reset. */
+	api->pcb = NULL;
 }
 
 static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t len)

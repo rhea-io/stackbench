@@ -551,6 +551,8 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 
 	if (flags & TCP_RST) {
 		p->got_rst = 1;
+		p->rst_seq = seq;
+		p->rsts++;
 		p->established = 0;
 		return;
 	}
