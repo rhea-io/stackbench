@@ -260,8 +260,11 @@ impl Sender {
         } else {
             for mut buf in bufs.into_iter() {
                 cb.sender.unsent_next_seq_no = cb.sender.unsent_next_seq_no + (buf.len() as u32).into();
+                // Older bytes that wait, in the queue or taken from it, leave first.
                 #[cfg(feature = "fixed")]
-                if cb.sender.send_window.get() == 0 {
+                if cb.sender.send_window.get() == 0
+                    || cb.sender.send_next_seq_no.get() + (buf.len() as u32).into() != cb.sender.unsent_next_seq_no
+                {
                     cb.sender.unsent_queue.push(buf);
                     continue;
                 }
@@ -418,7 +421,7 @@ impl Sender {
         probe: DemiBuffer,
     ) -> Result<(), Fail> {
         #[cfg(feature = "fixed")]
-        let seq = cb.sender.send_next_seq_no.get();
+        let (seq, probe) = (cb.sender.send_next_seq_no.get(), Self::own_copy(&probe));
         // Update SND.NXT.
         cb.sender.send_next_seq_no.modify(|s| s + SeqNumber::from(1));
 
@@ -486,6 +489,13 @@ impl Sender {
         }
     }
 
+    // The rest of a buffer that was cut gets its headers written in front of it, over the part that was sent. That part
+    // may have to be sent again, or not have been read by the card yet, so it needs memory of its own.
+    #[cfg(feature = "fixed")]
+    fn own_copy(sent: &DemiBuffer) -> DemiBuffer {
+        DemiBuffer::from_slice_with_headroom(sent, MAX_HEADER_SIZE).expect("a segment should fit a buffer")
+    }
+
     // Takes a segment and attempts to send it. The buffer must be non-zero length and the function returns the number
     // of bytes sent.
     fn send_segment(
@@ -515,6 +525,12 @@ impl Sender {
         let segment_data = segment
             .split_front(frame_size_bytes)
             .expect("Should be able to split within the length of the buffer");
+        #[cfg(feature = "fixed")]
+        let segment_data = if segment.is_empty() {
+            segment_data
+        } else {
+            Self::own_copy(&segment_data)
+        };
 
         let segment_data_len = segment_data.len() as u32;
 
