@@ -84,6 +84,15 @@ let
 
           sys.exit(launch.main(json.loads(${builtins.toJSON (builtins.toJSON cell)}), *sys.argv[1:]))
         '';
+        # Every program of the variant finds its libraries without a LD_LIBRARY_PATH: the runner sets none.
+        checkPhase = ''
+          for program in $(find ${cell.variant}/ -type f -perm -u+x -path '*bin/*'); do
+            if env -i ${pkgs.glibc.bin}/bin/ldd $program 2>/dev/null | grep 'not found'; then
+              echo "$program doesn't find its libraries" >&2
+              exit 1
+            fi
+          done
+        '';
       };
     in
     package // {
