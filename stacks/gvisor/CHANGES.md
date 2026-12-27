@@ -2,18 +2,88 @@
 
 Authors' release: [release-20261226.0](https://github.com/gvisor/gvisor/tree/release-20261226.0). Settings aren't listed here; they are in the launcher ([`launch/`](../../launch)).
 
-This is `gvisor`: the authors' release and what it needs to run here. **None of the authors' source files is changed.** A second version, `gvisor-fixed`, will add repairs of the faults named at the end. It isn't ready yet.
+There are two versions. `gvisor` is the authors' release and what it needs to run here. `gvisor-fixed` adds four repairs. Both are built from the same files: the repairs are in three of the authors' source files, behind the build tag `fixed`. **Without the tag, the compiled machine code is the same, byte for byte, as without the repairs.**
 
-| | Change | In `gvisor` | Commit |
-|---|---|:-:|---|
-| **Fixes** | none | | |
-| **Integration** | | | |
-| I1 | Build the TCP stack as a C library | ✓ | [e6fa03e](https://github.com/rhea-io/stackbench/commit/e6fa03effd6dd43144a29a7496112db1586e49d7) |
-| I2 | Connect the stack to the network card | ✓ | [db8612b](https://github.com/rhea-io/stackbench/commit/db8612b0d268405b821d1e6aa67e27cc1d89224f) |
-| I3 | Give C applications sockets and `epoll` | ✓ | [59f94d6](https://github.com/rhea-io/stackbench/commit/59f94d6195e3aa95854cc316e164266331fed1ac) |
-| I5 | Let the launcher set the size of both buffers | ✓ | [efc6853](https://github.com/rhea-io/stackbench/commit/efc6853315fda18ff4e64be95c42f7114b636d32), [4609dc0](https://github.com/rhea-io/stackbench/commit/4609dc02420322274414205703c8757a2c2c3801) |
-| I6 | Let the card split and join segments | ✓ | [58109b2](https://github.com/rhea-io/stackbench/commit/58109b2fe13524a378b16ad6c00206f97b1ffdfb), [9c8e20e](https://github.com/rhea-io/stackbench/commit/9c8e20e849142aaba87dcbd137746172f4b72d28) |
-| **Improvements** | none | | |
+| | Change | In `gvisor` | In `gvisor-fixed` | Commit |
+|---|---|:-:|:-:|---|
+| **Fixes** | | | | |
+| F1 | Resend lost segments without one timeout each | | ✓ | [9398e6a](https://github.com/rhea-io/stackbench/commit/9398e6af6028e7771665be519aac6f38ea9d4218) |
+| F2 | Keep the loss timer running when nothing is sent | | ✓ | [70c5e1b](https://github.com/rhea-io/stackbench/commit/70c5e1b1b165d586ebd49575277a1e56d05bacb4) |
+| F3 | Don't resend what the other side has | | ✓ | [4c1f40b](https://github.com/rhea-io/stackbench/commit/4c1f40bf39810cff010ea8fa86bb34d208e85b26) |
+| F4 | Resend into a window smaller than one packet | | ✓ | [21339e3](https://github.com/rhea-io/stackbench/commit/21339e392aef1fee446e0efb62b935f7734288ca) |
+| **Integration** | | | | |
+| I1 | Build the TCP stack as a C library | ✓ | ✓ | [e6fa03e](https://github.com/rhea-io/stackbench/commit/e6fa03effd6dd43144a29a7496112db1586e49d7) |
+| I2 | Connect the stack to the network card | ✓ | ✓ | [db8612b](https://github.com/rhea-io/stackbench/commit/db8612b0d268405b821d1e6aa67e27cc1d89224f) |
+| I3 | Give C applications sockets and `epoll` | ✓ | ✓ | [59f94d6](https://github.com/rhea-io/stackbench/commit/59f94d6195e3aa95854cc316e164266331fed1ac) |
+| I4 | Offer every packet to packet sockets inside the stack, as `runsc` does | ✓ | ✓ | [e8dcfbb](https://github.com/rhea-io/stackbench/commit/e8dcfbb31ac2a231bac873dd4611d0c5734d1fbe) |
+| I5 | Let the launcher set the size of both buffers | ✓ | ✓ | [efc6853](https://github.com/rhea-io/stackbench/commit/efc6853315fda18ff4e64be95c42f7114b636d32), [4609dc0](https://github.com/rhea-io/stackbench/commit/4609dc02420322274414205703c8757a2c2c3801) |
+| I6 | Let the card split and join segments | ✓ | ✓ | [58109b2](https://github.com/rhea-io/stackbench/commit/58109b2fe13524a378b16ad6c00206f97b1ffdfb), [9c8e20e](https://github.com/rhea-io/stackbench/commit/9c8e20e849142aaba87dcbd137746172f4b72d28) |
+| **Improvements** | none | | | |
+
+## Fixes
+
+We tested the fixes on one machine, not over a real network card.
+
+### F1 · Resend lost segments without one timeout each
+- **Problem:** after a burst of losses, TCP can wait for a full timeout again and again before it resends the rest. Sometimes it never resends, and the connection stands still.
+- **Reason:** lost segments still count as under way and fill the congestion window, while some segments sent again aren't counted. The timer for resending depends on this count, which can be 0 while data is unacknowledged.
+- **Change:** count a lost segment only once it is sent again, and keep its "lost" mark when it is split. Run a timer as long as anything is unacknowledged (RFC 6298, RFC 6675, RFC 8985).
+- **Test:** we dropped 40 to 95 segments in a row between two copies of the stack in one program, with one processor for Go and an MTU of 1,500. The last two rows are from tests with a simulated clock.
+
+  | | Original | Fixed |
+  |---|---|---|
+  | Tries that needed more than one timeout | 19 of 293 | 0 of 300 |
+  | Timeouts in these tries | 11 to 44 | no such try |
+  | Longest time until all data arrived | 10 s | 0.24 s |
+  | Timeouts after 77 packets in a row were lost | 35 | 1 |
+  | Time until all data arrived, with half of the packets lost and then lost again | over a minute | 0.24 s |
+
+- **Needed by:** every server that sends several packets at once, above all the storage server (SPDK): an answer of 128 KiB is about 90 packets, and a full queue on the way drops dozens in a row.
+- **Side effect:** when the network has room, repair can take longer than before; the commit has our simulated figures. A storage server (SPDK) with 16 busy connections handled about 20 % fewer operations per second over a virtual link. We measured that with the first form of this fix, on the version we used before (gVisor of [5 March 2024](https://github.com/gvisor/gvisor/commit/d272e9e5524ddd39132d71d4d1adee26d72426db)).
+- **Upstream:** not fixed. Issue [#18418](https://github.com/gvisor/gvisor/issues/18418) describes the missing timer; the open proposals [#17868](https://github.com/gvisor/gvisor/pull/17868), [#18706](https://github.com/gvisor/gvisor/pull/18706) and [#18715](https://github.com/gvisor/gvisor/pull/18715) cover the other parts.
+- **Commit:** [9398e6a](https://github.com/rhea-io/stackbench/commit/9398e6af6028e7771665be519aac6f38ea9d4218)
+
+### F2 · Keep the loss timer running when nothing is sent
+- **Problem:** when a reply is lost, the server can stop answering on that connection for more than 10 s.
+- **Reason:** a timer tells TCP to resend the lost reply. gVisor restarts it whenever the application writes, even if TCP can't send anything at that moment. A busy server writes so often that the timer never fires.
+- **Change:** restart the timer only when new data is sent or acknowledged, as RFC 8985 says and Linux does. Stop it while the other side has no room and TCP only asks whether it has some again.
+- **Test:** with a simulated clock and one write per millisecond, the original doesn't resend within the 42 ms after which it should; the fixed version does. We measured the effect on servers over a virtual link, with the version we used before (gVisor of [5 March 2024](https://github.com/gvisor/gvisor/commit/d272e9e5524ddd39132d71d4d1adee26d72426db)) and the first form of F1 on both sides. Clients sent 22,000 requests per second over 256 connections for 30 s, and we looked for the longest time in which a connection got no answer.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | DNS server (Knot), earlier version | 12.9 s | 0.4 s |
+  | Web server (h2o), earlier version | 12.8 s | 0.7 s |
+
+- **Needed by:** servers that write while earlier answers are still on the way: the DNS server (Knot), the web server (h2o), memcached and masstree with several requests open on a connection.
+- **Side effect:** none found. For the DNS server with one request open per connection, a loss of a few percent can't be ruled out: it answered 2.3 % fewer requests in the mean of 10 pairs of runs, and single pairs differed by -22 to +11 %.
+- **Upstream:** not fixed, and we found no proposal.
+- **Commit:** [70c5e1b](https://github.com/rhea-io/stackbench/commit/70c5e1b1b165d586ebd49575277a1e56d05bacb4)
+
+### F3 · Don't resend what the other side has
+- **Problem:** after losses, TCP sends many packets again that have arrived, and more at once than its congestion window allows. RFC 5681 forbids that: the window keeps a network that is already losing packets from getting even more.
+- **Reason:** gVisor handles up to 64 KiB as one large segment. The other side may have some of its packets and lack others. gVisor only asked whether it has the whole segment, and then sent all of it again. Packets that have arrived don't count as under way, so there always seemed to be room for more.
+- **Change:** take one packet at a time from a lost segment, and ask for each whether the other side has it.
+- **Test:** we simulated a transfer in which one packet in six is lost.
+
+  | | Original | With F1 and F2 | Fixed |
+  |---|---|---|---|
+  | Packets sent again for 13 lost | 87 | 76 | 13 |
+  | Most packets beyond the window | 78 | 63 | 0 |
+
+- **Needed by:** the storage server (SPDK), whose answers of 128 KiB leave as large segments. The small answers of the other servers seldom do.
+- **Side effect:** when many packets are lost, repair can take a little longer, because TCP no longer sends more than it may. The commit has our simulated figures. We didn't measure a server.
+- **Upstream:** not fixed. The open proposal [#17662](https://github.com/gvisor/gvisor/pull/17662) should cover the same fault; we haven't tried it.
+- **Commit:** [4c1f40b](https://github.com/rhea-io/stackbench/commit/4c1f40bf39810cff010ea8fa86bb34d208e85b26)
+
+### F4 · Resend into a window smaller than one packet
+- **Problem:** a connection can stand still for good after two packets are lost: the last full packet that the client had room for, and the client's message that it has room again.
+- **Reason:** while packets are unacknowledged, gVisor sends nothing into a window smaller than one packet, not even a lost packet again. The client announces its room only once and then waits for data. gVisor asks for room only if the window is 0.
+- **Change:** resend as much of the lost packet as fits, as Linux does. New data still waits for room for a whole packet.
+- **Test:** we simulated a client that offers its window as ours does, and an answer of 128 KiB. With both packets lost, the original stood still until we stopped it after 20 minutes. With the fix everything had arrived after 0.26 s, and every byte was right.
+- **Needed by:** the storage server (SPDK), whose answers fill the client's first window of 64 KiB.
+- **Side effect:** none found. We didn't measure a server.
+- **Upstream:** not fixed. Issue [#18616](https://github.com/gvisor/gvisor/issues/18616) describes the fault; we found no proposal.
+- **Commit:** [21339e3](https://github.com/rhea-io/stackbench/commit/21339e392aef1fee446e0efb62b935f7734288ca)
 
 ## Integration
 
@@ -36,6 +106,11 @@ This is `gvisor`: the authors' release and what it needs to run here. **None of 
 - **Change:** an adapter that translates calls, errors and events. It holds no TCP logic.
 - **Commit:** [59f94d6](https://github.com/rhea-io/stackbench/commit/59f94d6195e3aa95854cc316e164266331fed1ac)
 
+### I4 · Offer every packet to packet sockets inside the stack, as `runsc` does
+- **Reason:** `runsc` turns this on for each of its network interfaces. In the library it's off by default, and we had no reason to differ.
+- **Change:** turn it on (`DeliverLinkPackets`). Our stack has no packet sockets, so nothing receives these packets; the stack only looks for such a socket once per packet.
+- **Commit:** [e8dcfbb](https://github.com/rhea-io/stackbench/commit/e8dcfbb31ac2a231bac873dd4611d0c5734d1fbe)
+
 ### I5 · Let the launcher set the size of both buffers
 - **Reason:** where our experiments need a certain buffer size, every stack should have the same one. gVisor's own buffers start at 1 MiB and grow.
 - **Change:** two settings in bytes, `GVISOR_SEND_BUFFER` and `GVISOR_RECEIVE_BUFFER`. Each fixes the size for every connection; without them nothing changes. gVisor lets the other side send half of the receive buffer ahead, so 64 KiB under way needs a receive buffer of 128 KiB.
@@ -49,8 +124,31 @@ This is `gvisor`: the authors' release and what it needs to run here. **None of 
 - **Test:** over a virtual link that loses 1 % of the packets, 8 MiB arrived complete and in order each way. About 5,900 packets came in as 270 to 420 segments.
 - **Commits:** [58109b2](https://github.com/rhea-io/stackbench/commit/58109b2fe13524a378b16ad6c00206f97b1ffdfb) (stack), [9c8e20e](https://github.com/rhea-io/stackbench/commit/9c8e20e849142aaba87dcbd137746172f4b72d28) (launcher), [87a81e5](https://github.com/rhea-io/stackbench/commit/87a81e59031009429c8c59eb1d27d1e09b1efa24) and [fe23e19](https://github.com/rhea-io/stackbench/commit/fe23e190633b6833aa88a5df7c6c3cf798edb373) (tests)
 
-## Known faults, not repaired in this version
+## Improvements
 
-- **After a burst of losses, TCP can need one timeout after another.** It resends a few segments, then waits for a full timeout before the next. We dropped 40 to 95 segments in a row between two copies of the stack in one program, with one processor for Go and an MTU of 1,500. In 19 of 293 tries this release needed 11 to 44 timeouts of about 0.2 s until all had been resent, in the others one.
-- **A lost reply can be resent very late.** The timer that notices the loss starts again whenever the application writes, even if TCP can't send anything at that moment. A test with a simulated clock shows it in this release. In the version we used before, an older release with changes of ours, a busy DNS server (Knot) on a virtual link left a connection without an answer for up to 12.9 s.
-- **After losses a connection can be left without a resend timer.** Whether the timer runs depends on an estimate of the packets under way, and that estimate can be 0 while data is still unacknowledged. A simulated test shows it in this release. Reported as [#18418](https://github.com/gvisor/gvisor/issues/18418).
+None.
+
+## Known faults of the original
+
+`gvisor` still has these faults; `gvisor-fixed` repairs them.
+
+- **After a burst of losses, TCP can need one timeout after another.** In 19 of 293 tries it needed 11 to 44 timeouts of about 0.2 s until everything had been resent. It happens when a server sends dozens of packets at once and a full queue drops many in a row. Repaired by F1.
+- **After losses a connection can be left without a resend timer, and then stands still.** Whether the timer runs depends on an estimate of the packets under way, which can be 0 while data is unacknowledged ([#18418](https://github.com/gvisor/gvisor/issues/18418)). It happens when many packets under way are lost, whatever the application does. Repaired by F1.
+- **A lost reply can be resent very late.** Each write starts the timer again that notices the loss. It happens when an application goes on writing to a connection that can't send at the moment, as a server does whose client has many requests open. A busy DNS server (Knot) left a connection without an answer for up to 12.9 s; we measured that on an older release with changes of ours. Repaired by F2.
+- **After losses, TCP can send again what has arrived, and more than its congestion window allows.** In a simulation it had 78 packets too many under way. It happens when an application sends answers of many packets and a few of them are lost. Repaired by F3.
+- **A connection can stand still for good if its client has room for less than one packet** ([#18616](https://github.com/gvisor/gvisor/issues/18616)). TCP doesn't resend a lost packet into so little room, and it doesn't ask the client again either. It happens when two packets are lost: the last full packet that the client had room for, and the client's message that it has room again. If only that message is lost, the connection goes on after 201 ms, with every byte right. The storage server (SPDK) can meet the fault while its client's window is still 64 KiB. Repaired by F4.
+
+## Known faults we don't repair
+
+Both versions have these faults, except the last.
+
+- **TCP can still exceed its congestion window for a moment.** A timeout sets the count of packets under way to 0. If a repair begins right after it, TCP doesn't count them again and sends too much once. It happens when an application sends many packets and a timeout fires while some of them, or the client's acknowledgements, are still on the way. We leave it because it is a single burst. TCP still keeps to the room that the client offers; our client drops anything beyond that room, and TCP sends it again.
+- **A second loss can be resent late.** TCP may send nothing until the next acknowledgement or timeout. It happens when more packets are lost while a repair is under way. We leave it because the timer always ends the wait, and open proposals cover it ([#17868](https://github.com/gvisor/gvisor/pull/17868), [#18715](https://github.com/gvisor/gvisor/pull/18715)).
+- **TCP can count too many packets as under way and send less than it may** ([#14092](https://github.com/gvisor/gvisor/issues/14092)). It happens when the network reorders packets on a connection that is never idle. We leave it because a fix is already proposed ([#17684](https://github.com/gvisor/gvisor/pull/17684)).
+- **After a timeout, TCP can count too many packets as under way** ([#17830](https://github.com/gvisor/gvisor/issues/17830), fifth case). It happens when a timeout fires during a repair. We leave it because the count is right again as soon as everything is acknowledged, or with the next repair or timeout. The other four cases need a path whose packet size limit falls during a connection; ours is fixed.
+- **After losses, TCP can take a late packet for a lost one too early.** It keeps a wrong count of the packets that arrived out of order. It happens when packets are lost and later ones are reordered. We leave it because it hardly matters: with 1 to 17 % of the packets lost, a right count changed the time of simulated transfers by at most 0.5 %.
+- **TCP can send more than the client has room for.** It takes the room from the acknowledgement that arrives last, even if that is the older one. It happens when the network reorders a client's acknowledgements while its room shrinks. In a simulation TCP sent 12,780 bytes too many. We leave it because the bytes stay right: our client drops what it has no room for, and TCP sends it again.
+- **A full send queue in the stack counts as sent.** TCP takes a refused packet for a lost one, can run two timers at once, and closes the connection after 15 refused resends. On a simulated clock that took 200 ms. It happens when 1,000 packets wait: with a card that doesn't split large segments, when an application sends more than 1,000 small answers at once, or on a link that stands still while much is sent. We leave it because TCP sends the refused packets again: with small answers and a link that stopped now and then, no connection was closed. Large answers don't fill the queue, because our card splits the segments.
+- **A connection is closed after 15 questions to a client without room, although the client answered each.** It happens only if every answer acknowledges new data and still offers no room. We leave it because our clients take at most 1,023 more bytes after they have said that.
+- **The room that the stack offers can shrink by less than one step of its window field,** which is 2,048 bytes for the storage server (SPDK) and less for the others. RFC 7323 allows it, and the stack still accepts everything up to the furthest point it ever offered. It happens while an application leaves data unread. It harms only a client that drops data or resets the connection when its room shrinks by so little. We leave it because our client sends such data again.
+- **Only `gvisor-fixed`: one test hung for almost 10 minutes, and we don't know why.** The link stood still, the card didn't split segments, and the test was meant to fill the send queue. The build had F1 and F2, but not F3. In 160 more tries it didn't happen again, but hardly any of them filled the queue.
