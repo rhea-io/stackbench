@@ -18,7 +18,10 @@ let
         "Caladan: native IAS is required; SPDK and hardware timestamps are excluded";
       let
         stdenv = libs.selectStdenv { inherit compiler profiling sanitizer build_type; };
-        dpdk = libs.makeDPDK { inherit compiler profiling sanitizer build_type; };
+        dpdk = libs.makeDPDK {
+          version = "26.03";
+          inherit compiler profiling sanitizer build_type;
+        };
         # Upstream .gitmodules points deps/pcm to opcm/pcm; match its gitlink.
         pcm = stdenv.mkDerivation {
           pname = "caladan-pcm";
@@ -142,7 +145,7 @@ let
         version = "0-unstable-bdb4dde";
         # Stackbench's simulated tests (./tests/sim) are not part of the build.
         src = pkgs.lib.cleanSourceWith {
-          src = pkgs.lib.cleanSource ./.;
+          src = libs.sourceOf ./.;
           filter = path: _type: path != toString ./tests/sim;
         };
         nativeBuildInputs = with pkgs; [ cmake ninja pkg-config ];
@@ -165,6 +168,7 @@ let
         dontStrip = profiling || libs.buildType.debug build_type;
         # Tests need a configured host (hugepages, ksched and/or an IOKernel).
         doCheck = false;
+        passthru.dpdk = dpdk;
         # Kept out of doCheck so every Caladan configuration builds as before:
         # nix build .#stacks.caladan.default.tests.iokcores
         # nix build .#stacks.caladan.default.tests.directpath-build
