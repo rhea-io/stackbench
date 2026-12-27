@@ -16,13 +16,18 @@ package stack
 
 import (
 	"fmt"
+	"net/netip"
 	"reflect"
+	"slices"
+	"sort"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
+// +stateify savable
 type linkResolver struct {
 	resolver LinkAddressResolver
 
@@ -34,29 +39,52 @@ var _ NetworkDispatcher = (*nic)(nil)
 
 // nic represents a "network interface card" to which the networking stack is
 // attached.
+//
+// +stateify savable
 type nic struct {
 	NetworkLinkEndpoint
 
-	stack   *Stack
-	id      tcpip.NICID
-	name    string
+	stack *Stack
+	id    tcpip.NICID
+	// name is stored atomically for lock free reads during packet delivery.
+	name    atomic.Pointer[string] `state:".(string)"`
+	kind    string
 	context NICContext
+
+	// minMTU and maxMTU are immutable bounds on MTU changes. Zero means that
+	// the corresponding bound is unrestricted.
+	minMTU uint32
+	maxMTU uint32
+
+	// multicast indicates whether the interface reports multicast support.
+	multicast atomicbitops.Bool
 
 	stats sharedStats
 
 	// enableDisableMu is used to synchronize attempts to enable/disable the NIC.
 	// Without this mutex, calls to enable/disable the NIC may interleave and
 	// leave the NIC in an inconsistent state.
-	enableDisableMu nicRWMutex
+	enableDisableMu nicRWMutex `state:"nosave"`
 
 	// The network endpoints themselves may be modified by calling the interface's
 	// methods, but the map reference and entries must be constant.
-	networkEndpoints          map[tcpip.NetworkProtocolNumber]NetworkEndpoint
+	networkEndpoints          map[tcpip.NetworkProtocolNumber]NetworkEndpoint `state:"wait"`
 	linkAddrResolvers         map[tcpip.NetworkProtocolNumber]*linkResolver
 	duplicateAddressDetectors map[tcpip.NetworkProtocolNumber]DuplicateAddressDetector
 
+	// disabledNetworkProtocols indicates network protocols disabled on
+	// this NIC.
+	//
+	// +checklocks:enableDisableMu
+	disabledNetworkProtocols []tcpip.NetworkProtocolNumber
+
 	// enabled indicates whether the NIC is enabled.
 	enabled atomicbitops.Bool
+
+	// adminDown indicates whether the NIC is administratively down, i.e. its
+	// IFF_UP flag is cleared. A NIC that is administratively up stays disabled
+	// while external networking is paused, unless it is a loopback NIC.
+	adminDown atomicbitops.Bool
 
 	// spoofing indicates whether the NIC is spoofing.
 	spoofing atomicbitops.Bool
@@ -68,8 +96,8 @@ type nic struct {
 	// complete.
 	linkResQueue packetsPendingLinkResolution
 
-	// packetEPsMu protects annotated fields below.
-	packetEPsMu packetEPsRWMutex
+	// packetEPsMu protects packetEPs.
+	packetEPsMu packetEPsRWMutex `state:"nosave"`
 
 	// eps is protected by the mutex, but the values contained in it are not.
 	//
@@ -78,7 +106,23 @@ type nic struct {
 
 	qDisc QueueingDiscipline
 
-	gro groDispatcher
+	// deliverLinkPackets specifies whether this NIC delivers packets to
+	// packet sockets. It is immutable.
+	//
+	// deliverLinkPackets is off by default because some users already
+	// deliver link packets by explicitly calling nic.DeliverLinkPackets.
+	deliverLinkPackets bool
+
+	// Primary is the main controlling interface in a bonded setup.
+	Primary *nic
+
+	// experimentIPOptionEnabled indicates whether the NIC supports the
+	// experiment IP option.
+	experimentIPOptionEnabled bool
+
+	// allowExternalIPv4LoopbackTraffic indicates whether IPv4 loopback packets
+	// should be accepted from external networks on this NIC.
+	allowExternalIPv4LoopbackTraffic bool
 }
 
 // makeNICStats initializes the NIC statistics and associates them to the global
@@ -90,8 +134,9 @@ func makeNICStats(global tcpip.NICStats) sharedStats {
 	return stats
 }
 
+// +stateify savable
 type packetEndpointList struct {
-	mu packetEndpointListRWMutex
+	mu packetEndpointListRWMutex `state:"nosave"`
 
 	// eps is protected by mu, but the contained PacketEndpoint values are not.
 	//
@@ -133,6 +178,7 @@ func (p *packetEndpointList) forEach(fn func(PacketEndpoint)) {
 
 var _ QueueingDiscipline = (*delegatingQueueingDiscipline)(nil)
 
+// +stateify savable
 type delegatingQueueingDiscipline struct {
 	LinkWriter
 }
@@ -164,23 +210,27 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 	// observe an MTU of at least 1280 bytes. Ensure that this requirement
 	// of IPv6 is supported on this endpoint's LinkEndpoint.
 	nic := &nic{
-		NetworkLinkEndpoint:       ep,
-		stack:                     stack,
-		id:                        id,
-		name:                      opts.Name,
-		context:                   opts.Context,
-		stats:                     makeNICStats(stack.Stats().NICs),
-		networkEndpoints:          make(map[tcpip.NetworkProtocolNumber]NetworkEndpoint),
-		linkAddrResolvers:         make(map[tcpip.NetworkProtocolNumber]*linkResolver),
-		duplicateAddressDetectors: make(map[tcpip.NetworkProtocolNumber]DuplicateAddressDetector),
-		qDisc:                     qDisc,
+		NetworkLinkEndpoint:              ep,
+		stack:                            stack,
+		id:                               id,
+		context:                          opts.Context,
+		stats:                            makeNICStats(stack.Stats().NICs),
+		networkEndpoints:                 make(map[tcpip.NetworkProtocolNumber]NetworkEndpoint),
+		linkAddrResolvers:                make(map[tcpip.NetworkProtocolNumber]*linkResolver),
+		duplicateAddressDetectors:        make(map[tcpip.NetworkProtocolNumber]DuplicateAddressDetector),
+		packetEPs:                        make(map[tcpip.NetworkProtocolNumber]*packetEndpointList),
+		qDisc:                            qDisc,
+		deliverLinkPackets:               opts.DeliverLinkPackets,
+		experimentIPOptionEnabled:        opts.EnableExperimentIPOption,
+		allowExternalIPv4LoopbackTraffic: opts.AllowExternalIPv4LoopbackTraffic,
+		kind:                             opts.Kind,
+		minMTU:                           opts.MinMTU,
+		maxMTU:                           opts.MaxMTU,
+		multicast:                        atomicbitops.FromBool(opts.Multicast),
+		adminDown:                        atomicbitops.FromBool(opts.Disabled),
 	}
+	nic.setName(opts.Name)
 	nic.linkResQueue.init(nic)
-
-	nic.packetEPsMu.Lock()
-	defer nic.packetEPsMu.Unlock()
-
-	nic.packetEPs = make(map[tcpip.NetworkProtocolNumber]*packetEndpointList)
 
 	resolutionRequired := ep.Capabilities()&CapabilityResolutionRequired != 0
 
@@ -202,7 +252,6 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 		}
 	}
 
-	nic.gro.init(opts.GROTimeout)
 	nic.NetworkLinkEndpoint.Attach(nic)
 
 	return nic
@@ -281,12 +330,21 @@ func (n *nic) disableLocked() {
 func (n *nic) enable() tcpip.Error {
 	n.enableDisableMu.Lock()
 	defer n.enableDisableMu.Unlock()
+	return n.enableLocked()
+}
 
+// enableLocked enables n. See enable.
+//
+// +checklocks:n.enableDisableMu
+func (n *nic) enableLocked() tcpip.Error {
 	if !n.setEnabled(true) {
 		return nil
 	}
 
-	for _, ep := range n.networkEndpoints {
+	for netProto, ep := range n.networkEndpoints {
+		if n.isNetworkProtocolDisabledRLocked(netProto) {
+			continue
+		}
 		if err := ep.Enable(); err != nil {
 			return err
 		}
@@ -295,10 +353,76 @@ func (n *nic) enable() tcpip.Error {
 	return nil
 }
 
-// remove detaches NIC from the link endpoint and releases network endpoint
-// resources. This guarantees no packets between this NIC and the network
-// stack.
-func (n *nic) remove() tcpip.Error {
+// +checklocksread:n.enableDisableMu
+func (n *nic) isNetworkProtocolDisabledRLocked(protocol tcpip.NetworkProtocolNumber) bool {
+	return slices.Contains(n.disabledNetworkProtocols, protocol)
+}
+
+func (n *nic) setNetworkProtocolEnabled(protocol tcpip.NetworkProtocolNumber, enable bool) tcpip.Error {
+	n.enableDisableMu.Lock()
+	defer n.enableDisableMu.Unlock()
+
+	ep := n.getNetworkEndpoint(protocol)
+	if ep == nil {
+		return &tcpip.ErrUnknownProtocol{}
+	}
+	if n.isNetworkProtocolDisabledRLocked(protocol) != enable {
+		return nil
+	}
+	if enable {
+		n.disabledNetworkProtocols = slices.DeleteFunc(n.disabledNetworkProtocols, func(p tcpip.NetworkProtocolNumber) bool {
+			return p == protocol
+		})
+		if n.Enabled() {
+			return ep.Enable()
+		}
+		return nil
+	}
+	n.disabledNetworkProtocols = append(n.disabledNetworkProtocols, protocol)
+	ep.Disable()
+
+	// Clear the neighbour table (including static entries) as we cannot
+	// guarantee that the current neighbour table will be valid when the
+	// protocol is enabled again.
+	if linkRes, ok := n.linkAddrResolvers[protocol]; ok {
+		linkRes.neigh.clear()
+	}
+	return nil
+}
+
+func (n *nic) networkProtocolEnabled(protocol tcpip.NetworkProtocolNumber) (bool, tcpip.Error) {
+	n.enableDisableMu.RLock()
+	defer n.enableDisableMu.RUnlock()
+	if n.getNetworkEndpoint(protocol) == nil {
+		return false, &tcpip.ErrUnknownProtocol{}
+	}
+	return !n.isNetworkProtocolDisabledRLocked(protocol), nil
+}
+
+// setAdminState sets the administrative state of n and enables or disables n
+// to match. If paused is true, n stays disabled even when it is
+// administratively up.
+func (n *nic) setAdminState(up, paused bool) tcpip.Error {
+	n.enableDisableMu.Lock()
+	defer n.enableDisableMu.Unlock()
+
+	n.adminDown.Store(!up)
+	if !up {
+		n.disableLocked()
+		return nil
+	}
+	if paused {
+		return nil
+	}
+	return n.enableLocked()
+}
+
+// remove releases network endpoint resources. This guarantees no packets
+// between this NIC and the network stack.
+//
+// It returns an action that detaches NIC from the link endpoint and has to be
+// executed after releasing the Stack lock.
+func (n *nic) remove(closeLinkEndpoint bool) (func(), tcpip.Error) {
 	n.enableDisableMu.Lock()
 
 	n.disableLocked()
@@ -309,18 +433,27 @@ func (n *nic) remove() tcpip.Error {
 
 	n.enableDisableMu.Unlock()
 
-	// Shutdown GRO.
-	n.gro.close()
-
 	// Drain and drop any packets pending link resolution.
 	// We must not hold n.enableDisableMu here.
 	n.linkResQueue.cancel()
 
-	// Prevent packets from going down to the link before shutting the link down.
-	n.qDisc.Close()
-	n.NetworkLinkEndpoint.Attach(nil)
-
-	return nil
+	ep := n.NetworkLinkEndpoint
+	if closeLinkEndpoint {
+		ep.SetOnCloseAction(nil)
+	}
+	// The qdisc and the link endpoint have to be closed and detached without
+	// holding a netstack lock: both can wait for goroutines that deliver
+	// packets into the stack, and closing the link endpoint can trigger other
+	// netstack operations. Packets delivered meanwhile are dropped, as n is
+	// disabled.
+	return func() {
+		// Prevent packets from going down to the link before shutting the link down.
+		n.qDisc.Close()
+		ep.Attach(nil)
+		if closeLinkEndpoint {
+			ep.Close()
+		}
+	}, nil
 }
 
 // setPromiscuousMode enables or disables promiscuous mode.
@@ -336,6 +469,11 @@ func (n *nic) Promiscuous() bool {
 // IsLoopback implements NetworkInterface.
 func (n *nic) IsLoopback() bool {
 	return n.NetworkLinkEndpoint.Capabilities()&CapabilityLoopback != 0
+}
+
+// AllowExternalIPv4LoopbackTraffic implements NetworkInterface.
+func (n *nic) AllowExternalIPv4LoopbackTraffic() bool {
+	return n.allowExternalIPv4LoopbackTraffic
 }
 
 // WritePacket implements NetworkEndpoint.
@@ -396,6 +534,11 @@ func (n *nic) writeRawPacketWithLinkHeaderInPayload(pkt *PacketBuffer) tcpip.Err
 func (n *nic) writeRawPacket(pkt *PacketBuffer) tcpip.Error {
 	// Always an outgoing packet.
 	pkt.PktType = tcpip.PacketOutgoing
+
+	if n.deliverLinkPackets {
+		n.DeliverLinkPacket(pkt.NetworkProtocolNumber, pkt)
+	}
+
 	if err := n.qDisc.WritePacket(pkt); err != nil {
 		if _, ok := err.(*tcpip.ErrNoBufferSpace); ok {
 			n.stats.txPacketsDroppedNoBufferSpace.Increment()
@@ -420,7 +563,7 @@ func (n *nic) Spoofing() bool {
 
 // primaryAddress returns an address that can be used to communicate with
 // remoteAddr.
-func (n *nic) primaryEndpoint(protocol tcpip.NetworkProtocolNumber, remoteAddr, srcHint tcpip.Address) AssignableAddressEndpoint {
+func (n *nic) primaryEndpoint(protocol tcpip.NetworkProtocolNumber, remoteAddr, srcHint netip.Addr) AssignableAddressEndpoint {
 	ep := n.getNetworkEndpoint(protocol)
 	if ep == nil {
 		return nil
@@ -446,11 +589,11 @@ const (
 	promiscuous
 )
 
-func (n *nic) getAddress(protocol tcpip.NetworkProtocolNumber, dst tcpip.Address) AssignableAddressEndpoint {
+func (n *nic) getAddress(protocol tcpip.NetworkProtocolNumber, dst netip.Addr) AssignableAddressEndpoint {
 	return n.getAddressOrCreateTemp(protocol, dst, CanBePrimaryEndpoint, promiscuous)
 }
 
-func (n *nic) hasAddress(protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) bool {
+func (n *nic) hasAddress(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
 	ep := n.getAddressOrCreateTempInner(protocol, addr, false, NeverPrimaryEndpoint)
 	if ep != nil {
 		ep.DecRef()
@@ -461,7 +604,7 @@ func (n *nic) hasAddress(protocol tcpip.NetworkProtocolNumber, addr tcpip.Addres
 }
 
 // findEndpoint finds the endpoint, if any, with the given address.
-func (n *nic) findEndpoint(protocol tcpip.NetworkProtocolNumber, address tcpip.Address, peb PrimaryEndpointBehavior) AssignableAddressEndpoint {
+func (n *nic) findEndpoint(protocol tcpip.NetworkProtocolNumber, address netip.Addr, peb PrimaryEndpointBehavior) AssignableAddressEndpoint {
 	return n.getAddressOrCreateTemp(protocol, address, peb, spoofing)
 }
 
@@ -474,7 +617,7 @@ func (n *nic) findEndpoint(protocol tcpip.NetworkProtocolNumber, address tcpip.A
 //
 // If the address is the IPv4 broadcast address for an endpoint's network, that
 // endpoint will be returned.
-func (n *nic) getAddressOrCreateTemp(protocol tcpip.NetworkProtocolNumber, address tcpip.Address, peb PrimaryEndpointBehavior, tempRef getAddressBehaviour) AssignableAddressEndpoint {
+func (n *nic) getAddressOrCreateTemp(protocol tcpip.NetworkProtocolNumber, address netip.Addr, peb PrimaryEndpointBehavior, tempRef getAddressBehaviour) AssignableAddressEndpoint {
 	var spoofingOrPromiscuous bool
 	switch tempRef {
 	case spoofing:
@@ -487,7 +630,7 @@ func (n *nic) getAddressOrCreateTemp(protocol tcpip.NetworkProtocolNumber, addre
 
 // getAddressOrCreateTempInner is like getAddressEpOrCreateTemp except a boolean
 // is passed to indicate whether or not we should generate temporary endpoints.
-func (n *nic) getAddressOrCreateTempInner(protocol tcpip.NetworkProtocolNumber, address tcpip.Address, createTemp bool, peb PrimaryEndpointBehavior) AssignableAddressEndpoint {
+func (n *nic) getAddressOrCreateTempInner(protocol tcpip.NetworkProtocolNumber, address netip.Addr, createTemp bool, peb PrimaryEndpointBehavior) AssignableAddressEndpoint {
 	ep := n.getNetworkEndpoint(protocol)
 	if ep == nil {
 		return nil
@@ -498,7 +641,7 @@ func (n *nic) getAddressOrCreateTempInner(protocol tcpip.NetworkProtocolNumber, 
 		return nil
 	}
 
-	return addressableEndpoint.AcquireAssignedAddress(address, createTemp, peb)
+	return addressableEndpoint.AcquireAssignedAddress(address, createTemp, peb, false)
 }
 
 // addAddress adds a new address to n, so that it starts accepting packets
@@ -539,15 +682,44 @@ func (n *nic) allPermanentAddresses() []tcpip.ProtocolAddress {
 	return addrs
 }
 
-// primaryAddresses returns the primary addresses associated with this NIC.
-func (n *nic) primaryAddresses() []tcpip.ProtocolAddress {
-	var addrs []tcpip.ProtocolAddress
+func (n *nic) allAddressInfo() []ProtocolAddressInfo {
+	var infos []ProtocolAddressInfo
 	for p, ep := range n.networkEndpoints {
 		addressableEndpoint, ok := ep.(AddressableEndpoint)
 		if !ok {
 			continue
 		}
 
+		for _, info := range addressableEndpoint.AddressInfos() {
+			infos = append(infos, ProtocolAddressInfo{
+				Protocol:          p,
+				AddressWithPrefix: info.AddressWithPrefix,
+				Permanent:         info.Permanent,
+			})
+		}
+	}
+	return infos
+}
+
+// primaryAddresses returns the primary addresses associated with this NIC.
+func (n *nic) primaryAddresses() []tcpip.ProtocolAddress {
+	var addrs []tcpip.ProtocolAddress
+
+	protocolNumbers := make([]tcpip.NetworkProtocolNumber, 0, len(n.networkEndpoints))
+	for p := range n.networkEndpoints {
+		protocolNumbers = append(protocolNumbers, p)
+	}
+	// Sort the network protocol numbers so that IPv4 address is always
+	// added to the list before IPv6 address.
+	sort.Slice(protocolNumbers, func(i, j int) bool {
+		return protocolNumbers[i] < protocolNumbers[j]
+	})
+
+	for _, p := range protocolNumbers {
+		addressableEndpoint, ok := n.networkEndpoints[p].(AddressableEndpoint)
+		if !ok {
+			continue
+		}
 		for _, a := range addressableEndpoint.PrimaryAddresses() {
 			addrs = append(addrs, tcpip.ProtocolAddress{Protocol: p, AddressWithPrefix: a})
 		}
@@ -556,22 +728,22 @@ func (n *nic) primaryAddresses() []tcpip.ProtocolAddress {
 }
 
 // PrimaryAddress implements NetworkInterface.
-func (n *nic) PrimaryAddress(proto tcpip.NetworkProtocolNumber) (tcpip.AddressWithPrefix, tcpip.Error) {
+func (n *nic) PrimaryAddress(proto tcpip.NetworkProtocolNumber) (netip.Prefix, tcpip.Error) {
 	ep := n.getNetworkEndpoint(proto)
 	if ep == nil {
-		return tcpip.AddressWithPrefix{}, &tcpip.ErrUnknownProtocol{}
+		return netip.Prefix{}, &tcpip.ErrUnknownProtocol{}
 	}
 
 	addressableEndpoint, ok := ep.(AddressableEndpoint)
 	if !ok {
-		return tcpip.AddressWithPrefix{}, &tcpip.ErrNotSupported{}
+		return netip.Prefix{}, &tcpip.ErrNotSupported{}
 	}
 
 	return addressableEndpoint.MainAddress(), nil
 }
 
 // removeAddress removes an address from n.
-func (n *nic) removeAddress(addr tcpip.Address) tcpip.Error {
+func (n *nic) removeAddress(addr netip.Addr) tcpip.Error {
 	for _, ep := range n.networkEndpoints {
 		addressableEndpoint, ok := ep.(AddressableEndpoint)
 		if !ok {
@@ -589,7 +761,7 @@ func (n *nic) removeAddress(addr tcpip.Address) tcpip.Error {
 	return &tcpip.ErrBadLocalAddress{}
 }
 
-func (n *nic) setAddressLifetimes(addr tcpip.Address, lifetimes AddressLifetimes) tcpip.Error {
+func (n *nic) setAddressLifetimes(addr netip.Addr, lifetimes AddressLifetimes) tcpip.Error {
 	for _, ep := range n.networkEndpoints {
 		ep, ok := ep.(AddressableEndpoint)
 		if !ok {
@@ -607,7 +779,7 @@ func (n *nic) setAddressLifetimes(addr tcpip.Address, lifetimes AddressLifetimes
 	return &tcpip.ErrBadLocalAddress{}
 }
 
-func (n *nic) getLinkAddress(addr, localAddr tcpip.Address, protocol tcpip.NetworkProtocolNumber, onResolve func(LinkResolutionResult)) tcpip.Error {
+func (n *nic) getLinkAddress(addr, localAddr netip.Addr, protocol tcpip.NetworkProtocolNumber, onResolve func(LinkResolutionResult)) tcpip.Error {
 	linkRes, ok := n.linkAddrResolvers[protocol]
 	if !ok {
 		return &tcpip.ErrNotSupported{}
@@ -630,7 +802,7 @@ func (n *nic) neighbors(protocol tcpip.NetworkProtocolNumber) ([]NeighborEntry, 
 	return nil, &tcpip.ErrNotSupported{}
 }
 
-func (n *nic) addStaticNeighbor(addr tcpip.Address, protocol tcpip.NetworkProtocolNumber, linkAddress tcpip.LinkAddress) tcpip.Error {
+func (n *nic) addStaticNeighbor(addr netip.Addr, protocol tcpip.NetworkProtocolNumber, linkAddress tcpip.LinkAddress) tcpip.Error {
 	if linkRes, ok := n.linkAddrResolvers[protocol]; ok {
 		linkRes.neigh.addStaticEntry(addr, linkAddress)
 		return nil
@@ -639,7 +811,7 @@ func (n *nic) addStaticNeighbor(addr tcpip.Address, protocol tcpip.NetworkProtoc
 	return &tcpip.ErrNotSupported{}
 }
 
-func (n *nic) removeNeighbor(protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) tcpip.Error {
+func (n *nic) removeNeighbor(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) tcpip.Error {
 	if linkRes, ok := n.linkAddrResolvers[protocol]; ok {
 		if !linkRes.neigh.removeEntry(addr) {
 			return &tcpip.ErrBadAddress{}
@@ -661,7 +833,7 @@ func (n *nic) clearNeighbors(protocol tcpip.NetworkProtocolNumber) tcpip.Error {
 
 // joinGroup adds a new endpoint for the given multicast address, if none
 // exists yet. Otherwise it just increments its count.
-func (n *nic) joinGroup(protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) tcpip.Error {
+func (n *nic) joinGroup(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) tcpip.Error {
 	// TODO(b/143102137): When implementing MLD, make sure MLD packets are
 	// not sent unless a valid link-local address is available for use on n
 	// as an MLD packet's source address must be a link-local address as
@@ -682,7 +854,7 @@ func (n *nic) joinGroup(protocol tcpip.NetworkProtocolNumber, addr tcpip.Address
 
 // leaveGroup decrements the count for the given multicast address, and when it
 // reaches zero removes the endpoint for this address.
-func (n *nic) leaveGroup(protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) tcpip.Error {
+func (n *nic) leaveGroup(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) tcpip.Error {
 	ep := n.getNetworkEndpoint(protocol)
 	if ep == nil {
 		return &tcpip.ErrNotSupported{}
@@ -697,7 +869,7 @@ func (n *nic) leaveGroup(protocol tcpip.NetworkProtocolNumber, addr tcpip.Addres
 }
 
 // isInGroup returns true if n has joined the multicast group addr.
-func (n *nic) isInGroup(addr tcpip.Address) bool {
+func (n *nic) isInGroup(addr netip.Addr) bool {
 	for _, ep := range n.networkEndpoints {
 		gep, ok := ep.(GroupAddressableEndpoint)
 		if !ok {
@@ -733,21 +905,25 @@ func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Pa
 		return
 	}
 
-	pkt.RXChecksumValidated = n.NetworkLinkEndpoint.Capabilities()&CapabilityRXChecksumOffload != 0
+	pkt.RXChecksumValidated = pkt.RXChecksumValidated || n.NetworkLinkEndpoint.Capabilities()&CapabilityRXChecksumOffload != 0
 
-	n.gro.dispatch(pkt, protocol, networkEndpoint)
+	if n.deliverLinkPackets {
+		n.DeliverLinkPacket(protocol, pkt)
+	}
+
+	networkEndpoint.HandlePacket(pkt)
 }
 
 func (n *nic) DeliverLinkPacket(protocol tcpip.NetworkProtocolNumber, pkt *PacketBuffer) {
 	// Deliver to interested packet endpoints without holding NIC lock.
 	var packetEPPkt *PacketBuffer
 	defer func() {
-		if !packetEPPkt.IsNil() {
+		if packetEPPkt != nil {
 			packetEPPkt.DecRef()
 		}
 	}()
 	deliverPacketEPs := func(ep PacketEndpoint) {
-		if packetEPPkt.IsNil() {
+		if packetEPPkt == nil {
 			// Packet endpoints hold the full packet.
 			//
 			// We perform a deep copy because higher-level endpoints may point to
@@ -798,23 +974,34 @@ func (n *nic) DeliverLinkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Packe
 // DeliverTransportPacket delivers the packets to the appropriate transport
 // protocol endpoint.
 func (n *nic) DeliverTransportPacket(protocol tcpip.TransportProtocolNumber, pkt *PacketBuffer) TransportPacketDisposition {
+	res, _ := n.deliverTransportPacket(protocol, pkt)
+	return res
+}
+
+// DeliverTransportPacketWithDefaultHandlerResult implements
+// TransportDispatcherWithDefaultHandlerResult.DeliverTransportPacketWithDefaultHandlerResult.
+func (n *nic) DeliverTransportPacketWithDefaultHandlerResult(protocol tcpip.TransportProtocolNumber, pkt *PacketBuffer) (TransportPacketDisposition, bool) {
+	return n.deliverTransportPacket(protocol, pkt)
+}
+
+func (n *nic) deliverTransportPacket(protocol tcpip.TransportProtocolNumber, pkt *PacketBuffer) (TransportPacketDisposition, bool) {
 	state, ok := n.stack.transportProtocols[protocol]
 	if !ok {
 		n.stats.unknownL4ProtocolRcvdPacketCounts.Increment(uint64(protocol))
-		return TransportPacketProtocolUnreachable
+		return TransportPacketProtocolUnreachable, false
 	}
 
 	transProto := state.proto
 
 	if len(pkt.TransportHeader().Slice()) == 0 {
 		n.stats.malformedL4RcvdPackets.Increment()
-		return TransportPacketHandled
+		return TransportPacketHandled, false
 	}
 
 	srcPort, dstPort, err := transProto.ParsePorts(pkt.TransportHeader().Slice())
 	if err != nil {
 		n.stats.malformedL4RcvdPackets.Increment()
-		return TransportPacketHandled
+		return TransportPacketHandled, false
 	}
 
 	netProto, ok := n.stack.networkProtocols[pkt.NetworkProtocolNumber]
@@ -823,20 +1010,15 @@ func (n *nic) DeliverTransportPacket(protocol tcpip.TransportProtocolNumber, pkt
 	}
 
 	src, dst := netProto.ParseAddresses(pkt.NetworkHeader().Slice())
-	id := TransportEndpointID{
-		LocalPort:     dstPort,
-		LocalAddress:  dst,
-		RemotePort:    srcPort,
-		RemoteAddress: src,
-	}
+	id := TransportEndpointID{Local: netip.AddrPortFrom(dst, dstPort), Remote: netip.AddrPortFrom(src, srcPort)}
 	if n.stack.demux.deliverPacket(protocol, pkt, id) {
-		return TransportPacketHandled
+		return TransportPacketHandled, false
 	}
 
 	// Try to deliver to per-stack default handler.
 	if state.defaultHandler != nil {
 		if state.defaultHandler(id, pkt) {
-			return TransportPacketHandled
+			return TransportPacketHandled, true
 		}
 	}
 
@@ -846,18 +1028,18 @@ func (n *nic) DeliverTransportPacket(protocol tcpip.TransportProtocolNumber, pkt
 	switch res := transProto.HandleUnknownDestinationPacket(id, pkt); res {
 	case UnknownDestinationPacketMalformed:
 		n.stats.malformedL4RcvdPackets.Increment()
-		return TransportPacketHandled
+		return TransportPacketHandled, false
 	case UnknownDestinationPacketUnhandled:
-		return TransportPacketDestinationPortUnreachable
+		return TransportPacketDestinationPortUnreachable, false
 	case UnknownDestinationPacketHandled:
-		return TransportPacketHandled
+		return TransportPacketHandled, false
 	default:
 		panic(fmt.Sprintf("unrecognized result from HandleUnknownDestinationPacket = %d", res))
 	}
 }
 
 // DeliverTransportError implements TransportDispatcher.
-func (n *nic) DeliverTransportError(local, remote tcpip.Address, net tcpip.NetworkProtocolNumber, trans tcpip.TransportProtocolNumber, transErr TransportError, pkt *PacketBuffer) {
+func (n *nic) DeliverTransportError(local, remote netip.Addr, net tcpip.NetworkProtocolNumber, trans tcpip.TransportProtocolNumber, transErr TransportError, pkt *PacketBuffer) {
 	state, ok := n.stack.transportProtocols[trans]
 	if !ok {
 		return
@@ -878,7 +1060,7 @@ func (n *nic) DeliverTransportError(local, remote tcpip.Address, net tcpip.Netwo
 		return
 	}
 
-	id := TransportEndpointID{srcPort, local, dstPort, remote}
+	id := TransportEndpointID{Local: netip.AddrPortFrom(local, srcPort), Remote: netip.AddrPortFrom(remote, dstPort)}
 	if n.stack.demux.deliverError(n, net, trans, transErr, pkt, id) {
 		return
 	}
@@ -902,7 +1084,15 @@ func (n *nic) ID() tcpip.NICID {
 
 // Name implements NetworkInterface.
 func (n *nic) Name() string {
-	return n.name
+	if name := n.name.Load(); name != nil {
+		return *name
+	}
+	return ""
+}
+
+// setName atomically updates the NIC name.
+func (n *nic) setName(name string) {
+	n.name.Store(&name)
 }
 
 // nudConfigs gets the NUD configurations for n.
@@ -962,7 +1152,7 @@ func (n *nic) isValidForOutgoing(ep AssignableAddressEndpoint) bool {
 }
 
 // HandleNeighborProbe implements NetworkInterface.
-func (n *nic) HandleNeighborProbe(protocol tcpip.NetworkProtocolNumber, addr tcpip.Address, linkAddr tcpip.LinkAddress) tcpip.Error {
+func (n *nic) HandleNeighborProbe(protocol tcpip.NetworkProtocolNumber, addr netip.Addr, linkAddr tcpip.LinkAddress) tcpip.Error {
 	if l, ok := n.linkAddrResolvers[protocol]; ok {
 		l.neigh.handleProbe(addr, linkAddr)
 		return nil
@@ -972,7 +1162,7 @@ func (n *nic) HandleNeighborProbe(protocol tcpip.NetworkProtocolNumber, addr tcp
 }
 
 // HandleNeighborConfirmation implements NetworkInterface.
-func (n *nic) HandleNeighborConfirmation(protocol tcpip.NetworkProtocolNumber, addr tcpip.Address, linkAddr tcpip.LinkAddress, flags ReachabilityConfirmationFlags) tcpip.Error {
+func (n *nic) HandleNeighborConfirmation(protocol tcpip.NetworkProtocolNumber, addr netip.Addr, linkAddr tcpip.LinkAddress, flags ReachabilityConfirmationFlags) tcpip.Error {
 	if l, ok := n.linkAddrResolvers[protocol]; ok {
 		l.neigh.handleConfirmation(addr, linkAddr, flags)
 		return nil
@@ -982,7 +1172,7 @@ func (n *nic) HandleNeighborConfirmation(protocol tcpip.NetworkProtocolNumber, a
 }
 
 // CheckLocalAddress implements NetworkInterface.
-func (n *nic) CheckLocalAddress(protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) bool {
+func (n *nic) CheckLocalAddress(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
 	if n.Spoofing() {
 		return true
 	}
@@ -995,7 +1185,20 @@ func (n *nic) CheckLocalAddress(protocol tcpip.NetworkProtocolNumber, addr tcpip
 	return false
 }
 
-func (n *nic) checkDuplicateAddress(protocol tcpip.NetworkProtocolNumber, addr tcpip.Address, h DADCompletionHandler) (DADCheckAddressDisposition, tcpip.Error) {
+// localAddressKind returns the kind of addr on the NIC, if it is assigned.
+func (n *nic) localAddressKind(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) (AddressKind, bool) {
+	ep, ok := n.getNetworkEndpoint(protocol).(AddressableEndpoint)
+	if !ok {
+		return 0, false
+	}
+	addressEndpoint := ep.AcquireAssignedAddress(addr, false /* allowTemp */, NeverPrimaryEndpoint, true /* readOnly */)
+	if addressEndpoint == nil {
+		return 0, false
+	}
+	return addressEndpoint.GetKind(), true
+}
+
+func (n *nic) checkDuplicateAddress(protocol tcpip.NetworkProtocolNumber, addr netip.Addr, h DADCompletionHandler) (DADCheckAddressDisposition, tcpip.Error) {
 	d, ok := n.duplicateAddressDetectors[protocol]
 	if !ok {
 		return 0, &tcpip.ErrNotSupported{}
@@ -1062,4 +1265,21 @@ func (n *nic) multicastForwarding(protocol tcpip.NetworkProtocolNumber) (bool, t
 	}
 
 	return ep.MulticastForwarding(), nil
+}
+
+// GetExperimentIPOptionEnabled returns whether the NIC is responsible for
+// passing the experiment IP option.
+func (n *nic) GetExperimentIPOptionEnabled() bool {
+	return n.experimentIPOptionEnabled
+}
+
+// CoordinatorNIC represents NetworkLinkEndpoint that can join multiple network devices.
+type CoordinatorNIC interface {
+	// AddNIC adds the specified NIC device.
+	AddNIC(n *nic) tcpip.Error
+	// DelNIC deletes the specified NIC device.
+	DelNIC(n *nic) tcpip.Error
+	// NICAddressChanged is called after the link address of the specified
+	// NIC device changed.
+	NICAddressChanged(n *nic)
 }

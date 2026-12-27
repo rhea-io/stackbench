@@ -14,6 +14,12 @@
 
 package tcp
 
+import (
+	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip"
+)
+
 // renoState stores the variables related to TCP New Reno congestion
 // control algorithm.
 //
@@ -31,6 +37,8 @@ func newRenoCC(s *sender) *renoState {
 // algorithm used by NewReno. If after adjusting the congestion window
 // we cross the SSthreshold then it will return the number of packets that
 // must be consumed in congestion avoidance mode.
+//
+// +checklocks:r.s.ep.mu
 func (r *renoState) updateSlowStart(packetsAcked int) int {
 	// Don't let the congestion window cross into the congestion
 	// avoidance range.
@@ -47,17 +55,28 @@ func (r *renoState) updateSlowStart(packetsAcked int) int {
 
 // updateCongestionAvoidance will update congestion window in congestion
 // avoidance mode as described in RFC5681 section 3.1
+//
+// +checklocks:r.s.ep.mu
 func (r *renoState) updateCongestionAvoidance(packetsAcked int) {
-	// Consume the packets in congestion avoidance mode.
+	// Credit earned under a different window or controller may exceed this
+	// window. As in Linux tcp_cong_avoid_ai(), spend it on one increase
+	// before counting the newly acknowledged packets.
+	window := r.s.SndCwnd
+	if r.s.SndCAAckCount >= window {
+		r.s.SndCwnd++
+		r.s.SndCAAckCount = 0
+	}
 	r.s.SndCAAckCount += packetsAcked
-	if r.s.SndCAAckCount >= r.s.SndCwnd {
-		r.s.SndCwnd += r.s.SndCAAckCount / r.s.SndCwnd
-		r.s.SndCAAckCount = r.s.SndCAAckCount % r.s.SndCwnd
+	if r.s.SndCAAckCount >= window {
+		r.s.SndCwnd += r.s.SndCAAckCount / window
+		r.s.SndCAAckCount %= window
 	}
 }
 
 // reduceSlowStartThreshold reduces the slow-start threshold per RFC 5681,
 // page 6, eq. 4. It is called when we detect congestion in the network.
+//
+// +checklocks:r.s.ep.mu
 func (r *renoState) reduceSlowStartThreshold() {
 	r.s.Ssthresh = r.s.Outstanding / 2
 	if r.s.Ssthresh < 2 {
@@ -69,7 +88,12 @@ func (r *renoState) reduceSlowStartThreshold() {
 // Update updates the congestion state based on the number of packets that
 // were acknowledged.
 // Update implements congestionControl.Update.
-func (r *renoState) Update(packetsAcked int) {
+//
+// +checklocks:r.s.ep.mu
+func (r *renoState) Update(packetsAcked int, _ time.Duration, _ tcpip.MonotonicTime) {
+	if packetsAcked == 0 {
+		return
+	}
 	if r.s.SndCwnd < r.s.Ssthresh {
 		packetsAcked = r.updateSlowStart(packetsAcked)
 		if packetsAcked == 0 {
@@ -80,6 +104,8 @@ func (r *renoState) Update(packetsAcked int) {
 }
 
 // HandleLossDetected implements congestionControl.HandleLossDetected.
+//
+// +checklocks:r.s.ep.mu
 func (r *renoState) HandleLossDetected() {
 	// A retransmit was triggered due to nDupAckThreshold or when RACK
 	// detected loss. Reduce our slow start threshold.
@@ -87,6 +113,8 @@ func (r *renoState) HandleLossDetected() {
 }
 
 // HandleRTOExpired implements congestionControl.HandleRTOExpired.
+//
+// +checklocks:r.s.ep.mu
 func (r *renoState) HandleRTOExpired() {
 	// We lost a packet, so reduce ssthresh.
 	r.reduceSlowStartThreshold()
@@ -100,4 +128,11 @@ func (r *renoState) HandleRTOExpired() {
 // PostRecovery implements congestionControl.PostRecovery.
 func (r *renoState) PostRecovery() {
 	// noop.
+}
+
+// HandleWindowRestart implements congestionControl.HandleWindowRestart.
+//
+// +checklocks:r.s.ep.mu
+func (r *renoState) HandleWindowRestart() {
+	r.s.SndCAAckCount = 0
 }

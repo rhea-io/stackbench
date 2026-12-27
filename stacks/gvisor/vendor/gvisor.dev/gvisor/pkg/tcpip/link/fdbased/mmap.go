@@ -1,5 +1,5 @@
 // Copyright 2019 The gVisor Authors.
-// Modified for StackBench; see upstream.json.
+//
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -19,13 +19,11 @@ package fdbased
 
 import (
 	"encoding/binary"
-	"fmt"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/rawfile"
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/rawfile"
 	"gvisor.dev/gvisor/pkg/tcpip/link/stopfd"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -41,7 +39,7 @@ const (
 // We overallocate the frame size to accommodate space for the
 // TPacketHdr+RawSockAddrLinkLayer+MAC header and any padding.
 //
-// Memory mapped for the ring buffer: tpBlockSize * tpBlockNR = 67,239,936 B
+// The ring holds 32 frames in one block of just over 2 MiB.
 //
 // NOTE:
 //
@@ -50,28 +48,10 @@ const (
 //
 //	For details see PACKET_MMAP setting constraints in
 //	https://www.kernel.org/doc/Documentation/networking/packet_mmap.txt
-//
-// STACKBENCH: tpBlockNR is 32, not upstream's 1, so the ring has 1,024
-// frames instead of 32. Reason:
-// runsc's 32-frame PacketMMap ring dropped 11.1% of RX frames (tp_drops 133,704 / 1,206,142, run 6ef010bf)
-// size set for equal resources: 1,024 frames, as every stack's receive ring
-//
-// Each block still holds 32 frames, 2,101,248 B = 513 pages with no tail, and
-// packet_mmap maps the blocks back to back, so frame i is at i*tpFrameSize in
-// ringBuffer across blocks. The kernel allocates each block at
-// get_order(tpBlockSize) = order 10, 4 MiB (af_packet.c alloc_pg_vec, v6.8).
 const (
 	tpFrameSize = 65536 + 128
-	tpBlockSize = tpFrameSize * 32
-	tpBlockNR   = 32
-	tpFrameNR   = (tpBlockSize * tpBlockNR) / tpFrameSize
+	tpFrameNR   = 32
 )
-
-// PacketMMapRing returns the PACKET_RX_RING geometry the PacketMMap dispatcher
-// requests (STACKBENCH: exported for the bridge's startup report).
-func PacketMMapRing() (frameSize, blockSize, blockNR, frameNR int) {
-	return tpFrameSize, tpBlockSize, tpBlockNR, tpFrameNR
-}
 
 // tPacketAlign aligns the pointer v at a tPacketAlignment boundary. Direct
 // translation of the TPACKET_ALIGN macro in <linux/if_packet.h>.
@@ -131,6 +111,8 @@ func (t tPacketHdr) Payload() []byte {
 
 // packetMMapDispatcher uses PACKET_RX_RING's to read/dispatch inbound packets.
 // See: mmap_amd64_unsafe.go for implementation details.
+//
+// +stateify savable
 type packetMMapDispatcher struct {
 	stopfd.StopFD
 	// fd is the file descriptor used to send and receive packets.
@@ -139,9 +121,9 @@ type packetMMapDispatcher struct {
 	// e is the endpoint this dispatcher is attached to.
 	e *endpoint
 
-	// ringBuffer is only used when PacketMMap dispatcher is used and points
-	// to the start of the mmapped PACKET_RX_RING buffer.
-	ringBuffer []byte
+	// ringBuffer maps the host socket's PACKET_RX_RING. Restore creates a
+	// new socket and mapping when the new NIC is configured.
+	ringBuffer []byte `state:"nosave"`
 
 	// ringOffset is the current offset into the ring buffer where the next
 	// inbound packet will be placed by the kernel.
@@ -150,7 +132,15 @@ type packetMMapDispatcher struct {
 
 func (*packetMMapDispatcher) release() {}
 
-func (d *packetMMapDispatcher) readMMappedPacket() (*buffer.View, bool, tcpip.Error) {
+func (d *packetMMapDispatcher) close() {
+	if d.ringBuffer != nil && unix.Munmap(d.ringBuffer) == nil {
+		d.ringBuffer = nil
+	}
+	d.StopFD.Close()
+}
+
+func (d *packetMMapDispatcher) readMMappedPackets() (stack.PacketBufferList, bool, tcpip.Error) {
+	var pkts stack.PacketBufferList
 	hdr := tPacketHdr(d.ringBuffer[d.ringOffset*tpFrameSize:])
 	for hdr.tpStatus()&tpStatusUser == 0 {
 		stopped, errno := rawfile.BlockingPollUntilStopped(d.EFD, d.fd, unix.POLLIN|unix.POLLERR)
@@ -158,10 +148,10 @@ func (d *packetMMapDispatcher) readMMappedPacket() (*buffer.View, bool, tcpip.Er
 			if errno == unix.EINTR {
 				continue
 			}
-			return nil, stopped, rawfile.TranslateErrno(errno)
+			return pkts, stopped, tcpip.TranslateErrno(errno)
 		}
 		if stopped {
-			return nil, true, nil
+			return pkts, true, nil
 		}
 		if hdr.tpStatus()&tpStatusCopy != 0 {
 			// This frame is truncated so skip it after flipping the
@@ -173,54 +163,42 @@ func (d *packetMMapDispatcher) readMMappedPacket() (*buffer.View, bool, tcpip.Er
 		}
 	}
 
-	// Copy out the packet from the mmapped frame to a locally owned buffer.
-	pkt := buffer.NewView(int(hdr.tpSnapLen()))
-	pkt.Write(hdr.Payload())
-	// Release packet to kernel.
-	hdr.setTPStatus(tpStatusKernel)
-	d.ringOffset = (d.ringOffset + 1) % tpFrameNR
-	return pkt, false, nil
+	for hdr.tpStatus()&tpStatusUser == 1 {
+		// Copy out the packet from the mmapped frame to a locally owned buffer.
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload: buffer.MakeWithView(buffer.NewViewWithData(hdr.Payload())),
+		})
+		if d.e.gsoKind == stack.HostGSOSupported {
+			// The kernel writes virtioNetHdr just before the packet.
+			pkt.GROSegmentSize = groSegmentSize(hdr[int(hdr.tpMac())-virtioNetHdrSize:])
+		}
+		pkts.PushBack(pkt)
+		// Release packet to kernel.
+		hdr.setTPStatus(tpStatusKernel)
+		d.ringOffset = (d.ringOffset + 1) % tpFrameNR
+		hdr = tPacketHdr(d.ringBuffer[d.ringOffset*tpFrameSize:])
+	}
+	return pkts, false, nil
 }
 
 // dispatch reads packets from an mmaped ring buffer and dispatches them to the
 // network stack.
-func (d *packetMMapDispatcher) dispatch() (bool, tcpip.Error) {
-	pkt, stopped, err := d.readMMappedPacket()
+func (d *packetMMapDispatcher) dispatch(processors *processorManager) (bool, tcpip.Error) {
+	pkts, stopped, err := d.readMMappedPackets()
+	defer pkts.Reset()
 	if err != nil || stopped {
 		return false, err
 	}
-	var p tcpip.NetworkProtocolNumber
-	if d.e.hdrSize > 0 {
-		p = header.Ethernet(pkt.AsSlice()).Type()
-	} else {
-		// We don't get any indication of what the packet is, so try to guess
-		// if it's an IPv4 or IPv6 packet.
-		switch header.IPVersion(pkt.AsSlice()) {
-		case header.IPv4Version:
-			p = header.IPv4ProtocolNumber
-		case header.IPv6Version:
-			p = header.IPv6ProtocolNumber
-		default:
-			return true, nil
-		}
-	}
-
-	pbuf := stack.NewPacketBuffer(stack.PacketBufferOptions{
-		Payload: buffer.MakeWithView(pkt),
-	})
-	defer pbuf.DecRef()
-	if d.e.hdrSize > 0 {
-		if _, ok := pbuf.LinkHeader().Consume(d.e.hdrSize); !ok {
-			panic(fmt.Sprintf("LinkHeader().Consume(%d) must succeed", d.e.hdrSize))
-		}
-	}
 	d.e.mu.RLock()
-	dsp := d.e.dispatcher
+	addr := d.e.addr
 	d.e.mu.RUnlock()
-	if dsp == nil {
-		// Attach(nil) has stopped the endpoint; see gvisor.dev/issue/11456.
-		return false, nil
+	for _, pkt := range pkts.AsSlice() {
+		if d.e.parseInboundHeader(pkt, addr) {
+			processors.queuePacket(pkt, d.e.hdrSize > 0)
+		}
 	}
-	dsp.DeliverNetworkPacket(p, pbuf)
+	if pkts.Len() > 0 {
+		processors.wakeReady()
+	}
 	return true, nil
 }

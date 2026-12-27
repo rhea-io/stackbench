@@ -20,7 +20,6 @@ package channel
 import (
 	"context"
 
-	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -41,20 +40,70 @@ type NotificationHandle struct {
 	n Notification
 }
 
+// +stateify savable
+type savedQueue struct {
+	packets  []*stack.PacketBuffer
+	capacity int
+}
+
+// +stateify savable
 type queue struct {
 	// c is the outbound packet channel.
-	c  chan *stack.PacketBuffer
-	mu sync.RWMutex
+	c  chan *stack.PacketBuffer `state:".(*savedQueue)"`
+	mu queueRWMutex             `state:"nosave"`
 	// +checklocks:mu
 	notify []*NotificationHandle
 	// +checklocks:mu
 	closed bool
 }
 
+// +checklocksexclude:q.mu
+func (q *queue) saveC() *savedQueue {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.c == nil {
+		return nil
+	}
+	sq := &savedQueue{
+		packets:  make([]*stack.PacketBuffer, 0, len(q.c)),
+		capacity: cap(q.c),
+	}
+	for len(q.c) > 0 {
+		sq.packets = append(sq.packets, <-q.c)
+	}
+	if !q.closed {
+		for _, pkt := range sq.packets {
+			q.c <- pkt
+		}
+	}
+	return sq
+}
+
+func (q *queue) loadC(_ context.Context, sq *savedQueue) {
+	if sq == nil {
+		return
+	}
+	q.c = make(chan *stack.PacketBuffer, sq.capacity)
+	for _, pkt := range sq.packets {
+		q.c <- pkt
+	}
+}
+
+// +checklocksexclude:q.mu
+func (q *queue) afterLoad(context.Context) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed && q.c != nil {
+		close(q.c)
+	}
+}
+
 func (q *queue) Close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	close(q.c)
+	if !q.closed {
+		close(q.c)
+	}
 	q.closed = true
 }
 
@@ -85,11 +134,12 @@ func (q *queue) Write(pkt *stack.PacketBuffer) tcpip.Error {
 	}
 
 	wrote := false
+	p := pkt.Clone()
 	select {
-	case q.c <- pkt.IncRef():
+	case q.c <- p:
 		wrote = true
 	default:
-		pkt.DecRef()
+		p.DecRef()
 	}
 	notify := q.notify
 	q.mu.RUnlock()
@@ -134,15 +184,19 @@ var _ stack.GSOEndpoint = (*Endpoint)(nil)
 
 // Endpoint is link layer endpoint that stores outbound packets in a channel
 // and allows injection of inbound packets.
+//
+// +stateify savable
 type Endpoint struct {
-	mtu                uint32
-	linkAddr           tcpip.LinkAddress
 	LinkEPCapabilities stack.LinkEndpointCapabilities
 	SupportedGSOKind   stack.SupportedGSO
 
-	mu sync.RWMutex
+	mu endpointRWMutex `state:"nosave"`
 	// +checklocks:mu
 	dispatcher stack.NetworkDispatcher
+	// +checklocks:mu
+	linkAddr tcpip.LinkAddress
+	// +checklocks:mu
+	mtu uint32
 
 	// Outbound packet queue.
 	q *queue
@@ -180,7 +234,7 @@ func (e *Endpoint) ReadContext(ctx context.Context) *stack.PacketBuffer {
 // Drain removes all outbound packets from the channel and counts them.
 func (e *Endpoint) Drain() int {
 	c := 0
-	for pkt := e.Read(); !pkt.IsNil(); pkt = e.Read() {
+	for pkt := e.Read(); pkt != nil; pkt = e.Read() {
 		pkt.DecRef()
 		c++
 	}
@@ -218,10 +272,18 @@ func (e *Endpoint) IsAttached() bool {
 	return e.dispatcher != nil
 }
 
-// MTU implements stack.LinkEndpoint.MTU. It returns the value initialized
-// during construction.
+// MTU implements stack.LinkEndpoint.MTU.
 func (e *Endpoint) MTU() uint32 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	return e.mtu
+}
+
+// SetMTU implements stack.LinkEndpoint.SetMTU.
+func (e *Endpoint) SetMTU(mtu uint32) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.mtu = mtu
 }
 
 // Capabilities implements stack.LinkEndpoint.Capabilities.
@@ -247,7 +309,16 @@ func (*Endpoint) MaxHeaderLength() uint16 {
 
 // LinkAddress returns the link address of this endpoint.
 func (e *Endpoint) LinkAddress() tcpip.LinkAddress {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	return e.linkAddr
+}
+
+// SetLinkAddress implements stack.LinkEndpoint.SetLinkAddress.
+func (e *Endpoint) SetLinkAddress(addr tcpip.LinkAddress) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.linkAddr = addr
 }
 
 // WritePackets stores outbound packets into the channel.
@@ -291,3 +362,6 @@ func (*Endpoint) AddHeader(*stack.PacketBuffer) {}
 
 // ParseHeader implements stack.LinkEndpoint.ParseHeader.
 func (*Endpoint) ParseHeader(*stack.PacketBuffer) bool { return true }
+
+// SetOnCloseAction implements stack.LinkEndpoint.
+func (*Endpoint) SetOnCloseAction(func()) {}

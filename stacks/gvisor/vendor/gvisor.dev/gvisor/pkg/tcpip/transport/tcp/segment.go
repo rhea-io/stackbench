@@ -1,5 +1,5 @@
 // Copyright 2018 The gVisor Authors.
-// Modified for StackBench; see upstream.json.
+//
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -17,6 +17,7 @@ package tcp
 import (
 	"fmt"
 	"io"
+	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -55,7 +56,7 @@ type segment struct {
 	segmentEntry
 	segmentRefs
 
-	ep     *endpoint
+	ep     *Endpoint
 	qFlags queueFlags
 	id     stack.TransportEndpointID `state:"manual"`
 
@@ -94,13 +95,27 @@ type segment struct {
 
 func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *stack.PacketBuffer) (*segment, error) {
 	hdr := header.TCP(pkt.TransportHeader().Slice())
-	netHdr := pkt.Network()
+	var srcAddr netip.Addr
+	var dstAddr netip.Addr
+	switch netProto := pkt.NetworkProtocolNumber; netProto {
+	case header.IPv4ProtocolNumber:
+		hdr := header.IPv4(pkt.NetworkHeader().Slice())
+		srcAddr = hdr.SourceAddress()
+		dstAddr = hdr.DestinationAddress()
+	case header.IPv6ProtocolNumber:
+		hdr := header.IPv6(pkt.NetworkHeader().Slice())
+		srcAddr = hdr.SourceAddress()
+		dstAddr = hdr.DestinationAddress()
+	default:
+		panic(fmt.Sprintf("unknown network protocol number %d", netProto))
+	}
+
 	csum, csumValid, ok := header.TCPValid(
 		hdr,
 		func() uint16 { return pkt.Data().Checksum() },
 		uint16(pkt.Data().Size()),
-		netHdr.SourceAddress(),
-		netHdr.DestinationAddress(),
+		srcAddr,
+		dstAddr,
 		pkt.RXChecksumValidated)
 	if !ok {
 		return nil, fmt.Errorf("header data offset does not respect size constraints: %d < offset < %d, got offset=%d", header.TCPMinimumSize, len(hdr), hdr.DataOffset())
@@ -116,7 +131,7 @@ func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *st
 	s.window = seqnum.Size(hdr.WindowSize())
 	s.rcvdTime = clock.NowMonotonic()
 	s.dataMemSize = pkt.MemSize()
-	s.pkt = pkt.IncRef()
+	s.pkt = pkt.Clone()
 	s.csumValid = csumValid
 
 	if !s.pkt.RXChecksumValidated {
@@ -125,11 +140,14 @@ func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *st
 	return s, nil
 }
 
-func newOutgoingSegment(id stack.TransportEndpointID, clock tcpip.Clock, buf buffer.Buffer) *segment {
+func newOutgoingSegment(id stack.TransportEndpointID, clock tcpip.Clock, buf buffer.Buffer, mark uint32) *segment {
 	s := newSegment()
 	s.id = id
 	s.rcvdTime = clock.NowMonotonic()
-	s.pkt = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buf})
+	s.pkt = stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buf,
+		Mark:    mark,
+	})
 	s.dataMemSize = s.pkt.MemSize()
 	return s
 }
@@ -144,7 +162,6 @@ func (s *segment) clone() *segment {
 	t.rcvdTime = s.rcvdTime
 	t.xmitTime = s.xmitTime
 	t.xmitCount = s.xmitCount
-	t.lost = s.lost
 	t.ep = s.ep
 	t.qFlags = s.qFlags
 	t.dataMemSize = s.dataMemSize
@@ -169,7 +186,13 @@ func (s *segment) merge(oth *segment) {
 // setOwner sets the owning endpoint for this segment. Its required
 // to be called to ensure memory accounting for receive/send buffer
 // queues is done properly.
-func (s *segment) setOwner(ep *endpoint, qFlags queueFlags) {
+func (s *segment) setOwner(ep *Endpoint, qFlags queueFlags) {
+	// A segment can move from the queue of one endpoint to the queue of
+	// another endpoint (or back to the same queue). Release the memory
+	// charged to the previous owner.
+	if s.ep != nil && s.qFlags == recvQ {
+		s.ep.updateReceiveMemUsed(-s.segMemSize())
+	}
 	switch qFlags {
 	case recvQ:
 		ep.updateReceiveMemUsed(s.segMemSize())

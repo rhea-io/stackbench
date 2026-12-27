@@ -16,6 +16,7 @@ package stack
 
 import (
 	"fmt"
+	"net/netip"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -28,26 +29,19 @@ import (
 // Currently the local address is sufficient because all supported protocols
 // (i.e., IPv4 and IPv6) have different sizes for their addresses.
 type NetworkEndpointID struct {
-	LocalAddress tcpip.Address
+	LocalAddress netip.Addr
 }
 
 // TransportEndpointID is the identifier of a transport layer protocol endpoint.
 //
 // +stateify savable
 type TransportEndpointID struct {
-	// LocalPort is the local port associated with the endpoint.
-	LocalPort uint16
+	// Local identifies the local endpoint. Its port is the echo identifier for ICMP.
+	// An invalid address with a nonzero port represents a wildcard binding.
+	Local netip.AddrPort
 
-	// LocalAddress is the local [network layer] address associated with
-	// the endpoint.
-	LocalAddress tcpip.Address
-
-	// RemotePort is the remote port associated with the endpoint.
-	RemotePort uint16
-
-	// RemoteAddress it the remote [network layer] address associated with
-	// the endpoint.
-	RemoteAddress tcpip.Address
+	// Remote identifies the remote endpoint.
+	Remote netip.AddrPort
 }
 
 // NetworkPacketInfo holds information about a network layer packet.
@@ -57,6 +51,10 @@ type NetworkPacketInfo struct {
 	// LocalAddressBroadcast is true if the packet's local address is a broadcast
 	// address.
 	LocalAddressBroadcast bool
+
+	// LocalAddressTemporary is true if the packet's local address is a temporary
+	// address.
+	LocalAddressTemporary bool
 
 	// IsForwardedPacket is true if the packet is being forwarded.
 	IsForwardedPacket bool
@@ -113,9 +111,6 @@ type TransportError interface {
 // TransportEndpoint is the interface that needs to be implemented by transport
 // protocol (e.g., tcp, udp) endpoints that can handle packets.
 type TransportEndpoint interface {
-	// UniqueID returns an unique ID for this transport endpoint.
-	UniqueID() uint64
-
 	// HandlePacket is called by the stack when new packets arrive to this
 	// transport endpoint. It sets the packet buffer's transport header.
 	//
@@ -165,13 +160,78 @@ type PacketEndpoint interface {
 	// match the endpoint.
 	//
 	// Implementers should treat packet as immutable and should copy it
-	// before before modification.
+	// before modification.
 	//
 	// linkHeader may have a length of 0, in which case the PacketEndpoint
 	// should construct its own ethernet header for applications.
 	//
 	// HandlePacket may modify pkt.
 	HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtocolNumber, pkt *PacketBuffer)
+}
+
+// MappablePacketEndpoint is a packet endpoint that supports forwarding its
+// packets to a PacketMMapEndpoint.
+type MappablePacketEndpoint interface {
+	PacketEndpoint
+
+	// GetPacketMMapOpts returns the options for initializing a PacketMMapEndpoint
+	// for this endpoint.
+	GetPacketMMapOpts(req *tcpip.TpacketReq, isRx bool) PacketMMapOpts
+
+	// SetPacketMMapEndpoint sets the PacketMMapEndpoint for this endpoint. All
+	// packets received by this endpoint will be forwarded to the provided
+	// PacketMMapEndpoint.
+	SetPacketMMapEndpoint(ep PacketMMapEndpoint)
+
+	// GetPacketMMapEndpoint returns the PacketMMapEndpoint for this endpoint or
+	// nil if there is none.
+	GetPacketMMapEndpoint() PacketMMapEndpoint
+
+	// HandlePacketMMapCopy is a function that is called when a packet received is
+	// too large for the buffer size specified for the memory mapped endpoint. In
+	// this case, the packet is copied and passed to the original packet endpoint.
+	HandlePacketMMapCopy(nicID tcpip.NICID, netProto tcpip.NetworkProtocolNumber, pkt *PacketBuffer)
+}
+
+// PacketMMapOpts are the options for initializing a PacketMMapEndpoint.
+//
+// +stateify savable
+type PacketMMapOpts struct {
+	Req            *tcpip.TpacketReq
+	IsRx           bool
+	Cooked         bool
+	Stack          *Stack
+	Wq             *waiter.Queue
+	PacketEndpoint MappablePacketEndpoint
+	Version        int
+	Reserve        uint32
+}
+
+// PacketMMapEndpoint is the interface implemented by endpoints to handle memory
+// mapped packets over the packet transport protocol (PACKET_MMAP).
+type PacketMMapEndpoint interface {
+	// HandlePacket is called by the stack when new packets arrive that
+	// match the endpoint. It returns true if the packet was handled by the
+	// endpoint and false otherwise.
+	//
+	// Implementers should treat packet as immutable and should copy it
+	// before modification.
+	//
+	// linkHeader may have a length of 0, in which case the PacketEndpoint
+	// should construct its own ethernet header for applications.
+	//
+	// HandlePacket may modify pkt.
+	HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtocolNumber, pkt *PacketBuffer) bool
+
+	// Close releases any resources associated with the endpoint.
+	Close()
+
+	// Readiness returns the events that the endpoint is ready for.
+	Readiness(mask waiter.EventMask) waiter.EventMask
+
+	// Stats returns the statistics for the endpoint that can be used for
+	// getsockopt(PACKET_STATISTICS).
+	Stats() tcpip.TpacketStats
 }
 
 // UnknownDestinationPacketDisposition enumerates the possible return values from
@@ -205,11 +265,6 @@ type TransportProtocol interface {
 
 	// NewRawEndpoint creates a new raw endpoint of the transport protocol.
 	NewRawEndpoint(netProto tcpip.NetworkProtocolNumber, waitQueue *waiter.Queue) (tcpip.Endpoint, tcpip.Error)
-
-	// MinimumPacketSize returns the minimum valid packet size of this
-	// transport protocol. The stack automatically drops any packets smaller
-	// than this targeted at this protocol.
-	MinimumPacketSize() int
 
 	// ParsePorts returns the source and destination ports stored in a
 	// packet of this protocol.
@@ -247,9 +302,11 @@ type TransportProtocol interface {
 	// previously paused by Pause.
 	Resume()
 
+	// Restore starts any protocol level background workers during restore.
+	Restore()
+
 	// Parse sets pkt.TransportHeader and trims pkt.Data appropriately. It does
-	// neither and returns false if pkt.Data is too small, i.e. pkt.Data.Size() <
-	// MinimumPacketSize()
+	// neither and returns false if pkt.Data is too small to hold the header.
 	Parse(pkt *PacketBuffer) (ok bool)
 }
 
@@ -288,12 +345,27 @@ type TransportDispatcher interface {
 	// endpoint.
 	//
 	// DeliverTransportError may modify the packet buffer.
-	DeliverTransportError(local, remote tcpip.Address, _ tcpip.NetworkProtocolNumber, _ tcpip.TransportProtocolNumber, _ TransportError, _ *PacketBuffer)
+	DeliverTransportError(local, remote netip.Addr, _ tcpip.NetworkProtocolNumber, _ tcpip.TransportProtocolNumber, _ TransportError, _ *PacketBuffer)
 
 	// DeliverRawPacket delivers a packet to any subscribed raw sockets.
 	//
 	// DeliverRawPacket does NOT take ownership of the packet buffer.
 	DeliverRawPacket(tcpip.TransportProtocolNumber, *PacketBuffer)
+}
+
+// TransportDispatcherWithDefaultHandlerResult extends TransportDispatcher with
+// default-handler-specific delivery metadata.
+type TransportDispatcherWithDefaultHandlerResult interface {
+	TransportDispatcher
+
+	// DeliverTransportPacketWithDefaultHandlerResult delivers packets to the
+	// appropriate transport protocol endpoint and reports whether the packet was
+	// specifically handled by the per-stack default transport protocol handler.
+	//
+	// pkt.NetworkHeader must be set before calling this method.
+	//
+	// DeliverTransportPacketWithDefaultHandlerResult may modify the packet.
+	DeliverTransportPacketWithDefaultHandlerResult(tcpip.TransportProtocolNumber, *PacketBuffer) (TransportPacketDisposition, bool)
 }
 
 // PacketLooping specifies where an outbound packet should be sent.
@@ -319,6 +391,13 @@ type NetworkHeaderParams struct {
 
 	// TOS refers to TypeOfService or TrafficClass field of the IP-header.
 	TOS uint8
+
+	// DF indicates whether the DF bit should be set.
+	DF bool
+
+	// ExperimentOptionValue is a 16 bit value that is set for the IP experiment
+	// option headers if it is not zero.
+	ExperimentOptionValue uint16
 }
 
 // GroupAddressableEndpoint is an endpoint that supports group addressing.
@@ -327,13 +406,17 @@ type NetworkHeaderParams struct {
 // endpoints may associate themselves with the same identifier (group address).
 type GroupAddressableEndpoint interface {
 	// JoinGroup joins the specified group.
-	JoinGroup(group tcpip.Address) tcpip.Error
+	JoinGroup(group netip.Addr) tcpip.Error
 
 	// LeaveGroup attempts to leave the specified group.
-	LeaveGroup(group tcpip.Address) tcpip.Error
+	LeaveGroup(group netip.Addr) tcpip.Error
 
 	// IsInGroup returns true if the endpoint is a member of the specified group.
-	IsInGroup(group tcpip.Address) bool
+	IsInGroup(group netip.Addr) bool
+
+	// JoinedGroups returns the groups the endpoint is a member of, each
+	// mapped to the number of times it was joined.
+	JoinedGroups() map[netip.Addr]uint64
 }
 
 // PrimaryEndpointBehavior is an enumeration of an AddressEndpoint's primary
@@ -384,6 +467,8 @@ const (
 
 // AddressLifetimes encodes an address' preferred and valid lifetimes, as well
 // as if the address is deprecated.
+//
+// +stateify savable
 type AddressLifetimes struct {
 	// Deprecated is whether the address is deprecated.
 	Deprecated bool
@@ -431,6 +516,27 @@ type AddressProperties struct {
 	// forever; hence the term temporary.
 	Temporary bool
 	Disp      AddressDispatcher
+}
+
+// AddressInfo contains information about an address assigned to an
+// AddressableEndpoint.
+type AddressInfo struct {
+	AddressWithPrefix netip.Prefix
+
+	// Permanent is true if the address is configured with an infinite valid
+	// lifetime and is not a temporary (RFC 4941) address.
+	Permanent bool
+}
+
+// ProtocolAddressInfo contains information about a protocol address assigned to
+// a NIC.
+type ProtocolAddressInfo struct {
+	Protocol tcpip.NetworkProtocolNumber
+	tcpip.AddressWithPrefix
+
+	// Permanent is true if the address is configured with an infinite valid
+	// lifetime and is not a temporary (RFC 4941) address.
+	Permanent bool
 }
 
 // AddressAssignmentState is an address' assignment state.
@@ -525,10 +631,10 @@ type AddressDispatcher interface {
 // assigned to a NetworkEndpoint.
 type AssignableAddressEndpoint interface {
 	// AddressWithPrefix returns the endpoint's address.
-	AddressWithPrefix() tcpip.AddressWithPrefix
+	AddressWithPrefix() netip.Prefix
 
 	// Subnet returns the subnet of the endpoint's address.
-	Subnet() tcpip.Subnet
+	Subnet() netip.Prefix
 
 	// IsAssigned returns whether or not the endpoint is considered bound
 	// to its NetworkEndpoint.
@@ -645,33 +751,34 @@ type AddressableEndpoint interface {
 	// Returns *tcpip.ErrDuplicateAddress if the address exists.
 	//
 	// Acquires and returns the AddressEndpoint for the added address.
-	AddAndAcquirePermanentAddress(addr tcpip.AddressWithPrefix, properties AddressProperties) (AddressEndpoint, tcpip.Error)
+	AddAndAcquirePermanentAddress(addr netip.Prefix, properties AddressProperties) (AddressEndpoint, tcpip.Error)
 
 	// RemovePermanentAddress removes the passed address if it is a permanent
 	// address.
 	//
 	// Returns *tcpip.ErrBadLocalAddress if the endpoint does not have the passed
 	// permanent address.
-	RemovePermanentAddress(addr tcpip.Address) tcpip.Error
+	RemovePermanentAddress(addr netip.Addr) tcpip.Error
 
 	// SetLifetimes sets an address' lifetimes (strictly informational) and
 	// whether it should be deprecated or preferred.
 	//
 	// Returns *tcpip.ErrBadLocalAddress if the endpoint does not have the passed
 	// address.
-	SetLifetimes(addr tcpip.Address, lifetimes AddressLifetimes) tcpip.Error
+	SetLifetimes(addr netip.Addr, lifetimes AddressLifetimes) tcpip.Error
 
 	// MainAddress returns the endpoint's primary permanent address.
-	MainAddress() tcpip.AddressWithPrefix
+	MainAddress() netip.Prefix
 
 	// AcquireAssignedAddress returns an address endpoint for the passed address
 	// that is considered bound to the endpoint, optionally creating a temporary
 	// endpoint if requested and no existing address exists.
 	//
-	// The returned endpoint's reference count is incremented.
+	// The returned endpoint's reference count is incremented if readOnly is
+	// false.
 	//
 	// Returns nil if the specified address is not local to this endpoint.
-	AcquireAssignedAddress(localAddr tcpip.Address, allowTemp bool, tempPEB PrimaryEndpointBehavior) AddressEndpoint
+	AcquireAssignedAddress(localAddr netip.Addr, allowTemp bool, tempPEB PrimaryEndpointBehavior, readOnly bool) AddressEndpoint
 
 	// AcquireOutgoingPrimaryAddress returns a primary address that may be used as
 	// a source address when sending packets to the passed remote address.
@@ -681,13 +788,17 @@ type AddressableEndpoint interface {
 	// The returned endpoint's reference count is incremented.
 	//
 	// Returns nil if a primary address is not available.
-	AcquireOutgoingPrimaryAddress(remoteAddr, srcHint tcpip.Address, allowExpired bool) AddressEndpoint
+	AcquireOutgoingPrimaryAddress(remoteAddr, srcHint netip.Addr, allowExpired bool) AddressEndpoint
 
 	// PrimaryAddresses returns the primary addresses.
-	PrimaryAddresses() []tcpip.AddressWithPrefix
+	PrimaryAddresses() []netip.Prefix
 
 	// PermanentAddresses returns all the permanent addresses.
-	PermanentAddresses() []tcpip.AddressWithPrefix
+	PermanentAddresses() []netip.Prefix
+
+	// AddressInfos returns all configured address endpoints, including tentative
+	// endpoints, but excluding expired endpoints and one-off temporary endpoints.
+	AddressInfos() []AddressInfo
 }
 
 // NDPEndpoint is a network endpoint that supports NDP.
@@ -696,7 +807,7 @@ type NDPEndpoint interface {
 
 	// InvalidateDefaultRouter invalidates a default router discovered through
 	// NDP.
-	InvalidateDefaultRouter(tcpip.Address)
+	InvalidateDefaultRouter(netip.Addr)
 }
 
 // NetworkInterface is a network interface.
@@ -728,16 +839,20 @@ type NetworkInterface interface {
 	// assigned to it.
 	Spoofing() bool
 
+	// AllowExternalIPv4LoopbackTraffic returns true if IPv4 loopback packets
+	// should be accepted from external networks on this interface.
+	AllowExternalIPv4LoopbackTraffic() bool
+
 	// PrimaryAddress returns the primary address associated with the interface.
 	//
 	// PrimaryAddress will return the first non-deprecated address if such an
 	// address exists. If no non-deprecated addresses exist, the first deprecated
 	// address will be returned. If no deprecated addresses exist, the zero value
 	// will be returned.
-	PrimaryAddress(tcpip.NetworkProtocolNumber) (tcpip.AddressWithPrefix, tcpip.Error)
+	PrimaryAddress(tcpip.NetworkProtocolNumber) (netip.Prefix, tcpip.Error)
 
 	// CheckLocalAddress returns true if the address exists on the interface.
-	CheckLocalAddress(tcpip.NetworkProtocolNumber, tcpip.Address) bool
+	CheckLocalAddress(tcpip.NetworkProtocolNumber, netip.Addr) bool
 
 	// WritePacketToRemote writes the packet to the given remote link address.
 	WritePacketToRemote(tcpip.LinkAddress, *PacketBuffer) tcpip.Error
@@ -753,11 +868,11 @@ type NetworkInterface interface {
 	//
 	// HandleNeighborProbe assumes that the probe is valid for the network
 	// interface the probe was received on.
-	HandleNeighborProbe(tcpip.NetworkProtocolNumber, tcpip.Address, tcpip.LinkAddress) tcpip.Error
+	HandleNeighborProbe(tcpip.NetworkProtocolNumber, netip.Addr, tcpip.LinkAddress) tcpip.Error
 
 	// HandleNeighborConfirmation processes an incoming neighbor confirmation
 	// (e.g. ARP reply or NDP Neighbor Advertisement).
-	HandleNeighborConfirmation(tcpip.NetworkProtocolNumber, tcpip.Address, tcpip.LinkAddress, ReachabilityConfirmationFlags) tcpip.Error
+	HandleNeighborConfirmation(tcpip.NetworkProtocolNumber, netip.Addr, tcpip.LinkAddress, ReachabilityConfirmationFlags) tcpip.Error
 }
 
 // LinkResolvableNetworkEndpoint handles link resolution events.
@@ -793,6 +908,9 @@ type NetworkEndpoint interface {
 	// minus the network endpoint max header length.
 	MTU() uint32
 
+	// EndpointHeaderSize returns the size of this endpoint header.
+	EndpointHeaderSize() uint32
+
 	// MaxHeaderLength returns the maximum size the network (and lower
 	// level layers combined) headers can have. Higher levels use this
 	// information to reserve space in the front of the packets they're
@@ -823,6 +941,15 @@ type NetworkEndpoint interface {
 
 	// Stats returns a reference to the network endpoint stats.
 	Stats() NetworkEndpointStats
+}
+
+// RestorableNetworkEndpoint is a network endpoint that needs to restore state
+// after being loaded from a checkpoint.
+type RestorableNetworkEndpoint interface {
+	NetworkEndpoint
+
+	// Restore restores the network endpoint after a checkpoint load.
+	Restore()
 }
 
 // NetworkEndpointStats is the interface implemented by each network endpoint
@@ -876,14 +1003,9 @@ type NetworkProtocol interface {
 	// Number returns the network protocol number.
 	Number() tcpip.NetworkProtocolNumber
 
-	// MinimumPacketSize returns the minimum valid packet size of this
-	// network protocol. The stack automatically drops any packets smaller
-	// than this targeted at this protocol.
-	MinimumPacketSize() int
-
 	// ParseAddresses returns the source and destination addresses stored in a
 	// packet of this protocol.
-	ParseAddresses(b []byte) (src, dst tcpip.Address)
+	ParseAddresses(b []byte) (src, dst netip.Addr)
 
 	// NewEndpoint creates a new endpoint of this protocol.
 	NewEndpoint(nic NetworkInterface, dispatcher TransportDispatcher) NetworkEndpoint
@@ -916,11 +1038,13 @@ type NetworkProtocol interface {
 
 // UnicastSourceAndMulticastDestination is a tuple that represents a unicast
 // source address and a multicast destination address.
+//
+// +stateify savable
 type UnicastSourceAndMulticastDestination struct {
 	// Source represents a unicast source address.
-	Source tcpip.Address
+	Source netip.Addr
 	// Destination represents a multicast destination address.
-	Destination tcpip.Address
+	Destination netip.Addr
 }
 
 // MulticastRouteOutgoingInterface represents an outgoing interface in a
@@ -1054,7 +1178,6 @@ const (
 	CapabilityRXChecksumOffload
 	CapabilityResolutionRequired
 	CapabilitySaveRestore
-	CapabilityDisconnectOk
 	CapabilityLoopback
 )
 
@@ -1082,6 +1205,9 @@ type NetworkLinkEndpoint interface {
 	// includes the maximum size of an IP packet.
 	MTU() uint32
 
+	// SetMTU update the maximum transmission unit for the endpoint.
+	SetMTU(mtu uint32)
+
 	// MaxHeaderLength returns the maximum size the data link (and
 	// lower level layers combined) headers can have. Higher levels use this
 	// information to reserve space in the front of the packets they're
@@ -1092,6 +1218,9 @@ type NetworkLinkEndpoint interface {
 	// endpoint.
 	LinkAddress() tcpip.LinkAddress
 
+	// SetLinkAddress updated the endpoint's link address (typically a MAC).
+	SetLinkAddress(addr tcpip.LinkAddress)
+
 	// Capabilities returns the set of capabilities supported by the
 	// endpoint.
 	Capabilities() LinkEndpointCapabilities
@@ -1100,7 +1229,9 @@ type NetworkLinkEndpoint interface {
 	// dispatcher of the stack.
 	//
 	// Attach is called with a nil dispatcher when the endpoint's NIC is being
-	// removed.
+	// removed. That call is made without holding netstack locks, so it may
+	// wait for goroutines that deliver packets. Calls to Attach on an endpoint
+	// are never concurrent.
 	Attach(dispatcher NetworkDispatcher)
 
 	// IsAttached returns whether a NetworkDispatcher is attached to the
@@ -1127,6 +1258,15 @@ type NetworkLinkEndpoint interface {
 
 	// ParseHeader parses the link layer header to the packet.
 	ParseHeader(*PacketBuffer) bool
+
+	// Close is called when the endpoint is removed from a stack.
+	Close()
+
+	// SetOnCloseAction sets the action that will be executed before closing the
+	// endpoint. It is used to destroy a network device when its endpoint
+	// is closed. Endpoints that are closed only after destroying their
+	// network devices can implement this method as no-op.
+	SetOnCloseAction(func())
 }
 
 // QueueingDiscipline provides a queueing strategy for outgoing packets (e.g
@@ -1167,7 +1307,34 @@ type InjectableLinkEndpoint interface {
 	// link.
 	//
 	// dest is used by endpoints with multiple raw destinations.
-	InjectOutbound(dest tcpip.Address, packet *buffer.View) tcpip.Error
+	InjectOutbound(dest netip.Addr, packet *buffer.View) tcpip.Error
+}
+
+// PausableLinkEndpoint is a LinkEndpoint that can stop and restart its
+// background packet-processing workers, if it has any.
+//
+// Implementations must ensure that:
+//   - Pause blocks until the workers that the endpoint owns, and the workers
+//     of a pausable endpoint that it wraps, have exited. No inbound packet is
+//     delivered after Pause returns, until Resume is called on this endpoint
+//     or on an endpoint that shares its workers.
+//   - Pause and Resume are both idempotent, because more than one NIC can
+//     share the workers of an endpoint (both ends of a veth pair, or a
+//     wrapper endpoint and the endpoint that it wraps). One Resume undoes all
+//     earlier Pause calls.
+//
+// Callers must not call Pause and Resume concurrently on endpoints that share
+// workers. Callers of Pause must not hold a lock that inbound packet delivery
+// can acquire.
+type PausableLinkEndpoint interface {
+	LinkEndpoint
+
+	// Pause stops background packet processing on the endpoint and waits for
+	// the workers to exit.
+	Pause()
+
+	// Resume resumes background packet processing on the endpoint.
+	Resume()
 }
 
 // DADResult is a marker interface for the result of a duplicate address
@@ -1240,6 +1407,8 @@ const (
 )
 
 // DADConfigurations holds configurations for duplicate address detection.
+//
+// +stateify savable
 type DADConfigurations struct {
 	// The number of Neighbor Solicitation messages to send when doing
 	// Duplicate Address Detection for a tentative address.
@@ -1278,7 +1447,7 @@ type DuplicateAddressDetector interface {
 	//
 	// If DAD is already being performed for the address, the handler will be
 	// called with the result of the original DAD request.
-	CheckDuplicateAddress(tcpip.Address, DADCompletionHandler) DADCheckAddressDisposition
+	CheckDuplicateAddress(netip.Addr, DADCompletionHandler) DADCheckAddressDisposition
 
 	// SetDADConfigurations sets the configurations for DAD.
 	SetDADConfigurations(c DADConfigurations)
@@ -1293,14 +1462,14 @@ type LinkAddressResolver interface {
 	// LinkAddressRequest sends a request for the link address of the target
 	// address. The request is broadcast on the local network if a remote link
 	// address is not provided.
-	LinkAddressRequest(targetAddr, localAddr tcpip.Address, remoteLinkAddr tcpip.LinkAddress) tcpip.Error
+	LinkAddressRequest(targetAddr, localAddr netip.Addr, remoteLinkAddr tcpip.LinkAddress) tcpip.Error
 
 	// ResolveStaticAddress attempts to resolve address without sending
 	// requests. It either resolves the name immediately or returns the
 	// empty LinkAddress.
 	//
 	// It can be used to resolve broadcast addresses for example.
-	ResolveStaticAddress(addr tcpip.Address) (tcpip.LinkAddress, bool)
+	ResolveStaticAddress(addr netip.Addr) (tcpip.LinkAddress, bool)
 
 	// LinkAddressProtocol returns the network protocol of the
 	// addresses this resolver can resolve.
@@ -1370,9 +1539,9 @@ const (
 	// non-networking data layer.
 	HostGSOSupported
 
-	// GvisorGSOSupported indicates that segmentation offloading may be performed
+	// GVisorGSOSupported indicates that segmentation offloading may be performed
 	// in gVisor.
-	GvisorGSOSupported
+	GVisorGSOSupported
 )
 
 // GSOEndpoint provides access to GSO properties.
@@ -1383,7 +1552,3 @@ type GSOEndpoint interface {
 	// SupportedGSO returns the supported segmentation offloading.
 	SupportedGSO() SupportedGSO
 }
-
-// GvisorGSOMaxSize is a maximum allowed size of a software GSO segment.
-// This isn't a hard limit, because it is never set into packet headers.
-const GvisorGSOMaxSize = 1 << 16

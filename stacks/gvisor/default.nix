@@ -14,14 +14,14 @@ let
         "gVisor: sanitizer builds are not supported";
       let
         stdenv = libs.selectStdenv { inherit compiler profiling sanitizer build_type; };
-        buildGoModule = pkgs.buildGo124Module.override { inherit stdenv; };
+        buildGoModule = pkgs.buildGo127Module.override { inherit stdenv; };
         # The library keeps its debug info (dontStrip) only for these.
         debug = profiling || libs.buildType.debug build_type;
       in
       buildGoModule {
         pname = "gvisor-netstack";
-        version = "0-unstable-2024-03-05";
-        src = pkgs.lib.cleanSource ./.;
+        version = "20261226.0";
+        src = libs.sourceOf ./.;
         vendorHash = null;
         env.CGO_ENABLED = "1";
         # Go has no native target, so it gets the level of the CPU that every C compile here is
@@ -58,7 +58,7 @@ let
           install -Dm644 upstream/LICENSE "$out/share/licenses/gvisor-netstack/LICENSE"
           install -Dm644 upstream/AUTHORS "$out/share/licenses/gvisor-netstack/AUTHORS"
           install -Dm644 upstream/pkg/sync/LICENSE "$out/share/licenses/gvisor-netstack/pkg/sync/LICENSE"
-          for dep in github.com/google/btree golang.org/x/sys golang.org/x/time; do
+          for dep in github.com/google/btree golang.org/x/exp golang.org/x/sys golang.org/x/time; do
             install -Dm644 "vendor/$dep/LICENSE" "$out/share/licenses/gvisor-netstack/$dep/LICENSE"
             if [ -f "vendor/$dep/PATENTS" ]; then
               install -Dm644 "vendor/$dep/PATENTS" "$out/share/licenses/gvisor-netstack/$dep/PATENTS"

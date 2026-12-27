@@ -1,5 +1,5 @@
 // Copyright 2018 The gVisor Authors.
-// Modified for StackBench; see upstream.json.
+//
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -42,14 +42,16 @@ package fdbased
 
 import (
 	"fmt"
+	"net/netip"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/gomaxprocs"
+	"gvisor.dev/gvisor/pkg/rawfile"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/rawfile"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -57,8 +59,9 @@ import (
 // NetworkDispatcher.
 type linkDispatcher interface {
 	Stop()
-	dispatch() (bool, tcpip.Error)
+	dispatch(*processorManager) (bool, tcpip.Error)
 	release()
+	close()
 }
 
 // PacketDispatchMode are the various supported methods of receiving and
@@ -66,7 +69,7 @@ type linkDispatcher interface {
 type PacketDispatchMode int
 
 // BatchSize is the number of packets to write in each syscall. It is 47
-// because when GvisorGSO is in use then a single 65KB TCP segment can get
+// because when GVisorGSO is in use then a single 65KB TCP segment can get
 // split into 46 segments of 1420 bytes and a single 216 byte segment.
 const BatchSize = 47
 
@@ -106,39 +109,43 @@ func (p PacketDispatchMode) String() string {
 var _ stack.LinkEndpoint = (*endpoint)(nil)
 var _ stack.GSOEndpoint = (*endpoint)(nil)
 
+// +stateify savable
 type fdInfo struct {
 	fd       int
 	isSocket bool
 }
 
+// +stateify savable
 type endpoint struct {
 	// fds is the set of file descriptors each identifying one inbound/outbound
 	// channel. The endpoint will dispatch from all inbound channels as well as
 	// hash outbound packets to specific channels based on the packet hash.
 	fds []fdInfo
 
-	// mtu (maximum transmission unit) is the maximum size of a packet.
-	mtu uint32
-
 	// hdrSize specifies the link-layer header size. If set to 0, no header
 	// is added/removed; otherwise an ethernet header is used.
 	hdrSize int
-
-	// addr is the address of the endpoint.
-	addr tcpip.LinkAddress
 
 	// caps holds the endpoint capabilities.
 	caps stack.LinkEndpointCapabilities
 
 	// closed is a function to be called when the FD's peer (if any) closes
 	// its end of the communication pipe.
-	closed func(tcpip.Error)
+	closed func(tcpip.Error) `state:"nosave"`
 
 	inboundDispatchers []linkDispatcher
 
-	mu sync.RWMutex
+	// Each receive loop creates its own processors with these settings.
+	processorsPerChannel int
+	groEnabled           bool
+
+	mu endpointRWMutex `state:"nosave"`
+
+	// receivers holds the packet queues of each attached FD. A restored
+	// endpoint starts with no readers.
+	//
 	// +checklocks:mu
-	dispatcher stack.NetworkDispatcher
+	receivers []processorManager `state:"nosave"`
 
 	// packetDispatchMode controls the packet dispatcher used by this
 	// endpoint.
@@ -149,7 +156,7 @@ type endpoint struct {
 	gsoMaxSize uint32
 
 	// wg keeps track of running goroutines.
-	wg sync.WaitGroup
+	wg sync.WaitGroup `state:"nosave"`
 
 	// gsoKind is the supported kind of GSO.
 	gsoKind stack.SupportedGSO
@@ -167,9 +174,20 @@ type endpoint struct {
 	// maxSyscallHeaderBytes, it falls back to writing the packet using writev
 	// via WritePacket.)
 	writevMaxIovs int
+
+	// addr is the address of the endpoint.
+	//
+	// +checklocks:mu
+	addr tcpip.LinkAddress
+
+	// mtu (maximum transmission unit) is the maximum size of a packet.
+	// +checklocks:mu
+	mtu uint32
 }
 
 // Options specify the details about the fd-based endpoint to be created.
+//
+// +stateify savable
 type Options struct {
 	// FDs is a set of FDs used to read/write packets.
 	FDs []int
@@ -193,16 +211,12 @@ type Options struct {
 	// include CapabilitySaveRestore
 	SaveRestore bool
 
-	// DisconnectOk if true, indicates that this NIC capability set should
-	// include CapabilityDisconnectOk.
-	DisconnectOk bool
-
 	// GSOMaxSize is the maximum GSO packet size. It is zero if GSO is
 	// disabled.
 	GSOMaxSize uint32
 
-	// GvisorGSOEnabled indicates whether Gvisor GSO is enabled or not.
-	GvisorGSOEnabled bool
+	// GVisorGSOEnabled indicates whether Gvisor GSO is enabled or not.
+	GVisorGSOEnabled bool
 
 	// PacketDispatchMode specifies the type of inbound dispatcher to be
 	// used for this endpoint.
@@ -221,26 +235,32 @@ type Options struct {
 	// system call.
 	MaxSyscallHeaderBytes int
 
-	// AFXDPFD is used with the experimental AF_XDP mode.
-	// TODO(b/240191988): Use multiple sockets.
-	// TODO(b/240191988): How do we handle the MTU issue?
-	AFXDPFD *int
-
 	// InterfaceIndex is the interface index of the underlying device.
 	InterfaceIndex int
+
+	// GRO enables generic receive offload.
+	GRO bool
+
+	// ProcessorsPerChannel is the number of receive processors for each FD.
+	// With one processor the receive loop delivers packets itself. With more
+	// than one it queues packets for separate goroutines. Zero chooses the
+	// count based on GOMAXPROCS and the number of FDs.
+	ProcessorsPerChannel int
+
+	// IsPacketSocket indicates whether each FD is a packet socket.
+	// If nil, getsockname will be called.
+	IsPacketSocket []bool
+
+	// PreConfigured indicates that socket setup (getsockname, setsockopt)
+	// has already been performed on the host.
+	PreConfigured bool
 }
 
-// fanoutID is used for AF_PACKET based endpoints to enable PACKET_FANOUT
-// support in the host kernel. This allows us to use multiple FD's to receive
-// from the same underlying NIC. The fanoutID needs to be the same for a given
-// set of FD's that point to the same NIC. Trying to set the PACKET_FANOUT
-// option for an FD with a fanoutID already in use by another FD for a different
-// NIC will return an EINVAL.
-//
-// Since fanoutID must be unique within the network namespace, we start with
-// the PID to avoid collisions. The only way to be sure of avoiding collisions
-// is to run in a new network namespace.
-var fanoutID atomicbitops.Int32 = atomicbitops.FromInt32(int32(unix.Getpid()))
+// fallbackFanoutID is used only when PACKET_FANOUT_FLAG_UNIQUEID is not
+// supported by the host kernel. It preserves the PID-seeded best-effort behavior:
+// seed from unix.Getpid() and increment per endpoint. This is not
+// collision-free across sentries that share a network namespace.
+var fallbackFanoutID atomicbitops.Int32 = atomicbitops.FromInt32(int32(unix.Getpid()))
 
 // New creates a new fd-based endpoint.
 //
@@ -267,16 +287,19 @@ func New(opts *Options) (stack.LinkEndpoint, error) {
 		caps |= stack.CapabilitySaveRestore
 	}
 
-	if opts.DisconnectOk {
-		caps |= stack.CapabilityDisconnectOk
-	}
-
 	if len(opts.FDs) == 0 {
 		return nil, fmt.Errorf("opts.FD is empty, at least one FD must be specified")
 	}
 
 	if opts.MaxSyscallHeaderBytes < 0 {
 		return nil, fmt.Errorf("opts.MaxSyscallHeaderBytes is negative")
+	}
+
+	if opts.ProcessorsPerChannel < 0 {
+		return nil, fmt.Errorf("opts.ProcessorsPerChannel is negative")
+	}
+	if opts.ProcessorsPerChannel == 0 {
+		opts.ProcessorsPerChannel = max(1, gomaxprocs.Base()/len(opts.FDs))
 	}
 
 	e := &endpoint{
@@ -286,6 +309,8 @@ func New(opts *Options) (stack.LinkEndpoint, error) {
 		addr:                  opts.Address,
 		hdrSize:               hdrSize,
 		packetDispatchMode:    opts.PacketDispatchMode,
+		groEnabled:            opts.GRO,
+		processorsPerChannel:  opts.ProcessorsPerChannel,
 		maxSyscallHeaderBytes: uintptr(opts.MaxSyscallHeaderBytes),
 		writevMaxIovs:         rawfile.MaxIovs,
 	}
@@ -295,25 +320,26 @@ func New(opts *Options) (stack.LinkEndpoint, error) {
 		}
 	}
 
-	// Increment fanoutID to ensure that we don't re-use the same fanoutID
-	// for the next endpoint.
-	fid := fanoutID.Add(1)
+	// Fanout id allocated by the kernel for this endpoint. All AF_PACKET FDs
+	// belonging to this endpoint must use the same id. -1 means no AF_PACKET
+	// FD has allocated an id yet; 0 is a valid fanout id.
+	fid := int32(-1)
 
 	// Create per channel dispatchers.
-	for _, fd := range opts.FDs {
+	for i, fd := range opts.FDs {
 		if err := unix.SetNonblock(fd, true); err != nil {
 			return nil, fmt.Errorf("unix.SetNonblock(%v) failed: %v", fd, err)
 		}
 
-		isSocket, err := isSocketFD(fd)
+		isSocket, err := IsSocketFD(fd)
 		if err != nil {
 			return nil, err
 		}
 		e.fds = append(e.fds, fdInfo{fd: fd, isSocket: isSocket})
 		if isSocket {
 			if opts.GSOMaxSize != 0 {
-				if opts.GvisorGSOEnabled {
-					e.gsoKind = stack.GvisorGSOSupported
+				if opts.GVisorGSOEnabled {
+					e.gsoKind = stack.GVisorGSOSupported
 				} else {
 					e.gsoKind = stack.HostGSOSupported
 				}
@@ -321,7 +347,34 @@ func New(opts *Options) (stack.LinkEndpoint, error) {
 			}
 		}
 
-		inboundDispatcher, err := createInboundDispatcher(e, fd, isSocket, fid)
+		var isPacket bool
+		if opts.PreConfigured {
+			if opts.IsPacketSocket != nil && i < len(opts.IsPacketSocket) {
+				isPacket = opts.IsPacketSocket[i]
+			} else {
+				return nil, fmt.Errorf("PreConfigured is true but IsPacketSocket is missing or too short (index %d, len %d)", i, len(opts.IsPacketSocket))
+			}
+		} else {
+			var err error
+			isPacket, err = IsPacketSocket(fd, isSocket)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		if isPacket && !opts.PreConfigured {
+			var err error
+			if fid < 0 {
+				fid, err = CreatePacketFanoutGroup(fd)
+			} else {
+				err = JoinPacketFanoutGroup(fd, fid)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("failed to enable PACKET_FANOUT option: %v", err)
+			}
+		}
+
+		inboundDispatcher, err := createInboundDispatcher(e, fd, isSocket)
 		if err != nil {
 			return nil, fmt.Errorf("createInboundDispatcher(...) = %v", err)
 		}
@@ -331,70 +384,115 @@ func New(opts *Options) (stack.LinkEndpoint, error) {
 	return e, nil
 }
 
-func createInboundDispatcher(e *endpoint, fd int, isSocket bool, fID int32) (linkDispatcher, error) {
+func createInboundDispatcher(e *endpoint, fd int, isSocket bool) (linkDispatcher, error) {
+	if isSocket {
+		switch e.packetDispatchMode {
+		case PacketMMap:
+			inboundDispatcher, err := newPacketMMapDispatcher(fd, e)
+			if err != nil {
+				return nil, fmt.Errorf("newPacketMMapDispatcher(%d, %+v) = %v", fd, e, err)
+			}
+			return inboundDispatcher, nil
+		case RecvMMsg:
+			// If the provided FD is a socket then we optimize
+			// packet reads by using recvmmsg() instead of read() to
+			// read packets in a batch.
+			inboundDispatcher, err := newRecvMMsgDispatcher(fd, e)
+			if err != nil {
+				return nil, fmt.Errorf("newRecvMMsgDispatcher(%d, %+v) = %v", fd, e, err)
+			}
+			return inboundDispatcher, nil
+		case Readv:
+		default:
+			return nil, fmt.Errorf("unknown dispatch mode %d", e.packetDispatchMode)
+		}
+	}
+
 	// By default use the readv() dispatcher as it works with all kinds of
 	// FDs (tap/tun/unix domain sockets and af_packet).
 	inboundDispatcher, err := newReadVDispatcher(fd, e)
 	if err != nil {
 		return nil, fmt.Errorf("newReadVDispatcher(%d, %+v) = %v", fd, e, err)
 	}
-
-	if isSocket {
-		sa, err := unix.Getsockname(fd)
-		if err != nil {
-			return nil, fmt.Errorf("unix.Getsockname(%d) = %v", fd, err)
-		}
-		switch sa.(type) {
-		case *unix.SockaddrLinklayer:
-			// Enable PACKET_FANOUT mode if the underlying socket is of type
-			// AF_PACKET. We do not enable PACKET_FANOUT_FLAG_DEFRAG as that will
-			// prevent gvisor from receiving fragmented packets and the host does the
-			// reassembly on our behalf before delivering the fragments. This makes it
-			// hard to test fragmentation reassembly code in Netstack.
-			//
-			// See: include/uapi/linux/if_packet.h (struct fanout_args).
-			//
-			// NOTE: We are using SetSockOptInt here even though the underlying
-			// option is actually a struct. The code follows the example in the
-			// kernel documentation as described at the link below:
-			//
-			// See: https://www.kernel.org/doc/Documentation/networking/packet_mmap.txt
-			//
-			// This works out because the actual implementation for the option zero
-			// initializes the structure and will initialize the max_members field
-			// to a proper value if zero.
-			//
-			// See: https://github.com/torvalds/linux/blob/7acac4b3196caee5e21fb5ea53f8bc124e6a16fc/net/packet/af_packet.c#L3881
-			const fanoutType = unix.PACKET_FANOUT_HASH
-			fanoutArg := (int(fID) & 0xffff) | fanoutType<<16
-			if err := unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_FANOUT, fanoutArg); err != nil {
-				return nil, fmt.Errorf("failed to enable PACKET_FANOUT option: %v", err)
-			}
-		}
-
-		switch e.packetDispatchMode {
-		case PacketMMap:
-			inboundDispatcher, err = newPacketMMapDispatcher(fd, e)
-			if err != nil {
-				return nil, fmt.Errorf("newPacketMMapDispatcher(%d, %+v) = %v", fd, e, err)
-			}
-		case RecvMMsg:
-			// If the provided FD is a socket then we optimize
-			// packet reads by using recvmmsg() instead of read() to
-			// read packets in a batch.
-			inboundDispatcher, err = newRecvMMsgDispatcher(fd, e)
-			if err != nil {
-				return nil, fmt.Errorf("newRecvMMsgDispatcher(%d, %+v) = %v", fd, e, err)
-			}
-		case Readv:
-		default:
-			return nil, fmt.Errorf("unknown dispatch mode %d", e.packetDispatchMode)
-		}
-	}
 	return inboundDispatcher, nil
 }
 
-func isSocketFD(fd int) (bool, error) {
+// IsPacketSocket checks if the FD is an AF_PACKET socket.
+func IsPacketSocket(fd int, isSocket bool) (bool, error) {
+	if !isSocket {
+		return false, nil
+	}
+	sa, err := unix.Getsockname(fd)
+	if err != nil {
+		return false, fmt.Errorf("unix.Getsockname(%d) = %v", fd, err)
+	}
+	_, ok := sa.(*unix.SockaddrLinklayer)
+	return ok, nil
+}
+
+// CreatePacketFanoutGroup enables PACKET_FANOUT for the first AF_PACKET socket
+// in an endpoint and returns the fanout id the group joined.
+//
+// All AF_PACKET FDs that back the same endpoint must join the same fanout
+// group so the host kernel consistently hashes packets for a flow to one FD.
+// Fanout ids are unique within the Linux network namespace that owns the
+// sockets; reusing an id for a different NIC in that namespace fails with
+// EINVAL.
+//
+// We ask the kernel to allocate the id via PACKET_FANOUT_FLAG_UNIQUEID so the
+// id is guaranteed unique within the namespace even when multiple sentries
+// share it. If that setsockopt fails (e.g. the host kernel predates
+// PACKET_FANOUT_FLAG_UNIQUEID), we fall back to the PID-seeded
+// fallbackFanoutID, which is best-effort and not collision-free across
+// sentries that share a network namespace.
+//
+// We do not enable PACKET_FANOUT_FLAG_DEFRAG as that will prevent gvisor from
+// receiving fragmented packets and the host does the reassembly on our behalf
+// before delivering the fragments. This makes it hard to test fragmentation
+// reassembly code in Netstack.
+//
+// See: include/uapi/linux/if_packet.h (struct fanout_args).
+//
+// NOTE: We are using SetSockOptInt here even though the underlying option is
+// actually a struct. The code follows the example in the kernel documentation
+// as described at the link below:
+//
+// See: https://www.kernel.org/doc/Documentation/networking/packet_mmap.txt
+//
+// This works out because the actual implementation for the option zero
+// initializes the structure and will initialize the max_members field to a
+// proper value if zero.
+//
+// See: https://github.com/torvalds/linux/blob/7acac4b3196caee5e21fb5ea53f8bc124e6a16fc/net/packet/af_packet.c#L3881
+func CreatePacketFanoutGroup(fd int) (int32, error) {
+	const fanoutType = unix.PACKET_FANOUT_HASH
+	fanoutArg := (fanoutType | unix.PACKET_FANOUT_FLAG_UNIQUEID) << 16
+	if err := unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_FANOUT, fanoutArg); err != nil {
+		uniqueIDErr := err
+		fallbackID := fallbackFanoutID.Add(1)
+		fanoutArg = (int(fallbackID) & 0xffff) | fanoutType<<16
+		if err := unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_FANOUT, fanoutArg); err != nil {
+			return 0, fmt.Errorf("UNIQUEID failed (%v); fallback fanout id %d also failed: %v", uniqueIDErr, fanoutArg&0xffff, err)
+		}
+		return int32(fanoutArg & 0xffff), nil
+	}
+
+	fanoutArg, err := unix.GetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_FANOUT)
+	if err != nil {
+		return 0, fmt.Errorf("getsockopt(PACKET_FANOUT) failed: %v", err)
+	}
+	return int32(fanoutArg & 0xffff), nil
+}
+
+// JoinPacketFanoutGroup joins the FD to the specified fanout group.
+func JoinPacketFanoutGroup(fd int, fID int32) error {
+	const fanoutType = unix.PACKET_FANOUT_HASH
+	fanoutArg := (int(fID) & 0xffff) | fanoutType<<16
+	return unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_FANOUT, fanoutArg)
+}
+
+// IsSocketFD checks if the FD is a socket.
+func IsSocketFD(fd int) (bool, error) {
 	var stat unix.Stat_t
 	if err := unix.Fstat(fd, &stat); err != nil {
 		return false, fmt.Errorf("unix.Fstat(%v,...) failed: %v", fd, err)
@@ -409,29 +507,31 @@ func isSocketFD(fd int) (bool, error) {
 // Attach implements stack.LinkEndpoint.Attach.
 func (e *endpoint) Attach(dispatcher stack.NetworkDispatcher) {
 	e.mu.Lock()
+
 	// nil means the NIC is being removed.
-	if dispatcher == nil && e.dispatcher != nil {
-		for _, dispatcher := range e.inboundDispatchers {
-			dispatcher.Stop()
+	if dispatcher == nil && e.receivers != nil {
+		for i, reader := range e.inboundDispatchers {
+			e.receivers[i].detach()
+			reader.Stop()
 		}
-		e.dispatcher = nil
+		e.receivers = nil
 		// NOTE(gvisor.dev/issue/11456): Unlock e.mu before e.Wait().
 		e.mu.Unlock()
 		e.Wait()
 		return
 	}
 	defer e.mu.Unlock()
-	if dispatcher != nil && e.dispatcher == nil {
-		e.dispatcher = dispatcher
-		// Link endpoints are not savable. When transportation endpoints are
-		// saved, they stop sending outgoing packets and all incoming packets
-		// are rejected.
-		for i := range e.inboundDispatchers {
-			e.wg.Add(1)
-			go func(i int) { // S/R-SAFE: See above.
-				e.dispatchLoop(e.inboundDispatchers[i])
-				e.wg.Done()
-			}(i)
+	if dispatcher != nil && e.receivers == nil {
+		e.receivers = make([]processorManager, len(e.inboundDispatchers))
+		// The stack pauses its transport protocols for a live checkpoint.
+		// These FD readers and their workers stay up for resume. On restore,
+		// network setup attaches replacement links and starts new readers here.
+		for i, reader := range e.inboundDispatchers {
+			m := &e.receivers[i]
+			m.start(e.processorsPerChannel, e.groEnabled, dispatcher)
+			e.wg.Go(func() { // S/R-SAFE: See above.
+				m.dispatchLoop(reader, e.closed)
+			})
 		}
 	}
 }
@@ -440,13 +540,21 @@ func (e *endpoint) Attach(dispatcher stack.NetworkDispatcher) {
 func (e *endpoint) IsAttached() bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.dispatcher != nil
+	return e.receivers != nil
 }
 
-// MTU implements stack.LinkEndpoint.MTU. It returns the value initialized
-// during construction.
+// MTU implements stack.LinkEndpoint.MTU.
 func (e *endpoint) MTU() uint32 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	return e.mtu
+}
+
+// SetMTU implements stack.LinkEndpoint.SetMTU.
+func (e *endpoint) SetMTU(mtu uint32) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.mtu = mtu
 }
 
 // Capabilities implements stack.LinkEndpoint.Capabilities.
@@ -461,7 +569,16 @@ func (e *endpoint) MaxHeaderLength() uint16 {
 
 // LinkAddress returns the link address of this endpoint.
 func (e *endpoint) LinkAddress() tcpip.LinkAddress {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	return e.addr
+}
+
+// SetLinkAddress implements stack.LinkEndpoint.SetLinkAddress.
+func (e *endpoint) SetLinkAddress(addr tcpip.LinkAddress) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.addr = addr
 }
 
 // Wait implements stack.LinkEndpoint.Wait. It waits for the endpoint to stop
@@ -515,6 +632,7 @@ const (
 
 	_VIRTIO_NET_HDR_GSO_TCPV4 = 1
 	_VIRTIO_NET_HDR_GSO_TCPV6 = 4
+	_VIRTIO_NET_HDR_GSO_ECN   = 0x80
 )
 
 // AddHeader implements stack.LinkEndpoint.AddHeader.
@@ -530,18 +648,40 @@ func (e *endpoint) AddHeader(pkt *stack.PacketBuffer) {
 	}
 }
 
-func (e *endpoint) parseHeader(pkt *stack.PacketBuffer) bool {
-	_, ok := pkt.LinkHeader().Consume(e.hdrSize)
-	return ok
+func (e *endpoint) parseHeader(pkt *stack.PacketBuffer) (header.Ethernet, bool) {
+	if e.hdrSize <= 0 {
+		return nil, true
+	}
+	hdrBytes, ok := pkt.LinkHeader().Consume(e.hdrSize)
+	if !ok {
+		return nil, false
+	}
+	hdr := header.Ethernet(hdrBytes)
+	pkt.NetworkProtocolNumber = hdr.Type()
+	return hdr, true
+}
 
+// parseInboundHeader parses the link header of pkt and returns true if the
+// header is well-formed and sent to this endpoint's MAC or the broadcast
+// address.
+func (e *endpoint) parseInboundHeader(pkt *stack.PacketBuffer, wantAddr tcpip.LinkAddress) bool {
+	hdr, ok := e.parseHeader(pkt)
+	if !ok || e.hdrSize <= 0 {
+		return ok
+	}
+	dstAddr := hdr.DestinationAddress()
+	// Per RFC 9542 2.1 on the least significant bit of the first octet of
+	// a MAC address: "If it is zero, the MAC address is unicast. If it is
+	// a one, the address is groupcast (multicast or broadcast)." Multicast
+	// and broadcast are the same thing to ethernet; they are both sent to
+	// everyone.
+	return dstAddr == wantAddr || byte(dstAddr[0])&0x01 == 1
 }
 
 // ParseHeader implements stack.LinkEndpoint.ParseHeader.
 func (e *endpoint) ParseHeader(pkt *stack.PacketBuffer) bool {
-	if e.hdrSize > 0 {
-		return e.parseHeader(pkt)
-	}
-	return true
+	_, ok := e.parseHeader(pkt)
+	return ok
 }
 
 // writePacket writes outbound packets to the file descriptor. If it is not
@@ -593,7 +733,10 @@ func (e *endpoint) writePacket(pkt *stack.PacketBuffer) tcpip.Error {
 	for _, v := range views {
 		iovecs = rawfile.AppendIovecFromBytes(iovecs, v, numIovecs)
 	}
-	return rawfile.NonBlockingWriteIovec(fd, iovecs)
+	if errno := rawfile.NonBlockingWriteIovec(fd, iovecs); errno != 0 {
+		return tcpip.TranslateErrno(errno)
+	}
+	return nil
 }
 
 func (e *endpoint) sendBatch(batchFDInfo fdInfo, pkts []*stack.PacketBuffer) (int, tcpip.Error) {
@@ -644,8 +787,16 @@ func (e *endpoint) sendBatch(batchFDInfo fdInfo, pkts []*stack.PacketBuffer) (in
 				vnetHdrBuf = vnetHdr.marshal()
 			}
 
-			views := pkt.AsSlices()
-			numIovecs := len(views)
+			views, offset := pkt.AsViewList()
+			var skipped int
+			var view *buffer.View
+			for view = views.Front(); view != nil && offset >= view.Size(); view = view.Next() {
+				offset -= view.Size()
+				skipped++
+			}
+
+			// We've made it to the usable views.
+			numIovecs := views.Len() - skipped
 			if len(vnetHdrBuf) != 0 {
 				numIovecs++
 			}
@@ -667,8 +818,10 @@ func (e *endpoint) sendBatch(batchFDInfo fdInfo, pkts []*stack.PacketBuffer) (in
 			// they will escape this loop iteration via mmsgHdrs.
 			iovecs := make([]unix.Iovec, 0, numIovecs)
 			iovecs = rawfile.AppendIovecFromBytes(iovecs, vnetHdrBuf, numIovecs)
-			for _, v := range views {
-				iovecs = rawfile.AppendIovecFromBytes(iovecs, v, numIovecs)
+			// At most one slice has a non-zero offset.
+			iovecs = rawfile.AppendIovecFromBytes(iovecs, view.AsSlice()[offset:], numIovecs)
+			for view = view.Next(); view != nil; view = view.Next() {
+				iovecs = rawfile.AppendIovecFromBytes(iovecs, view.AsSlice(), numIovecs)
 			}
 
 			var mmsgHdr rawfile.MMsgHdr
@@ -690,9 +843,9 @@ func (e *endpoint) sendBatch(batchFDInfo fdInfo, pkts []*stack.PacketBuffer) (in
 			packets++
 		} else {
 			for len(mmsgHdrs) > 0 {
-				sent, err := rawfile.NonBlockingSendMMsg(batchFD, mmsgHdrs)
-				if err != nil {
-					return packets, err
+				sent, errno := rawfile.NonBlockingSendMMsg(batchFD, mmsgHdrs)
+				if errno != 0 {
+					return packets, tcpip.TranslateErrno(errno)
 				}
 				packets += sent
 				mmsgHdrs = mmsgHdrs[sent:]
@@ -746,21 +899,25 @@ func (e *endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 }
 
 // InjectOutbound implements stack.InjectableEndpoint.InjectOutbound.
-func (e *endpoint) InjectOutbound(dest tcpip.Address, packet *buffer.View) tcpip.Error {
-	return rawfile.NonBlockingWrite(e.fds[0].fd, packet.AsSlice())
+func (e *endpoint) InjectOutbound(dest netip.Addr, packet *buffer.View) tcpip.Error {
+	if errno := rawfile.NonBlockingWrite(e.fds[0].fd, packet.AsSlice()); errno != 0 {
+		return tcpip.TranslateErrno(errno)
+	}
+	return nil
 }
 
 // dispatchLoop reads packets from the file descriptor in a loop and dispatches
 // them to the network stack.
-func (e *endpoint) dispatchLoop(inboundDispatcher linkDispatcher) tcpip.Error {
+func (m *processorManager) dispatchLoop(inboundDispatcher linkDispatcher, closed func(tcpip.Error)) {
+	defer m.close()
 	for {
-		cont, err := inboundDispatcher.dispatch()
+		cont, err := inboundDispatcher.dispatch(m)
 		if err != nil || !cont {
-			if e.closed != nil {
-				e.closed(err)
+			if closed != nil {
+				closed(err)
 			}
 			inboundDispatcher.release()
-			return err
+			return
 		}
 	}
 }
@@ -783,12 +940,28 @@ func (e *endpoint) ARPHardwareType() header.ARPHardwareType {
 	return header.ARPHardwareNone
 }
 
+// Close implements stack.LinkEndpoint. The stack calls it after Attach(nil)
+// has stopped and waited for every dispatch goroutine, so nothing is polling
+// the dispatchers' stop eventfds any more.
+func (e *endpoint) Close() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, d := range e.inboundDispatchers {
+		d.close()
+	}
+}
+
+// SetOnCloseAction implements stack.LinkEndpoint.
+func (*endpoint) SetOnCloseAction(func()) {}
+
 // InjectableEndpoint is an injectable fd-based endpoint. The endpoint writes
 // to the FD, but does not read from it. All reads come from injected packets.
+//
+// +stateify savable
 type InjectableEndpoint struct {
 	endpoint
 
-	mu sync.RWMutex
+	mu injectableEndpointRWMutex `state:"nosave"`
 	// +checklocks:mu
 	dispatcher stack.NetworkDispatcher
 }
@@ -799,6 +972,13 @@ func (e *InjectableEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.dispatcher = dispatcher
+}
+
+// IsAttached implements stack.LinkEndpoint.IsAttached.
+func (e *InjectableEndpoint) IsAttached() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.dispatcher != nil
 }
 
 // InjectInbound injects an inbound packet. If the endpoint is not attached, the
@@ -815,7 +995,7 @@ func (e *InjectableEndpoint) InjectInbound(protocol tcpip.NetworkProtocolNumber,
 // NewInjectable creates a new fd-based InjectableEndpoint.
 func NewInjectable(fd int, mtu uint32, capabilities stack.LinkEndpointCapabilities) (*InjectableEndpoint, error) {
 	unix.SetNonblock(fd, true)
-	isSocket, err := isSocketFD(fd)
+	isSocket, err := IsSocketFD(fd)
 	if err != nil {
 		return nil, err
 	}

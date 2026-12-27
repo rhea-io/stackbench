@@ -15,6 +15,7 @@
 package stack
 
 import (
+	"context"
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -27,31 +28,39 @@ const (
 	maxPendingPacketsPerResolution = 256
 )
 
+// +stateify savable
 type pendingPacket struct {
 	routeInfo RouteInfo
 	pkt       *PacketBuffer
 }
 
+type packetsPendingLinkResolutionMu struct {
+	packetsPendingLinkResolutionMutex
+
+	// The packets to send once the resolver completes.
+	//
+	// The link resolution channel is used as the key for this map.
+	//
+	// +checklocks:packetsPendingLinkResolutionMutex
+	packets map[<-chan struct{}][]pendingPacket
+
+	// FIFO of channels used to cancel the oldest goroutine waiting for
+	// link-address resolution.
+	//
+	// cancelChans holds the same channels that are used as keys to packets.
+	//
+	// +checklocks:packetsPendingLinkResolutionMutex
+	cancelChans []<-chan struct{}
+}
+
 // packetsPendingLinkResolution is a queue of packets pending link resolution.
 //
 // Once link resolution completes successfully, the packets will be written.
+//
+// +stateify savable
 type packetsPendingLinkResolution struct {
 	nic *nic
-
-	mu struct {
-		packetsPendingLinkResolutionMutex
-
-		// The packets to send once the resolver completes.
-		//
-		// The link resolution channel is used as the key for this map.
-		packets map[<-chan struct{}][]pendingPacket
-
-		// FIFO of channels used to cancel the oldest goroutine waiting for
-		// link-address resolution.
-		//
-		// cancelChans holds the same channels that are used as keys to packets.
-		cancelChans []<-chan struct{}
-	}
+	mu  packetsPendingLinkResolutionMu `state:"nosave"`
 }
 
 func (f *packetsPendingLinkResolution) incrementOutgoingPacketErrors(pkt *PacketBuffer) {
@@ -66,6 +75,13 @@ func (f *packetsPendingLinkResolution) init(nic *nic) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.nic = nic
+	f.mu.packets = make(map[<-chan struct{}][]pendingPacket)
+}
+
+// afterLoad is invoked by stateify.
+func (f *packetsPendingLinkResolution) afterLoad(context.Context) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.mu.packets = make(map[<-chan struct{}][]pendingPacket)
 }
 
@@ -145,7 +161,7 @@ func (f *packetsPendingLinkResolution) enqueue(r *Route, pkt *PacketBuffer) tcpi
 	packets, ok := f.mu.packets[ch]
 	packets = append(packets, pendingPacket{
 		routeInfo: routeInfo,
-		pkt:       pkt.IncRef(),
+		pkt:       pkt.Clone(),
 	})
 
 	if len(packets) > maxPendingPacketsPerResolution {
@@ -179,6 +195,8 @@ func (f *packetsPendingLinkResolution) enqueue(r *Route, pkt *PacketBuffer) tcpi
 // newCancelChannelLocked appends the link resolution channel to a FIFO. If the
 // maximum number of pending resolutions is reached, the oldest channel will be
 // removed and its associated pending packets will be returned.
+//
+// +checklocks:f.mu.packetsPendingLinkResolutionMutex
 func (f *packetsPendingLinkResolution) newCancelChannelLocked(newCH <-chan struct{}) []pendingPacket {
 	f.mu.cancelChans = append(f.mu.cancelChans, newCH)
 	if len(f.mu.cancelChans) <= maxPendingResolutions {

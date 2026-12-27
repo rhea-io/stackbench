@@ -19,11 +19,9 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
-	"hash"
 	"io"
 	"time"
 
-	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/ports"
@@ -33,6 +31,10 @@ import (
 )
 
 const (
+	// cookieTimestampSACK records SACK negotiation in the SYN-ACK timestamp,
+	// like TS_OPT_SACK in Linux's net/ipv4/syncookies.c.
+	cookieTimestampSACK = 1
+
 	// tsLen is the length, in bits, of the timestamp in the SYN cookie.
 	tsLen = 8
 
@@ -66,16 +68,16 @@ func encodeMSS(mss uint16) uint32 {
 	return 0
 }
 
-// listenContext is used by a listening endpoint to store state used while
-// listening for connections. This struct is allocated by the listen goroutine
-// and must not be accessed or have its methods called concurrently as they
-// may mutate the stored objects.
+// listenContext holds the parameters for accepting connections and generating
+// SYN cookies. Its fields are immutable after initialization.
 type listenContext struct {
 	stack    *stack.Stack
 	protocol *protocol
 
-	// rcvWnd is the receive window that is sent by this listening context
-	// in the initial SYN-ACK.
+	// rcvWnd is the receive buffer size used for new endpoints that have no
+	// listening endpoint (e.g. tcp.Forwarder). Otherwise, accepted
+	// connections and SYN-cookie SYN-ACKs read the listener's current
+	// receive buffer settings directly.
 	rcvWnd seqnum.Size
 
 	// nonce are random bytes that are initialized once when the context
@@ -83,17 +85,7 @@ type listenContext struct {
 	// the SYN cookie.
 	nonce [2][sha1.BlockSize]byte
 
-	// listenEP is a reference to the listening endpoint associated with
-	// this context. Can be nil if the context is created by the forwarder.
-	listenEP *endpoint
-
-	// hasherMu protects hasher.
-	hasherMu sync.Mutex
-	// hasher is the hash function used to generate a SYN cookie.
-	hasher hash.Hash
-
-	// v6Only is true if listenEP is a dual stack socket and has the
-	// IPV6_V6ONLY option set.
+	// v6Only supplies the IPV6_V6ONLY setting for new endpoints.
 	v6Only bool
 
 	// netProto indicates the network protocol(IPv4/v6) for the listening
@@ -107,15 +99,13 @@ func timeStamp(clock tcpip.Clock) uint32 {
 }
 
 // newListenContext creates a new listen context.
-func newListenContext(stk *stack.Stack, protocol *protocol, listenEP *endpoint, rcvWnd seqnum.Size, v6Only bool, netProto tcpip.NetworkProtocolNumber) *listenContext {
+func newListenContext(stk *stack.Stack, protocol *protocol, rcvWnd seqnum.Size, v6Only bool, netProto tcpip.NetworkProtocolNumber) *listenContext {
 	l := &listenContext{
 		stack:    stk,
 		protocol: protocol,
 		rcvWnd:   rcvWnd,
-		hasher:   sha1.New(),
 		v6Only:   v6Only,
 		netProto: netProto,
-		listenEP: listenEP,
 	}
 
 	for i := range l.nonce {
@@ -127,40 +117,35 @@ func newListenContext(stk *stack.Stack, protocol *protocol, listenEP *endpoint, 
 	return l
 }
 
-// cookieHash calculates the cookieHash for the given id, timestamp and nonce
-// index. The hash is used to create and validate cookies.
-func (l *listenContext) cookieHash(id stack.TransportEndpointID, ts uint32, nonceIndex int) uint32 {
-
-	// Initialize block with fixed-size data: local ports and v.
+// cookieHash hashes the endpoint ID and value with the selected nonce.
+// The value is the client's initial sequence number or the cookie timestamp.
+func (l *listenContext) cookieHash(id stack.TransportEndpointID, value uint32, nonceIndex int) uint32 {
+	// Initialize the block with the ports and value.
 	var payload [8]byte
-	binary.BigEndian.PutUint16(payload[0:], id.LocalPort)
-	binary.BigEndian.PutUint16(payload[2:], id.RemotePort)
-	binary.BigEndian.PutUint32(payload[4:], ts)
+	binary.BigEndian.PutUint16(payload[0:], id.Local.Port())
+	binary.BigEndian.PutUint16(payload[2:], id.Remote.Port())
+	binary.BigEndian.PutUint32(payload[4:], value)
 
-	// Feed everything to the hasher.
-	l.hasherMu.Lock()
-	l.hasher.Reset()
+	h := sha1.New()
 
 	// Per hash.Hash.Writer:
 	//
 	// It never returns an error.
-	l.hasher.Write(payload[:])
-	l.hasher.Write(l.nonce[nonceIndex][:])
-	l.hasher.Write(id.LocalAddress.AsSlice())
-	l.hasher.Write(id.RemoteAddress.AsSlice())
+	h.Write(payload[:])
+	h.Write(l.nonce[nonceIndex][:])
+	h.Write(id.Local.Addr().AsSlice())
+	h.Write(id.Remote.Addr().AsSlice())
 
 	// Finalize the calculation of the hash and return the first 4 bytes.
-	h := l.hasher.Sum(nil)
-	l.hasherMu.Unlock()
-
-	return binary.BigEndian.Uint32(h[:])
+	var sum [sha1.Size]byte
+	return binary.BigEndian.Uint32(h.Sum(sum[:0]))
 }
 
 // createCookie creates a SYN cookie for the given id and incoming sequence
 // number.
 func (l *listenContext) createCookie(id stack.TransportEndpointID, seq seqnum.Value, data uint32) seqnum.Value {
 	ts := timeStamp(l.stack.Clock())
-	v := l.cookieHash(id, 0, 0) + uint32(seq) + (ts << tsOffset)
+	v := l.cookieHash(id, uint32(seq), 0) + (ts << tsOffset)
 	v += (l.cookieHash(id, ts, 1) + data) & hashMask
 	return seqnum.Value(v)
 }
@@ -170,7 +155,7 @@ func (l *listenContext) createCookie(id stack.TransportEndpointID, seq seqnum.Va
 // cookie when createCookie was called.
 func (l *listenContext) isCookieValid(id stack.TransportEndpointID, cookie seqnum.Value, seq seqnum.Value) (uint32, bool) {
 	ts := timeStamp(l.stack.Clock())
-	v := uint32(cookie) - l.cookieHash(id, 0, 0) - uint32(seq)
+	v := uint32(cookie) - l.cookieHash(id, uint32(seq), 0)
 	cookieTS := v >> tsOffset
 	if ((ts - cookieTS) & tsMask) > maxTSDiff {
 		return 0, false
@@ -179,20 +164,21 @@ func (l *listenContext) isCookieValid(id stack.TransportEndpointID, cookie seqnu
 	return (v - l.cookieHash(id, cookieTS, 1)) & hashMask, true
 }
 
-// createConnectingEndpoint creates a new endpoint in a connecting state, with
-// the connection parameters given by the arguments. The newly created endpoint
-// will be locked.
+func (l *listenContext) findReplyRoute(s *segment) (*stack.Route, tcpip.Error) {
+	net := s.pkt.Network()
+	return l.stack.FindRoute(s.pkt.NICID, net.DestinationAddress(), net.SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
+}
+
+// createConnectingEndpoint creates a connecting child and takes ownership of
+// route. The child is returned locked. A forwarded connection has no listening
+// endpoint.
+//
 // +checklocksacquire:n.mu
-func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.TCPSynOptions, queue *waiter.Queue) (n *endpoint, _ tcpip.Error) {
+func (l *listenContext) createConnectingEndpoint(s *segment, route *stack.Route, rcvdSynOpts header.TCPSynOptions, listener *Endpoint, queue *waiter.Queue) (n *Endpoint) {
 	// Create a new endpoint.
 	netProto := l.netProto
 	if netProto == 0 {
 		netProto = s.pkt.NetworkProtocolNumber
-	}
-
-	route, err := l.stack.FindRoute(s.pkt.NICID, s.pkt.Network().DestinationAddress(), s.pkt.Network().SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
-	if err != nil {
-		return nil, err // +checklocksignore
 	}
 
 	n = newEndpoint(l.stack, l.protocol, netProto, queue)
@@ -202,7 +188,24 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 	n.boundNICID = s.pkt.NICID
 	n.route = route
 	n.effectiveNetProtos = []tcpip.NetworkProtocolNumber{s.pkt.NetworkProtocolNumber}
-	n.ops.SetReceiveBufferSize(int64(l.rcvWnd), false /* notify */)
+	if listener != nil {
+		// Inherit the listener's current receive buffer size so post-Listen()
+		// SO_RCVBUF updates are reflected on newly accepted connections, and
+		// disable auto-tuning only when the listener explicitly locked its
+		// buffer via SO_RCVBUF (not merely because stack-wide tuning was off
+		// when the listener was created).
+		rcvBufSize, rcvBufLocked := listener.childReceiveBufferSettings()
+
+		n.ops.SetReceiveBufferSize(rcvBufSize, false /* notify */)
+		if rcvBufLocked {
+			n.rcvQueueMu.Lock()
+			n.RcvAutoParams.Disabled = true
+			n.RcvAutoParams.UserDisabled = true
+			n.rcvQueueMu.Unlock()
+		}
+	} else {
+		n.ops.SetReceiveBufferSize(int64(l.rcvWnd), false /* notify */)
+	}
 	n.amss = calculateAdvertisedMSS(n.userMSS, n.route)
 	n.setEndpointState(StateConnecting)
 
@@ -219,137 +222,62 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 	n.RcvAutoParams.PrevCopiedBytes = initWnd
 	n.rcvQueueMu.Unlock()
 
-	return n, nil
+	return n
 }
 
-// startHandshake creates a new endpoint in connecting state and then sends
-// the SYN-ACK for the TCP 3-way handshake. It returns the state of the
-// handshake in progress, which includes the new endpoint in the SYN-RCVD
-// state.
+// startHandshake creates a child of the listening endpoint and sends its
+// SYN-ACK. On success, the handshake's endpoint is unlocked.
 //
-// On success, a handshake h is returned.
-//
-// NOTE: h.ep.mu is not held and must be acquired if any state needs to be
-// modified.
-//
-// Precondition: if l.listenEP != nil, l.listenEP.mu must be locked.
-func (l *listenContext) startHandshake(s *segment, opts header.TCPSynOptions, queue *waiter.Queue, owner tcpip.PacketOwner) (h *handshake, _ tcpip.Error) {
-	// Create new endpoint.
-	irs := s.sequenceNumber
-	isn := generateSecureISN(s.id, l.stack.Clock(), l.protocol.seqnumSecret)
-	ep, err := l.createConnectingEndpoint(s, opts, queue)
+// +checklocks:e.mu
+func (e *Endpoint) startHandshake(s *segment, opts header.TCPSynOptions) (*handshake, tcpip.Error) {
+	isn := generateSecureISN(s.id, e.stack.Clock(), e.protocol.seqnumSecret)
+	route, err := e.listenCtx.findReplyRoute(s)
 	if err != nil {
-		return nil, err // +checklocksignore
+		return nil, err
 	}
+	ep := e.listenCtx.createConnectingEndpoint(s, route, opts, e, &waiter.Queue{})
+	ep.owner = e.owner
 
-	ep.owner = owner
-
-	// listenEP is nil when listenContext is used by tcp.Forwarder.
-	deferAccept := time.Duration(0)
-	if l.listenEP != nil {
-		if l.listenEP.EndpointState() != StateListen {
-
-			// Ensure we release any registrations done by the newly
-			// created endpoint.
-			ep.mu.Unlock()
-			ep.Close()
-
-			return nil, &tcpip.ErrConnectionAborted{} // +checklocksignore
-		}
-
-		// Propagate any inheritable options from the listening endpoint
-		// to the newly created endpoint.
-		l.listenEP.propagateInheritableOptionsLocked(ep) // +checklocksforce
-
-		if !ep.reserveTupleLocked() {
-			ep.mu.Unlock()
-			ep.Close()
-
-			return nil, &tcpip.ErrConnectionAborted{} // +checklocksignore
-		}
-
-		deferAccept = l.listenEP.deferAccept
-	}
-
-	// Register new endpoint so that packets are routed to it.
-	if err := ep.stack.RegisterTransportEndpoint(
-		ep.effectiveNetProtos,
-		ProtocolNumber,
-		ep.TransportEndpointInfo.ID,
-		ep,
-		ep.boundPortFlags,
-		ep.boundBindToDevice,
-	); err != nil {
+	e.propagateInheritableOptionsLocked(ep)
+	if !ep.reserveTupleLocked() {
 		ep.mu.Unlock()
 		ep.Close()
-
-		ep.drainClosingSegmentQueue()
-
-		return nil, err // +checklocksignore
+		return nil, &tcpip.ErrConnectionAborted{}
 	}
 
-	ep.isRegistered = true
+	return ep.startPassiveHandshake(isn, s.sequenceNumber, opts, e, e.deferAccept)
+}
+
+// startPassiveHandshake registers the child before sending its SYN-ACK.
+// A forwarded connection has no listening endpoint.
+//
+// +checklocksrelease:e.mu
+func (e *Endpoint) startPassiveHandshake(isn, irs seqnum.Value, opts header.TCPSynOptions, listener *Endpoint, deferAccept time.Duration) (*handshake, tcpip.Error) {
+	// Register new endpoint so that packets are routed to it.
+	if err := e.stack.RegisterTransportEndpoint(
+		e.effectiveNetProtos,
+		ProtocolNumber,
+		e.TransportEndpointInfo.ID,
+		e,
+		e.boundPortFlags,
+		e.boundBindToDevice,
+	); err != nil {
+		e.mu.Unlock()
+		e.Close()
+
+		e.drainClosingSegmentQueue()
+
+		return nil, err
+	}
+
+	e.isRegistered = true
 
 	// Initialize and start the handshake.
-	h = ep.newPassiveHandshake(isn, irs, opts, deferAccept)
-	h.listenEP = l.listenEP
+	h := e.newPassiveHandshake(isn, irs, opts, deferAccept)
+	h.listenEP = listener
 	h.start()
-	h.ep.mu.Unlock()
+	e.mu.Unlock()
 	return h, nil
-}
-
-// performHandshake performs a TCP 3-way handshake. On success, the new
-// established endpoint is returned.
-//
-// Precondition: if l.listenEP != nil, l.listenEP.mu must be locked.
-func (l *listenContext) performHandshake(s *segment, opts header.TCPSynOptions, queue *waiter.Queue, owner tcpip.PacketOwner) (*endpoint, tcpip.Error) {
-	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.WritableEvents)
-	queue.EventRegister(&waitEntry)
-	defer queue.EventUnregister(&waitEntry)
-
-	h, err := l.startHandshake(s, opts, queue, owner)
-	if err != nil {
-		return nil, err
-	}
-
-	// performHandshake is used by the Forwarder which will block till the
-	// handshake either succeeds or fails. We do this by registering for
-	// events above and block on the notification channel.
-	<-notifyCh
-
-	ep := h.ep
-	ep.mu.Lock()
-	if !ep.EndpointState().connected() {
-		ep.stack.Stats().TCP.FailedConnectionAttempts.Increment()
-		ep.stats.FailedConnectionAttempts.Increment()
-		ep.h = nil
-		ep.mu.Unlock()
-		ep.Close()
-		ep.notifyAborted()
-		ep.drainClosingSegmentQueue()
-		err := ep.LastError()
-		if err == nil {
-			// If err was nil then return the best error we can to indicate
-			// a connection failure.
-			err = &tcpip.ErrConnectionAborted{}
-		}
-		return nil, err
-	}
-
-	ep.isConnectNotified = true
-
-	// Transfer any state from the completed handshake to the endpoint.
-	//
-	// Update the receive window scaling. We can't do it before the
-	// handshake because it's possible that the peer doesn't support window
-	// scaling.
-	ep.rcv.RcvWndScale = ep.h.effectiveRcvWndScale()
-
-	// Clean up handshake state stored in the endpoint so that it can be
-	// GCed.
-	ep.h = nil
-	ep.mu.Unlock()
-	return ep, nil
 }
 
 // propagateInheritableOptionsLocked propagates any options set on the listening
@@ -357,12 +285,20 @@ func (l *listenContext) performHandshake(s *segment, opts header.TCPSynOptions, 
 //
 // +checklocks:e.mu
 // +checklocks:n.mu
-func (e *endpoint) propagateInheritableOptionsLocked(n *endpoint) {
+func (e *Endpoint) propagateInheritableOptionsLocked(n *Endpoint) {
+	if e.ccSetBySockOpt {
+		n.cc = e.cc
+		n.ccSetBySockOpt = true
+	}
 	n.userTimeout = e.userTimeout
 	n.portFlags = e.portFlags
 	n.boundBindToDevice = e.boundBindToDevice
 	n.boundPortFlags = e.boundPortFlags
 	n.userMSS = e.userMSS
+	n.ops.SetMark(e.ops.GetMark())
+	// n is not yet connected, so there is no delayed data for the handler to
+	// flush. The handler also acquires n.mu, which is already held.
+	n.ops.SetDelayOptionNoNotify(e.ops.GetDelayOption())
 }
 
 // reserveTupleLocked reserves an accepted endpoint's tuple.
@@ -370,16 +306,12 @@ func (e *endpoint) propagateInheritableOptionsLocked(n *endpoint) {
 // Precondition: e.propagateInheritableOptionsLocked has been called.
 //
 // +checklocks:e.mu
-func (e *endpoint) reserveTupleLocked() bool {
-	dest := tcpip.FullAddress{
-		Addr: e.TransportEndpointInfo.ID.RemoteAddress,
-		Port: e.TransportEndpointInfo.ID.RemotePort,
-	}
+func (e *Endpoint) reserveTupleLocked() bool {
+	dest := e.TransportEndpointInfo.ID.Remote
 	portRes := ports.Reservation{
 		Networks:     e.effectiveNetProtos,
 		Transport:    ProtocolNumber,
-		Addr:         e.TransportEndpointInfo.ID.LocalAddress,
-		Port:         e.TransportEndpointInfo.ID.LocalPort,
+		Local:        e.TransportEndpointInfo.ID.Local,
 		Flags:        e.boundPortFlags,
 		BindToDevice: e.boundBindToDevice,
 		Dest:         dest,
@@ -391,6 +323,8 @@ func (e *endpoint) reserveTupleLocked() bool {
 
 	e.isPortReserved = true
 	e.boundDest = dest
+	e.boundAddr = e.TransportEndpointInfo.ID.Local.Addr()
+	e.boundNetProtos = e.effectiveNetProtos
 	return true
 }
 
@@ -400,11 +334,11 @@ func (e *endpoint) reserveTupleLocked() bool {
 // This is strictly not required normally as a socket that was never accepted
 // can't really have any registered waiters except when stack.Wait() is called
 // which waits for all registered endpoints to stop and expects an EventHUp.
-func (e *endpoint) notifyAborted() {
+func (e *Endpoint) notifyAborted() {
 	e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
 }
 
-func (e *endpoint) acceptQueueIsFull() bool {
+func (e *Endpoint) acceptQueueIsFull() bool {
 	e.acceptMu.Lock()
 	full := e.acceptQueue.isFull()
 	e.acceptMu.Unlock()
@@ -416,11 +350,11 @@ type acceptQueue struct {
 	// NB: this could be an endpointList, but ilist only permits endpoints to
 	// belong to one list at a time, and endpoints are already stored in the
 	// dispatcher's list.
-	endpoints list.List `state:".([]*endpoint)"`
+	endpoints list.List `state:".([]*Endpoint)"`
 
 	// pendingEndpoints is a set of all endpoints for which a handshake is
 	// in progress.
-	pendingEndpoints map[*endpoint]struct{}
+	pendingEndpoints map[*Endpoint]struct{}
 
 	// capacity is the maximum number of endpoints that can be in endpoints.
 	capacity int
@@ -434,7 +368,34 @@ func (a *acceptQueue) isFull() bool {
 // and needs to handle it.
 //
 // +checklocks:e.mu
-func (e *endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Error {
+func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
+	// A child may have been registered after this segment was queued on the
+	// listener. Forward it before treating a retransmitted SYN as a new
+	// connection, or a queued ACK/RST as a segment for the listening socket.
+	netProtos := []tcpip.NetworkProtocolNumber{s.pkt.NetworkProtocolNumber}
+	// If the local address is an IPv4 Address then also look for IPv6
+	// dual stack endpoints.
+	if s.id.Local.Addr().Unmap().Is4() {
+		netProtos = []tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber, header.IPv6ProtocolNumber}
+	}
+	for _, netProto := range netProtos {
+		if newEP := e.stack.FindTransportEndpoint(netProto, ProtocolNumber, s.id, s.pkt.NICID); newEP != nil && newEP != e {
+			tcpEP := newEP.(*Endpoint)
+			if state := tcpEP.EndpointState(); !state.connecting() && !state.connected() {
+				continue
+			}
+			if !tcpEP.enqueueSegment(s) {
+				// Just silently drop the segment as we failed
+				// to queue, we don't want to generate a RST
+				// further below or try and create a new
+				// endpoint etc.
+				return nil
+			}
+			tcpEP.notifyProcessor()
+			return nil
+		}
+	}
+
 	e.rcvQueueMu.Lock()
 	rcvClosed := e.RcvClosed
 	e.rcvQueueMu.Unlock()
@@ -447,6 +408,7 @@ func (e *endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 		return replyWithReset(e.stack, s, e.sendTOS, e.ipv4TTL, e.ipv6HopLimit)
 	}
 
+	ctx := e.listenCtx
 	switch {
 	case s.flags.Contains(header.TCPFlagRst):
 		e.stack.Stats().DroppedPackets.Increment()
@@ -473,15 +435,18 @@ func (e *endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			e.acceptMu.Lock()
 			defer e.acceptMu.Unlock()
 
-			// The capacity of the accepted queue would always be one greater than the
-			// listen backlog. But, the SYNRCVD connections count is always checked
-			// against the listen backlog value for Linux parity reason.
+			// The syscall layer adds one to the listen backlog for the accept queue.
+			// Use the listen backlog (capacity-1) as the pending handshake limit to
+			// match Linux.
 			// https://github.com/torvalds/linux/blob/7acac4b3196/include/net/inet_connection_sock.h#L280
-			if len(e.acceptQueue.pendingEndpoints) == e.acceptQueue.capacity-1 {
+			//
+			// Listen may shrink the capacity without removing pending handshakes,
+			// so use SYN cookies when the pending count is at or above the limit.
+			if len(e.acceptQueue.pendingEndpoints) >= e.acceptQueue.capacity-1 {
 				return true, nil
 			}
 
-			h, err := ctx.startHandshake(s, opts, &waiter.Queue{}, e.owner)
+			h, err := e.startHandshake(s, opts)
 			if err != nil {
 				e.stack.Stats().TCP.FailedConnectionAttempts.Increment()
 				e.stats.FailedConnectionAttempts.Increment()
@@ -523,59 +488,33 @@ func (e *endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			offset := e.protocol.tsOffset(net.DestinationAddress(), net.SourceAddress())
 			now := e.stack.Clock().NowMonotonic()
 			synOpts.TSVal = offset.TSVal(now)
+			synOpts.SACKPermitted = opts.SACKPermitted && e.protocol.sackPermitted()
+			// Like Linux's cookie_init_timestamp(), round down so the
+			// timestamp on the first data packet cannot go backward.
+			if (synOpts.TSVal&cookieTimestampSACK != 0) != synOpts.SACKPermitted {
+				synOpts.TSVal--
+			}
 		}
 		cookie := ctx.createCookie(s.id, s.sequenceNumber, encodeMSS(opts.MSS))
 		fields := tcpFields{
-			id:     s.id,
-			ttl:    calculateTTL(route, e.ipv4TTL, e.ipv6HopLimit),
-			tos:    e.sendTOS,
-			flags:  header.TCPFlagSyn | header.TCPFlagAck,
-			seq:    cookie,
-			ack:    s.sequenceNumber + 1,
-			rcvWnd: ctx.rcvWnd,
+			id:        s.id,
+			ttl:       calculateTTL(route, e.ipv4TTL, e.ipv6HopLimit),
+			tos:       e.sendTOS,
+			flags:     header.TCPFlagSyn | header.TCPFlagAck,
+			seq:       cookie,
+			ack:       s.sequenceNumber + 1,
+			rcvWnd:    e.synCookieReceiveWindow(route),
+			df:        e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe,
+			expOptVal: e.getExperimentOptionValue(route),
 		}
-		if err := e.sendSynTCP(route, fields, synOpts); err != nil {
-			return err
-		}
+		// Linux counts a SYN cookie when it is generated, even if output fails.
+		// https://github.com/torvalds/linux/blob/adc218676/include/net/tcp.h#L2308-L2316
 		e.stack.Stats().TCP.ListenOverflowSynCookieSent.Increment()
-		return nil
+		return e.sendSynTCP(route, fields, synOpts)
 
 	case s.flags.Contains(header.TCPFlagAck):
 		iss := s.ackNumber - 1
 		irs := s.sequenceNumber - 1
-
-		// As an edge case when SYN-COOKIES are in use and we receive a
-		// segment that has data and is valid we should check if it
-		// already matches a created endpoint and redirect the segment
-		// rather than try and create a new endpoint. This can happen
-		// where the final ACK for the handshake and other data packets
-		// arrive at the same time and are queued to the listening
-		// endpoint before the listening endpoint has had time to
-		// process the first ACK and create the endpoint that matches
-		// the incoming packet's full 5 tuple.
-		netProtos := []tcpip.NetworkProtocolNumber{s.pkt.NetworkProtocolNumber}
-		// If the local address is an IPv4 Address then also look for IPv6
-		// dual stack endpoints.
-		if s.id.LocalAddress.To4() != (tcpip.Address{}) {
-			netProtos = []tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber, header.IPv6ProtocolNumber}
-		}
-		for _, netProto := range netProtos {
-			if newEP := e.stack.FindTransportEndpoint(netProto, ProtocolNumber, s.id, s.pkt.NICID); newEP != nil && newEP != e {
-				tcpEP := newEP.(*endpoint)
-				if !tcpEP.EndpointState().connected() {
-					continue
-				}
-				if !tcpEP.enqueueSegment(s) {
-					// Just silently drop the segment as we failed
-					// to queue, we don't want to generate a RST
-					// further below or try and create a new
-					// endpoint etc.
-					return nil
-				}
-				tcpEP.notifyProcessor()
-				return nil
-			}
-		}
 
 		// Since SYN cookies are in use this is potentially an ACK to a
 		// SYN-ACK we sent but don't have a half open connection state
@@ -644,13 +583,18 @@ func (e *endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			rcvdSynOptions.TS = true
 			rcvdSynOptions.TSVal = s.parsedOptions.TSVal
 			rcvdSynOptions.TSEcr = s.parsedOptions.TSEcr
+			// Like Linux's cookie_timestamp_decode(), recover SACK from
+			// TSEcr. The cookie does not authenticate it: the peer can
+			// request SACK here just as in its SYN, subject to the stack setting.
+			rcvdSynOptions.SACKPermitted = s.parsedOptions.TSEcr&cookieTimestampSACK != 0
 		}
 
-		n, err := ctx.createConnectingEndpoint(s, rcvdSynOptions, &waiter.Queue{})
+		route, err := ctx.findReplyRoute(s)
 		if err != nil {
 			e.acceptMu.Unlock()
 			return err
 		}
+		n := ctx.createConnectingEndpoint(s, route, rcvdSynOptions, e, &waiter.Queue{})
 
 		// Propagate any inheritable options from the listening endpoint
 		// to the newly created endpoint.
@@ -694,14 +638,13 @@ func (e *endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			ep:                  n,
 			iss:                 iss,
 			ackNum:              irs + 1,
-			rcvWnd:              seqnum.Size(n.initialReceiveWindow()),
+			rcvWnd:              seqnum.Size(n.initialReceiveWindowFor(n.route, n.receiveBufferAvailable(), 0 /* rcvWndScale */)),
 			sndWnd:              s.window,
 			rcvWndScale:         e.rcvWndScaleForHandshake(),
 			sndWndScale:         rcvdSynOptions.WS,
 			mss:                 rcvdSynOptions.MSS,
 			sampleRTTWithTSOnly: true,
 		}
-		h.ep.AssertLockHeld(n)
 		h.transitionToStateEstablishedLocked(s)
 		n.mu.Unlock()
 
