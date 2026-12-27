@@ -19,7 +19,8 @@ let
 
   source = lib.fileset.toSource {
     root = ./..;
-    fileset = lib.fileset.fileFilter (file: file.hasExt "py" && file.name != "knot_names.py") ./.;
+    fileset = lib.fileset.difference
+      (lib.fileset.fileFilter (file: file.hasExt "py" && file.name != "knot_names.py") ./.) ./record;
   };
   library = pkgs.runCommand "stackbench-launch-library" { } ''
     install -Dm444 -t $out ${source}/launch/*.py
@@ -110,7 +111,7 @@ let
         '';
       };
     } // lib.optionalAttrs (stack == "ntcp" && order == null) {
-      orders = lib.genAttrs ([ "normal" ] ++ map (n: "n${toString n}") (lib.range 1 30)) (makeLaunch app stack);
+      orders = lib.genAttrs ([ "normal" ] ++ map (n: "n${toString n}") (lib.range 1 40)) (makeLaunch app stack);
     };
 in
 lib.genAttrs applications (app: lib.genAttrs
