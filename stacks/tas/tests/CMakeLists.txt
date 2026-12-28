@@ -225,9 +225,31 @@ target_link_libraries(tas_spdk_case_test PRIVATE
 )
 add_test(NAME tas_spdk_case COMMAND tas_spdk_case_test)
 
+# A segment for no connection gets a reset, with a time stamp or without one.
+add_executable(tas_slow_reset_test
+    tas_unit/slow_reset.c
+    ../tas/slow/packetmem.c
+    ../tas/slow/nicif.c
+    ../tas/slow/tcp.c
+)
+target_include_directories(tas_slow_reset_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tas/include
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_compile_options(tas_slow_reset_test PRIVATE
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_COMPILE_OPTIONS>
+    -UNDEBUG
+)
+target_link_libraries(tas_slow_reset_test PRIVATE
+    tas_utils
+    Threads::Threads
+)
+add_test(NAME tas_slow_reset COMMAND tas_slow_reset_test)
+
 # Without the repairs each test of one must still find its fault and say so.
 if (NOT NETSTACKBENCH_FIXED)
     get_property(FAULT_TESTS DIRECTORY PROPERTY TESTS)
-    list(REMOVE_ITEM FAULT_TESTS tas_ll slow_useful)
+    list(REMOVE_ITEM FAULT_TESTS tas_ll slow_useful tas_slow_reset)
     set_tests_properties(${FAULT_TESTS} PROPERTIES PASS_REGULAR_EXPRESSION "FAIL: ")
 endif()

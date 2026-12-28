@@ -24,7 +24,7 @@
 
 struct rte_ether_addr eth_addr;
 void *tas_shm = NULL;
-static struct flextcp_pl_mem state_base;
+static struct flextcp_pl_mem state_base __attribute__((aligned(64)));
 struct flextcp_pl_mem *fp_state = &state_base;
 struct dataplane_context **ctxs = NULL;
 struct configuration config;

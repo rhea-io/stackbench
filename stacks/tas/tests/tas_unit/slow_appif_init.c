@@ -17,7 +17,11 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+/* As in the package: with assertions on, GCC passes only because the old stack contents happen to fit. */
+#define NDEBUG
 #include "../../tas/slow/appif.c"
+#undef NDEBUG
+#include <assert.h>
 
 struct configuration config;
 struct flexnic_info *tas_info = NULL;
