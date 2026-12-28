@@ -41,8 +41,8 @@ from pathlib import Path
 import re
 import time
 
-from . import (CLIENT_ADDRESS, DPDK, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, MTU, NICS, NTCP_NO_AUTOCORK,
-               NTCP_OWNER_RESIDENCE, OWNERS_ON_EAL_LCORES, PREFIX, REQUIREMENTS, SERVER_ADDRESS, SERVER_PCI, STACKS, StackError, cpu_list,
+from . import (CLIENT_ADDRESS, DPDK, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, HUGEPAGE_MOUNTS, MTU, NICS,
+               NTCP_NO_AUTOCORK, NTCP_OWNER_RESIDENCE, OWNERS_ON_EAL_LCORES, PREFIX, REQUIREMENTS, SERVER_ADDRESS, SERVER_PCI, STACKS, StackError, cpu_list,
                cpu_ranges, daemon_cpus, diagnostic as stack_diagnostic, helper_count, known, native_owners, require,
                requirements as declared_requirements, roles, supported_owners)
 
@@ -509,7 +509,7 @@ class Server:
     # The memory of a stack that takes a fixed amount (Seastar's --memory).
     memory: str = None
     # Whether the variant is the one with our repairs: of TAS (tas_buffer()), IX (ix_tables()), Demikernel
-    # (catnip_sizes()), Caladan, whose receive window it sets, or F-Stack (FSTACK_PERSMIN).
+    # (catnip_sizes()), Caladan, whose receive window it sets, F-Stack (FSTACK_PERSMIN), or Seastar (render()).
     fixed: bool = False
     # rdma's receive slots per connection, the messages a client may have on their way to it, and its places beyond the
     # load's connections: one that ended keeps its place until the server has closed it. Every place takes slots + 3
@@ -940,6 +940,13 @@ stat_print = {MTCP_PORT}
                        "--netmask-ipv4-addr", str(server.network.netmask), "--smp", str(workers), "--cpuset", cpus,
                        "--memory", server.memory or SEASTAR_MEMORY,
                        "--mtu", str(server.mtu), *([] if server.guest else ["--dpdk-allow", server.pci])]
+        if server.fixed:
+            native.args += ["--hugepages", HUGEPAGE_MOUNTS[2048]]
+            # It finds the mlx5 driver's rte_pmd_mlx5_rx_mempool_register_range() with dlsym(RTLD_DEFAULT) (src/net/dpdk.cc
+            # init_local_queue()), but EAL opens its drivers RTLD_NOW alone, which keeps their symbols from that search.
+            native.env["LD_PRELOAD"] = f"{paths['custom_dpdk']}/lib/librte_net_mlx5.so"
+            if server.buffers:
+                native.args += ["--tcpv4-buffer-size", str(server.buffers)]
     elif stack == "fstack":
         # One buffer per frame: scatter would leave only 128 jumbo frames in the 1,024-descriptor ring.
         jumbo = ("", "") if server.mtu == MTU else (f"mtu_enable=1\nmax_mtu={server.mtu}\nmbuf_mode=large\n",
