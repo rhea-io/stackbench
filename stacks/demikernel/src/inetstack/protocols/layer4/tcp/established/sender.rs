@@ -209,15 +209,26 @@ impl Sender {
     }
 
     fn update_send_window(&mut self, header: &TcpHeader) {
-        // Make sure the ack num is bigger than the last one that we used to update the send window.
-        if self.send_window_last_update_seq < header.seq_num
+        let window = (header.window_size as u32) << self.send_window_scale_shift_bits;
+        #[cfg(not(feature = "fixed"))]
+        let newer = self.send_window_last_update_seq < header.seq_num
             || (self.send_window_last_update_seq == header.seq_num
-                && self.send_window_last_update_ack <= header.ack_num)
-        {
-            self.send_window
-                .set((header.window_size as u32) << self.send_window_scale_shift_bits);
-            self.send_window_last_update_seq = header.seq_num;
-            self.send_window_last_update_ack = header.ack_num;
+                && self.send_window_last_update_ack <= header.ack_num);
+        // A newer ACK brings its window even when an earlier segment fills a gap.
+        #[cfg(feature = "fixed")]
+        let newer = self.send_window_last_update_ack < header.ack_num
+            || (self.send_window_last_update_ack == header.ack_num && self.send_window_last_update_seq <= header.seq_num);
+        // At the same ACK an older segment can widen the window, but must not move WL1 back.
+        #[cfg(feature = "fixed")]
+        let wider = self.send_window_last_update_ack == header.ack_num && self.send_window.get() < window;
+        #[cfg(not(feature = "fixed"))]
+        let wider = false;
+        if newer || wider {
+            self.send_window.set(window);
+            if newer {
+                self.send_window_last_update_seq = header.seq_num;
+                self.send_window_last_update_ack = header.ack_num;
+            }
 
             debug!(
                 "Updating window size -> {} (hdr {}, scale {})",
@@ -830,5 +841,36 @@ impl fmt::Debug for Sender {
             .field("window_scale", &self.send_window_scale_shift_bits)
             .field("mss", &self.mss)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sequence numbers of both sides wrap at each place once.
+    #[test]
+    fn tcp_fault_window_follows_the_newest_ack() {
+        for (ours, theirs) in [(0, 0), (15, 0), (5, 0), (0, 150), (0, 75), (0, 250)] {
+            let (ours, theirs) = (0u32.wrapping_sub(ours), 0u32.wrapping_sub(theirs));
+            let mut sender = Sender::new(ours.into(), theirs.into(), 1000, 0, 1460);
+            for (seq, ack, window, expected, what) in [
+                (200, 10, 900, 900, "a new ACK beyond a gap"),
+                (100, 20, 500, 500, "a newer ACK that fills the gap"),
+                (300, 10, 900, 500, "an old ACK of a newer segment"),
+                (100, 20, 400, 400, "the same segment with less"),
+                (50, 20, 300, 400, "an equal ACK of an older segment with less"),
+                (50, 20, 600, 600, "an equal ACK with more"),
+                (75, 20, 300, 600, "a delayed segment after the window widened"),
+                (300, 20, 550, 550, "an equal ACK of a newer segment"),
+            ] {
+                let mut header = TcpHeader::new(1, 2);
+                header.seq_num = theirs.wrapping_add(seq).into();
+                header.ack_num = ours.wrapping_add(ack).into();
+                header.window_size = window;
+                sender.update_send_window(&header);
+                assert_eq!(sender.send_window.get(), expected, "{what}, from {ours} and {theirs}");
+            }
+        }
     }
 }

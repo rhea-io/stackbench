@@ -289,6 +289,11 @@ fn push(engine: &mut SharedEngine, qd: QDesc, from: usize, len: usize) -> Result
     Ok(engine.tcp_push(qd, DemiBuffer::from_slice_with_headroom(&data, MAX_HEADER_SIZE)?)?)
 }
 
+/// The offset behind the last byte of a segment of the server's.
+fn end_of(frame: &DemiBuffer) -> usize {
+    u32::from_be_bytes(frame[38..42].try_into().unwrap()).wrapping_sub(FIRST) as usize + frame.len() - 54
+}
+
 /// The card reads all frames at the end, when every header is written.
 fn all_right(frames: impl IntoIterator<Item = DemiBuffer>, lengths: &[usize]) -> Result<()> {
     let frames: Vec<_> = frames.into_iter().filter(|frame| frame.len() > 54).collect();
@@ -336,12 +341,122 @@ fn tcp_fault_write_overtakes_waiting_bytes() -> Result<()> {
     all_right(frames, &[mss, 1_000, 500])
 }
 
+/// The ACK is taken, but the sender's task, which holds the waiting bytes, runs only in the next turn.
+#[test]
+fn tcp_fault_write_between_an_ack_and_the_sender() -> Result<()> {
+    let (mut engine, mut link, child) = connection_with(Instant::now(), 0, "\n  send_buffer_size: 65536")?;
+    engine.push_frame(packet(ack(100, FIRST), &[])?);
+    push(&mut engine, child, 0, 150)?;
+    let mut frames = engine.pop_expected_frames(1); // The sender takes the remaining 50 bytes out of the queue.
+    ensure!(frames.len() == 1 && frames[0].len() == 54 + 100, "expected the first 100 bytes");
+    // Only poll the link. The established socket's sender belongs to the foreground group.
+    link.push_frame(packet(ack(1_000, FIRST + 100), &[])?);
+    engine.runtime().run_background_tasks();
+    ensure!(engine.tcp_sizes(child)?.1 == 65_536 - 50, "the ACK did not release 100 bytes");
+    ensure!(link.pop_all_frames().is_empty(), "the sender ran before the second write");
+    push(&mut engine, child, 150, 70)?;
+    frames.append(&mut link.pop_all_frames());
+    frames.append(&mut engine.pop_expected_frames(0));
+    all_right(frames, &[100, 50, 70])
+}
+
 /// What came of it.
 #[derive(Debug, PartialEq)]
 enum End {
     Right,
     StandsStill,
     WrongBytes,
+}
+
+/// The client offers 64 KiB and the server fills them. Then two of the client's segments arrive, the later one first
+/// where a gap is meant. Nothing but a probe may lie beyond the end of the offered window, and nothing stops short of it.
+#[test]
+fn tcp_fault_ack_brings_its_window() -> Result<()> {
+    const ALL: u32 = 65_535;
+    for (what, segments, window) in [
+        ("behind a gap, nothing read", [(201, 2_800, 62_735), (101, ALL, 0)], 0),
+        (
+            "behind a gap, half read",
+            [(201, 2_800, 62_735), (101, ALL, 32_768)],
+            32_768,
+        ),
+        ("an old ACK comes last", [(101, ALL, 0), (301, 2_800, 62_735)], 0),
+        (
+            "closed, then opened by the same ACK",
+            [(201, ALL, 0), (101, ALL, 65_535)],
+            ALL,
+        ),
+    ] {
+        let (mut engine, mut link, child) = connection(Instant::now())?;
+        for i in 0..140 {
+            push(&mut engine, child, i * 1_400, 1_400)?;
+        }
+        for (seq, next, credit) in segments {
+            let mut header = ack(credit, FIRST + next);
+            header.seq_num = seq.into();
+            engine.push_frame(packet(header, &[0; 100])?);
+        }
+        let mut frames = link.pop_all_frames();
+        for _ in 0..3 {
+            frames.append(&mut engine.pop_expected_frames(0));
+        }
+        let ends = frames.iter().filter(|frame| frame.len() > 55).map(end_of);
+        let (end, edge) = (ends.max().unwrap_or(0) as u32, ALL + window);
+        ensure!(
+            end == edge,
+            "{what}: sent up to byte {end}, the client's window ends at {edge}"
+        );
+    }
+    Ok(())
+}
+
+/// The second write waits for the window. The wrong ACKs are for its bytes and for bytes that nobody wrote.
+#[test]
+fn tcp_fault_ack_for_bytes_never_sent_changes_nothing() -> Result<()> {
+    let run = || -> Result<()> {
+        let (mut engine, _, child) = connection(Instant::now())?;
+        // At idle, send_next and send_unacked coincide. At half the sequence space, both compare less than the ACK.
+        engine.push_frame(packet(ack(0, FIRST.wrapping_add(0x8000_0000)), &[])?);
+        ensure!(!engine.pop_expected_frames(1).is_empty(), "no answer to a half-range ACK");
+        engine.push_frame(packet(ack(1_000, FIRST), &[])?);
+        let write = push(&mut engine, child, 0, 1_000)?;
+        push(&mut engine, child, 1_000, 1_000)?;
+        engine.pop_expected_frames(1);
+        for wrong in [1_500, 5_000] {
+            engine.push_frame(packet(ack(0, FIRST + wrong), &[])?);
+            ensure!(!engine.pop_expected_frames(1).is_empty(), "no answer to a wrong ACK");
+        }
+        engine.push_frame(packet(ack(u16::MAX, FIRST + 1_000), &[])?);
+        let frames = engine.pop_expected_frames(1);
+        ensure!(
+            engine.wait(write).is_ok(),
+            "the right ACK after a wrong one isn't taken"
+        );
+        all_right(frames, &[1_000])
+    };
+    catch_unwind(run).unwrap_or_else(|_| bail!("an ACK for bytes that were never sent ends the process"))
+}
+
+/// The client takes its window back with the same sequence number and ACK, and says once that it's open again.
+#[test]
+fn tcp_fault_window_taken_back_by_the_same_ack() -> Result<()> {
+    let (mut engine, mut link, child) = connection(Instant::now())?;
+    engine.push_frame(packet(ack(0, FIRST), &[])?);
+    for i in 0..10 {
+        push(&mut engine, child, i * 1_000, 1_000)?;
+    }
+    let mut frames = link.pop_all_frames();
+    frames.append(&mut engine.pop_expected_frames(0));
+    let end = frames.iter().map(end_of).max().unwrap_or(0);
+    ensure!(end == 1, "sent up to byte {end} at a window of 0, where only a probe of 1 byte may leave");
+    engine.push_frame(packet(ack(u16::MAX, FIRST), &[])?);
+    let mut frames = link.pop_all_frames();
+    for _ in 0..3 {
+        frames.append(&mut engine.pop_expected_frames(0));
+    }
+    let end = frames.iter().map(end_of).max().unwrap_or(0);
+    ensure!(end == 10_000, "sent up to byte {end} of 10,000 after the window opened");
+    Ok(())
 }
 
 /// More writes are open than the scheduler polls in one turn (65), and the client acknowledges them one by one.
@@ -393,6 +508,8 @@ enum Loss {
     Segments(usize, usize),
     /// The ACK with this number among those that open the client's window again after it was closed.
     Reopening(usize),
+    /// The client's data segment with this number, the first time it is sent.
+    Upward(usize),
     /// One frame in a thousand, both ways, drawn from this seed.
     Random(u64),
 }
@@ -546,7 +663,8 @@ impl Client {
 /// The SPDK case: one connection with 4 open requests of 128 KiB, all reads or, with `writes`, every second one a
 /// write. The server hands over up to 128 segments, whatever the client's window, and the next ones when those are
 /// acknowledged, as socket-mux does. The client reads before it sends its ACK (`reads_first`, ntcp's fast path) or
-/// afterwards (its general path). Every byte is compared, both ways.
+/// afterwards (its general path). Every byte is compared, both ways, and every segment of the server's with the end of
+/// the window that the client's frames have told it so far.
 fn spdk_case(requests: usize, writes: bool, loss: Loss, reads_first: bool) -> Result<(End, String)> {
     const HOP: Duration = Duration::from_micros(50);
     let settings = "\n  receive_window_size: 32768\n  window_scale: 10\n  send_buffer_size: 33554432";
@@ -568,14 +686,23 @@ fn spdk_case(requests: usize, writes: bool, loss: Loss, reads_first: bool) -> Re
     let (mut asked, mut answered, mut answered_bytes) = (0, 0, 0);
     let (mut read, mut wrong, mut served, mut served_bytes) = (0, 0, 0, 0);
     let (mut due, mut sent, mut tokens) = (0, 0, VecDeque::new());
-    let (mut segments, mut reopenings, mut lost) = (0, 0, 0);
+    let (mut segments, mut reopenings, mut lost, mut upward) = (0, 0, 0, 0);
+    let mut known = client.edge;
+    let beyond =
+        |frames: &VecDeque<DemiBuffer>, edge| frames.iter().filter(|f| f.len() > 55 && end_of(f) > edge).count();
     let (mut now, mut progress, mut longest) = (start, (0, start), Duration::ZERO);
     let mut pop = engine.tcp_pop(qd)?;
 
     while answered < requests && now - progress.1 < Duration::from_secs(20) {
         // The server takes all frames that wait, then its application runs.
+        let mut frames = VecDeque::new();
         for frame in to_server.drain(..) {
+            let next = u32::from_be_bytes(frame[42..46].try_into()?).wrapping_sub(FIRST) as usize;
+            known = known.max(next + ((u16::from_be_bytes(frame[48..50].try_into()?) as usize) << 10));
             engine.push_frame(frame);
+            let mut sent = link.pop_all_frames();
+            client.beyond += beyond(&sent, known);
+            frames.append(&mut sent);
         }
         while let Ok((_, result)) = engine.runtime().wait(pop, Duration::ZERO) {
             let OperationResult::Pop(_, buffers) = result else {
@@ -608,8 +735,10 @@ fn spdk_case(requests: usize, writes: bool, loss: Loss, reads_first: bool) -> Re
                 }
             }
         }
-        let mut frames = link.pop_all_frames();
-        frames.append(&mut engine.pop_expected_frames(0));
+        let mut sent = link.pop_all_frames();
+        sent.append(&mut engine.pop_expected_frames(0));
+        client.beyond += beyond(&sent, known);
+        frames.append(&mut sent);
         for frame in frames {
             segments += usize::from(frame.len() > 54);
             let dropped = match loss {
@@ -638,7 +767,10 @@ fn spdk_case(requests: usize, writes: bool, loss: Loss, reads_first: bool) -> Re
             for again in [!reads_first, false] {
                 if answer {
                     let closed = client.offered == 0;
-                    let ack = client.frame(client.written, 0)?;
+                    // On its general path ntcp also sends again before it reads, and that segment is the ACK.
+                    let early = again && matches!(loss, Loss::Upward(_)) && std::mem::take(&mut client.resend);
+                    let (offset, len) = if early { client.segments[0] } else { (client.written, 0) };
+                    let ack = client.frame(offset, len)?;
                     reopenings += usize::from(closed && client.offered > 0);
                     if closed && client.offered > 0 && loss == Loss::Reopening(reopenings) {
                         lost += 1;
@@ -664,7 +796,13 @@ fn spdk_case(requests: usize, writes: bool, loss: Loss, reads_first: bool) -> Re
             let end = client.written + asks(asked);
             while client.written < end {
                 let (offset, len) = (client.written, Client::FRAME.min(end - client.written));
-                to_server.push_back(client.frame(offset, len)?);
+                let frame = client.frame(offset, len)?;
+                upward += 1;
+                if loss == Loss::Upward(upward) {
+                    lost += 1;
+                } else {
+                    to_server.push_back(frame);
+                }
                 client.segments.push_back((offset, len));
                 client.written += len;
             }
@@ -747,6 +885,12 @@ fn tcp_fault_spdk_case_two_segments_lost() -> Result<()> {
 #[test]
 fn tcp_fault_spdk_case_reopening_ack_lost() -> Result<()> {
     spdk_cases(4, false, [Loss::Reopening(1)])
+}
+
+/// The client's next segments lie beyond a gap, and their ACKs count while the client hasn't read yet.
+#[test]
+fn tcp_fault_spdk_case_client_segment_lost() -> Result<()> {
+    spdk_cases(16, true, [2, 10, 400, 670].map(Loss::Upward))
 }
 
 #[test]

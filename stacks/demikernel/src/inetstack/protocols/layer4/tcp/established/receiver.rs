@@ -202,6 +202,12 @@ impl Receiver {
         )?;
         Self::check_and_process_rst(control_block, &header)?;
         Self::check_syn(&header)?;
+        // An ACK for data that was never sent changes nothing (RFC 9293, 3.10.7.4).
+        #[cfg(feature = "fixed")]
+        if header.ack && control_block.sender.send_next_seq_no.get() < header.ack_num {
+            Sender::send_ack(control_block, layer3_endpoint);
+            return Err(Fail::new(libc::EBADMSG, "acknowledges data that was never sent"));
+        }
         Self::check_and_process_ack(control_block, &header, now)?;
 
         // TODO: Check the URG bit.  If we decide to support this, how should we do it?
