@@ -26,6 +26,7 @@ Demikernel runs inside the application, on the thread that serves the requests, 
 | I4 | Give C applications the bound address and a close that doesn't wait | ✓ | ✓ | [9876da2](https://github.com/rhea-io/stackbench/commit/9876da2cf) |
 | I5 | Tell C applications the segment size and the room to send | ✓ | ✓ | [da9edfe](https://github.com/rhea-io/stackbench/commit/da9edfed7) |
 | I6 | Build the repaired version from the same source | ✓ | ✓ | [bdb3af2](https://github.com/rhea-io/stackbench/commit/bdb3af26d) |
+| I7 | Build the C code with Clang as well as GCC | ✓ | ✓ | [d2fffb9](https://github.com/rhea-io/stackbench/commit/d2fffb948) |
 | **Improvements** | | | | |
 | P1 | Let the start-up settings carry 32 MiB each way | | ✓ | [d35ad76](https://github.com/rhea-io/stackbench/commit/d35ad760a) |
 
@@ -215,6 +216,13 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 - **Reason:** the repairs must not change the original.
 - **Change:** a Cargo feature `fixed`, off by default, and a build argument that turns it on. All fixes and improvements stand behind it. Built from one path and without line numbers, the original's library is byte for byte the one before the repairs.
 - **Commit:** [bdb3af2](https://github.com/rhea-io/stackbench/commit/bdb3af26d)
+
+### I7 · Build the C code with Clang as well as GCC
+- **Change** — Both versions can use Clang to build DPDK and compile its C wrapper `inlined.c` through `cc-rs`. Cargo uses Clang as the linker driver in these builds.
+- **Linker** — Selecting Clang explicitly drops Rust's default choice of LLD. The linker script for the build with debug information relies on LLD's section layout. `-Z linker-features=+lld` keeps the pinned Rust toolchain's LLD and `COMPILER_PATH` lets the wrapper that records the link find it.
+- **Runtime** — With either driver, `libdemikernel.so` needs `libgcc_s.so.1`. We put the same GCC runtime directory in its `RUNPATH` alongside DPDK's.
+- **Test** — With Clang 19.1.7 in Release, each version's measured `libdemikernel.so` and its copy with debug information had identical `.text` sections. This check does not exercise the TCP faults in F1 to F6.
+- **Commit** — [d2fffb9](https://github.com/rhea-io/stackbench/commit/d2fffb948)
 
 ## Improvements
 
