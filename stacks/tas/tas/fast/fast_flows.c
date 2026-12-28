@@ -657,9 +657,6 @@ unlock:
 
   /* if we need to send an ack, also send packet to TX pipeline to do so */
   if (trigger_ack) {
-#ifdef NETSTACKBENCH_FIXED
-    fs->rx_wnd_told = MIN(0xFFFFU, fs->rx_avail >> fs->rx_scale);
-#endif
     flow_tx_ack(ctx, fs->tx_next_seq, fs->rx_next_seq, fs->rx_avail,
 #ifdef NETSTACKBENCH_FIXED
         fs->rx_scale,
@@ -686,11 +683,7 @@ int fast_flows_bump(struct dataplane_context *ctx, uint32_t flow_id,
     struct network_buf_handle *nbh, uint32_t ts)
 {
   struct flextcp_pl_flowst *fs = &fp_state->flowst[flow_id];
-#ifdef NETSTACKBENCH_FIXED
-  uint32_t rx_wnd, old_avail, new_avail, tx_avail;
-#else
   uint32_t rx_avail_prev, old_avail, new_avail, tx_avail;
-#endif
   int ret = -1;
 
   fs_lock(fs);
@@ -788,20 +781,14 @@ int fast_flows_bump(struct dataplane_context *ctx, uint32_t flow_id,
 
   /* update flow state */
   fs->tx_avail = tx_avail;
-#ifndef NETSTACKBENCH_FIXED
   rx_avail_prev = fs->rx_avail;
-#endif
   fs->rx_avail += rx_bump;
 
   /* receive buffer freed up from empty, need to send out a window update, if
    * we're not sending anyways. */
 #ifdef NETSTACKBENCH_FIXED
-  /* Also once the window opens by a segment or half of the buffer beyond what
-   * the peer was last told (RFC 1122, 4.2.3.3): it may wait for that much. */
-  rx_wnd = MIN(0xFFFFU, fs->rx_avail >> fs->rx_scale);
-  if (new_avail == 0 && rx_wnd > fs->rx_wnd_told && (fs->rx_wnd_told == 0 ||
-        (rx_wnd - fs->rx_wnd_told) << fs->rx_scale >=
-        MIN(TCP_MSS, fs->rx_len / 2))) {
+  if (new_avail == 0 && (rx_avail_prev >> fs->rx_scale) == 0 &&
+      (fs->rx_avail >> fs->rx_scale) != 0) {
 #else
   if (new_avail == 0 && rx_avail_prev == 0 && fs->rx_avail != 0) {
 #endif
@@ -987,8 +974,7 @@ static void flow_tx_segment(struct dataplane_context *ctx,
   p->tcp.ackno = t_beui32(ack);
   TCPH_HDRLEN_FLAGS_SET(&p->tcp, 5 + optlen / 4, TCP_PSH | TCP_ACK | fin_fl);
 #ifdef NETSTACKBENCH_FIXED
-  fs->rx_wnd_told = MIN(0xFFFFU, rxwnd >> fs->rx_scale);
-  p->tcp.wnd = t_beui16(fs->rx_wnd_told);
+  p->tcp.wnd = t_beui16(MIN(0xFFFFU, rxwnd >> fs->rx_scale));
 #else
   p->tcp.wnd = t_beui16(MIN(0xFFFF, rxwnd));
 #endif

@@ -503,9 +503,6 @@ int main(void)
     /* (e) Zero-window reopen when rx_avail crosses from <1024 (scaled 0) to >=1024 (scaled 1). */
     fs->tx_avail = 0;
     fs->rx_avail = 512; /* wire wnd == 512 >> 10 == 0 */
-#ifdef NETSTACKBENCH_FIXED
-    fs->rx_wnd_told = 0;
-#endif
     mb_tx->data_off = 0;
     dctx.tx_num = 0;
     int bret = fast_flows_bump(&dctx, c_active->flow_id, fs->bump_seq + 1,
@@ -520,6 +517,24 @@ int main(void)
           "zero-window reopen wire wnd=%u (expected 1 for rx_avail=1536 >> 10)",
           upd_wnd);
     }
+
+    /*     No update for a window that was open, nor when data leaves anyway. */
+    mb_tx->data_off = 0;
+    dctx.tx_num = 0;
+    fast_flows_bump(&dctx, c_active->flow_id, fs->bump_seq + 1, 4096, 0, 0,
+        (struct network_buf_handle *) mb_tx, 2300);
+    CHECK(fs->rx_avail == 5632 && dctx.tx_num == 0,
+        "4096 bytes freed in an open window: rx_avail=%u, %u window updates "
+        "(expected 5632, 0)", fs->rx_avail, dctx.tx_num);
+    fs->rx_avail = 512;
+    mb_tx->data_off = 0;
+    dctx.tx_num = 0;
+    fast_flows_bump(&dctx, c_active->flow_id, fs->bump_seq + 1, 1024, 100, 0,
+        (struct network_buf_handle *) mb_tx, 2300);
+    CHECK(fs->tx_avail == 100 && dctx.tx_num == 0,
+        "zero-window reopen with data to send: tx_avail=%u, %u window updates "
+        "(expected 100, 0)", fs->tx_avail, dctx.tx_num);
+    fs->tx_avail = 0;
 
     /* (f) Out-of-order receive > 64 KiB with overlapping retransmit:
      *     Reset rx_avail to 32 MiB, leave a 1000 B hole at base_seq, buffer

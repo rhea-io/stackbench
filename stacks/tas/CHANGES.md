@@ -14,7 +14,6 @@ TAS is a separate process that handles TCP on CPUs of its own. Applications reac
 | F3 | Ignore the window of an ACK that others have overtaken | | ✓ | [3c7dc71](https://github.com/rhea-io/stackbench/commit/3c7dc71aa) |
 | F4 | Start an application's connection to TAS from cleared memory | | ✓ | [1cb6dd6](https://github.com/rhea-io/stackbench/commit/1cb6dd628) |
 | F5 | Report a socket as writable only while it has room | | ✓ | [64d6456](https://github.com/rhea-io/stackbench/commit/64d64561f) |
-| F6 | Tell the client once there is room for a segment again | | ✓ | [c630fed](https://github.com/rhea-io/stackbench/commit/c630fed7b) |
 | F7 | Don't take a late ACK for a loss | | ✓ | [f471f54](https://github.com/rhea-io/stackbench/commit/f471f549e) |
 | F8 | Start a connection's rate control at zero | | ✓ | [ca52207](https://github.com/rhea-io/stackbench/commit/ca5220795) |
 | F9 | Ask again when the ACK that opens a closed window is lost | | ✓ | [7c81399](https://github.com/rhea-io/stackbench/commit/7c813999f) |
@@ -98,21 +97,6 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **Side effect:** none found.
 - **Upstream:** not fixed.
 - **Commit:** [64d6456](https://github.com/rhea-io/stackbench/commit/64d64561f)
-
-### F6 · Tell the client once there is room for a segment again
-- **Problem:** if a burst fills the receive buffer up to a rest smaller than one packet, TAS doesn't tell the client when the application has made room again. A client that only sends full packets then waits for its own timer.
-- **Who meets it:** SPDK with its writes of 128 KiB: 45 full packets leave 376 of 65,536 bytes.
-- **Reason:** TAS only announces a window that opens from exactly 0.
-- **Change:** remember what the client was last told, and announce room for one more packet or half of the buffer, as RFC 1122 says.
-- **Test:** 1,000 writes of 128 KiB pass through a buffer of 64 KiB, which the application reads when the sender has stopped.
-
-  | | Without the fix | With the fix |
-  |---|---|---|
-  | Senders not told of the room | 1,000 of 1,000 | 0 |
-
-- **Side effect:** two such messages instead of one per write. None for small requests that are answered one by one.
-- **Upstream:** not fixed.
-- **Commit:** [c630fed](https://github.com/rhea-io/stackbench/commit/c630fed7b)
 
 ### F7 · Don't take a late ACK for a loss
 - **Problem:** TAS takes an ACK that its client holds back for a loss, sends the data again and halves the connection's rate, without a lower limit.
@@ -238,7 +222,6 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **A late ACK counts as a loss.** TAS sends the data again and halves the connection's rate, without a lower limit. *An application meets this when its answers take two packets or more and its client sends nothing while it waits for them.* SPDK does, and **a connection can stand still**. Measured in two Runs: 1 and 6 of 16 connections stood still, and TAS sent again 1,359 and 2,153 times in the first second. The cause, simulated: a new connection sends its packets 1 to 2 ms apart, the client holds back the ACK of a single one for up to 40 ms, and TAS sends again after 0.3 to 1 ms. *With answers of one packet, an application meets this when its client pauses 6 to 8 times as long as its recent average gap and holds back its ACK all that time: a burst followed by a pause.* That is rare and slowed no connection down. Measured with Knot: 0.096 of 100 answers were sent twice at 310,000 requests per second, 0.31 at 1,000 per second, and 0.139 when each client asks again as soon as it has its answer. Repaired by F7.
 - **Rate control starts from numbers nobody has set.** TAS counts losses and congestion that never were, halves the rate and ends the fast start. *Every connection of every application meets this.* Measured: TAS reported 428,635 to 1,322,504 losses within its first seconds, but had sent again at most 3,384 times. Repaired by F8.
 - **The ACK that opens a closed window is lost.** TAS sends nothing more and has no timer for it, so the connection can stand still for good: 3 of 7 did, at 65,535 of 131,072 bytes. Superfluous resends saved the other 4. *An application meets this when its answers fill the client's window and the network loses this one ACK.* SPDK does. Repaired by F9.
-- **Late window update.** If a burst fills the receive buffer up to a rest smaller than one packet, TAS doesn't tell the client when the application has made room again; a client that only sends full packets then waits for its own timer. *An application meets this when its client sends more in one go than the receive buffer holds.* SPDK does with its writes of 128 KiB: 45 full packets leave 376 of 65,536 bytes. Repaired by F6.
 - **More than the client's window after a loss.** TAS counts the bytes under way twice when it sends again, and a window that ends before them counts as unlimited: up to 53,201 bytes beyond the window after four lost packets. The client drops what is beyond. *An application meets this when its answers fill the client's window and a packet is lost.* SPDK does. Repaired by F1 and F2.
 - **ACKs that overtake each other.** TAS takes the window from an old ACK, too, and then waits although there is room, or sends more than the client takes. *Every application meets this if the network changes the order of packets,* SPDK most easily. Repaired by F3.
 - **A full socket is still reported as writable,** so an application that waits for room is woken in every round and fails to send each time. *An application meets this when an answer doesn't fit beside 64 KiB of unacknowledged ones.* Knot, h2o and memcached do with hundreds of open requests on one connection. Repaired by F5.
@@ -247,9 +230,10 @@ An ACK is the client's message that data has arrived; it also carries the window
 
 ## Known faults we don't repair
 
-Both versions have them, unless we say otherwise. SPDK can meet the first one. None of our five applications meets the others: masstree, memcached, h2o, Knot and SPDK open no connections themselves, and our client opens its connections once, keeps them for the whole Run and always reads. Each entry says what an application or its client has to do to meet the fault.
+Both versions have them, unless we say otherwise. SPDK can meet the first one, and in `tas` the second. None of our five applications meets the others: masstree, memcached, h2o, Knot and SPDK open no connections themselves, and our client opens its connections once, keeps them for the whole Run and always reads. Each entry says what an application or its client has to do to meet the fault.
 
 - **A rate without a lower limit.** After every 50 packets with an ACK, TAS limits a connection's rate to 1.2 times what they acknowledged, and halves it after a loss. Packets of a write carry an ACK, too, but mostly acknowledge nothing, so the rate falls while a client writes. *Met when* a client writes before it reads, or when the network loses about 1 of 100 packets. SPDK can meet it in the first second of the load: in a simulation of `tas-fixed`, a read then took up to 0.5 s with our mix of reads and writes, and up to 1.0 s if every connection began with four writes. After 3 s nothing was left of it, and our Runs warm up for longer. We leave it because a lower limit would change how TAS shares out its bandwidth, which the authors decided.
+- **Late window update.** If a burst fills the receive buffer up to a rest smaller than one packet, TAS doesn't tell the client when the application has made room again: it only announces a window that opens from 0. A client that only sends full packets then waits for its own timer, ours for 500 ms. *Met when* a client sends more in one go than the receive buffer holds, and the application reads it only afterwards and has nothing to answer yet. SPDK does in `tas` with its writes of 128 KiB: 45 full packets leave 376 of 65,536 bytes. In a simulation with four open writes and a server that looks for data every 100 us, each write waited 500 ms: 4 MiB took 16 s, and 7 ms when TAS announced the room. In `tas-fixed`, SPDK has 32 MiB (P1): there the window never fell below 31 MiB, and no client waited. We leave it because none of our applications meets it in `tas-fixed`: the other four answer every request they read, and the answer tells the client of the room. That also holds when their receive buffer runs full, as h2o's can with the 1,024 open requests that our client allows on a connection.
 - **Wrong bytes on a new connection.** TAS doesn't forget out-of-order data of the last connection with the same number, and can hand over bytes that never arrived. *Met when* the server closes a connection, or ends, while an earlier segment of the client is still missing, and another connection follows on the same TAS. There would be no error, and our Runs wouldn't show it: our client doesn't compare data, and SPDK's test device throws writes away. A client can't cause it alone: TAS doesn't accept its FIN while a segment is missing, and ignores its reset. None of our servers closes a connection first.
 - **Window messages count as a loss.** After three ACKs in a row that acknowledge nothing new, TAS sends again what the client already has and halves the rate. `tas` also ignores the window in the third; if that one opens a closed window, `tas` stands still for good. `tas-fixed` takes it and goes on at once (F10). *Met when* a client reads in small steps and announces each one. Ours only announces room that at least doubles its window.
 - **The end of the offered window can move back by up to 1,023 bytes** (`tas-fixed` only), by rounding, which RFC 7323 allows. *Met by* a client that drops data or resets when the end moves back by less than 1,024 bytes. Ours sends such data again, and TAS accepts everything up to the furthest end it ever offered.
