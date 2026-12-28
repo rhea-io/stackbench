@@ -3935,7 +3935,15 @@ static enum iip_rc ii_tcp_conn_update_info(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, 
 				II_TCP_CONN(conn_id).peer_win_ack = II_PB(pb_id).tcp.ack_seq;
 			}
 		}
+#ifdef NETSTACKBENCH_FIXED
+		/* RFC 7323 4.1: only an ACK of new data measures, but none while packets wait behind a gap and none that waited there. After a resend only its time stamp tells what an ACK answers. */
+		if (valid_ack == 2 && II_PB(pb_id).tcp.rx_cnt + 1 == II_TCP_CONN(conn_id).rx_cnt
+				&& II_TCP_CONN(conn_id).pending_ring.head == II_TCP_CONN(conn_id).pending_ring.tail
+				&& (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED)
+					|| (II_TCP_CONN(conn_id).state != II_TCP_STATE_SYN_RECVD && II_CONF_TCP_OPT_TS_OK && (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_OPT_HAS_TS)))) {
+#else
 		if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED) && ii_tcp_hdr_has_ack(pb_id)) {
+#endif
 			uint32_t nticks;
 			if (II_CONF_TCP_OPT_TS_OK && (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_OPT_HAS_TS))
 				nticks = w->tcp.pkt_ts - II_PB(pb_id).tcp.opt.ts[1];
