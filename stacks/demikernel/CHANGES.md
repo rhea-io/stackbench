@@ -13,6 +13,7 @@ Demikernel runs inside the application, on the thread that serves the requests, 
 | F2 | Keep writes at a closed window and probe it correctly | | ✓ | [40e8c1f](https://github.com/rhea-io/stackbench/commit/40e8c1f05) |
 | F3 | Give a cut buffer its own memory and keep the order of writes | | ✓ | [35bd210](https://github.com/rhea-io/stackbench/commit/35bd2102d) |
 | F4 | Take over overlapping segments exactly once | | ✓ | [74d104d](https://github.com/rhea-io/stackbench/commit/74d104d77) |
+| F5 | Give a wake-up to the task it was meant for | | ✓ | [9cbf11d](https://github.com/rhea-io/stackbench/commit/9cbf11d2d) |
 | **Faults our side avoids** | | | | |
 | A1 | Read each result where the library puts it | in our adapters | in our adapters | [9e04bd7](https://github.com/rhea-io/stackbench/commit/9e04bd7b3), [0aad94d](https://github.com/rhea-io/stackbench/commit/0aad94d22) |
 | A2 | Ask for a client's address with a buffer of the right size | in our adapters | in our adapters | [bc7f289](https://github.com/rhea-io/stackbench/commit/bc7f28949), [6392594](https://github.com/rhea-io/stackbench/commit/63925942f) |
@@ -31,27 +32,17 @@ Demikernel runs inside the application, on the thread that serves the requests, 
 
 This is about `demikernel`. One fault of the authors' code is behind both. A read takes at most 8,192 bytes and has places for 20 packets. If more bytes wait on the connection, it hands over the end of a packet before its beginning and loses count of the bytes; once it has filled all 20 places, because that many packets wait or because the count is lost, the next one ends the process (`Receiver::pop`, "insufficient capacity"). Our adapters can't avoid it, because the authors' C call for a read has no size to pass. F1 repairs it in `demikernel-fixed`.
 
-We ran our adapter and the authors' library in a simulation on one machine, over a virtual network port, against a client that compared every byte. No traffic went over a network card.
+We ran our adapter and the authors' library in a simulation on one machine, over a virtual network port, against a client that compared every byte. No traffic went over a network card, and server and client shared one CPU. So the simulation shows that a fault is there, but not at which load a real card meets it.
 
 - **SPDK:** the first write of 128 KiB ends the process, already with one connection and one open request. So we have no launcher for it. With 16 connections and half writes it ended after 4 of 1,600 requests, in 3 of 3 runs. Reads alone work: 3,200 of 3,200 came back right.
-- **Overload in masstree, memcached, h2o and Knot:** shown with a small program in their place, 256 connections and requests of 72 bytes at random times, at most 1,024 open on each connection.
-
-  | Open per connection, at most | Requests per second | Result |
-  |---|---|---|
-  | 1,024 | 60,000 | process gone after 0.3 and 0.6 s, in 2 of 2 runs |
-  | 1,024 | 40,000 | process gone after 1 to 9 s in 4 of 5, right for 40 s in the fifth |
-  | 1,024 | 30,000 | process gone after 2 and 6 s in 2 of 4, right for 40 s in the others |
-  | 1,024 | 24,000 | process gone after 8 and 12 s in 2 of 4, right for 40 s in the others |
-  | 20 | 60,000 | process gone after 3 s, in 1 of 1 |
-
-  At 60,000 with 1,024 open, and in the run at 40,000 that went right, the server had its CPU to itself. In the others, other programs took 11 to 34 % of it. In 3 of the 11 ends the packet buffers had run out instead, which [both versions have](#known-faults-we-dont-repair).
+- **Overload in masstree, memcached, h2o and Knot:** simulated with a small program in their place, 256 connections and requests of 72 bytes at random times. Under high load the process ended in 11 of 16 runs, after 0.3 to 12 s, in one of them with at most 20 requests open on each connection. The other 5 went right for 40 s. In 3 of the 11 ends the packet buffers had run out instead, which [both versions have](#known-faults-we-dont-repair).
 
   When requests come faster than the server answers, or the server is held up, the card's queue fills up and drops a packet. What follows on that connection waits until the lost packet has been sent again, and then all of it is handed over at once. A client that waits for each answer before its next request on a connection can't cause it.
 - **A way around that we don't take:** a receive window below 20 packets would perhaps avoid the end of the process by a setting alone. But the authors never chose such a value, it would only hide the fault, and small packets can still be more than 20.
 
 ## Fixes
 
-We ran the same tests on both versions: the TCP code alone on a simulated link, one machine, no network card. Here and in the other simulations both versions were built with the toolchain and the flags of the package: `-O3`, link-time optimisation over all crates, `-C target-cpu=broadwell`, no assertions. Only in the tests of the TCP code alone a panic is caught instead of ending the process. "The SPDK case" is one connection with 4 open requests of 128 KiB and a client that offers its receive window as ours does. It compares every byte.
+We ran the same tests on both versions: the TCP code alone on a simulated link, one machine, no network card. Here and in the other simulations both versions were built with the toolchain and the flags of the package: `-O3`, link-time optimisation over all crates, `-C target-cpu=broadwell`, no assertions. In the simulations of the whole library, server and client shared one CPU. No simulated figure about lost packets, waiting or overload says what a real card does: the simulation hasn't reproduced a run on one yet. Only in the tests of the TCP code alone a panic is caught instead of ending the process. "The SPDK case" is one connection with 4 open requests of 128 KiB and a client that offers its receive window as ours does. It compares every byte.
 
 | The SPDK case | Lost | `demikernel` | `demikernel-fixed` |
 |---|---|---|---|
@@ -121,7 +112,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 - **Why we repair it:** it breaks the connection in the end: the process ends. It also goes against the authors' own line, "The out-of-order store is sorted by starting sequence number, and contains no duplicate data" (`receiver.rs`).
 - **Reason:** Demikernel offers no selective acknowledgements. So our client (ntcp) resends up to a full segment of everything under way, which joins the lost request with those that have arrived. Demikernel takes a stored segment over only if it begins exactly at the next byte. Those that the longer resend has overtaken stay for good and block what is stored behind them. Segments cut in other places than the first time are also stored wrongly.
 - **Change:** drop what has come again from the stored segments, cut the whole overlap, and keep the queue in order. The end of the connection (FIN) doesn't count as data there.
-- **Test:** the first two rows are the receiver alone. A further test sends the last segment again behind a gap: both versions hand over every byte and one end. The last row is the whole library with a small program in the applications' place: 256 connections, 10,000 requests of 72 bytes per second, about a third of what it can serve, and 0.5 % of the packets lost both ways.
+- **Test:** the first two rows are the receiver alone. A further test sends the last segment again behind a gap: both versions hand over every byte and one end. The last row is the whole library with a small program in the applications' place: 256 connections, 10,000 requests of 72 bytes per second, well below what it can serve there, and 0.5 % of the packets lost both ways.
 
   | | Without the fix | With the fix |
   |---|---|---|
@@ -132,6 +123,27 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 - **Side effect:** none found.
 - **Upstream:** not fixed at 4974d516.
 - **Commit:** [74d104d](https://github.com/rhea-io/stackbench/commit/74d104d77)
+
+### F5 · Give a wake-up to the task it was meant for
+- **Problem:** a connection can stand still for good without any loss. The client has acknowledged every byte, but the server never hears that its write is done, so it sends nothing more.
+- **Who meets it:** SPDK. One answer of 128 KiB opens about 90 writes at once on its connection, more than fit the client's first window. masstree, memcached, h2o and Knot don't: our adapters start a new send on a connection only when the last one is acknowledged, and then no other task can take its wake-up. Only a client window smaller than one send of masstree's, 20 KiB, could change that.
+- **Why we repair it:** it breaks the connection.
+- **Reason:** Demikernel wakes all tasks that wait for an ACK, empties their list and only counts them (`runtime/condition_variable.rs`). Any task that asks takes one from the count, even if it began to wait later and nobody woke it. The start of a write leaves its task marked as ready, so it asks too early; the connection's sending task does so when it runs for something else. The task that was woken then finds the count at 0 and is in no list any more. The scheduler runs 65 ready tasks per turn, of all connections together. As long as no more are ready, each woken task has its turn before another can take its wake-up.
+- **Change:** a task is ready only if it was taken from the list itself. The scheduler and its limit are as before.
+- **Test:** the TCP code alone, without loss. The first row is one connection whose writes are acknowledged one by one, the next two are chance runs with a window that opens in steps. The last two are 256 connections in overload, with thousands of tasks ready at once:
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | 128 writes of 100 bytes | 1 never completes | all complete |
+  | 100 writes open | 187 of 400 runs stand still | 0 of 400 |
+  | 128 writes open | 223 of 400 runs stand still | 0 of 400 |
+  | 256 connections, one send of up to 20 KiB at a time, as our adapter does | 0 of 20 runs stand still | 0 of 20 |
+  | The same with up to 60 writes open, or a client window of 8,000 bytes | 40 of 40 runs stand still | 0 of 40 |
+
+  With the whole library, 16 SPDK connections from eight client addresses and 9,600 requests, one connection stood still in 1 of 83 runs without the fix, most likely for this reason, and in 0 of 250 with it. If 1 in 83 were the true rate, that many clean runs would come by chance only once in 20 times.
+- **Side effect:** up to 58 instructions more per request, if each send holds one small answer, as h2o's and Knot's do. With several answers per send it is between 7 fewer and 1 more. Counted in the simulation of the TCP code alone.
+- **Upstream:** not fixed at 4974d516.
+- **Commit:** [9cbf11d](https://github.com/rhea-io/stackbench/commit/9cbf11d2d)
 
 ## Faults our side avoids
 
@@ -208,21 +220,22 @@ Both versions have them.
 
 ## Known faults of the original
 
-`demikernel-fixed` repairs these. Our five applications can meet them if packets are lost or the server is overloaded, SPDK the first one already with its first write. Our own Runs wouldn't show a wrong byte, because the client doesn't compare the data; a connection that stands still is noticed.
+`demikernel-fixed` repairs these. Our five applications can meet them if packets are lost or the server is overloaded, SPDK the first one already with its first write and F5 without either. Our own Runs wouldn't show a wrong byte, because the client doesn't compare the data; a connection that stands still is noticed.
 
 - **Reads end the process (F1):** a client meets this if more than 20 packets or 8,192 bytes of its data can wait on one connection.
 - **Data handed over while the client's window is closed is lost (F2):** the send never finishes. The client has to leave as much unread as its whole window holds.
 - **Wrong bytes with a right checksum at the end of the client's window (F3):** a client meets this if answers fill its receive window and a packet is lost there, as SPDK's reads of 128 KiB do with a window of 64 KiB.
 - **A write can overtake older bytes that wait (F3),** also with a right checksum. The application has to write on while the client's window has cut a segment, or hand over more than a segment at once.
 - **Lost packets use up the packet buffers (F4):** the client has to have at least four small requests open on a connection and lose the first.
+- **A connection stands still for good without any loss (F5):** a client meets this if it has large answers open on a connection, as SPDK's does, and more than 65 tasks of all connections are ready at once.
 - **At most 1,024 segments are kept behind a lost one (P1):** the client has to have more than about 1.4 MiB under way on one connection. It sends the rest again.
 
 ## Known faults we don't repair
 
-Both versions have them. Our applications can meet these five:
+Both versions have them. Our applications can meet these four:
 
 - **Demikernel sends without congestion control and never resends early:** the code contains CUBIC, but every connection is opened with `congestion_control::None` (`passive_open.rs`, `active_open.rs`), and nothing tells either of them about ACKs. So a loss doesn't make it send more slowly, although RFC 9293, 3.8.2, demands that, and the client's reports of a gap don't make it send again. Only the timer does: one lost packet costs 0.1 s, or 1 s if it is lost before the connection has measured a round trip, and twice as long each time it is lost again. In our simulation 20 such reports changed nothing. An application meets this with any lost packet. It was never built, so we don't add it. A throughput measured with losses is quoted only with the number of lost frames beside it.
-- **After several segments lost in a row, nothing arrives for a long time:** only the timer sends them again, one by one, and it doubles each time. That follows RFC 6298: an ACK for new data restarts the timer with its current, doubled value (5.3), and only a new measurement of the round trip takes the doubling back (the note at the end of section 5). Slow start and an early resend would go on sooner, but both are missing, as above. SPDK can meet it: its answers are 90 segments long, and a client that is held up for a few milliseconds can overflow its card's receive queue. In the SPDK case, with 16 reads:
+- **After several segments lost in a row, nothing arrives for a long time:** only the timer sends them again, one by one, and it doubles each time. That follows RFC 6298: an ACK for new data restarts the timer with its current, doubled value (5.3), and only a new measurement of the round trip takes the doubling back (the note at the end of section 5). Slow start and an early resend would go on sooner, but both are missing, as above. SPDK can meet it, because its answers are 90 segments long, and masstree, when it sends the answers to many requests at once, up to 15 segments: a client that is held up for a few milliseconds can overflow its card's receive queue. In the SPDK case, simulated, with 16 reads:
 
   | Lost in a row | Longest wait in `demikernel` | In `demikernel-fixed` |
   |---|---|---|
@@ -231,8 +244,7 @@ Both versions have them. Our applications can meet these five:
   | 10 segments | 43.4 s | 25.6 s |
   | 20 or 30 segments | 25.6 s | 25.6 s |
 
-- **Overload uses up the packet buffers:** the process ends with "failed to clone mbuf", or its connections stand still while the load lasts. The buffers hold requests that have arrived in order and that the application hasn't read yet. A client meets this if it keeps sending faster than the server answers. In the simulation above `demikernel-fixed` answered 29,000 to 36,000 requests per second at most. Loads of 16,000 and 20,000 took at most 1,420 of the 8,191 buffers. Stopping the server for a second at 12,000 took up to 2,900, and all requests were still answered. At 40,000 the process ended in 2 of 3 runs. Other programs took up to 30 % of the server's CPU in some of these runs.
-- **A write's wake-up can go to another task, so a connection can stand still for good, without any loss. The repair is to follow.** Demikernel counts the wake-ups instead of giving each to the task that waits (`runtime/condition_variable.rs`), and it runs at most 65 tasks per turn, of all connections together. A write that has to wait for the next turn can lose its wake-up to another task, and its sender never hears that it is done. A client meets this if it has many large answers open on one connection, as SPDK's does: our adapter has up to 128 writes under way there. The small applications have at most 46, because their send buffer holds 64 KiB. In a simulation of the TCP code alone, 21 of 40 runs stood still with 100 writes open on one connection and 22 with 128, none with 16, 46 or 64, in both versions alike. With the whole library, one connection stood still in 1 of 83 runs of 9,600 SPDK requests on `demikernel-fixed`, most likely for this reason.
+- **Overload uses up the packet buffers:** the process ends with "failed to clone mbuf", or it hangs for good, because an ACK that is due can't be sent without a free buffer and Demikernel tries again without end (`Receiver::acknowledger`). The buffers hold requests that have arrived in order and that the application hasn't read yet. A client meets this if it keeps sending faster than the server answers. We have seen it only in a simulation with server and client on one shared CPU, so we can't say at which load it begins on a real card. Stopping the server for a second there took up to 2,900 of the 8,191 buffers, and all requests were still answered.
 - **While the window stays closed, probes follow each other every round trip** if the client takes their bytes although it offers no room. RFC 9293, 3.8.6.1, wants the time between them to double (SHLD-30). SPDK's client closes its window, so it can meet this; it costs small packets, no data.
 
 None of our applications meets the others:
