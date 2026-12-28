@@ -37,7 +37,7 @@
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
-#include <x86gprintrin.h>
+#include <x86intrin.h>
 
 #include <base/tcache.h>
 

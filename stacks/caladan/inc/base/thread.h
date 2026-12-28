@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench. See upstream.json.
  * thread.h - perthread data and other utilities
  */
 
@@ -102,10 +102,11 @@ extern const char __perthread_start[];
     }                                                                          \
   } while (0);
 
+/* Drop const for the result while keeping an lvalue for the asm input. */
 #define __perthread_read_const_p(key)                                          \
   ({                                                                           \
     BUILD_ASSERT(type_is_pointer(key));                                        \
-    __perthread_read_qual((typeof(&*key)) key, /* */);                         \
+    __perthread_read_qual(*(typeof(&*key) *)&(key), /* */);                    \
   })
 
 /**

@@ -152,6 +152,9 @@ let
           buildInputs = [ caladan ];
           env.NIX_CFLAGS_COMPILE = cflags;
           hardeningDisable = [ "all" ];
+          # yield_due deliberately leaves unreachable calls unresolved. Clang's
+          # default PIE gets invalid dynamic PLT relocations for those calls.
+          # For mbuf_caches, -fno-lto alone disables Clang's linker plugin.
           buildPhase = ''
             runHook preBuild
             # The flags of the installed package (Release, CMakeLists.txt), so without assertions.
@@ -165,9 +168,9 @@ let
             for test in ask_for_room window_on_resend writev_segments window_32mib; do
               $CC $flags $tcp tests/sim/$test.c -o $test
             done
-            $CC $flags runtime/{sched,softirq}.c runtime/switch.S -Wl,--unresolved-symbols=ignore-all tests/sim/yield_due.c -o yield_due
+            $CC $flags runtime/{sched,softirq}.c runtime/switch.S -Wl,--unresolved-symbols=ignore-all${pkgs.lib.optionalString (compiler == "clang") " -no-pie"} tests/sim/yield_due.c -o yield_due
             # The machine code of this build's archives, as it is before link-time optimization.
-            $CC $flags -fno-lto -fno-use-linker-plugin \
+            $CC $flags -fno-lto${pkgs.lib.optionalString (compiler == "gcc") " -fno-use-linker-plugin"} \
               tests/sim/mbuf_caches.c ${caladan}/lib/lib{runtime,net,base}.a -Wl,-T,base/base.ld \
               -Wl,--wrap=tcache_init_perthread -libverbs -lmlx5 -lnuma -lpthread -lm -o mbuf_caches
             runHook postBuild
