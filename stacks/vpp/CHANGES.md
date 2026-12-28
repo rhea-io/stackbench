@@ -14,6 +14,7 @@ VPP is a separate process that handles TCP on CPUs of its own. Applications reac
 | I2 | Find the network card with DPDK 26.03's own macro | ✓ | [fd63194](https://github.com/rhea-io/stackbench/commit/fd63194bf) |
 | I3 | Count the CPU time spent on real work | ✓ | [939ac63](https://github.com/rhea-io/stackbench/commit/939ac63cd) |
 | I4 | Look for ready events before waiting | ✓ | [9c72e5b](https://github.com/rhea-io/stackbench/commit/9c72e5bd6) |
+| I5 | Build with Clang as well as GCC | ✓ | [2050edd](https://github.com/rhea-io/stackbench/commit/2050edd6f) |
 | **Improvements** | none | | |
 
 ## Fixes
@@ -61,13 +62,19 @@ None. The code of VPP's TCP and of VCL is the authors', apart from the counting 
 - **Test:** an event was there and the limit was 50 ms, with VCL's own code and no network card. Asked to wait at once, VCL took 50.1 ms; asked without waiting first, 0.04 ms or less.
 - **Commit:** [9c72e5b](https://github.com/rhea-io/stackbench/commit/9c72e5bd6), [af5bd9b](https://github.com/rhea-io/stackbench/commit/af5bd9b8e)
 
+### I5 · Build with Clang as well as GCC
+- **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. VPP's release build optimizes its base library (`vppinfra`) at link time if a check of CMake's passes. With Clang the check fails in our build, because a tool that it asks for (`llvm-ar`) isn't there, and VPP leaves the optimization out without a word.
+- **Change:** in the Nix file, for Clang alone, switch that optimization on. Linking the library doesn't need the tool. The authors' sources are unchanged, and GCC's build is the same as before.
+- **Test:** VPP's own unit tests and the tests of our adapters gave the same results with both compilers. masstree, h2o, memcached and Knot answered every request right over VPP on a virtual network link. Nothing ran over a network card.
+- **Commit:** [2050edd](https://github.com/rhea-io/stackbench/commit/2050edd6f)
+
 ## Improvements
 
 None.
 
 ## Known faults
 
-Faults of the authors' version that stay in `vpp`. Each line says what an application must do to meet it, so check them when you add one. We showed the first eight with VPP's own TCP and VCL code and a simulated client and clock, and read the last two in the code. None of our five applications meets one that our adapters don't avoid. SPDK's case, 32 MiB each way with lost packets, late acknowledgements and closed windows, passed in all 14 variants. Then we let the client's window close inside a packet and lost the message that it was open again, once: in all 6,191 runs every byte was right, and VPP went on after 0.2 s if the window had closed only briefly, and after 12.8 s at most if it had been closed for up to 20 s. All this was simulated, not run over a network card.
+Faults of the authors' version that stay in `vpp`. Each line says what an application must do to meet it, so check them when you add one. We showed the first eight with VPP's own TCP and VCL code and a simulated client and clock, and read the last three in the code. None of our five applications meets one that our adapters don't avoid, apart from the last, which has no effect. SPDK's case, 32 MiB each way with lost packets, late acknowledgements and closed windows, passed in all 14 variants. Then we let the client's window close inside a packet and lost the message that it was open again, once: in all 6,191 runs every byte was right, and VPP went on after 0.2 s if the window had closed only briefly, and after 12.8 s at most if it had been closed for up to 20 s. All this was simulated, not run over a network card.
 
 - **Receives with `MSG_DONTWAIT`:** VCL rejects the flag, and ignores it together with `MSG_PEEK`. Our adapters avoid it (A1). An application meets this only if it calls VCL directly with `MSG_DONTWAIT`.
 - **`epoll_wait` waits although events are ready:** our adapters avoid it (I4). An application meets this only if it calls VCL directly with a timeout other than 0 without asking with 0 first.
@@ -79,3 +86,4 @@ Faults of the authors' version that stay in `vpp`. Each line says what an applic
 - **No packet buffer for the end:** if VPP has no free buffer for the first end of a connection that closed with unsent data, it doesn't notice later that the client acknowledged it. An application meets this only if it closes first, with unsent data, and VPP's 16,384 or more buffers are all in use as the last of it leaves.
 - **`epoll` hides the client's end behind room to send:** an application meets this only if it asks for data and for room to send at once, and either does so without `EPOLLET` or adds the socket after the client closed its sending side.
 - **`shutdown()` after the client's end does nothing:** VCL reports success but doesn't tell VPP, so the client gets no end. An application meets this only if it closes just its sending side after the client did, and doesn't close the socket.
+- **Unset values where VPP compares card addresses:** VPP passes on a value that it never set when a client's packet carries a VLAN tag and the card filters addresses itself, and when it handles a single packet (`src/vnet/ethernet/node.c`). It has no effect: the result isn't used in either case, and Clang's machine code keeps every check.
