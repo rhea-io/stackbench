@@ -55,9 +55,11 @@ let
         '';
         postConfigure = ''
           patchShebangs ../tools/ ../vpp-api/
-        '' + pkgs.lib.optionalString (build_type == "Release") ''
-          if ! grep -q -- -flto build.ninja; then
-            echo "VPP is configured without link-time optimization, which a release build has (stackbenchBuild)" >&2
+        '';
+        # Names that only link-time optimization leaves: .lto_priv from GCC, .llvm. from Clang.
+        postBuild = pkgs.lib.optionalString (build_type == "Release") ''
+          if ! nm lib/libvppinfra.so | grep -E '\.(lto_priv|llvm)\.' > /dev/null; then
+            echo "VPP is built without link-time optimization, which a release build has (stackbenchBuild)" >&2
             exit 1
           fi
         '';
@@ -74,7 +76,8 @@ let
         ]
         # VPP leaves LTO out without a word if CMake's check fails, as with Clang: it wants llvm-ar, which the
         # compiler wrapper lacks.
-        ++ pkgs.lib.optional (build_type == "Release") "-DVPP_USE_LTO=ON"
+        # Its link names no level, and Clang then optimizes with -O2; GCC takes -O3 from the compiled files.
+        ++ pkgs.lib.optionals (build_type == "Release") [ "-DVPP_USE_LTO=ON" "-DCMAKE_SHARED_LINKER_FLAGS=-O3" ]
         ++ pkgs.lib.optional profiling
           "-DCMAKE_C_FLAGS=-fno-omit-frame-pointer -fno-optimize-sibling-calls";
         # The workers' useful time, printed to stderr at the end (vlib/main.c).

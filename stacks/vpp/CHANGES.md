@@ -64,7 +64,7 @@ None. The code of VPP's TCP and of VCL is the authors', apart from the counting 
 
 ### I5 · Build with Clang as well as GCC
 - **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. VPP's release build optimizes its base library (`vppinfra`) at link time if a check of CMake's passes. With Clang the check fails in our build, because a tool that it asks for (`llvm-ar`) isn't there, and VPP leaves the optimization out without a word.
-- **Change:** in the Nix file, switch that optimization on instead of leaving it to the check, and stop the build if it is off all the same. Linking the library doesn't need the tool. The authors' sources are unchanged, and GCC's build, where the check passes, has the same code as before.
+- **Change:** in the Nix file, switch that optimization on instead of leaving it to the check, and stop the build if the finished library shows no trace of it. Linking the library doesn't need the tool. The link names the level `-O3`; without it Clang takes `-O2` there, and GCC `-O3`. The authors' sources are unchanged, and GCC's build, where the check passes, has the same code as before.
 - **Test:** VPP's own unit tests and the tests of our adapters gave the same results with both compilers. masstree, h2o, memcached and Knot answered every request right over VPP on a virtual network link. Nothing ran over a network card.
 - **Commit:** [2050edd](https://github.com/rhea-io/stackbench/commit/2050edd6f)
 
