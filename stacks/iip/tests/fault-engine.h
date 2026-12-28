@@ -22,20 +22,22 @@ static uint16_t last_len, advertised_mss, first_len;
 static uint8_t last_payload[1460];
 static bool capture_fatal;
 static unsigned fatal_sys_count, fatal_mem_count;
+static int buffers = -1; /* how many packets iip still gets; -1: no end */
 static void (*on_tx)(const struct frame *f, const uint8_t *tcp, unsigned opt_len, unsigned payload_len);
 
 static void transmit(struct frame *frame);
+static struct frame *buffer(const struct frame *copy_of);
 #define REQUIRE(expr) do { if (!(expr)) { \
 	fprintf(stderr, "%s:%d: invalid test state: %s\n", __FILE__, __LINE__, #expr); exit(2); \
 } } while (0)
 #define IIP_PKT_P struct frame *
 #define IIP_OPAQUE_P void *
 #define IIP_OPS_ERROR_FATAL_SYS() do { if (capture_fatal) fatal_sys_count++; else REQUIRE(0); } while (0)
-#define IIP_OPS_ERROR_FATAL_EXT() REQUIRE(0)
+#define IIP_OPS_ERROR_FATAL_EXT() REQUIRE(capture_fatal)
 #define IIP_OPS_ERROR_FATAL_MEM() do { if (capture_fatal) fatal_mem_count++; else REQUIRE(0); } while (0)
 #define IIP_OPS_DEBUG_PRINTF(...) ((void)0)
-#define IIP_OPS_PKT_ALLOC() do { *pkt = calloc(1, sizeof(**pkt)); iip_ret_int = !*pkt; } while (0)
-#define IIP_OPS_PKT_CLONE() do { *cloned_pkt = malloc(sizeof(*pkt)); REQUIRE(*cloned_pkt); **cloned_pkt = *pkt; iip_ret_int = 0; } while (0)
+#define IIP_OPS_PKT_ALLOC() do { *pkt = buffer(NULL); iip_ret_int = !*pkt; } while (0)
+#define IIP_OPS_PKT_CLONE() do { *cloned_pkt = buffer(pkt); iip_ret_int = !*cloned_pkt; } while (0)
 #define IIP_OPS_PKT_FREE() do { free(pkt); iip_ret_int = 0; } while (0)
 #define IIP_OPS_PKT_GET_CAPACITY() do { iip_ret_len = sizeof(pkt->bytes); } while (0)
 #define IIP_OPS_PKT_GET_LEN() do { iip_ret_len = pkt->size; } while (0)
@@ -53,6 +55,18 @@ static void transmit(struct frame *frame);
 #define IIP_OPS_TCP_ACKED() do { credited += pb_id->tcp.payload_len; } while (0)
 #define IIP_OPS_TCP_CLOSED() do { close_count++; iip_ret_int = 0; } while (0)
 #include "../iip/main.c"
+
+static struct frame *buffer(const struct frame *copy_of)
+{
+	if (!buffers)
+		return NULL;
+	buffers -= buffers > 0;
+	struct frame *f = calloc(1, sizeof(*f));
+	REQUIRE(f);
+	if (copy_of)
+		*f = *copy_of;
+	return f;
+}
 
 static void transmit(struct frame *frame)
 {

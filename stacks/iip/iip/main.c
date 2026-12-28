@@ -6324,6 +6324,10 @@ static enum iip_rc ii_tcp_conn_work(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_OPA
 			if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED
 					&& II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_RETRANSMIT) {
 				uint32_t retx_bytes;
+#ifdef NETSTACKBENCH_FIXED
+				II_TCP_CONN(conn_id).retx_bytes = tx_space; /* a resend that fails counts as sent and lost: the timer tries again */
+				II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_RETRANSMIT;
+#endif
 				if (IE_UNLIKELY(ii_tcp_conn_retx(w, conn_id, tx_space, &retx_bytes, opaque) != IIP_ERR_OK)) {
 					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
 				}

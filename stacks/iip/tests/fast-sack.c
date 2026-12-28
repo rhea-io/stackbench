@@ -95,6 +95,37 @@ static int check_overflow(uint32_t seq)
 	return missed;
 }
 
+static int check_no_buffer(uint32_t seq)
+{
+	/* Two gaps are reported, and there is no buffer for the second one's packet. */
+	const uint32_t blocks[] = {seq + 96, seq + 128, seq + 32, seq + 64};
+	start(seq, false);
+	capture_fatal = true;
+	for (unsigned i = 0; i < 4; i++)
+		send_bytes(32);
+	poll_frames(NULL, 0);
+	REQUIRE(transmissions == 4);
+	struct frame *batch[3];
+	for (unsigned i = 0; i < 3; i++)
+		batch[i] = multi_sack(seq, blocks, 2);
+	for (unsigned round = 0; round < 100; round++) {
+		buffers = 3; /* for one packet */
+		poll_frames(batch, round ? 0 : 3);
+	}
+	buffers = -1;
+	/* The client's next bytes don't start it again either. */
+	input(segment(II_TCP_FLAG_ACK, seq, UINT16_MAX, NULL, 0, "x"));
+	unsigned resent = transmissions - 4;
+	printf("no buffer for the second of two gaps: %u packets resent in 100 rounds before the timer\n", resent);
+	expire();
+	int failed = resent > 1 || transmissions != 5 + resent;
+	input(segment_at(12345, II_TCP_FLAG_ACK, 102, seq + 128, UINT16_MAX, NULL, 0, NULL, 0));
+	REQUIRE(credited == 128);
+	capture_fatal = false;
+	finish();
+	return failed;
+}
+
 int main(void)
 {
 	REQUIRE(!check(100, 3, false));
@@ -105,6 +136,7 @@ int main(void)
 	failed |= check(UINT32_MAX - 15, 7, true);
 	failed |= check_after_timer(100);
 	failed |= check_overflow(100);
-	if (failed) fprintf(stderr, "fast-sack: three duplicate SACKs left the gap unfilled or filled it twice\n");
+	failed |= check_no_buffer(100);
+	if (failed) fprintf(stderr, "fast-sack: three duplicate SACKs left the gap unfilled or filled it again and again\n");
 	return failed;
 }
