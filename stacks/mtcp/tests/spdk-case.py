@@ -49,8 +49,10 @@ def main():
     failed = False
     with tempfile.TemporaryDirectory(prefix="mtcp-spdk-case-") as directory:
         for version in ("original", "fixed"):
-            subprocess.run([args.cc, "-std=gnu11", "-fgnu89-inline", "-O2", "-w", "-DNDEBUG", "-DDISABLE_PSIO",
-                            "-DDISABLE_NETMAP", "-DALLOW_EXPERIMENTAL_API",
+            # The flags with which CMake builds the installed library, warnings apart.
+            subprocess.run([args.cc, "-O3", "-DNDEBUG", "-fPIC", "-fgnu89-inline", "-w", "-DNETSTAT", "-DINFO",
+                            "-DDBGERR", "-DDBGCERR", "-D__USRLIB__", "-DDISABLE_PSIO", "-DDISABLE_NETMAP",
+                            "-DALLOW_EXPERIMENTAL_API", "-include", "rte_config.h", "-mrtm",
                             *(["-DNETSTACKBENCH_FIXED"] if version == "fixed" else []),
                             *(f"-I{path}" for path in (SOURCE / "include", SOURCE, TESTS.parent / "util/include",
                                                        args.dpdk / "include")),
@@ -64,7 +66,7 @@ def main():
                 said = run.stdout.strip()
                 print(f"{version:8} {case:24} {said}", flush=True)
                 if version == "original" and fault:
-                    if run.returncode != 1 or not re.match(fault, said):
+                    if run.returncode != 1 or not re.search(f"^{fault}", said, re.MULTILINE):
                         print(f"  the authors' code no longer shows this fault: expected {fault!r}")
                         failed = True
                 elif run.returncode:
