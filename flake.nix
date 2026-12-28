@@ -243,7 +243,7 @@
         native = stacksFor null false "gcc";
         inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack rdma;
 
-        fixedStacks = [ "caladan" "demikernel" "fstack" "gvisor" "iip" "ix" "mtcp" "tas" ];
+        fixedStacks = [ "caladan" "demikernel" "fstack" "gvisor" "iip" "ix" "mtcp" "seastar" "tas" ];
         fixedNames = map (stack: "${stack}-fixed") fixedStacks;
         # Everything a run builds, of one build type (libs.buildType: the run's
         # one switch, tests/run.py --build-type): the stacks, frameworks,
@@ -536,12 +536,12 @@
 
             stacks = {
               gvisor = stackOf gvisor.makeGvisor;
-              # the C tests of both versions: nix build .#stacks.{ix,tas}.{default,fixed}.tests.simulated
+              # the C tests of both versions: nix build .#stacks.{ix,seastar,tas}.{default,fixed}.tests.simulated
               ix = stackOf ix.makeIX // { fixed = ix.makeIX { inherit build_type; inherit (libs) compiler; fixed = true; }; };
               mtcp = stackOf mtcp.makeMTCP;
               tas = stackOf tas.makeTAS // { fixed = tas.makeTAS { inherit build_type; inherit (libs) compiler; fixed = true; }; };
               caladan = stackOf caladan.makeCaladan;
-              seastar = stackOf seastar.makeSeastar;
+              seastar = stackOf seastar.makeSeastar // { fixed = seastar.makeSeastar { inherit build_type; fixed = true; }; };
               iip = stackOf iip.makeIIP;
               vpp = stackOf vpp.makeVPP;
               fstack = stackOf fstack.makeFStack;
