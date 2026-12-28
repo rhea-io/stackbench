@@ -18,6 +18,7 @@ There are two versions. `gvisor` is the authors' release and what it needs to ru
 | I4 | Offer every packet to packet sockets inside the stack, as `runsc` does | ✓ | ✓ | [e8dcfbb](https://github.com/rhea-io/stackbench/commit/e8dcfbb31ac2a231bac873dd4611d0c5734d1fbe) |
 | I5 | Let the launcher set the size of both buffers | ✓ | ✓ | [efc6853](https://github.com/rhea-io/stackbench/commit/efc6853315fda18ff4e64be95c42f7114b636d32), [4609dc0](https://github.com/rhea-io/stackbench/commit/4609dc02420322274414205703c8757a2c2c3801) |
 | I6 | Let the card split and join segments | ✓ | ✓ | [58109b2](https://github.com/rhea-io/stackbench/commit/58109b2fe13524a378b16ad6c00206f97b1ffdfb), [9c8e20e](https://github.com/rhea-io/stackbench/commit/9c8e20e849142aaba87dcbd137746172f4b72d28) |
+| I7 | Build with Clang as well as GCC (built, not yet run on a network card) | ✓ | ✓ | [876c18c](https://github.com/rhea-io/stackbench/commit/876c18cd0e4871ab57608334d33275b347a921ff) |
 | **Improvements** | none | | | |
 
 ## Fixes
@@ -123,6 +124,13 @@ We tested the fixes on one machine, not over a real network card.
 - **Differs from `runsc`:** a card with LRO on is refused. LRO names the size of the joined packets only as an average, and the stack times its acknowledgements by that size.
 - **Test:** over a virtual link that loses 1 % of the packets, 8 MiB arrived complete and in order each way. About 5,900 packets came in as 270 to 420 segments.
 - **Commits:** [58109b2](https://github.com/rhea-io/stackbench/commit/58109b2fe13524a378b16ad6c00206f97b1ffdfb) (stack), [9c8e20e](https://github.com/rhea-io/stackbench/commit/9c8e20e849142aaba87dcbd137746172f4b72d28) (launcher), [87a81e5](https://github.com/rhea-io/stackbench/commit/87a81e59031009429c8c59eb1d27d1e09b1efa24) and [fe23e19](https://github.com/rhea-io/stackbench/commit/fe23e190633b6833aa88a5df7c6c3cf798edb373) (tests)
+
+### I7 · Build with Clang as well as GCC
+- **State:** built, not yet run on a network card. Until it has, use GCC's build.
+- **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. gVisor is written in Go; the C compiler builds the interface to it, our adapters and the applications.
+- **Change:** the set with Clang no longer refuses gVisor. In the set with debug info, Clang writes it in full for gVisor, because Go reads the C types from it.
+- **Test:** gVisor's own tests and those of our adapters pass with both compilers. masstree, h2o, memcached and Knot answered every request right over gVisor on a virtual network link. SPDK was only compiled.
+- **Commit:** [876c18c](https://github.com/rhea-io/stackbench/commit/876c18cd0e4871ab57608334d33275b347a921ff)
 
 ## Improvements
 
