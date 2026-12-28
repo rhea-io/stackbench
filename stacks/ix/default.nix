@@ -119,10 +119,13 @@ let
         dontConfigure = true;
         faults = "window_update window_on_resend rto_reset rexmit_coalesce timer_wheel window_32m spdk_window tcp_buffer_key";
         # Non-PIE as the package's programs (dp/ix.ld): .percpu variables are offsets from address 0.
-        # lwIP's TCP options are misaligned by design, so UBSan's alignment check is left out.
+        # lwIP's TCP options are misaligned by design, so UBSan's alignment check is left out. So is Clang's check
+        # of the type a function is called through, which GCC doesn't have: IX calls its system calls through one
+        # type (dp/core/syscall.c), which does no harm on x86-64.
         buildPhase = ''
           runHook preBuild
-          sanitized="-O1 -fsanitize=address,undefined,bounds-strict -fno-sanitize=alignment -fno-sanitize-recover=undefined
+          sanitized="-O1 -fsanitize=address,undefined,bounds -fstrict-flex-arrays=3
+            -fno-sanitize=alignment${pkgs.lib.optionalString selectedStdenv.cc.isClang ",function"} -fno-sanitize-recover=undefined
             -fno-omit-frame-pointer -UNDEBUG"
           optimized="-O3 -DNDEBUG -fno-dwarf2-cfi-asm -fno-asynchronous-unwind-tables -mno-red-zone"
           common="-g -w -fno-pie -DNO_DUNE -Iinc $(pkg-config --cflags libdpdk)
