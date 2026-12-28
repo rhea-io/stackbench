@@ -34,8 +34,6 @@ let
   # socket-mux adapter that can carry a TCP proxy are ever offered.
   implementedBackends = [ "linux" "gvisor" "tas" "vpp" "fstack" "seastar" "mtcp" "ix" "demikernel" "caladan" "ntcp" ];
   unsupportedBackends = [ "iip" ];
-  # as Knot builds them; ntcp builds with GCC only (stacks/ntcp)
-  gccBackends = [ "fstack" "ix" "demikernel" "caladan" "ntcp" ];
   backendStatus = backend:
     if builtins.elem backend implementedBackends then "implemented" else "unsupported";
 
@@ -68,7 +66,7 @@ let
   # the baseline suite.
   stock =
     assert lib.assertMsg pkgs.stdenv.hostPlatform.isLinux "The HAProxy benchmark currently requires Linux";
-    (libs.native.stdenv pkgs.stdenv).mkDerivation {
+    (libs.selectStdenv { inherit build_type; }).mkDerivation {
       pname = "haproxy-linux";
       inherit version;
       src = source;
@@ -135,7 +133,7 @@ let
   # final link (link/CMakeLists.txt) takes the backend libraries and link
   # options from the socket-mux package, as Knot and SPDK do. <define> adds
   # macros to test builds.
-  makeSocketMuxHaproxy = { backend, compiler, define ? "", pname ? "haproxy-socket-mux-${backend}" }:
+  makeSocketMuxHaproxy = { backend, compiler ? libs.compiler, define ? "", pname ? "haproxy-socket-mux-${backend}" }:
     let
       stdenv = libs.selectStdenv { inherit compiler build_type; };
       mux = socket-mux.makeSocketMux {
@@ -259,12 +257,11 @@ let
       meta = meta // { description = "HAProxy running as socket-mux network owners (${backend} backend)"; };
     };
 
-  makeHaproxy = { backend ? "linux", compiler ? (if backend == "seastar" then "clang" else "gcc") }:
+  makeHaproxy = { backend ? "linux", compiler ? (if backend == "seastar" then "clang" else libs.compiler) }:
     assert lib.assertMsg pkgs.stdenv.hostPlatform.isLinux "The HAProxy benchmark currently requires Linux";
     if backendStatus backend == "unsupported" then
       throw "'${backend}' is an unsupported HAProxy backend; HAProxy is never offered on ${lib.concatStringsSep ", " unsupportedBackends} or unknown backends (implemented: ${lib.concatStringsSep ", " implementedBackends})"
     else
-      assert lib.assertMsg (compiler == "gcc" || !(builtins.elem backend gccBackends)) "HAProxy on ${backend} requires GCC";
       makeSocketMuxHaproxy { inherit backend compiler; };
 
   variants = lib.genAttrs implementedBackends (backend: makeHaproxy { inherit backend; });
@@ -275,7 +272,6 @@ let
   # "owners"). It reports how the controller entry and the executor returned.
   ownerLimitProbe = makeSocketMuxHaproxy {
     backend = "linux";
-    compiler = "gcc";
     define = "-DSOCKET_MUX_MAX_OWNERS=1 -DNET_MUX_TEST_REPORT_EXIT";
     pname = "haproxy-socket-mux-linux-owner-limit-probe";
   };
@@ -286,7 +282,6 @@ let
   # executor returned.
   mtcpCoreProbe = makeSocketMuxHaproxy {
     backend = "linux";
-    compiler = "gcc";
     define = "-DNET_MUX_TEST_MTCP_CORES=2 -DNET_MUX_TEST_REPORT_EXIT";
     pname = "haproxy-socket-mux-linux-mtcp-core-probe";
   };
@@ -296,7 +291,6 @@ let
   # and its release run where gVisor cannot (contracts "reservation").
   reservationProbe = makeSocketMuxHaproxy {
     backend = "linux";
-    compiler = "gcc";
     define = "-DNET_MUX_TEST_FD_LIMIT=INT_MAX";
     pname = "haproxy-socket-mux-linux-reservation-probe";
   };
@@ -306,7 +300,6 @@ let
   # worker of its own shard runs where Seastar cannot (tests.linux).
   ownerIdentityProbe = makeSocketMuxHaproxy {
     backend = "linux";
-    compiler = "gcc";
     define = "-DNET_MUX_TEST_OWNER_MISMATCH=1";
     pname = "haproxy-socket-mux-linux-owner-identity-probe";
   };
@@ -319,7 +312,6 @@ let
   # controller entry and the executor returned.
   ownerFailureProbe = makeSocketMuxHaproxy {
     backend = "linux";
-    compiler = "gcc";
     define = "-DNET_MUX_TEST_OWNER_FAILURE=1 -DNET_MUX_TEST_REPORT_EXIT";
     pname = "haproxy-socket-mux-linux-owner-failure-probe";
   };
@@ -360,7 +352,7 @@ let
     "fcntl"
     "socket"
   ];
-  ownerDouble = (libs.native.stdenv pkgs.stdenv).mkDerivation {
+  ownerDouble = (libs.selectStdenv { inherit build_type; }).mkDerivation {
     pname = "haproxy-socket-mux-owner-double";
     inherit version;
     src = ./upstream;
@@ -398,10 +390,11 @@ let
         && (makeHaproxy { inherit backend; }).drvPath == variants.${backend}.drvPath
         && variants.${backend}.backend == backend)
       implementedBackends;
-    assert lib.all (backend: !(builtins.tryEval (makeHaproxy { inherit backend; compiler = "clang"; }).drvPath).success)
-      gccBackends;
-    # Seastar as Knot builds it: clang and Seastar's private allocator
-    assert (makeHaproxy { backend = "seastar"; compiler = "clang"; }).drvPath == variants.seastar.drvPath;
+    # Every backend accepts Clang. Seastar defaults to it in both trees.
+    assert lib.all
+      (backend: ((makeHaproxy { inherit backend; compiler = "clang"; }).drvPath == variants.${backend}.drvPath)
+        == (libs.compiler == "clang" || backend == "seastar"))
+      implementedBackends;
     assert builtins.elem "-DSeastar_PRIVATE_ALLOCATOR=ON" variants.seastar.backendLibs.cmakeFlags;
     # resets downgraded to FINs on VPP and Seastar only
     assert lib.all

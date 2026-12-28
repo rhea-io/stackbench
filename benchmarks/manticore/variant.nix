@@ -22,9 +22,8 @@ let
   core = stock.stock;
   inherit (stock) version;
 
-  # These engines need GCC's C/asm support (as ClickHouse and HAProxy build them);
-  # ntcp's shim builds with GCC only (stacks/ntcp).
-  gccBackends = [ "caladan" "fstack" "demikernel" "ix" "ntcp" ];
+  # These backends follow the tree's compiler. The others always use Clang.
+  treeCompilerBackends = [ "caladan" "fstack" "demikernel" "ix" "ntcp" ];
   # searchd is a clang PIE; GCC's socket-mux and executor archives are not PIC
   # unless asked (IX's link is non-PIE, ix.ld).
   picBackends = [ "caladan" "fstack" "demikernel" "ntcp" ];
@@ -37,7 +36,7 @@ let
     let
       mux = socket-mux.makeSocketMux {
         inherit backend;
-        compiler = if builtins.elem backend gccBackends then "gcc" else "clang";
+        compiler = if builtins.elem backend treeCompilerBackends then libs.compiler else "clang";
         # searchd's type
         inherit build_type;
         # as HAProxy, Knot and ClickHouse: Seastar's allocator stays private

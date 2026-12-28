@@ -2,11 +2,9 @@
 { pkgs, lib, libs, socket-mux, build_type }:
 
 let
-  # These engines need GCC's C/asm support (as ClickHouse and HAProxy build
-  # them), and ntcp's shim builds with GCC only (stacks/ntcp); the owner core
-  # is pure C, so clang builds the others.
-  gccBackends = [ "caladan" "fstack" "demikernel" "ix" "ntcp" ];
-  compilerFor = backend: if builtins.elem backend gccBackends then "gcc" else "clang";
+  # These backends follow the tree's compiler. The others always use Clang.
+  treeCompilerBackends = [ "caladan" "fstack" "demikernel" "ix" "ntcp" ];
+  compilerFor = backend: if builtins.elem backend treeCompilerBackends then libs.compiler else "clang";
   # TF Serving is a clang PIE; GCC's archives (socket-mux, the executor, the
   # owner core) are not PIC unless asked (IX's link is non-PIE, ix.ld).
   picBackends = [ "caladan" "fstack" "demikernel" "ntcp" ];
@@ -99,7 +97,7 @@ let
         install -Dm644 build/libtfs_owner.a "$out/lib/libtfs_owner.a"
       '' + lib.optionalString pic ''
         # A PIE cannot hold 32-bit absolute relocations.
-        ${pkgs.binutils}/bin/readelf -rW build/libtfs_owner.a > relocations.txt
+        ${libs.picRelocations { inherit build_type; compiler = compilerFor backend; archive = "build/libtfs_owner.a"; }}
         if grep -m 5 -E 'R_X86_64_32S? ' relocations.txt; then
           echo "libtfs_owner.a is not PIC" >&2
           exit 1

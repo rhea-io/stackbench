@@ -212,9 +212,8 @@ let
         inherit backend;
         seastarPrivateAllocator = backend == "seastar";
         inherit (options) profiling tracepoint sanitizer build_type local_dev;
-        # These engines need GCC's C/asm support; the adapter boundary is pure C.
-        # ntcp's shim builds with GCC only (stacks/ntcp).
-        compiler = if builtins.elem backend [ "caladan" "fstack" "demikernel" "ix" "ntcp" ] then "gcc" else "clang";
+        # These backends follow the tree's compiler. The others always use Clang.
+        compiler = if builtins.elem backend [ "caladan" "fstack" "demikernel" "ix" "ntcp" ] then libs.compiler else "clang";
         # ClickHouse is a clang PIE; GCC's socket-mux and executor archives are not PIC
         # unless asked (IX's link is non-PIE, ix-native.ld).
         pic = builtins.elem backend [ "caladan" "fstack" "demikernel" "ntcp" ];

@@ -7,7 +7,7 @@
 # misc/{cache-digest.js,oktavia,p5-Server-Starter,picotemplate} are no part of
 # the CMake build.
 #
-# The linux variant's build choices: GCC, CMake and Ninja; no DTrace, mruby,
+# The linux variant's compiler, CMake and Ninja, without DTrace, mruby,
 # fusion or kernel TLS; OpenSSL and zlib, none of libuv, wslay, brotli or
 # libcap (so neither libh2o nor libh2o-evloop nor h2o-httpclient builds). Only
 # the variants link socket-mux, evalsync and jemalloc (benchmarks/h2o
