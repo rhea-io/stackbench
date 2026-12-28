@@ -4,9 +4,8 @@
 # also checks that the guest's module tree has the mlx5 VF and RDMA drivers, that
 # perf matches the kernel and that Caladan's modules carry the kernel's vermagic.
 # Every plugin's test_*.py (tests/smoke, tests/benchmarks/<name>) runs here too,
-# and a plugin's own `selftest` derivation is built as a dependency, as are the provenance gate (tests/provenance)
-# and the check of the compilers (deps/libs/compiler-gate.nix: reads .drv files, builds no program).
-{ pkgs, kernelPackages, guests, plugins, profileTools, traceTools, provenance, workload, compilers }:
+# and a plugin's own `selftest` derivation is built as a dependency, as is the provenance gate (tests/provenance).
+{ pkgs, kernelPackages, guests, plugins, profileTools, traceTools, provenance, workload }:
 let
   inherit (pkgs) lib;
 
@@ -97,7 +96,7 @@ pkgs.runCommand "stackbench-tests-selftest"
     ]);
   };
   pluginSelftests = lib.concatStringsSep " " (lib.mapAttrsToList (_: p: toString (p.selftest or "")) plugins);
-  inherit provenance compilers;
+  inherit provenance;
 } ''
   ${lib.concatStrings (lib.mapAttrsToList kernelCheck kernelPackages)}
   cp -r ${src} work

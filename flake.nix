@@ -547,7 +547,7 @@
             # Live test framework (NixOS guest, host tools, self-tests); xylem built
             # for the tree's CPU (libs.native.march: "native" is its packages.default)
             tests = import ./tests {
-              inherit pkgs libs evalsync stack-executor benchmarks-trace launch workload compilers;
+              inherit pkgs libs evalsync stack-executor benchmarks-trace launch workload;
               inherit (nixpkgs.lib) nixosSystem;
               xylem = (xylem.lib.${system}.packagesFor libs.native.march).default;
               benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached clickhouse spdk; };
@@ -652,16 +652,6 @@
           })
           (clangTrees machine);
         release = trees.release;
-        # No program mixes compilers; tests.selftest builds this too.
-        compilers = import ./deps/libs/compiler-gate.nix {
-          inherit pkgs;
-          sets = builtins.mapAttrs
-            (_: lib.concatMapAttrs (type: set: lib.concatMapAttrs
-              (app: variants: lib.mapAttrs' (stack: lib.nameValuePair "${type}.${app}.${stack}")
-                (removeAttrs set.benchmarks.${app} [ "make" "tests" ] // lib.filterAttrs (stack: _: lib.hasSuffix "-fixed" stack) variants))
-              set.lib.measuredPrograms))
-            { gcc = trees; clang = clangTrees null; };
-        };
 
       in
       {
@@ -685,7 +675,15 @@
           };
         };
 
-        checks.compilers = compilers;
+        checks.compilers = import ./deps/libs/compiler-gate.nix {
+          inherit pkgs;
+          sets = builtins.mapAttrs
+            (_: lib.concatMapAttrs (type: set: lib.concatMapAttrs
+              (app: variants: lib.mapAttrs' (stack: lib.nameValuePair "${type}.${app}.${stack}")
+                (removeAttrs set.benchmarks.${app} [ "make" "tests" ] // lib.filterAttrs (stack: _: lib.hasSuffix "-fixed" stack) variants))
+              set.lib.measuredPrograms))
+            { gcc = trees; clang = clangTrees null; };
+        };
         checks.fstack-fixed = import ./tests/selftest/fstack-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
         checks.mtcp-fixed = import ./tests/selftest/mtcp-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
         checks.caladan = release.lib.measuredPrograms.masstree.caladan.backendLibs.tests.faults;
