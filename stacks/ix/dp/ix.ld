@@ -202,10 +202,11 @@ SECTIONS
 
   . = ALIGN(64);
   __percpu_load = .;
-  .percpu 0 : AT(__percpu_load)
+  /* Clang names this section with its flags (inc/ix/cpu.h) and gives it contents; INFO keeps it from being loaded. */
+  .percpu 0 (INFO) : AT(__percpu_load)
   {
     PROVIDE(__percpu_start = .);
-    *(.percpu)
+    *(.percpu .percpu,*)
     PROVIDE(__percpu_end = .);
   }
   . = __percpu_load + SIZEOF(.percpu);

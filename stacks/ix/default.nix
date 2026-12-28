@@ -16,8 +16,7 @@ let
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       fixedArgs = if fixed then "-DNETSTACKBENCH_FIXED=ON" else "-DNETSTACKBENCH_FIXED=OFF";
 
-      # inc/ix/cpu.h names the per-CPU section for GCC's assembler: Clang's IX links with that section empty.
-      selectedStdenv = assert pkgs.lib.assertMsg (compiler == "gcc") "IX: only gcc is supported"; libs.selectStdenv {
+      selectedStdenv = libs.selectStdenv {
         inherit compiler profiling build_type sanitizer;
       };
 
@@ -73,6 +72,18 @@ let
       '' + pkgs.lib.optionalString local_dev ''
         mkdir -p $out/share/ix
         cp -r build $out/share/ix/build
+      '';
+
+      # inc/ix/cpu.h names the per-CPU section for GCC's assembler; Clang takes the whole string for the name.
+      # Where a variable lands shows only in a linked program, so link one with all of IX and look.
+      doInstallCheck = sanitizer == "";
+      installCheckPhase = ''
+        runHook preInstallCheck
+        echo 'int main(void) { return 0; }' > percpu.c
+        $CC -no-pie -T $out/share/ix.ld -o percpu percpu.c -Wl,--whole-archive $out/lib/libix_kernel.a \
+          $out/lib/libix_socket.a -Wl,--no-whole-archive $(pkg-config --libs libdpdk) -lconfig -lnuma -lm -lrt -lpthread
+        python3 ${./tests/percpu.py} percpu dp
+        runHook postInstallCheck
       '';
 
       passthru.dpdk = custom_dpdk;
