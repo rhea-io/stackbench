@@ -379,6 +379,32 @@
     }
    ]
   },
+  "Hugepage backing and zero-copy RX/TX (--hugepages)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "seastar-fixed runs in the authors' own mode for DPDK, without a copy of every frame. It starts on mlx5 only with our repair F1, so the original is run without it.",
+   "cites": [
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "^void dpdk_device::mlx5_register_arena\\(\\)$"
+    }
+   ]
+  },
+  "--tcpv4-buffer-size (NETSTACKBENCH_FIXED)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Owner decision (2026-12-27): SPDK has 32 MiB each way on every stack with our repairs, set by the launcher; without the option, and so in every other application, both sizes are the authors'. The original doesn't know the option.",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^    void set_buffer_size\\(uint32_t size\\) \\{ _buffer_size = size; \\}$"
+    }
+   ]
+  },
   "Memory budget (--memory)": {
    "modes": [
     "native"

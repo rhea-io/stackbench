@@ -215,16 +215,37 @@
   {
    "setting": "Hugepage backing and zero-copy RX/TX (--hugepages)",
    "category": "arguable",
-   "category_note": "zero-copy RX changes CPU per packet and ring sizing",
+   "category_note": "an option of seastar-fixed alone, with every application: zero-copy RX changes CPU per packet and ring sizing; the original copies every frame",
    "our": {
     "file": "launch/stacks/native.py",
-    "absent": "\"--hugepages\""
+    "regex": "^ +native\\.args \\+= \\[\"--(hugepages)\", HUGEPAGE_MOUNTS\\[2048\\]\\]$",
+    "map": {
+     "hugepages": "the host's 2 MiB pages (seastar-fixed only)"
+    }
    },
    "stock": {
     "manual": "unset: ordinary memory, every frame copied"
    },
-   "differs": false,
-   "differs_note": "neither passes it: upstream has no mlx5 registration, and stops there at \"Cannot map DMA\"",
+   "differs": true,
+   "differs_note": "seastar-fixed passes it, the original does not",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "--tcpv4-buffer-size (NETSTACKBENCH_FIXED)",
+   "category": "S",
+   "category_note": "an option of seastar-fixed alone, for SPDK alone: 32 MiB each way; without it both sizes are the authors'",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^ +native\\.args \\+= \\[\"--(tcpv4-buffer-size)\", str\\(server\\.buffers\\)\\]$",
+    "map": {
+     "tcpv4-buffer-size": "SPDK's 32 MiB (seastar-fixed only)"
+    }
+   },
+   "stock": {
+    "manual": "no such option: 212,992 bytes to send, 3,737,600 to receive"
+   },
+   "differs": true,
+   "differs_note": "seastar-fixed passes it to SPDK alone",
    "observation": "no runtime observation"
   },
   {
