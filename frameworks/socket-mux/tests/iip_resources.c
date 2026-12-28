@@ -1908,20 +1908,50 @@ static void mtu_refused(const char *mtu)
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
     printf("mtu %s: refused\n", mtu);
 }
+/* Every way to be refused a packet buffer, once each: to copy, to send, one of
+ * iip's own packets, and by the driver for the frame in the capture. */
+static void run_out(void)
+{
+    struct io_opaque io = {.socketid = rte_socket_id()};
+    void *opaque[] = {&io};
+    struct rte_mbuf *held = NULL, *m;
+    while ((m = rte_pktmbuf_alloc(pktmbuf_pool[io.socketid]))) {
+        m->next = held;
+        held = m;
+    }
+    assert(held && !dpdk_iip_ops_pkt_clone(held, opaque) && !dpdk_iip_ops_pkt_alloc(opaque));
+    struct ii_pb__pool *pool = calloc(1, sizeof(*pool));
+    struct ii_pb *pb;
+    assert(pool);
+    assert(ii_alloc_pb(pool, &pb) == IIP_ERR_OK); /* Not refused: not counted. */
+    pool->used_cnt = II_CONF_POOL_NUM_PB;
+    assert(ii_alloc_pb(pool, &pb) == IIP_ERR_FATAL_MEM);
+    free(pool);
+    assert(!rte_eth_rx_burst(0, 0, &m, 1));
+    while ((m = held)) {
+        held = m->next;
+        m->next = NULL;
+        rte_pktmbuf_free(m);
+    }
+}
 /* Full native startup on a pcap port (no NIC), in a child before this
  * process's EAL: the port runs at -m, LRO is off, rings are 1024/1024, the
- * pool is 17408 mbufs of 65535 bytes, and stderr tells its sizes once. */
-static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected, const char *buffers, const char *holds)
+ * pool is 17408 mbufs of 65535 bytes, and stderr tells its sizes once. At the
+ * end it tells how often the packet buffers ran out, also if they never did. */
+static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected, const char *buffers, const char *holds,
+                     const char *ran_out)
 {
+    const bool dry = !strstr(ran_out, " 0 ");
     char dir[] = "/tmp/iip-mtu-XXXXXX", rx[64], tx[64], err[64], vdev[192];
     assert(mkdtemp(dir));
     snprintf(rx, sizeof(rx), "%s/rx.pcap", dir);
     snprintf(tx, sizeof(tx), "%s/tx.pcap", dir);
     snprintf(err, sizeof(err), "%s/stderr", dir);
-    /* An empty capture: the pcap global header, Ethernet link type. */
-    const uint32_t header[] = {0xa1b2c3d4, 0x00040002, 0, 0, 0xffff, 1};
+    /* An empty capture, or one of one frame: the pcap global header, Ethernet
+     * link type, and the frame's time and lengths. */
+    const uint32_t header[6 + 4 + 15] = {0xa1b2c3d4, 0x00040002, 0, 0, 0xffff, 1, 0, 0, 60, 60};
     FILE *file = fopen(rx, "wb");
-    assert(file && fwrite(header, sizeof(header), 1, file) == 1 && !fclose(file));
+    assert(file && fwrite(header, dry ? sizeof(header) : 24, 1, file) == 1 && !fclose(file));
     snprintf(vdev, sizeof(vdev), "--vdev=net_pcap0,rx_pcap=%s,tx_pcap=%s", rx, tx);
     pid_t child = fork();
     assert(child >= 0);
@@ -1951,6 +1981,8 @@ static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected, 
         assert(rte_pktmbuf_data_room_size(pktmbuf_pool[rte_socket_id()]) >=
                RTE_PKTMBUF_HEADROOM + expected + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN);
         printf("mtu %s: port MTU %u\n", mtu ? mtu : "default", port_mtu);
+        if (dry) run_out();
+        assert(!stack_exec_iip_global_fini());
         fflush(NULL);
         _exit(0);
     }
@@ -1962,10 +1994,11 @@ static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected, 
     while (fgets(line, sizeof(line), file)) {
         told += !strcmp(line, "iip: port 0: RX ring 1024, TX ring 1024, 17408 mbufs of 65535 bytes, LRO off\n");
         told += 10 * !strcmp(line, holds);
+        told += 100 * !strcmp(line, ran_out);
         if (!WIFEXITED(status) || WEXITSTATUS(status) || !strncmp(line, "iip:", 4)) fputs(line, stderr);
     }
     assert(!fclose(file) && !unlink(err) && !unlink(rx) && !unlink(tx) && !rmdir(dir));
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0 && told == 11);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0 && told == 111);
 }
 
 int main(int argc, char **argv)
@@ -1973,16 +2006,19 @@ int main(int argc, char **argv)
     /* Default: 7 * 1308 = 9156 bytes send, 1 MiB (1048576) recv.
      * With IIP_SOCKET_BUFFERS=65536 (small apps): 9156 send, 64 KiB recv.
      * With IIP_SOCKET_BUFFERS=33554432 (SPDK): the default, or in the repaired version all of it. */
+    const char *never = "iip: packet buffers ran out 0 times\n";
 #ifdef NETSTACKBENCH_FIXED
     const char *spdk = "iip: a connection holds 9156 bytes to send and 33554432 received\n";
 #else
     const char *spdk = "iip: a connection holds 9156 bytes to send and 1048576 received\n";
 #endif
-    mtu_port(argc, argv, NULL, 1500, NULL, "iip: a connection holds 9156 bytes to send and 1048576 received\n");
-    mtu_port(argc, argv, "1500", 1500, "65536", "iip: a connection holds 9156 bytes to send and 65536 received\n");
-    mtu_port(argc, argv, "1500", 1500, "33554432", spdk);
-    mtu_port(argc, argv, "9000", 9000, NULL, "iip: a connection holds 9156 bytes to send and 1048576 received\n");
-    mtu_port(argc, argv, "9000", 9000, "33554432", spdk);
+    mtu_port(argc, argv, NULL, 1500, NULL, "iip: a connection holds 9156 bytes to send and 1048576 received\n", never);
+    mtu_port(argc, argv, "1500", 1500, "65536", "iip: a connection holds 9156 bytes to send and 65536 received\n", never);
+    mtu_port(argc, argv, "1500", 1500, "33554432", spdk, never);
+    mtu_port(argc, argv, "9000", 9000, NULL, "iip: a connection holds 9156 bytes to send and 1048576 received\n", never);
+    mtu_port(argc, argv, "9000", 9000, "33554432", spdk, never);
+    mtu_port(argc, argv, NULL, 1500, NULL, "iip: a connection holds 9156 bytes to send and 1048576 received\n",
+             "iip: packet buffers ran out 4 times\n");
     assert(rte_eal_init(argc, argv) >= 0);
     assert(NUM_RX_DESC == 1024 && NUM_TX_DESC == 1024);
     assert(II_CONF_POOL_NUM_TCP_CONN == 512 && II_CONF_POOL_NUM_PB == 8192);
