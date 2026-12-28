@@ -1909,8 +1909,9 @@ static void mtu_refused(const char *mtu)
     printf("mtu %s: refused\n", mtu);
 }
 /* Every way to be refused a packet buffer, once each: to copy, to send, one of
- * iip's own packets, and by the driver for the frame in the capture. */
-static void run_out(void)
+ * iip's own packets, and by the driver for the frame in the capture. With <keep>
+ * once more, and one buffer is never given back. */
+static void run_out(bool keep)
 {
     struct io_opaque io = {.socketid = rte_socket_id()};
     void *opaque[] = {&io};
@@ -1928,6 +1929,10 @@ static void run_out(void)
     assert(ii_alloc_pb(pool, &pb) == IIP_ERR_FATAL_MEM);
     free(pool);
     assert(!rte_eth_rx_burst(0, 0, &m, 1));
+    if (keep) {
+        assert(!dpdk_iip_ops_pkt_alloc(opaque));
+        held = held->next;
+    }
     while ((m = held)) {
         held = m->next;
         m->next = NULL;
@@ -1937,11 +1942,12 @@ static void run_out(void)
 /* Full native startup on a pcap port (no NIC), in a child before this
  * process's EAL: the port runs at -m, LRO is off, rings are 1024/1024, the
  * pool is 17408 mbufs of 65535 bytes, and stderr tells its sizes once. At the
- * end it tells how often the packet buffers ran out, also if they never did. */
+ * end it tells how often the packet buffers ran out, also if they never did. If
+ * they did, the server's exit status is 97, whatever else went wrong. */
 static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected, const char *buffers, const char *holds,
                      const char *ran_out)
 {
-    const bool dry = !strstr(ran_out, " 0 ");
+    const bool dry = !strstr(ran_out, " 0 "), keep = strstr(ran_out, " 5 ");
     char dir[] = "/tmp/iip-mtu-XXXXXX", rx[64], tx[64], err[64], vdev[192];
     assert(mkdtemp(dir));
     snprintf(rx, sizeof(rx), "%s/rx.pcap", dir);
@@ -1981,8 +1987,8 @@ static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected, 
         assert(rte_pktmbuf_data_room_size(pktmbuf_pool[rte_socket_id()]) >=
                RTE_PKTMBUF_HEADROOM + expected + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN);
         printf("mtu %s: port MTU %u\n", mtu ? mtu : "default", port_mtu);
-        if (dry) run_out();
-        assert(!stack_exec_iip_global_fini());
+        if (dry) run_out(keep);
+        assert(stack_exec_iip_global_fini() == (dry ? 97 : 0));
         fflush(NULL);
         _exit(0);
     }
@@ -2019,6 +2025,8 @@ int main(int argc, char **argv)
     mtu_port(argc, argv, "9000", 9000, "33554432", spdk, never);
     mtu_port(argc, argv, NULL, 1500, NULL, "iip: a connection holds 9156 bytes to send and 1048576 received\n",
              "iip: packet buffers ran out 4 times\n");
+    mtu_port(argc, argv, NULL, 1500, NULL, "iip: a connection holds 9156 bytes to send and 1048576 received\n",
+             "iip: packet buffers ran out 5 times\n");
     assert(rte_eal_init(argc, argv) >= 0);
     assert(NUM_RX_DESC == 1024 && NUM_TX_DESC == 1024);
     assert(II_CONF_POOL_NUM_TCP_CONN == 512 && II_CONF_POOL_NUM_PB == 8192);
