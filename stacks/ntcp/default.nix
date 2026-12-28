@@ -19,7 +19,7 @@ let
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "ntcp: unsupported build_type";
-      assert pkgs.lib.assertMsg (compiler == "gcc") "ntcp: only gcc is supported";
+      assert pkgs.lib.assertMsg (builtins.elem compiler [ "gcc" "clang" ]) "ntcp: compiler must be gcc or clang";
       assert pkgs.lib.assertMsg (!profiling) "ntcp: profiling is not supported";
       assert pkgs.lib.assertMsg (sanitizer == "") "ntcp: sanitizers are not supported";
       let
