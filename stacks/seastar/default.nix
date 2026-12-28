@@ -7,6 +7,7 @@ let
     , sanitizer ? ""
     , privateAllocator ? false
     , latency_trace ? false
+    , fixed ? false
     }:
       assert pkgs.lib.assertMsg
         (!privateAllocator ||
@@ -22,7 +23,7 @@ let
         dpdk = libs.makeDPDK { version = "26.03"; inherit compiler profiling sanitizer build_type; };
       in
       stdenv.mkDerivation {
-        pname = "seastar";
+        pname = "seastar${pkgs.lib.optionalString fixed "-fixed"}";
         version = "0-unstable-7cbf032d";
         # Vendored scylladb/seastar (upstream.json).
         src = pkgs.lib.cleanSource ./.;
@@ -56,6 +57,7 @@ let
           "-DSeastar_TESTING=OFF"
           "-DSeastar_INSTALL=ON"
           "-DSeastar_PRIVATE_ALLOCATOR=${if privateAllocator then "ON" else "OFF"}"
+          "-DNETSTACKBENCH_FIXED=${if fixed then "ON" else "OFF"}"
           "-DSeastar_SANITIZE=${if sanitizer == "" then "OFF" else "ON"}"
         ] ++ pkgs.lib.optional profiling
           "-DSeastar_CXX_FLAGS=-fno-omit-frame-pointer;-fno-optimize-sibling-calls";
@@ -66,7 +68,7 @@ let
         dontStrip = profiling || libs.buildType.debug build_type;
         doCheck = false; # Native execution requires configured hugepages and NICs.
         passthru = {
-          inherit dpdk;
+          inherit dpdk fixed;
           cxxStandard = 23;
           nativeAllocatorSymbols = ./native-allocator-symbols.map;
           stackbenchBuild = libs.buildType.follows {
@@ -85,4 +87,5 @@ in
 {
   inherit makeSeastar;
   default = makeSeastar { };
+  fixed = makeSeastar { fixed = true; };
 }

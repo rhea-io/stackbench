@@ -1148,6 +1148,11 @@ if (Seastar_PRIVATE_ALLOCATOR)
     "LINKER:--version-script,${CMAKE_CURRENT_SOURCE_DIR}/native-allocator-exports.map")
 endif ()
 
+option (NETSTACKBENCH_FIXED "Enable StackBench repairs and improvements" OFF)
+if (NETSTACKBENCH_FIXED)
+  target_compile_definitions (seastar PUBLIC NETSTACKBENCH_FIXED)
+endif ()
+
 if (Seastar_CXX_FLAGS)
   list (APPEND Seastar_PRIVATE_CXX_FLAGS ${Seastar_CXX_FLAGS})
 endif ()

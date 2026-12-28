@@ -26,6 +26,14 @@
 #include <getopt.h>
 #include <malloc.h>
 #include <limits>
+#ifdef NETSTACKBENCH_FIXED
+#include <cstring>
+#include <dlfcn.h>
+
+#include <rte_dev.h>
+#include <rte_errno.h>
+#include <rte_memory.h>
+#endif
 
 #include <cinttypes>
 #include <rte_config.h>
@@ -353,6 +361,13 @@ class dpdk_device : public device {
     bool _is_vmxnet3_device = false;
     dpdk_xstats _xstats;
 
+#ifdef NETSTACKBENCH_FIXED
+    using rx_pool_range_fn = int (*)(uint16_t, rte_mempool*, void*, size_t);
+    bool _is_mlx5 = false;
+    bool _mlx5_hugepages = false;
+    rx_pool_range_fn _mlx5_rx_pool_range = nullptr;
+#endif
+
 public:
     rte_eth_dev_info _dev_info = {};
     promise<> _link_ready_promise;
@@ -386,6 +401,9 @@ private:
      *       initialized.
      */
     void init_port_fini();
+#ifdef NETSTACKBENCH_FIXED
+    void mlx5_register_arena();
+#endif
 
     /**
      * Check the link status of out port in up to 9s, and print them finally.
@@ -511,6 +529,20 @@ public:
     bool is_vmxnet3_device() const {
         return _is_vmxnet3_device;
     }
+
+#ifdef NETSTACKBENCH_FIXED
+    bool is_mlx5_hugepages() const { return _mlx5_hugepages; }
+    void mlx5_register_rx_pool(rte_mempool* pool) {
+        auto m = memory::get_memory_layout();
+        int ret = _mlx5_rx_pool_range(_port_idx, pool,
+                reinterpret_cast<void*>(m.start), m.end - m.start);
+        if (ret != 0) {
+            rte_exit(EXIT_FAILURE,
+                    "mlx5 RX arena registration failed: port=%u rc=%d rte_errno=%d\n",
+                    _port_idx, ret, rte_errno);
+        }
+    }
+#endif
 
     virtual rss_key_type rss_key() const override { return _rss_key; }
 };
@@ -1091,10 +1123,21 @@ build_mbuf_cluster:
         //
         static constexpr int gc_count = 1;
     public:
+#ifdef NETSTACKBENCH_FIXED
+        tx_buf_factory(uint16_t qid, dpdk_device* dev) {
+#else
         tx_buf_factory(uint16_t qid) {
+#endif
             using namespace memory;
 
             sstring name = sstring(pktmbuf_pool_name) + to_sstring(qid) + "_tx";
+#ifdef NETSTACKBENCH_FIXED
+            // Zero-copy TX uses two mbufs per MTU 1500 frame (header + payload),
+            // so a 1,024-packet ring needs 2,048 descriptors and 4,096 mbufs.
+            const uint16_t mbufs_per_queue_tx =
+                    (HugetlbfsMemBackend && dev->is_mlx5_hugepages())
+                    ? 4 * default_ring_size : 2 * default_ring_size;
+#endif
             printf("Creating Tx mbuf pool '%s' [%u mbufs] ...\n",
                    name.c_str(), mbufs_per_queue_tx);
 
@@ -1426,11 +1469,46 @@ private:
     static constexpr phys_addr_t page_mask = ~(memory::page_size - 1);
 };
 
+#ifdef NETSTACKBENCH_FIXED
+void dpdk_device::mlx5_register_arena()
+{
+    auto m = memory::get_memory_layout();
+    constexpr size_t page_size = memory::huge_page_size;
+    if (!m.start || m.end <= m.start || m.start % page_size || (m.end - m.start) % page_size) {
+        rte_exit(EXIT_FAILURE, "mlx5 requires a hugepage-aligned local arena\n");
+    }
+    const size_t nr_pages = (m.end - m.start) / page_size;
+    std::vector<rte_iova_t> pages(nr_pages);
+    for (size_t i = 0; i < nr_pages; ++i) {
+        // Fault each hugepage before translating its physical IOVA.
+        (void)*reinterpret_cast<volatile const char*>(m.start + i * page_size);
+        pages[i] = rte_mem_virt2phy(reinterpret_cast<void*>(m.start + i * page_size));
+        if (pages[i] == RTE_BAD_IOVA || pages[i] % page_size) {
+            rte_exit(EXIT_FAILURE, "mlx5 cannot translate a hugepage to an aligned physical IOVA\n");
+        }
+    }
+    auto addr = reinterpret_cast<void*>(m.start);
+    size_t len = m.end - m.start;
+    if (rte_extmem_register(addr, len, pages.data(), unsigned(nr_pages), page_size) != 0) {
+        rte_exit(EXIT_FAILURE, "mlx5 rte_extmem_register failed: rte_errno=%d\n", rte_errno);
+    }
+    if (rte_dev_dma_map(_dev_info.device, addr, pages.front(), len) != 0) {
+        int error = rte_errno;
+        (void)rte_extmem_unregister(addr, len);
+        rte_exit(EXIT_FAILURE, "mlx5 rte_dev_dma_map failed: rte_errno=%d\n", error);
+    }
+}
+#endif
+
 int dpdk_device::init_port_start()
 {
     SEASTAR_ASSERT(_port_idx < rte_eth_dev_count_avail());
 
     rte_eth_dev_info_get(_port_idx, &_dev_info);
+
+#ifdef NETSTACKBENCH_FIXED
+    _is_mlx5 = _dev_info.driver_name && std::strstr(_dev_info.driver_name, "mlx5");
+#endif
 
     //
     // This is a workaround for a missing handling of a HW limitation in the
@@ -1914,16 +1992,28 @@ template <bool HugetlbfsMemBackend>
 dpdk_qp<HugetlbfsMemBackend>::dpdk_qp(dpdk_device* dev, uint16_t qid, std::string port_name)
      : qp(true, port_name, qid), _dev(dev), _qid(qid),
        _rx_gc_poller(reactor::poller::simple([&] { return rx_gc(); })),
+#ifdef NETSTACKBENCH_FIXED
+       _tx_buf_factory(qid, dev),
+#else
        _tx_buf_factory(qid),
+#endif
        _tx_gc_poller(reactor::poller::simple([&] { return _tx_buf_factory.gc(); }))
 {
     if (!init_rx_mbuf_pool()) {
         rte_exit(EXIT_FAILURE, "Cannot initialize mbuf pools\n");
     }
 
+#ifdef NETSTACKBENCH_FIXED
+    if (HugetlbfsMemBackend && _dev->is_mlx5_hugepages()) {
+        _dev->mlx5_register_rx_pool(_pktmbuf_pool_rx);
+    } else if (HugetlbfsMemBackend && !map_dma()) {
+        rte_exit(EXIT_FAILURE, "Cannot map DMA\n");
+    }
+#else
     if (HugetlbfsMemBackend && !map_dma()) {
         rte_exit(EXIT_FAILURE, "Cannot map DMA\n");
     }
+#endif
 
     static_assert(offsetof(class tx_buf, private_end) -
                   offsetof(class tx_buf, private_start) <= RTE_PKTMBUF_HEADROOM,
@@ -1941,7 +2031,14 @@ dpdk_qp<HugetlbfsMemBackend>::dpdk_qp(dpdk_device* dev, uint16_t qid, std::strin
         rte_exit(EXIT_FAILURE, "Cannot initialize rx queue\n");
     }
 
+#ifdef NETSTACKBENCH_FIXED
+    const uint16_t tx_ring_size =
+            (HugetlbfsMemBackend && _dev->is_mlx5_hugepages())
+            ? 2 * default_ring_size : default_ring_size;
+    if (rte_eth_tx_queue_setup(_dev->port_idx(), _qid, tx_ring_size,
+#else
     if (rte_eth_tx_queue_setup(_dev->port_idx(), _qid, default_ring_size,
+#endif
             rte_eth_dev_socket_id(_dev->port_idx()), _dev->def_tx_conf()) < 0) {
         rte_exit(EXIT_FAILURE, "Cannot initialize tx queue\n");
     }
@@ -2239,6 +2336,18 @@ void dpdk_device::set_rss_table()
 std::unique_ptr<qp> dpdk_device::init_local_queue(const program_options::option_group& opts, uint16_t qid) {
     auto net_opts = dynamic_cast<const net::native_stack_options*>(&opts);
     SEASTAR_ASSERT(net_opts);
+
+#ifdef NETSTACKBENCH_FIXED
+    if (_is_mlx5 && net_opts->_hugepages) {
+        _mlx5_hugepages = true;
+        _mlx5_rx_pool_range = reinterpret_cast<rx_pool_range_fn>(
+                dlsym(RTLD_DEFAULT, "rte_pmd_mlx5_rx_mempool_register_range"));
+        if (!_mlx5_rx_pool_range) {
+            rte_exit(EXIT_FAILURE, "mlx5 requires DPDK cold RX arena registration API\n");
+        }
+        mlx5_register_arena();
+    }
+#endif
 
     std::unique_ptr<qp> qp;
     if (net_opts->_hugepages) {
