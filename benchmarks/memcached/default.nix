@@ -118,6 +118,12 @@ let
         tests.loopback = finalAttrs.finalPackage.overrideAttrs (old: {
           pname = "${old.pname}-loopback";
           doCheck = true;
+          # The Nix sandbox lacks the net.core.rmem_max and wmem_max sysctls.
+          checkPhase = ''
+            cat > tests/ntcp-loopback.json <<'JSON'
+            ${builtins.toJSON ((pkgs.lib.importJSON ./tests/ntcp-loopback.json) // { rmem_max = 212992; wmem_max = 212992; })}
+            JSON
+          '' + old.checkPhase;
         });
       };
 
