@@ -494,6 +494,18 @@ class SeastarTest(Eal):
         self.assertEqual(self.launch("seastar", connections=1000), self.expected(self.args(memory="12956M"), {}))
         self.assertEqual(list(self.dir.iterdir()), [])
 
+    def test_the_fixed_version(self):
+        # its memory in hugepages with EAL's part in it, and no buffer size: masstree keeps the authors'
+        def expected(memory):
+            return self.expected([*self.args(memory=memory), "--hugepages", "/dev/hugepages"],
+                                 dict(LD_PRELOAD="/dpdk/lib/librte_net_mlx5.so"))
+        with mock.patch.object(self, "cell", self.cell | dict(fixed=True)):
+            self.assertEqual(self.launch("seastar"), expected("4096M"))
+            self.assertEqual(self.launch("seastar", connections=600), expected("8224M"))
+            # 1024 + 12 x 1000 MiB, and 256 pages
+            self.refused("seastar needs 6768 free hugepages of 2048 kB; the host has 4700 ", "seastar", connections=1000)
+            self.refusals("seastar")
+
     def test_refusals(self):
         for mtu in (2027, 9000):
             self.refused(f"seastar runs at an MTU of up to 2026, whose frames fit one receive buffer, not {mtu}$", "seastar",

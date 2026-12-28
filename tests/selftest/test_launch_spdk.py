@@ -234,6 +234,14 @@ class SpdkOnEveryStackTest(AppHost):
             self.assertEqual(written, wanted)
         self.on_each(check)
 
+    def test_only_the_fixed_seastar_gets_its_buffers(self):
+        for cell, size in ((CELL, []), (CELL | dict(fixed=True), ["--tcpv4-buffer-size", "33554432"])):
+            argv = self.on("seastar", cell, 1)[0]["processes"][-1]["argv"]
+            words = argv[argv.index("--socket-mux-extras") + 1].split()
+            at = words.index("--tcpv4-buffer-size") if size else len(words)
+            self.assertEqual(words[at:at + 2], size)
+            self.assertEqual("--hugepages" in words, bool(size))
+
     def test_no_eal_is_given_another_port(self):
         def check(stack):
             found, written = self.on(stack, CELL, 1)
