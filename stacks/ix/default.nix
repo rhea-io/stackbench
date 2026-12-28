@@ -79,8 +79,9 @@ let
         inherit build_type profiling;
         source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (stacks/ix CMakeLists.txt)";
       };
-      # SIMULATED: this tree's TCP, batched syscalls and socket layer against a scripted peer, with
-      # AddressSanitizer and UndefinedBehaviorSanitizer; no EAL, hugepages, privileges or NIC.
+      # SIMULATED: this tree's TCP, batched syscalls and socket layer against a scripted peer, once with
+      # AddressSanitizer and UndefinedBehaviorSanitizer and once optimized as the package is (a fault that
+      # only the optimizer brings out passes the first); no EAL, hugepages, privileges or NIC.
       # The test of each repair must fail on the original with its own message.
       # nix build .#stacks.ix.{default,fixed}.tests.simulated
       passthru.tests.simulated = selectedStdenv.mkDerivation {
@@ -109,36 +110,46 @@ let
         # lwIP's TCP options are misaligned by design, so UBSan's alignment check is left out.
         buildPhase = ''
           runHook preBuild
-          common="-O1 -g -w -fsanitize=address,undefined,bounds-strict -fno-sanitize=alignment -fno-sanitize-recover=undefined
-            -fno-omit-frame-pointer -fno-pie -UNDEBUG -DNO_DUNE -Iinc $(pkg-config --cflags libdpdk)
+          sanitized="-O1 -fsanitize=address,undefined,bounds-strict -fno-sanitize=alignment -fno-sanitize-recover=undefined
+            -fno-omit-frame-pointer"
+          optimized="-O3"
+          common="-g -w -fno-pie -UNDEBUG -DNO_DUNE -Iinc $(pkg-config --cflags libdpdk)
             ${pkgs.lib.optionalString fixed "-DNETSTACKBENCH_FIXED"}"
           dp="-D__KERNEL__ -Iinc/lwip -Iinc/lwip/ipv4 -Iinc/lwip/ipv6 -include tests/mempool_shim.h"
           sock="-Isockets -Isockets/include -Iinc/lwip -include tests/socket_shim.h"
-          for f in dp/net/tcp.c dp/net/tcp_in.c dp/net/tcp_out.c dp/lwip/pbuf.c dp/lwip/inet_chksum.c \
-                   dp/lwip/ip4_addr.c tests/sim_api.c tests/sim_syscall.c tests/sim_timer.c tests/sim_dp.c; do
-            $CC $common $dp -c $f -o "''${f//\//_}.o"
+          for b in sanitized optimized; do
+            mkdir $b
+            for f in dp/net/tcp.c dp/net/tcp_in.c dp/net/tcp_out.c dp/lwip/pbuf.c dp/lwip/inet_chksum.c \
+                     dp/lwip/ip4_addr.c tests/sim_api.c tests/sim_syscall.c tests/sim_timer.c tests/sim_dp.c; do
+              $CC ''${!b} $common $dp -c $f -o "$b/''${f//\//_}.o"
+            done
+            for f in sockets/sock.c sockets/events.c sockets/epoll.c sockets/fd.c sockets/socket.c \
+                     tests/sim_kern.c; do
+              $CC ''${!b} $common $sock -c $f -o "$b/''${f//\//_}.o"
+            done
+            for t in partial_recv client_close ''${faults/tcp_buffer_key/}; do
+              $CC ''${!b} $common $sock -no-pie -o $b/$t tests/$t.c $b/*.o $(pkg-config --libs libdpdk) -lm -lpthread
+            done
+            $CC ''${!b} $common -D__KERNEL__ -Iinc/lwip -no-pie -o $b/tcp_buffer_key tests/tcp_buffer_key.c \
+              $(pkg-config --libs libdpdk) -lconfig
           done
-          for f in sockets/sock.c sockets/events.c sockets/epoll.c sockets/fd.c sockets/socket.c \
-                   tests/sim_kern.c; do
-            $CC $common $sock -c $f -o "''${f//\//_}.o"
-          done
-          for t in partial_recv client_close ''${faults/tcp_buffer_key/}; do
-            $CC $common $sock -no-pie -o $t tests/$t.c *.o $(pkg-config --libs libdpdk) -lm -lpthread
-          done
-          $CC $common -D__KERNEL__ -Iinc/lwip -no-pie -o tcp_buffer_key tests/tcp_buffer_key.c $(pkg-config --libs libdpdk) -lconfig
           runHook postBuild
         '';
         doCheck = true;
         checkPhase = ''
           runHook preCheck
           export ASAN_OPTIONS=detect_leaks=0
-          for t in partial_recv client_close ${pkgs.lib.optionalString fixed "$faults"}; do
-            ./$t 2>&1 | tee $t.log
+          for b in sanitized optimized; do
+            for t in partial_recv client_close ${pkgs.lib.optionalString fixed "$faults"}; do
+              timeout 600 $b/$t 2>&1 | tee $b-$t.log
+            done
           done
         '' + pkgs.lib.optionalString (!fixed) ''
-          for t in $faults; do
-            if ./$t > $t.log 2>&1; then echo "$t passes on the original" >&2; exit 1; fi
-            grep '^FAIL' $t.log
+          for b in sanitized optimized; do
+            for t in $faults; do
+              if timeout 600 $b/$t > $b-$t.log 2>&1; then echo "$t passes on the original" >&2; exit 1; fi
+              grep '^FAIL' $b-$t.log
+            done
           done
         '' + ''
           runHook postCheck
@@ -148,6 +159,29 @@ let
           install -Dm644 *.log -t $out
           runHook postInstall
         '';
+      };
+      # SIMULATED: the package's own libraries, whole, with eight client addresses at the other end of the
+      # port; no hugepages, privileges or NIC, about 6 GB of memory. EAL reads the CPUs from /sys, which
+      # the build sandbox lacks, so Nix only builds it. For small and spdk, on both versions:
+      # $(nix build --no-link --print-out-paths .#stacks.ix.{default,fixed}.tests.whole)/bin/whole_ix small
+      passthru.tests.whole = selectedStdenv.mkDerivation {
+        pname = if fixed then "ix-fixed-whole-test" else "ix-whole-test";
+        version = "0.0.1";
+        src = ./tests/whole_ix.c;
+        dontUnpack = true;
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = with pkgs; [ custom_dpdk rdma-core numactl libconfig ];
+        NIX_ENFORCE_NO_NATIVE = 0;
+        hardeningDisable = [ "all" ];
+        ix = makeIX { inherit build_type compiler fixed; };
+        buildPhase = ''
+          runHook preBuild
+          $CC -O2 -w -fno-pie -DNO_DUNE -D_GNU_SOURCE $(pkg-config --cflags libdpdk) -I$ix/include \
+            -no-pie -T $ix/share/ix.ld -Wl,--wrap=mmap,--wrap=shm_open,--wrap=rte_eal_init -o whole_ix $src \
+            $ix/lib/libix_socket.a $ix/lib/libix_kernel.a $(pkg-config --libs libdpdk) -lconfig -lnuma -lm -lrt -lpthread
+          runHook postBuild
+        '';
+        installPhase = "install -Dm755 whole_ix -t $out/bin";
       };
     };
 in
