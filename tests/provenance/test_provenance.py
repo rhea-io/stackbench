@@ -125,7 +125,7 @@ class GateTest(unittest.TestCase):
         self.copy.json(PROVENANCE / "justifications.json", lambda j: j["ix"].pop(IX_RX_DESC))
         self.assertFails(self.copy.failures(), f"ix/{IX_RX_DESC}", "differs from stock with no justification")
 
-    def test_the_caladan_tas_and_vpp_rows(self):
+    def test_the_caladan_tas_fstack_and_vpp_rows(self):
         by = {(r["stack"], r["setting"]): r for r in self.rows}
 
         def values(stack, setting):
@@ -139,6 +139,7 @@ class GateTest(unittest.TestCase):
             self.assertEqual(values("tas", setting), ("65536", "8192", True, True), setting)
         self.assertEqual(values("tas", "TCP window scaling (NETSTACKBENCH_FIXED)"),
                          ("RFC 7323 (NETSTACKBENCH_FIXED only)", "unset", True, True))
+        self.assertEqual(values("fstack", "net.inet.tcp.persmin (fstack-fixed)"), ("230", "5000", True, True))
         iok = by[("caladan", IOKCORES)]
         self.assertTrue(iok["our_value"].startswith("named by iokcores CTRL:DP"))
         self.assertEqual((iok["differs"], iok["chosen_or_inherited"], iok["stock_value"]),

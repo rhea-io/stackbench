@@ -398,6 +398,27 @@ net.inet.tcp.hpts.maxsleep=51200
                 own = own.replace(small, its)
             self.assertEqual(spdk, own)
 
+    def test_the_fixed_version_asks_about_a_closed_window_sooner(self):
+        # after one resend timeout, which FreeBSD's rexmit_slop and rexmit_min keep at 230 ms; on every application
+        def config(fixed, launch):
+            with mock.patch(f"{__name__}.SPDK", SPDK | dict(fixed=fixed)), \
+                    mock.patch.object(self, "cell", self.cell | dict(fixed=fixed)):
+                launch("fstack")
+            return (self.dir / "fstack.ini").read_text()
+        for launch in (self.launch, self.spdk):
+            original = config(False, launch)
+            self.assertNotIn("persmin", original)
+            self.assertEqual(config(True, launch), original + "net.inet.tcp.persmin=230\n")
+        root = Path(__file__).resolve().parents[2] / "stacks/fstack"
+        if not root.is_dir():
+            self.skipTest("needs the checkout's stacks/")
+        timer = (root / "freebsd/netinet/tcp_timer.h").read_text()
+        slop, least = (int(re.search(rf"^#define\s+{name}\s+MSEC_2_TICKS\((\d+)\)", timer, re.M)[1])
+                       for name in ("TCPTV_CPU_VAR", "TCPTV_MIN"))
+        self.assertEqual(native.FSTACK_PERSMIN, slop + least)
+        # the stack's own tests run with the same value
+        self.assertIn(f'"net.inet.tcp.persmin={native.FSTACK_PERSMIN}\\n"', (root / "tests/faults/loss.h").read_text())
+
     def test_refusals(self):
         self.refused("fstack serves with 1 threads, not 2", "fstack", cpus=[1, 2], app=dict(threads=2))
         self.refusals("fstack")

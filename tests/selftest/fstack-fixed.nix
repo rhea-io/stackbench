@@ -7,4 +7,13 @@ let
 in
 assert pkgs.lib.assertMsg (builtins.all matches (builtins.attrValues measuredPrograms))
   "F-Stack: applications disagree on the ordinary or fixed library";
-pkgs.runCommand "fstack-fixed" { } "touch $out"
+pkgs.runCommand "fstack-fixed" { nativeBuildInputs = [ pkgs.binutils ]; } ''
+  # The repair in FreeBSD's TCP adds no symbol; the sources are the same, so only the switch changes the machine code.
+  (cd ${fstack.backendLibs}/lib; objdump -d libfstack.a) > ordinary
+  (cd ${fstack-fixed.backendLibs}/lib; objdump -d libfstack.a) > fixed
+  if cmp -s ordinary fixed; then
+    echo "The fixed library was built without the repairs" >&2
+    exit 1
+  fi
+  touch $out
+''

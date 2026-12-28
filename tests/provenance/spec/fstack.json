@@ -1238,6 +1238,20 @@
     "regex": "^kern\\.ipc\\.maxsockbuf=(\\S+)$"
    },
    "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.inet.tcp.persmin (fstack-fixed)",
+   "category": "S",
+   "category_note": "set for fstack-fixed alone, on every application; fstack keeps FreeBSD's value",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^FSTACK_PERSMIN = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/freebsd/netinet/tcp_timer.h",
+    "regex": "^#define\\tTCPTV_PERSMIN\\tMSEC_2_TICKS\\((\\d+)\\)"
+   },
+   "observation": "no runtime observation"
   }
  ]
 }

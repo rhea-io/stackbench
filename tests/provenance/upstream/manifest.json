@@ -167,6 +167,16 @@
   "sha256": "cee6d5229db035f5ea4b3bf8cb31e71d7712455f87f93ae3402e61e448fb8799",
   "upstream_sha256": "cee6d5229db035f5ea4b3bf8cb31e71d7712455f87f93ae3402e61e448fb8799"
  },
+ "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/freebsd/netinet/tcp_timer.h": {
+  "lines": [
+   [
+    82,
+    83
+   ]
+  ],
+  "sha256": "8f615e6a2c46f0afb032420090d8a02f9ffcbbef63fa061b13e53dfb1c256dff",
+  "upstream_sha256": "e84344f39ef841f8c828240bb1c1e9f29d61a5e615b57046e296d2d282a26a17"
+ },
  "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/lib/ff_config.c": {
   "lines": [
    [

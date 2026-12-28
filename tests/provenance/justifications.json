@@ -1892,6 +1892,27 @@
      "regex": "^        buffers = (\\d+) if server\\.buffers is None else server\\.buffers$[\\s\\S]*?(?:^|\\\\n)net\\.inet\\.tcp\\.recvbuf_max=\\{buffers\\}(?=\\\\n|$)"
     }
    ]
+  },
+  "net.inet.tcp.persmin (fstack-fixed)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "A repair (stacks/fstack/CHANGES.md, F2): FreeBSD asks about a closed window after 5 s at the earliest; RFC 9293, 3.8.6.1, wants the first question after one resend timeout. 230 ms are the least that FreeBSD lets that be, rexmit_slop + rexmit_min.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "\\(f\"net\\.inet\\.tcp\\.persmin=\\{FSTACK_PERSMIN\\}\\\\n\" if server\\.fixed else \"\"\\)"
+    },
+    {
+     "file": "stacks/fstack/freebsd/netinet/tcp_timer.h",
+     "regex": "^#define\\tTCPTV_MIN\\tMSEC_2_TICKS\\(30\\)"
+    },
+    {
+     "file": "stacks/fstack/freebsd/netinet/tcp_timer.h",
+     "regex": "^#define\\tTCPTV_CPU_VAR\\tMSEC_2_TICKS\\(200\\)"
+    }
+   ]
   }
  }
 }
