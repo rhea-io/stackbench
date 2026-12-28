@@ -53,6 +53,28 @@ in
 {
   inherit compiler native sourceOf fetchUpstream makeDPDK intel-ipsec-mb selectStdenv likwid profile-stdenv profile-clang-stdenv buildType layouts;
 
+  # Keep the existing recipes outside Clang RelWithDebInfo. Its DWARF has
+  # absolute relocations, but only SHF_ALLOC targets end up in the PIE.
+  picRelocations = { compiler, build_type, archive }:
+    if compiler != "clang" || build_type != "RelWithDebInfo" then
+      "${pkgs.binutils}/bin/readelf -rW ${archive} > relocations.txt"
+    else ''
+      # Join readelf's relocation blocks to their headers by file offset.
+      # sh_info names the target by index, even for duplicate section names.
+      LC_ALL=C ${pkgs.binutils}/bin/readelf -Wtr ${archive} > pic-sections.txt
+      awk '
+        /^File:/ { delete alloc; delete target; dst = "" }
+        match($0, /^ *\[ *([0-9]+)\] /, m) { section = m[1] }
+        $1 ~ /^\[[0-9a-f]+\]:$/ { alloc[section] = /ALLOC/ }
+        $1 ~ /^RELA?$/ { target[strtonum("0x" $3)] = $7 }
+        /^Relocation section / { dst = target[strtonum($(NF-3))] }
+        $3 ~ /^R_X86_64_/ {
+          if (!(dst in alloc)) { print "Unknown relocation target: " $0 > "/dev/stderr"; exit 1 }
+          if (alloc[dst]) print
+        }
+      ' pic-sections.txt > relocations.txt
+    '';
+
   # Default DPDK package
   dpdk = makeDPDK { };
   dpdk2603 = makeDPDK { version = "26.03"; build_type = "Release"; };
