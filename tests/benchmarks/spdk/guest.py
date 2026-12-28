@@ -142,7 +142,7 @@ FIXED_RECEIVE_BUFFERS = {
     "caladan": dict(size=0x1FFFF, errno="ENOPROTOOPT",
                     by="TCP_DEFAULT_WIN, every connection's window (stacks/caladan runtime/net/tcp.h:20)"),
     "seastar": dict(size=3737600, errno="ENOPROTOOPT",
-                    by="max_receive_buf_size, the window at scale 7 (stacks/seastar include/seastar/net/tcp.hh:383)"),
+                    by="max_receive_buf_size, the window at scale 7 (stacks/seastar include/seastar/net/tcp.hh:389)"),
     "vpp": dict(size=1 << 20, errno="ENOPROTOOPT",
                 by="VCL's default rx_fifo_size, vcl.conf naming none (stacks/vpp src/vcl/vcl_cfg.c:29)"),
     "iip": dict(size=1 << 20, errno="ENOPROTOOPT",
