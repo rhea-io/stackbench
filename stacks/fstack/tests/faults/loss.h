@@ -92,6 +92,9 @@ static const char config[] = "[dpdk]\nlcore_mask=1\nchannel=4\npkt_tx_delay=100\
     "[freebsd.sysctl]\nkern.ipc.maxsockbuf=67108864\nnet.inet.tcp.sendspace=16384\nnet.inet.tcp.recvspace=8192\n"
     "net.inet.tcp.sendbuf_max=33554432\nnet.inet.tcp.recvbuf_max=33554432\nnet.inet.tcp.cc.algorithm=cubic\n"
     "net.inet.tcp.sack.enable=1\nnet.inet.tcp.delayed_ack=1\nnet.inet.tcp.rfc1323=1\nnet.inet.tcp.blackhole=1\n"
+#ifdef NETSTACKBENCH_FIXED
+    "net.inet.tcp.persmin=230\n" /* FSTACK_PERSMIN of the launcher */
+#endif
     ;
 
 #define SPDK 16  /* connections with SPDK's requests, 4 open on each */
