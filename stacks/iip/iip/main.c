@@ -3535,6 +3535,11 @@ static enum iip_rc ii_tcp_check_input_seq(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
 		return IIP_ERR_INVALID_RX;
 	if (ii_tcp_seq_entirely_exceed_win(conn_id, pb_id))
 		return IIP_ERR_INVALID_RX;
+#ifdef NETSTACKBENCH_FIXED
+	/* RFC 7323 5.3: only the segment that arrives now is checked; one from pending_ring counts as recent as the last one taken */
+	if (II_PB(pb_id).tcp.rx_cnt + 1 != II_TCP_CONN(conn_id).rx_cnt && ii_seq_ordered(II_PB(pb_id).tcp.opt.ts[0], II_TCP_CONN(conn_id).ts))
+		II_PB(pb_id).tcp.opt.ts[0] = II_TCP_CONN(conn_id).ts;
+#endif
 	if (ii_tcp_paws(conn_id, pb_id))
 		return IIP_ERR_INVALID_RX;
 	if (ii_tcp_seq_partially_acked(conn_id, pb_id)) {
