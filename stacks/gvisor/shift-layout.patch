@@ -1,0 +1,65 @@
+--- a/src/cmd/link/internal/ld/data.go
++++ b/src/cmd/link/internal/ld/data.go
+@@ -40,6 +40,7 @@
+ 	"cmd/link/internal/loadpe"
+ 	"cmd/link/internal/sym"
+ 	"compress/zlib"
++	"crypto/sha256"
+ 	"debug/elf"
+ 	"encoding/binary"
+ 	"fmt"
+@@ -2667,6 +2668,15 @@
+ 	return data
+ }
+ 
++// Modified for StackBench: -shiftlayout=k:file moves the functions against each other without
++// changing their order. The filler is drawn from the layout's number k and the name of the
++// file it goes into alone, in steps of 16 bytes or of the function alignment if that is larger.
++const (
++	shiftMax   = 4096 // a large filler is 0 to below this many bytes; one is in front of all functions
++	shiftSmall = 16   // one step before one function in this many on average
++	shiftLarge = 256  // a large filler before one function in this many on average
++)
++
+ // assign addresses to text
+ func (ctxt *Link) textaddress() {
+ 	addsection(ctxt.loader, ctxt.Arch, &Segtext, ".text", 05)
+@@ -2754,7 +2764,28 @@
+ 	// First pass: assign addresses assuming the program is small and will
+ 	// not require trampoline generation.
+ 	big := false
++	shift := func() uint64 { return 0 }
++	if k, file, _ := strings.Cut(*flagShiftLayout, ":"); k != "" && k != "0" {
++		if file == "" || limit != 1<<63 {
++			Exitf("-shiftlayout: needs k:file and an architecture without trampolines")
++		}
++		seed := sha256.Sum256([]byte(*flagShiftLayout))
++		r := rand.New(rand.NewSource(int64(binary.LittleEndian.Uint64(seed[:]))))
++		step := max(16, Funcalign)
++		large := func() uint64 { return uint64(step * r.Intn(shiftMax/step)) }
++		va += large()
++		shift = func() (fill uint64) {
++			if r.Intn(shiftSmall) == 0 {
++				fill += uint64(step)
++			}
++			if r.Intn(shiftLarge) == 0 {
++				fill += large()
++			}
++			return fill
++		}
++	}
+ 	for _, s := range ctxt.Textp {
++		va += shift()
+ 		sect, n, va = assignAddress(ctxt, sect, n, s, va, false, big)
+ 		if va-start >= limit {
+ 			big = true
+--- a/src/cmd/link/internal/ld/main.go
++++ b/src/cmd/link/internal/ld/main.go
+@@ -112,6 +112,7 @@
+ 	flagEntrySymbol   = flag.String("E", "", "set `entry` symbol name")
+ 	flagPruneWeakMap  = flag.Bool("pruneweakmap", true, "prune weak mapinit refs")
+ 	flagRandLayout    = flag.Int64("randlayout", 0, "randomize function layout")
++	flagShiftLayout   = flag.String("shiftlayout", "", "keep the function order, put filler `k:file` between functions; k 0 is none")
+ 	flagAllErrors     = flag.Bool("e", false, "no limit on number of errors reported")
+ 	cpuprofile        = flag.String("cpuprofile", "", "write cpu profile to `file`")
+ 	memprofile        = flag.String("memprofile", "", "write memory profile to `file`")
