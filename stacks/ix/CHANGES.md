@@ -25,7 +25,7 @@ Authors' version: commit [550bf28](https://github.com/ix-project/ix/tree/550bf28
 
 ## Fixes
 
-An ACK is the client's message that data has arrived; it also carries the window, the amount of data the client can still take. IX sends data in segments of up to 1,460 bytes and never splits one that is waiting. We tested every fix in a simulation on one machine: IX's real TCP code runs in it, but no network card. "Without the fix" is `ix`, unless we say otherwise. "The SPDK case" is a test with 80 connections in which the storage server SPDK answers reads of 128 KiB to a client that offers its window as ours does, 64 KiB at first. So that this window runs out, every second connection starts with 90 small commands, which our client doesn't send; on the others it never ran out. Every byte is compared; in both versions none was wrong or beyond the window.
+An ACK is the client's message that data has arrived; it also carries the window, the amount of data the client can still take. IX sends data in segments of up to 1,460 bytes and never splits one that is waiting. We tested every fix in a simulation on one machine: IX's real TCP code runs in it, but no network card. The results of F1 to F5 are those of the code as we install it, compiled with `-O3` and without assertions; a second build with `-O1` looks for memory errors. "Without the fix" is `ix`, unless we say otherwise. "The SPDK case" is a test with 80 connections in which the storage server SPDK answers reads of 128 KiB to a client that offers its window as ours does, 64 KiB at first. So that this window runs out, every second connection starts with 90 small commands, which our client doesn't send; on the others it never ran out. Every byte is compared; in both versions none was wrong or beyond the window.
 
 ### F1 · Notice an ACK that only opens the client's window
 - **Problem:** IX can overlook that the client has opened its window, and then sends nothing more on this connection until the client has sent two more packets.
@@ -86,9 +86,9 @@ An ACK is the client's message that data has arrived; it also carries the window
 
   | | Without the fix | With the fix |
   |---|---|---|
-  | Timers set while others are worked through | written out of bounds | all 4 fire once |
+  | Timers set while others are worked through | 2 of 4 fire | all 4 fire once |
   | A timer of 4,065 us | fires too early | fires in time |
-  | A silent client: retries before IX gives up | written out of bounds at the seventh | all 12 |
+  | A silent client: retries before IX gives up | 7 of 12, then nothing more | all 12 |
   | The SPDK case with 1 to 4 lost packets: connections that stand still | 4 of 80 | 0 of 80 |
 
   A seventh runs all of IX as it is installed: eight client addresses open 256 connections with small requests at once, or 24 that read and write 128 KiB with 32 MiB each way. Both versions serve every one. The first version of this fix stood still there for good, because it relied on something the compiler doesn't promise.
