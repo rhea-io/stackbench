@@ -3,8 +3,9 @@
  * a worker is a thread, a connection a lock, its native poll mask and a byte
  * count. As in stacks/caladan/runtime/net/tcp.c the callbacks run under the
  * connection's lock, on any thread, also while the worker waits.
- * CTest runs it on ../src/caladan.c. For libevent-mux's, with LIBEVENT the
- * patched source tree of libevent-mux and CALADAN the installed headers:
+ * CTest runs it on ../src/caladan.c, without and with NETSTACKBENCH_FIXED. For
+ * libevent-mux's, with LIBEVENT the patched source tree of libevent-mux and
+ * CALADAN the installed headers:
  * cc -std=gnu11 -O2 -UNDEBUG -DTEST_LIBEVENT_MUX -DUSE_CALADAN -mxsavec -mfsgsbase \
  *   -I frameworks/libevent-mux/include -I frameworks/stack-executor/include \
  *   -I "$LIBEVENT" -I "$LIBEVENT/include" -I "$LIBEVENT/build/include" \
@@ -73,9 +74,13 @@ uint64_t start_tsc;
 int runtime_init(const char *f, thread_fn_t fn, void *arg) { (void)f; (void)fn; (void)arg; return -1; }
 int runtime_set_initializers(initializer_fn_t g, initializer_fn_t t, initializer_fn_t l)
 { (void)g; (void)t; (void)l; return -1; }
+void tcp_set_default_window(uint32_t window) { (void)window; }
 static _Thread_local void (*on_yield)(void); /* the runtime's receive work */
 static _Thread_local int yields;
-void thread_yield(void) { ++yields; if (on_yield) on_yield(); }
+static _Thread_local unsigned int clock_us, received_us; /* reads and writes take 2 us each */
+static _Thread_local size_t write_room = SIZE_MAX; /* what a write takes at most */
+void thread_yield(void) { ++yields; received_us = clock_us; if (on_yield) on_yield(); }
+void thread_yield_due(void) { if (clock_us - received_us > 50) thread_yield(); }
 
 static _Thread_local int rounds, round_events; /* what the wait reported last */
 void useful_cpu_poll_done(int n) { ++rounds; round_events = n; }
@@ -244,6 +249,7 @@ int tcp_accept(tcpqueue_t *q, tcpconn_t **c)
 ssize_t tcp_readv2(tcpconn_t *c, const struct iovec *iov, int n, bool peek, bool nonblocking)
 {
     (void)n; (void)peek; (void)nonblocking;
+    clock_us += 2;
     pthread_mutex_lock(&c->s.lock);
     long got = c->bytes < (long)iov->iov_len ? c->bytes : (long)iov->iov_len;
     ssize_t ret = got ? got : c->s.level & RDHUP ? 0 : -EAGAIN;
@@ -254,7 +260,11 @@ ssize_t tcp_readv2(tcpconn_t *c, const struct iovec *iov, int n, bool peek, bool
     return ret;
 }
 ssize_t tcp_writev2(tcpconn_t *c, const struct iovec *iov, int n, bool nonblocking)
-{ (void)c; (void)n; (void)nonblocking; return (ssize_t)iov->iov_len; }
+{
+    (void)n; (void)nonblocking;
+    clock_us += 2;
+    return !(c->s.level & OUT) ? -EAGAIN : (ssize_t)(iov->iov_len < write_room ? iov->iov_len : write_room);
+}
 void tcp_close(tcpconn_t *c)
 {
     pthread_mutex_lock(&c->s.lock);
@@ -343,6 +353,7 @@ static unsigned int expected(tcpconn_t *c, unsigned int interest)
 #define x_accept(fd) lem_accept(fd, NULL, NULL)
 #define x_close lem_close
 #define x_read lem_read
+#define x_write lem_write
 #define x_release lem_socket_release
 #define x_acquire lem_socket_acquire
 #define x_errno lem_errno
@@ -386,6 +397,7 @@ static unsigned int expected(tcpconn_t *c, unsigned int interest)
 #define x_accept(fd) mux_accept(fd, NULL, NULL)
 #define x_close mux_close
 #define x_read mux_read
+#define x_write mux_write
 #define x_release mux_socket_release
 #define x_acquire mux_socket_acquire
 #define x_errno mux_errno
@@ -653,6 +665,7 @@ static void windows(void)
 /* The NIC's queue behind DirectPath: 1,024 frames, of which a yield receives 32
  * (RUNTIME_RX_BATCH_SIZE). A frame without a connection is one without an event. */
 enum { RING = 1024, RX_BATCH = 32 };
+enum { TURNS = 1 }; /* a wait receives once, as each yield */
 static tcpconn_t *ring[RING];
 static unsigned int ring_head, ring_tail;
 static tcpconn_t *refill; /* sends a frame for each that is received */
@@ -676,25 +689,31 @@ static void backlog(void)
     CHECK(!wait_for(p, &g, MAXFD, 0)); /* takes the connections' first masks */
     on_yield = ring_receive;
     for (int timeout = 0; timeout < 50; timeout += 20) {
-        /* A full queue is empty after one wait, and every connection has its events. */
+        /* A wait takes its turns from a full queue; once that is empty, every
+         * connection has its events. */
         for (int i = 0; i < RING; i++) ring_put(c[i % N]);
-        yields = 0;
-        CHECK(wait_for(p, &g, MAXFD, timeout) == N && ring_head == ring_tail && yields == RING / RX_BATCH);
+        for (unsigned int left = RING; left; ) {
+            yields = 0;
+            left -= TURNS * RX_BATCH;
+            CHECK(wait_for(p, &g, MAXFD, timeout) > 0 && ring_tail - ring_head == left && yields == TURNS);
+        }
+        CHECK(g.n == N);
         for (int i = 0; i < N; i++) CHECK(events_of(fd[i]) == IN && read_all(fd[i]) == RING / N);
         /* Nothing waits: one yield, as ever. */
         yields = 0;
         CHECK(!wait_for(p, &g, MAXFD, 0) && yields == 1);
-        /* One frame: one more yield tells that it was the last. */
+        /* One frame: one more yield, if there may be one, tells that it was the last. */
         ring_put(c[3]);
         yields = 0;
-        CHECK(wait_for(p, &g, MAXFD, timeout) == 1 && yields == 2 && read_all(fd[3]) == 1);
+        CHECK(wait_for(p, &g, MAXFD, timeout) == 1 && yields == (TURNS > 1 ? 2 : 1) && read_all(fd[3]) == 1);
         /* Frames that come as fast as they are received don't hold the wait. */
         refill = c[5];
         for (int i = 0; i < RX_BATCH; i++) ring_put(c[5]);
         yields = 0;
-        CHECK(wait_for(p, &g, MAXFD, timeout) == 1 && yields == RING / RX_BATCH);
+        CHECK(wait_for(p, &g, MAXFD, timeout) == 1 && yields == TURNS);
         refill = NULL;
-        CHECK(wait_for(p, &g, MAXFD, timeout) == 1 && ring_head == ring_tail && read_all(fd[5]) == RING + RX_BATCH);
+        CHECK(wait_for(p, &g, MAXFD, timeout) == 1 && ring_head == ring_tail &&
+              read_all(fd[5]) == (TURNS + 1) * RX_BATCH);
         /* Neither do frames without an event. */
         for (int i = 0; i < 2 * RX_BATCH; i++) ring_put(NULL);
         yields = 0;
@@ -702,50 +721,66 @@ static void backlog(void)
         CHECK(!wait_for(p, &g, MAXFD, 0) && ring_head == ring_tail && nothing_listed(p));
     }
     on_yield = NULL;
-    puts("  a wait takes in what the NIC's queue holds, 32 frames per yield");
+    printf("  a wait takes at most %d frames from the NIC's queue, 32 per yield\n", TURNS * RX_BATCH);
 }
-#ifndef TEST_LIBEVENT_MUX
-/* A worker that writes and reads for long receives in between, without a wait. */
-static void between(void)
+/* A long round receives where one thread per connection would have waited, once
+ * the last receive is over 50 us ago. */
+static void long_round(void)
 {
     struct listener l = listener();
     poller_t p = poller();
     tcpconn_t *c[N];
     int fd[N];
-    for (int i = 0; i < N; i++) add(p, fd[i] = connected(l, &c[i]), IN);
-    CHECK(!wait_for(p, &g, MAXFD, 0));
-    on_yield = ring_receive;
-    /* A full queue twice, received by two calls: the next wait has every event
-     * once and every byte is there. */
-    for (int round = 0; round < 2; round++) {
-        for (int i = 0; i < RING; i++) ring_put(c[i % N]);
-        yields = 0;
-        CHECK(!mux_receive() && ring_head == ring_tail && yields == RING / RX_BATCH);
-    }
+    char b[64] = {0};
+    for (int i = 0; i < N; i++) { add(p, fd[i] = connected(l, &c[i]), IN); post(c[i], 2); }
     CHECK(wait_for(p, &g, MAXFD, 0) == N);
-    for (int i = 0; i < N; i++) CHECK(events_of(fd[i]) == IN);
-    /* A socket still unread when more arrives stays ready, one read meanwhile isn't. */
-    CHECK(read_all(fd[0]) == 2 * RING / N);
-    ring_put(c[1]);
-    CHECK(!mux_receive());
-    CHECK(wait_for(p, &g, MAXFD, 0) == N - 1 && !events_of(fd[0]) && events_of(fd[1]) == IN);
-    CHECK(read_all(fd[1]) == 2 * RING / N + 1);
-    for (int i = 2; i < N; i++) CHECK(read_all(fd[i]) == 2 * RING / N);
-    /* Nothing waits: one yield. Frames that keep coming don't hold the call. */
+    on_yield = ring_receive;
     yields = 0;
-    CHECK(!mux_receive() && yields == 1);
-    refill = c[5];
-    for (int i = 0; i < RX_BATCH; i++) ring_put(c[5]);
+    /* Each has more to read: its own thread would go on, nothing receives. */
+    for (int i = 0; i < N; i++) CHECK(x_read(fd[i], b, 1) == 1 && x_write(fd[i], b, 1) == 1 && !yields);
+    /* Each is read empty and answered: 4 us, so at every 13th or 14th. Frames come for
+     * one served before, the one served now, one whose turn is to come and one closed. */
+    for (int i = 0; i < N; i++) {
+        CHECK(x_read(fd[i], b, 64) == 1 + (i == 200) && x_write(fd[i], b, 1) == 1);
+        if (i == 99) { ring_put(c[3]); ring_put(c[100]); ring_put(c[200]); ring_put(c[7]); }
+        if (i == 150) CHECK(!x_close(fd[7]));
+    }
+    CHECK(yields >= N / 14 && yields <= N / 13 + 1);
+    CHECK(wait_for(p, &g, MAXFD, 0) == 2 && events_of(fd[3]) == IN && events_of(fd[100]) == IN);
+    /* A read that leaves something, then answers to the others, which have nothing more. */
+    post(c[8], 2);
+    CHECK(read_all(fd[3]) == 1 && read_all(fd[100]) == 1 && x_read(fd[8], b, 1) == 1);
     yields = 0;
-    CHECK(!mux_receive() && yields == RING / RX_BATCH);
-    refill = NULL;
-    /* A socket closed between the receive and the wait leaves no event behind. */
-    CHECK(!mux_receive() && ring_head == ring_tail);
-    CHECK(!x_close(fd[5]));
-    CHECK(!wait_for(p, &g, MAXFD, 0) && nothing_listed(p));
+    clock_us += 100; /* its own thread would go on: also not for the one that waited before it */
+    CHECK(x_write(fd[9], b, 1) == 1 && !yields);
+    received_us = clock_us;
+    for (int i = 10; i < N; i++) if (i != 100) CHECK(x_write(fd[i], b, 1) == 1);
+    CHECK(yields >= N / 27 && yields <= N / 26 + 1);
+    /* One connection alone never waits for itself. */
+    CHECK(x_read(fd[100], b, 1) < 0);
+    yields = 0;
+    for (int i = 0; i < 100; i++) CHECK(x_read(fd[100], b, 1) < 0 && !yields);
+    /* One with something to read, but no room, waits. */
+    clear(c[8], OUT);
+    CHECK(x_write(fd[8], b, 1) < 0 && x_errno() == EAGAIN && yields == 1);
+    clock_us += 100;
+    CHECK(x_write(fd[9], b, 1) == 1 && yields == 2);
+    /* So does one with something to read and room for a part. */
+    set(c[8], OUT);
+    write_room = 1;
+    CHECK(x_write(fd[8], b, 2) == 1);
+    write_room = SIZE_MAX;
+    /* The receive comes before the call: a read has what it brought. */
+    ring_put(c[9]);
+    clock_us += 100;
+    CHECK(x_read(fd[9], b, 1) == 1 && yields == 3);
+    /* It left nothing: the connection waits, also without an answer after it. */
+    clock_us += 100;
+    CHECK(x_write(fd[10], b, 1) == 1 && yields == 4);
     on_yield = NULL;
-    puts("  a receive between two waits takes in the same and loses no event");
+    puts("  a long round receives every 50 us, where a connection's own thread would wait");
 }
+#ifndef TEST_LIBEVENT_MUX
 static void fairness(void)
 {
     struct listener l = listener();
@@ -943,9 +978,9 @@ int main(int argc, char **argv)
     int scale = argc > 1 ? atoi(argv[1]) : 1;
     setvbuf(stdout, NULL, _IOLBF, 0);
     printf("SIMULATED: ready list of Caladan's %s adapter on doubles of the runtime\n", ADAPTER);
-    void (*cases[])(void) = {levels, ends, pollers, changes, transfers, windows, backlog,
+    void (*cases[])(void) = {levels, ends, pollers, changes, transfers, windows, backlog, long_round,
 #ifndef TEST_LIBEVENT_MUX
-        between, fairness,
+        fairness,
 #endif
         idle_cost};
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

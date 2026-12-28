@@ -80,6 +80,7 @@ struct worker_context {
     poll_waiter_t waiter;
     poll_trigger_t wake;
     _Atomic(struct handle *) changed; /* pushed by ready_set, taken by the worker */
+    struct handle *waiting; /* its own thread would wait now; only compared */
 };
 /* Only membership in a runtime kthread is pthread-local, never ownership. A
  * worker with its own TLS block holds it there between the executor's attach
@@ -271,21 +272,6 @@ static void changed_take(struct worker_context *w)
         first = h->changed_next; /* the next push overwrites it */
         atomic_fetch_and_explicit(&h->ready, ~READY_CHANGED, memory_order_acq_rel);
         for (struct interest *i = h->interests; i; i = i->next) ready_append(i);
-    }
-}
-/* The runtime receives at most 32 frames per yield (RUNTIME_RX_BATCH_SIZE), and
- * the NIC's queue holds 1,024 (RQ_NUM_DESC). This one worker serves all its
- * connections between two dispatches: with one yield in each, a backlog overflows the
- * queue and stays. Yield until a yield brings no event, at most until a full queue
- * has been received. 32 frames without an event, such as ACKs, end it too: the
- * runtime has no public call that tells whether more frames wait. */
-enum { MAX_YIELDS = 1024 / 32 };
-static void receive(struct worker_context *w)
-{
-    for (int i = 0; i < MAX_YIELDS; i++) {
-        thread_yield();
-        if (!atomic_load_explicit(&w->changed, memory_order_relaxed)) return;
-        changed_take(w);
     }
 }
 /* The base's interest in <h>, or the end of the socket's list. */
@@ -600,8 +586,17 @@ static ssize_t vector_io(int fd, const struct iovec *iov, size_t count, int flag
         total += iov[i].iov_len;
     }
     if (!total) return 0; /* Also avoids Caladan's empty-writev undefined ret. */
-    return result(write ? tcp_writev2(h->c, iov, (int)count, true) :
-                  tcp_readv2(h->c, iov, (int)count, !!(flags & MSG_PEEK), true));
+    /* With a thread per connection the scheduler would have run between <waiting>'s
+     * and this one's, and received if it last did RUNTIME_WATCHDOG_US ago. */
+    struct worker_context *w = h->owner;
+    if (w->waiting && w->waiting != h) thread_yield_due();
+    ssize_t rc = result(write ? tcp_writev2(h->c, iov, (int)count, true) :
+                        tcp_readv2(h->c, iov, (int)count, !!(flags & MSG_PEEK), true));
+    /* It would wait now for room, or for more to read. */
+    bool waits = (write && rc < (ssize_t)total) ||
+                 !(atomic_load_explicit(&h->ready, memory_order_relaxed) & POLLIN);
+    w->waiting = waits ? h : NULL;
+    return rc;
 }
 ssize_t lem_read(int fd, void *buf, size_t len)
 {
@@ -733,7 +728,7 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
     struct worker_context *w = b->owner;
     /* Even permanently writable sockets must let native networking run. */
     EVBASE_RELEASE_LOCK(base, th_base_lock);
-    receive(w);
+    thread_yield();
     EVBASE_ACQUIRE_LOCK(base, th_base_lock);
     for (;;) {
         int active = activate(b);
