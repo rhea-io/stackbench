@@ -418,8 +418,12 @@ private:
         circular_buffer<typename InetTraits::l4packet> _packetq;
         bool _poll_active = false;
         uint32_t get_default_receive_window_size() {
+#ifdef NETSTACKBENCH_FIXED
+            const uint32_t size = _tcp._buffer_size ? _tcp._buffer_size >> 10 : 29200;
+#else
             // Linux's default window size
             constexpr uint32_t size = 29200;
+#endif
             return size << _rcv.window_scale;
         }
         // Returns the current receive window according to available receiving buffer size
@@ -684,6 +688,13 @@ private:
     circular_buffer<ipv4_traits::l4packet> _packetq;
     semaphore _queue_space = {212992};
     metrics::metric_groups _metrics;
+#ifdef NETSTACKBENCH_FIXED
+    uint32_t _buffer_size = 0;
+public:
+    // How much each connection opened from now on queues to send and offers to
+    // receive, up to 65,535 KiB; 0: 212,992 and 3,737,600 bytes.
+    void set_buffer_size(uint32_t size) { _buffer_size = size; }
+#endif
 public:
     const inet_type& inet() const {
         return _inet;
@@ -990,6 +1001,11 @@ tcp<InetTraits>::tcb::tcb(tcp& t, connid id)
     , _delayed_ack([this] { _nr_full_seg_received = 0; output(); })
     , _retransmit([this] { retransmit(); })
     , _persist([this] { persist(); }) {
+#ifdef NETSTACKBENCH_FIXED
+    if (_tcp._buffer_size) {
+        _snd.max_queue_space = _rcv.max_receive_buf_size = _tcp._buffer_size;
+    }
+#endif
 }
 
 template <typename InetTraits>
@@ -1108,6 +1124,11 @@ template <typename InetTraits>
 void tcp<InetTraits>::tcb::init_from_options(tcp_hdr* th, uint8_t* opt_start, uint8_t* opt_end) {
     // Handle tcp options
     _option.parse(opt_start, opt_end);
+#ifdef NETSTACKBENCH_FIXED
+    if (_tcp._buffer_size && _option._win_scale_received) {
+        _option._local_win_scale = 10;
+    }
+#endif
 
     // Remote receive window scale factor
     _snd.window_scale = _option._remote_win_scale;

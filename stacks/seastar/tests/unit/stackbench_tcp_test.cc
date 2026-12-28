@@ -122,6 +122,9 @@ struct server {
 
     server(bool tso, uint32_t buffers) {
         net._inet.features.tx_tso = tso;
+#ifdef NETSTACKBENCH_FIXED
+        stack.set_buffer_size(buffers);
+#endif
         tick();
     }
     ~server() {
@@ -1015,6 +1018,84 @@ void closed_over_a_loss() {
     }
 }
 
+// The storage server's 32 MiB each way.
+void large_buffers() {
+    server s(false, 32 << 20);
+    peer p(s, ipv4_address(0x0a000002), 5001);
+    s.connect();
+    int64_t received = 0, edge = 65536, acked = 0, sent = 0, most = 0, queued = 0;
+    uint64_t wrong = 0;
+    p.out = [&] (segment g) {
+        edge = std::max(edge, g.ack + (int64_t(g.window) << p.scale));
+        acked = std::max(acked, g.ack);
+        for (size_t i = 0; i < g.data.size(); ++i) {
+            wrong += g.data[i] != answer_byte(g.seq + i);
+        }
+        sent = std::max(sent, g.seq + int64_t(g.data.size()));
+    };
+    // The application reads nothing until the client has used up the highest edge it was ever offered.
+    for (unsigned n = 0; received < edge; ++n) {
+        std::string data(std::min<int64_t>(mss, edge - received), 0);
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = request_byte(received + i);
+        }
+        p.deliver({0, received, 0, 64, false, false, data});
+        received += data.size();
+        if (n % 64 == 63 || received == edge) {
+            s.now += 300 * ms;
+            s.tick();
+            s.transmit();
+        }
+    }
+    check("32 MiB: bytes taken without a read", acked, 32 << 20, 32 << 20);
+    check("32 MiB: bytes offered and then refused", edge - acked, 0);
+    // What was read, and no more, is offered again. A byte that the server already has asks for its window.
+    auto offered = [&] {
+        p.deliver({0, received - 1, 0, 64, false, false, std::string(1, request_byte(received - 1))});
+        s.transmit();
+        return edge - received;
+    };
+    int64_t at = 0;
+    bool half = false;
+    for (packet piece = p.conn->read(); piece.len(); piece = p.conn->read()) {
+        if (!at) {
+            check("32 MiB: bytes in the first piece read", piece.len(), mss, mss);
+        }
+        piece.linearize();
+        for (unsigned i = 0; i < piece.len(); ++i) {
+            wrong += piece.get_header(0, piece.len())[i] != request_byte(at + i);
+        }
+        at += piece.len();
+        if (std::exchange(half, at >= 16 << 20) != half) {
+            check("32 MiB: bytes offered again after half is read", offered(), at / 1024 * 1024, at / 1024 * 1024);
+        }
+    }
+    check("32 MiB: bytes read", at, acked, acked);
+    check("32 MiB: bytes offered again after all", offered(), 32 << 20, 32 << 20);
+
+    std::optional<future<>> sending;
+    for (int64_t total = 48 << 20, una = 0; una < total;) {
+        while (queued < total && (!sending || sending->available())) {
+            temporary_buffer<char> b(65536);
+            for (unsigned i = 0; i < b.size(); ++i) {
+                b.get_write()[i] = answer_byte(queued + i);
+            }
+            queued += b.size();
+            sending.emplace(p.conn->send({&b, 1}));
+        }
+        s.transmit();
+        most = std::max(most, sent - una);
+        una = sent;
+        p.deliver({0, received, una, 65535, false, false, ""});
+        thread::yield();
+    }
+    sending->get();
+    check("32 MiB: most bytes under way to the client", most, 32 << 20, 16 << 20);
+    check("32 MiB: wrong bytes", wrong, 0);
+    check("32 MiB: bytes beyond the offered window", p.beyond, 0);
+    p.reset(received);
+}
+
 } // namespace
 
 int main() {
@@ -1038,6 +1119,7 @@ int main() {
             resends_after_a_timeout();
             random_loss();
             reopening_lost();
+            large_buffers();
             closed_over_a_loss();
             return failures ? 1 : 0;
         });

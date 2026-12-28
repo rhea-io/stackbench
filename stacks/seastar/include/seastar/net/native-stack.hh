@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -56,6 +56,12 @@ struct native_stack_options : public program_options::option_group {
     ///
     /// Default: \ref ipv4_udp::default_queue_size.
     program_options::value<int> udpv4_queue_size;
+#ifdef NETSTACKBENCH_FIXED
+    /// \brief Bytes a TCP connection queues to send and offers to receive, up to 65,535 KiB.
+    ///
+    /// Default: 0, for 212,992 to send and 3,737,600 to receive.
+    program_options::value<unsigned> tcpv4_buffer_size;
+#endif
     /// \brief Use DHCP discovery.
     ///
     /// Default: \p true.
