@@ -67,3 +67,18 @@ source = "technical limit"
 value = "A"
 reason = "nobody knows"
 source = "default Xylem 52831205"
+
+[fixed.verify]
+value = true
+reason = "Check every reply against the generated zone so a wrong answer makes the run a fault."
+source = "agreed among the agents 2026-12-28"
+
+[fixed.verify_address_base]
+value = "10.0.0.0"
+reason = "The zone generator adds the numeric key to this IPv4 address to form the A record."
+source = "launch/knot_names.py"
+
+[fixed.verify_ttl]
+value = 300
+reason = "Every A record in the generated zone inherits a TTL of 300 seconds."
+source = "launch/knot_names.py"
