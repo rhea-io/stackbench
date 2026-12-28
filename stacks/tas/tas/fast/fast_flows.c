@@ -302,7 +302,7 @@ int fast_flows_packet(struct dataplane_context *ctx,
   uint16_t flow_id = fs - fp_state->flowst;
   int trigger_ack = 0, fin_bump = 0;
 #ifdef NETSTACKBENCH_FIXED
-  int valid_rxack = 0;
+  uint32_t wnd;
 #endif
 
   tcp_extra_hlen = (TCPH_HDRLEN(&p->tcp) - 5) * 4;
@@ -399,7 +399,14 @@ int fast_flows_packet(struct dataplane_context *ctx,
       tcp_valid_rxack(fs, ack, &tx_bump) == 0))
   {
 #ifdef NETSTACKBENCH_FIXED
-    valid_rxack = 1;
+    /* The window counts from the byte that is acknowledged: take both from the
+     * same segment, also beyond a gap. An ACK that others have overtaken
+     * acknowledges less, or as much with a smaller window: a peer doesn't take
+     * back what it has offered. */
+    wnd = (uint32_t) f_beui16(p->tcp.wnd) << fs->tx_scale;
+    if (tx_bump > 0 || wnd > fs->rx_remote_avail) {
+      fs->rx_remote_avail = wnd;
+    }
 #endif
     fs->cnt_rx_ack_bytes += tx_bump;
     if ((TCPH_FLAGS(&p->tcp) & TCP_ECE) == TCP_ECE) {
@@ -517,14 +524,7 @@ int fast_flows_packet(struct dataplane_context *ctx,
     }
   }
 
-#ifdef NETSTACKBENCH_FIXED
-  /* An ACK that others have overtaken acknowledges less, or as much with a
-   * smaller window: a peer doesn't take back what it has offered. */
-  if (valid_rxack && (tx_bump > 0 ||
-        ((uint32_t) f_beui16(p->tcp.wnd) << fs->tx_scale) > fs->rx_remote_avail)) {
-    fs->rx_remote_avail = (uint32_t) f_beui16(p->tcp.wnd) << fs->tx_scale;
-  }
-#else
+#ifndef NETSTACKBENCH_FIXED
   fs->rx_remote_avail = f_beui16(p->tcp.wnd);
 #endif
 

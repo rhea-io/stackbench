@@ -18,6 +18,7 @@ TAS is a separate process that handles TCP on CPUs of its own. Applications reac
 | F7 | Don't take a late ACK for a loss | | ✓ | [f471f54](https://github.com/rhea-io/stackbench/commit/f471f549e) |
 | F8 | Start a connection's rate control at zero | | ✓ | [ca52207](https://github.com/rhea-io/stackbench/commit/ca5220795) |
 | F9 | Ask again when the ACK that opens a closed window is lost | | ✓ | [7c81399](https://github.com/rhea-io/stackbench/commit/7c813999f) |
+| F10 | Take the window together with the ACK, also after a lost packet | | ✓ | the one that adds this line |
 | **Integration** | | | | |
 | I1 | Build with CMake and Nix against shared DPDK | ✓ | ✓ | [dfde7a5](https://github.com/rhea-io/stackbench/commit/dfde7a559) |
 | I2 | Give the network card the same queue capacity as the other stacks | ✓ | ✓ | [0020ab3](https://github.com/rhea-io/stackbench/commit/0020ab3ba) |
@@ -40,7 +41,7 @@ An ACK is the client's message that data has arrived; it also carries the window
 
   | | Without the fix | With the fix |
   |---|---|---|
-  | Sent beyond the client's window | up to 673,320 bytes | 0 |
+  | Sent beyond the client's window | up to 43,440 bytes | 0 |
 
 - **Side effect:** none found.
 - **Upstream:** not fixed.
@@ -164,6 +165,24 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **Upstream:** not fixed.
 - **Commit:** [7c81399](https://github.com/rhea-io/stackbench/commit/7c813999f)
 
+### F10 · Take the window together with the ACK, also after a lost packet
+- **Problem:** after a client's packet is lost, TAS can send up to a whole window more than the client allows.
+- **Who meets it:** SPDK if a request or a piece of a write is lost while its answers fill the client's window. Our client has four requests of 128 KiB open, so their answers hardly ever fill its window once that has grown. The others only with so many open requests on one connection that their answers fill 64 KiB.
+- **Reason:** the window counts from the last byte the client has acknowledged. TAS takes the ACK of a packet that arrives behind the lost one, but not its window, so the old window counts from the new place. When the lost packet comes again and acknowledges nothing new, F3 refuses its smaller window, too.
+- **Change:** take the window where the ACK is taken, from the same packet and on F3's condition.
+- **Test:** an SPDK client asks for blocks of 128 KiB, and one of its requests is lost, on `tas-fixed` with and without this fix. The client's window stays at 64 KiB, or doubles with each answer up to 32 MiB. TAS sends as fast as the window allows.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Window of 64 KiB, four open requests: sent beyond it | in 22 of 24 runs, up to 65,536 bytes | 0 |
+  | Growing window, four open requests, as our client has: sent beyond it | in 44 of 60 runs, up to 92,448 bytes | 0 |
+  | Growing window, up to 515 open requests, enough to fill 32 MiB: sent beyond it | in 9 of 12 runs, up to 5,063,640 bytes | 0 |
+
+  The client dropped nothing in these runs: it had made room again before the data arrived. With four open requests and a growing window, it takes the loss of one of a connection's first five requests. At the rate that TAS itself gives a new connection, the window has grown by then: in 240 simulated runs of 16 connections, half of their requests reads, TAS sent nothing beyond it without the fix either, with 0.1 or 1 % of the client's packets lost, or many in a row.
+- **Side effect:** none found. TAS also reads the ACK of a late copy of old data, which RFC 9293 would drop; now the window comes with it there, too. A request without loss takes 1,161 instructions in TAS's packet code instead of 1,167.
+- **Upstream:** not fixed.
+- **Commit:** the one that adds this entry
+
 ## Integration
 
 ### I1 · Build with CMake and Nix against shared DPDK
@@ -220,10 +239,11 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **Rate control starts from numbers nobody has set.** TAS counts losses and congestion that never were, halves the rate and ends the fast start. *Every connection of every application meets this.* Measured: TAS reported 428,635 to 1,322,504 losses within its first seconds, but had sent again at most 3,384 times. Repaired by F8.
 - **The ACK that opens a closed window is lost.** TAS sends nothing more and has no timer for it, so the connection can stand still for good: 3 of 7 did, at 65,535 of 131,072 bytes. Superfluous resends saved the other 4. *An application meets this when its answers fill the client's window and the network loses this one ACK.* SPDK does. Repaired by F9.
 - **Late window update.** If a burst fills the receive buffer up to a rest smaller than one packet, TAS doesn't tell the client when the application has made room again; a client that only sends full packets then waits for its own timer. *An application meets this when its client sends more in one go than the receive buffer holds.* SPDK does with its writes of 128 KiB: 45 full packets leave 376 of 65,536 bytes. Repaired by F6.
-- **More than the client's window after a loss.** TAS counts the bytes under way twice when it sends again, and a window that ends before them counts as unlimited: up to 2,888,368 bytes beyond the window after four lost packets. The client drops what is beyond. *An application meets this when its answers fill the client's window and a packet is lost.* SPDK does. Repaired by F1 and F2.
+- **More than the client's window after a loss.** TAS counts the bytes under way twice when it sends again, and a window that ends before them counts as unlimited: up to 53,201 bytes beyond the window after four lost packets. The client drops what is beyond. *An application meets this when its answers fill the client's window and a packet is lost.* SPDK does. Repaired by F1 and F2.
 - **ACKs that overtake each other.** TAS takes the window from an old ACK, too, and then waits although there is room, or sends more than the client takes. *Every application meets this if the network changes the order of packets,* SPDK most easily. Repaired by F3.
 - **A full socket is still reported as writable,** so an application that waits for room is woken in every round and fails to send each time. *An application meets this when an answer doesn't fit beside 64 KiB of unacknowledged ones.* Knot, h2o and memcached do with hundreds of open requests on one connection. Repaired by F5.
 - **An application's connection to TAS can fail at its start,** because TAS reads memory it never set. *Every application could meet this;* the memory was zero in 9 of 9 starts we looked at. Repaired by F4.
+- **The window behind a lost packet.** TAS takes the ACK of a packet that arrives behind a lost one, but not its window, and sends up to a whole window more than the client allows. *An application meets this when a packet of its client is lost while its answers fill the client's window.* SPDK does. Repaired by F10.
 
 ## Known faults we don't repair
 
@@ -231,7 +251,7 @@ Both versions have them, unless we say otherwise. SPDK can meet the first one. N
 
 - **A rate without a lower limit.** After every 50 packets with an ACK, TAS limits a connection's rate to 1.2 times what they acknowledged, and halves it after a loss. Packets of a write carry an ACK, too, but mostly acknowledge nothing, so the rate falls while a client writes. *Met when* a client writes before it reads, or when the network loses about 1 of 100 packets. SPDK can meet it in the first second of the load: in a simulation of `tas-fixed`, a read then took up to 0.5 s with our mix of reads and writes, and up to 1.0 s if every connection began with four writes. After 3 s nothing was left of it, and our Runs warm up for longer. We leave it because a lower limit would change how TAS shares out its bandwidth, which the authors decided.
 - **Wrong bytes on a new connection.** TAS doesn't forget out-of-order data of the last connection with the same number, and can hand over bytes that never arrived. *Met when* the server closes a connection, or ends, while an earlier segment of the client is still missing, and another connection follows on the same TAS. There would be no error, and our Runs wouldn't show it: our client doesn't compare data, and SPDK's test device throws writes away. A client can't cause it alone: TAS doesn't accept its FIN while a segment is missing, and ignores its reset. None of our servers closes a connection first.
-- **Window messages count as a loss.** After three ACKs in a row that acknowledge nothing new, TAS sends again what the client already has, halves the rate and ignores the window in the third. If that one opens a closed window, `tas` stands still for good, and `tas-fixed` goes on after 200 ms (F9). *Met when* a client reads in small steps and announces each one. Ours only announces room that at least doubles its window.
+- **Window messages count as a loss.** After three ACKs in a row that acknowledge nothing new, TAS sends again what the client already has and halves the rate. `tas` also ignores the window in the third; if that one opens a closed window, `tas` stands still for good. `tas-fixed` takes it and goes on at once (F10). *Met when* a client reads in small steps and announces each one. Ours only announces room that at least doubles its window.
 - **The end of the offered window can move back by up to 1,023 bytes** (`tas-fixed` only), by rounding, which RFC 7323 allows. *Met by* a client that drops data or resets when the end moves back by less than 1,024 bytes. Ours sends such data again, and TAS accepts everything up to the furthest end it ever offered.
 - **Receive buffer larger than the send buffer.** TAS refuses to free receive space, and the connection stands still. *Met when* TAS is started with such sizes. Ours are equal.
 - **Receive buffer that isn't a multiple of 64 bytes.** Its address runs into the bits that TAS uses for its own marks. *Met when* TAS is started with such a size. Ours are 64 KiB and 32 MiB.

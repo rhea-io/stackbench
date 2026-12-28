@@ -31,7 +31,8 @@
  * bytes; an ACK for a round of arrivals, then the read; an ACK only to announce
  * room if a read at least doubles it; no such ACK is ever repeated; an answer to
  * all old data and to every empty segment before the byte it expects. TAS
- * without window scaling gets the same window in steps of one byte.
+ * without window scaling gets the same window in steps of one byte. It drops a
+ * segment whose time stamp is older than the last one it noted (RFC 7323).
  *
  * Each run is a process of its own, so that the slow path's tables are fresh. */
 #include <stdint.h>
@@ -60,6 +61,7 @@
 
 #define REPLY      (128U * 1024U)
 #define READS      32U          /* answers in a row at TAS's own rate */
+#define MANY       600U         /* answers, enough to fill 32 MiB twice */
 #define SEG        1448U
 #define BUF_64K    (64U * 1024U)
 #define BUF_32M    (32U * 1024U * 1024U)
@@ -69,7 +71,7 @@
 #define ROUND      5U           /* us between two rounds of the client */
 #define AWAY       5000U        /* us the client's thread is away */
 #define LIMIT      10000000U    /* us, then the connection stands still */
-#define QUEUE      8192U
+#define QUEUE      32768U
 
 struct configuration config;
 struct flexnic_info *tas_info;
@@ -155,14 +157,21 @@ enum scenario {
   LOSS_4,       /* the last segment and three others, by chance from <arg> */
   PACED,        /* nothing is lost, READS answers at the connection's rate; the
                    client asks for the next one with each it has */
+  REQUEST_LOST, /* four requests at a time; one of READS is lost, and its copy
+                   comes from before what has arrived since */
+  GROWN,        /* the same with MANY, while the client's window doubles with
+                   each answer up to 32 MiB, and requests enough to fill it */
+  FOUR_OPEN,    /* the same, but with four requests at a time, as our client has;
+                   one of the first five after the first is lost */
 };
 static const char *const names[] = {
   "nothing lost", "window closed", "ACKs overtaken", "opening ACK lost",
-  "one segment lost", "four segments lost", "many reads"
+  "one segment lost", "four segments lost", "many reads", "a request lost",
+  "a request lost, growing window", "a request lost, growing window, four open"
 };
 
 struct result {
-  uint32_t got, wrong, beyond, resends, resets, waited, took, buffers;
+  uint32_t got, wrong, beyond, resends, resets, waited, took, buffers, stale;
 };
 
 struct segment {
@@ -173,6 +182,7 @@ struct segment {
 struct ack {
   uint32_t at, ack, echo;
   uint16_t wnd;
+  uint32_t seq, len;            /* a request has 72 bytes */
 };
 
 static enum scenario scenario;
@@ -200,7 +210,17 @@ static uint32_t acked, stamp;   /* the last ACK, and the time stamp it echoes */
 static unsigned quick = 16;     /* ACKs that also leave for a single segment */
 static uint16_t last_field = 1;
 static uint32_t wanted = REPLY; /* bytes the client has asked for */
-static uint8_t data[READS * REPLY], have[READS * REPLY];
+static uint8_t *data, *have;
+static uint32_t room = CLIENT_BUF; /* its buffer */
+static uint32_t asked = 72;     /* bytes of its requests, the first one's too */
+static uint32_t resend_at, again; /* when it sends the lost request again */
+
+/* How the lost request comes again; the wide search sets these. */
+static uint32_t lost_request, delay, period = ROUND;
+static enum { BEFORE_READ, AFTER_ACK, AFTER_READ } copy;
+
+/* the server */
+static uint32_t written, used, head, received = 72, unfreed;
 
 static uint8_t reply(uint32_t off)
 {
@@ -281,7 +301,7 @@ static void leave(void)
     if (len != 0) {
       sent++;
       if ((int32_t) (s->seq + len - told) > 0) {
-        res.beyond += s->seq + len - told;
+        res.beyond = MAX(res.beyond, s->seq + len - told);
       }
       for (k = 0; k < 4; k++) {
         if (lost[k] == sent) {
@@ -301,8 +321,8 @@ static void leave(void)
 static uint16_t field(void)
 {
   uint32_t unit = 1U << scale, old = edge - nxt;
-  uint32_t room = held < CLIENT_BUF ? CLIENT_BUF - held : 0;
-  uint32_t keep = MIN(old >> scale, 65535U), f = MIN(room >> scale, 65535U);
+  uint32_t left = held < room ? room - held : 0;
+  uint32_t keep = MIN(old >> scale, 65535U), f = MIN(left >> scale, 65535U);
 
   if (f <= keep) {
     return keep;
@@ -310,7 +330,8 @@ static uint16_t field(void)
   return (f << scale) - old >= SEG ? f : (old + unit - 1) >> scale;
 }
 
-static void client_acks(void)
+/* An ACK, or a request with the ACK in it. */
+static void client_sends(uint32_t seq, uint32_t len)
 {
   uint16_t f = field();
   struct ack a;
@@ -318,7 +339,7 @@ static void client_acks(void)
   if ((int32_t) (nxt + ((uint32_t) f << scale) - edge) > 0) {
     edge = nxt + ((uint32_t) f << scale);
   }
-  a = (struct ack) { cur_ts + OWD, nxt, stamp, f };
+  a = (struct ack) { cur_ts + OWD, nxt, stamp, f, seq, len };
   acked = nxt;
   quick -= unacked != 0 && quick != 0;
   unacked = ack_at = 0;
@@ -338,6 +359,36 @@ static void client_acks(void)
   last_field = f;
 }
 
+static void client_acks(void)
+{
+  client_sends(asked, 0);
+}
+
+static void send_again(void)
+{
+  if (resend_at != 0 && resend_at <= cur_ts) {
+    resend_at = 0;
+    client_sends(again, 72);
+  }
+}
+
+/* The next requests, as many as are to be open. */
+static void ask(void)
+{
+  uint32_t open = scenario == GROWN ? 2 * room / REPLY + 3 : 4;
+
+  while (asked < wanted / REPLY * 72 &&
+      asked / 72 < (nxt - unread) / REPLY + open) {
+    if (asked / 72 == lost_request) {
+      again = asked;
+      resend_at = cur_ts + delay;
+    } else {
+      client_sends(asked, 72);
+    }
+    asked += 72;
+  }
+}
+
 /* Up to 64 frames, the ACK for them, then a read of up to 64 KiB. */
 static void client_round(void)
 {
@@ -351,6 +402,11 @@ static void client_round(void)
 
     from = s->seq;
     to = s->seq + s->len;
+    if ((int32_t) (s->ts - stamp) < 0) {
+      res.stale++;
+      now = 1;
+      continue;
+    }
     if (s->len == 0) {
       now |= (int32_t) (from - nxt) < 0;
       continue;
@@ -383,9 +439,15 @@ static void client_round(void)
         now = 1;
         quick = 0; /* ntcp: it answers in time, so a single segment can wait */
       }
+      if (scenario >= GROWN && nxt / REPLY != from / REPLY) {
+        room = MIN(2 * room, BUF_32M);
+      }
       res.waited = MAX(res.waited, cur_ts - last_new);
       last_new = cur_ts;
     }
+  }
+  if (copy == BEFORE_READ) {
+    send_again();
   }
   if (now || unacked >= 2 || (unacked != 0 && (quick != 0 || nxt == edge))) {
     client_acks();
@@ -396,6 +458,9 @@ static void client_round(void)
     quick = 16;
     client_acks();
   }
+  if (copy == AFTER_ACK) {
+    send_again();
+  }
   if (unread == 0) {
     return;
   }
@@ -404,12 +469,38 @@ static void client_round(void)
   unread -= freed;
   held -= MIN(held, unread == 0 ? (freed + SEG - 1) / SEG * SEG : freed);
   old = edge - nxt;
-  if (old <= MAX(CLIENT_BUF / 2, 1023U)) {
+  if (old <= MAX(room / 2, 1023U)) {
     gain = ((uint32_t) field() << scale) - MIN(old, (uint32_t) field() << scale);
     if (gain >= (old < 1024 ? SEG : old)) {
       client_acks();
     }
   }
+}
+
+/* SPDK writes what the send buffer takes of the answers to what it has read. */
+static void server(uint32_t buf)
+{
+  uint32_t n, i, due = wanted;
+
+  if (scenario >= REQUEST_LOST) {
+    due = received / 72 * REPLY;
+  }
+  n = MIN(due - written, buf - used);
+  if (n == 0 && unfreed == 0) {
+    return;
+  }
+  for (i = 0; i < n; i++) {
+    ((uint8_t *) tas_shm)[fs->tx_base + head] = reply(written + i);
+    head = (head + 1) % buf;
+  }
+  written += n;
+  used += n;
+  mb_tx->data_off = 0;
+  if (fast_flows_bump(&dctx, accepted->flow_id, fs->bump_seq + 1, unfreed, n, 0,
+        (struct network_buf_handle *) mb_tx, cur_ts) == 0) {
+    leave();
+  }
+  unfreed = 0;
 }
 
 static void run(uint32_t buf)
@@ -422,7 +513,7 @@ static void run(uint32_t buf)
   struct tcp_opts opts;
   const struct pkt_tcp *p;
   const uint8_t *o;
-  uint32_t written = 0, used = 0, head = 0, n, i, start;
+  uint32_t n, i, start;
   unsigned k, ids[2];
   uint16_t bytes[2];
   int polled;
@@ -459,7 +550,10 @@ static void run(uint32_t buf)
   fp_state = mmap(NULL, sizeof(*fp_state), PROT_READ | PROT_WRITE,
       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   down = calloc(QUEUE, sizeof(*down));
-  if (tas_shm == MAP_FAILED || fp_state == MAP_FAILED || down == NULL) abort();
+  data = calloc(1, wanted);
+  have = calloc(1, wanted);
+  if (tas_shm == MAP_FAILED || fp_state == MAP_FAILED || down == NULL ||
+      data == NULL || have == NULL) abort();
   mb_rx = mbuf();
   mb_tx = mbuf();
   memset(&db, 0, sizeof(db));
@@ -505,21 +599,7 @@ static void run(uint32_t buf)
 
   start = last_new = cur_ts;
   while (nxt < wanted && cur_ts - start < LIMIT) {
-    /* SPDK writes what the send buffer takes. */
-    n = MIN(wanted - written, buf - used);
-    if (n != 0) {
-      for (i = 0; i < n; i++) {
-        ((uint8_t *) tas_shm)[fs->tx_base + head] = reply(written + i);
-        head = (head + 1) % buf;
-      }
-      written += n;
-      used += n;
-      mb_tx->data_off = 0;
-      if (fast_flows_bump(&dctx, accepted->flow_id, fs->bump_seq + 1, 0, n, 0,
-            (struct network_buf_handle *) mb_tx, cur_ts) == 0) {
-        leave();
-      }
-    }
+    server(buf);
     /* Two segments per us, as 25 Gbit/s allow. */
     for (k = 0; k < 2 && to_send != 0; k++) {
       to_send -= MIN(to_send, SEG);
@@ -554,19 +634,39 @@ static void run(uint32_t buf)
       if (a->ack + ((uint32_t) a->wnd << scale) > told) {
         told = a->ack + ((uint32_t) a->wnd << scale);
       }
-      client_packet(100072, base + a->ack, a->echo, TCP_ACK, a->wnd, 0, 0);
+      client_packet(100000 + a->seq, base + a->ack, a->echo, TCP_ACK, a->wnd, 0,
+          a->len);
       a->at = 0;
       if (tcp_parse_options(mb_rx->buf_addr, mb_rx->data_len, &opts) != 0) abort();
       fast_flows_packet(&dctx, (struct network_buf_handle *) mb_rx, fs, &opts,
           cur_ts);
       for (k = 0; k < dctx.arx_num; k++) {
         used -= dctx.arx_cache[k].msg.connupdate.tx_bump;
+        received += dctx.arx_cache[k].msg.connupdate.rx_bump;
+        unfreed += dctx.arx_cache[k].msg.connupdate.rx_bump;
       }
       dctx.arx_num = 0;
       leave();
+      /* With requests, SPDK answers each before the next packet, and all leaves
+       * at once: no later window hides a wrong one. */
+      while (asked != 72) {
+        server(buf);
+        if (to_send == 0) {
+          break;
+        }
+        to_send -= MIN(to_send, SEG);
+        mb_tx->data_off = 0;
+        fast_flows_qman(&dctx, accepted->flow_id,
+            (struct network_buf_handle *) mb_tx, cur_ts);
+        leave();
+      }
     }
-    if (cur_ts % ROUND == 0 && cur_ts >= away_until) {
+    if (cur_ts % period == 0 && cur_ts >= away_until) {
       client_round();
+      if (scenario >= REQUEST_LOST) {
+        send_again();
+        ask();
+      }
     }
     /* Nothing on its way: on to the next 50 us. */
     cur_ts += (to_send == 0 && down_h == down_t && up_h == up_t ? 50 : 1);
@@ -584,6 +684,12 @@ static void run(uint32_t buf)
 
 static int failures;
 
+static uint32_t whole(enum scenario s)
+{
+  return s == GROWN ? MANY * REPLY :
+      s == PACED || s >= REQUEST_LOST ? READS * REPLY : REPLY;
+}
+
 static struct result result(uint32_t buf, enum scenario s, uint32_t a)
 {
   struct result r;
@@ -591,7 +697,6 @@ static struct result result(uint32_t buf, enum scenario s, uint32_t a)
   pid_t pid;
   uint32_t x = a * 2654435761U + 1;
   int late = s == CLEAN || s == CLOSED || s == OVERTAKEN || s == PACED;
-  uint32_t whole = s == PACED ? READS * REPLY : REPLY;
   const char *size = buf == BUF_64K ? "64 KiB" : "32 MiB";
 
   fflush(stdout);
@@ -599,9 +704,15 @@ static struct result result(uint32_t buf, enum scenario s, uint32_t a)
   if (pid == 0) {
     scenario = s;
     arg = a;
-    if (s == PACED) {
-      paced = 1;
-      wanted = READS * REPLY;
+    paced = s == PACED;
+    wanted = whole(s);
+    if (s >= REQUEST_LOST) {
+      static const uint32_t delays[] = { 50, 300, 2000, 200000 };
+      static const uint32_t grown[] = { 2, 5, 9, 20, 300, 400 };
+      lost_request = s == GROWN ? grown[a % 6] : 1 + (s == FOUR_OPEN ? a / 12 : a);
+      delay = delays[a % 4];
+      copy = a % 3;
+      period = 50;
     }
     if (s == LOSS_1) {
       lost[0] = a + 1;
@@ -621,15 +732,20 @@ static struct result result(uint32_t buf, enum scenario s, uint32_t a)
         names[s], a);
     exit(1);
   }
-  if (r.got != whole) {
+  if (r.got != whole(s)) {
     fprintf(stderr, "FAIL: %s, %s (%u): the connection stands still: "
-        "%u of %u bytes after %u ms\n", size, names[s], a, r.got, whole,
+        "%u of %u bytes after %u ms\n", size, names[s], a, r.got, whole(s),
         r.took / 1000);
     failures++;
   }
   if (r.wrong != 0) {
     fprintf(stderr, "FAIL: %s, %s (%u): %u wrong bytes\n", size, names[s], a,
         r.wrong);
+    failures++;
+  }
+  if (r.stale != 0) {
+    fprintf(stderr, "FAIL: %s, %s (%u): the client dropped %u segments with an "
+        "old time stamp\n", size, names[s], a, r.stale);
     failures++;
   }
   if (r.buffers != 0) {
@@ -642,7 +758,7 @@ static struct result result(uint32_t buf, enum scenario s, uint32_t a)
         "window\n", size, names[s], a, r.beyond);
     failures++;
   }
-  if (late && r.got == whole && (r.resends != 0 || r.resets != 0 ||
+  if (late && r.got == whole(s) && (r.resends != 0 || r.resets != 0 ||
         r.took > (s == PACED ? 1000000 : AWAY + 1000))) {
     fprintf(stderr, "FAIL: %s, %s (%u): TAS waited for a timer or sent again "
         "although nothing was lost: %u us, %u resends, %u resets\n", size,
@@ -656,12 +772,12 @@ static struct result result(uint32_t buf, enum scenario s, uint32_t a)
 static void sweep(uint32_t buf, enum scenario s, unsigned n)
 {
   struct result r, w;
-  unsigned i, whole = 0;
+  unsigned i, complete = 0;
 
   memset(&w, 0, sizeof(w));
   for (i = 0; i < n; i++) {
     r = result(buf, s, i);
-    whole += r.got == (s == PACED ? READS * REPLY : REPLY) && r.wrong == 0;
+    complete += r.got == whole(s) && r.wrong == 0;
     w.wrong += r.wrong;
     w.beyond = MAX(w.beyond, r.beyond);
     w.waited = MAX(w.waited, r.waited);
@@ -670,7 +786,7 @@ static void sweep(uint32_t buf, enum scenario s, unsigned n)
   }
   printf("%s, %s: %u of %u answers whole, at most %u bytes beyond the window, "
       "%u resends by the timer, %.1f ms without a new byte, %.1f ms in all\n",
-      buf == BUF_64K ? "64 KiB" : "32 MiB", names[s], whole, n, w.beyond,
+      buf == BUF_64K ? "64 KiB" : "32 MiB", names[s], complete, n, w.beyond,
       w.resends, w.waited / 1000.0, w.took / 1000.0);
 }
 
@@ -687,7 +803,10 @@ int main(void)
     sweep(bufs[i], LOSS_1, 92);
     sweep(bufs[i], LOSS_4, 30);
     sweep(bufs[i], PACED, 1);
+    sweep(bufs[i], REQUEST_LOST, 24);
   }
+  sweep(BUF_32M, GROWN, 12);
+  sweep(BUF_32M, FOUR_OPEN, 60);
   if (failures != 0) {
     fprintf(stderr, "%d failure(s)\n", failures);
     return 1;
