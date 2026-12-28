@@ -328,6 +328,9 @@ static struct ff_dpdk_if_context *veth_ctx[RTE_MAX_LCORE][RTE_MAX_ETHPORTS];
 
 static struct ff_top_args ff_top_status;
 static struct ff_traffic_args ff_traffic;
+/* How often no packet buffer was left; ff_run_fini() tells it. Only the branch
+ * of an allocation that has already failed counts. */
+static uint64_t no_buffer;
 extern void ff_hardclock(void);
 extern void ff_hardclock_worker(void);
 extern void ff_tcp_hpts_softclock(void);
@@ -3405,6 +3408,7 @@ ff_dpdk_if_send(struct ff_dpdk_if_context *ctx, void *m,
     struct rte_mempool *mbuf_pool = ff_app_mbuf_pool(ff_cur_lcore_conf()->socket_id);
     struct rte_mbuf *head = rte_pktmbuf_alloc(mbuf_pool);
     if (head == NULL) {
+        no_buffer++;
         ff_traffic.tx_dropped++;
         ff_mbuf_free(m);
         return -1;
@@ -3419,6 +3423,7 @@ ff_dpdk_if_send(struct ff_dpdk_if_context *ctx, void *m,
         if (cur == NULL) {
             cur = rte_pktmbuf_alloc(mbuf_pool);
             if (cur == NULL) {
+                no_buffer++;
                 ff_traffic.tx_dropped += head->nb_segs + 1;
                 rte_pktmbuf_free(head);
                 ff_mbuf_free(m);
@@ -4242,6 +4247,28 @@ ff_run_once(void)
     return ret;
 }
 
+/* The end of the count: here, in FreeBSD, and where the driver could not refill
+ * its receive ring. The line comes also if there was always a buffer. */
+static int
+tell_no_buffer(void)
+{
+    uint16_t port_id;
+
+    no_buffer += ff_mbuf_refused();
+    RTE_ETH_FOREACH_DEV(port_id) {
+        struct rte_eth_stats stats;
+
+        if (rte_eth_stats_get(port_id, &stats) != 0) {
+            fprintf(stderr, "F-Stack: port %u has no statistics\n", port_id);
+            return -EIO;
+        }
+        no_buffer += stats.rx_nombuf;
+    }
+    fprintf(stderr, "F-Stack: packet buffers ran out %" PRIu64 " times\n",
+        no_buffer);
+    return 0;
+}
+
 int
 ff_run_fini(void)
 {
@@ -4260,13 +4287,14 @@ ff_run_fini(void)
         send_burst(qconf, qconf->tx_mbufs[port_id].len, port_id);
         qconf->tx_mbufs[port_id].len = 0;
     }
+    int told = tell_no_buffer();
     /* Terminal even on cleanup failure: neither retry nor FreeBSD reinit is safe. */
     atomic_store(&run_state, RUN_FINALIZED);
     stop_clock();
     ff_unload_config();
     ret = rte_eal_cleanup();
     ff_log_close();
-    return ret < 0 ? -EIO : 0;
+    return ret < 0 ? -EIO : told;
 }
 
 int

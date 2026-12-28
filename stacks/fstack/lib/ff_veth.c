@@ -64,6 +64,8 @@
 #include <netinet/tcp_lro.h>
 
 #include <machine/atomic.h>
+#include <vm/uma.h>
+#include <vm/uma_int.h>
 
 #include "ff_veth.h"
 #include "ff_config.h"
@@ -508,6 +510,19 @@ ff_mbuf_get(void *p, void *m, void *data, uint16_t len)
     }
 
     return (void *)mb;
+}
+
+/*
+ * How often FreeBSD had no mbuf or cluster left, as UMA counts it anyway. Its
+ * packet zone counts a refused cluster twice: for a whole bucket of them, and
+ * for the one it then asks for.
+ */
+uint64_t
+ff_mbuf_refused(void)
+{
+    return counter_u64_fetch(zone_mbuf->uz_fails) +
+        counter_u64_fetch(zone_jumbop->uz_fails) +
+        (counter_u64_fetch(zone_pack->uz_fails) + 1) / 2;
 }
 
 void *
