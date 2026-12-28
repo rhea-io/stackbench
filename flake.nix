@@ -250,7 +250,7 @@
           # Not ported yet. Refused by the set, as GCC's ClickHouse, Manticore, TensorFlow Serving and HAProxy
           # take some of them from Clang.
           // lib.optionalAttrs (compiler == "clang") (lib.genAttrs
-            [ "mtcp" "caladan" "seastar" "gvisor" ]
+            [ "mtcp" "caladan" "seastar" ]
             (stack: throw "${stack} is not ported to Clang yet"));
         native = stacksFor null false "gcc";
         inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack rdma;

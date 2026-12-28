@@ -56,6 +56,8 @@ let
           filter = path: _: path != toString ./shift-layout.patch;
         };
         vendorHash = null;
+        # cgo reads C's types from full debug info; Clang's wrapper in a debugInfo set has -gline-tables-only.
+        ${if compiler == "clang" && libs.native.debugInfo then "NIX_CFLAGS_COMPILE" else null} = "-g";
         env.CGO_ENABLED = "1";
         # Go has no native target, so it gets the level of the CPU that every C compile here is
         # for (libs.native's wrapper adds -march): v4, the highest Go offers, with AVX-512, else
