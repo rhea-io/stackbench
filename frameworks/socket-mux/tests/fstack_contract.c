@@ -6,6 +6,7 @@
  * event's own direction and fflags carries so_error (FreeBSD errno values). */
 #define ff_init_single simulated_init_single
 #define ff_getsockopt_freebsd simulated_getsockopt_freebsd
+#define ff_sysctl simulated_sysctl
 #define ff_fcntl simulated_fcntl
 #define ff_run_once simulated_run_once
 #define ff_stop_run simulated_stop_run
@@ -54,6 +55,19 @@ int simulated_init_single(int argc, char *const argv[])
     assert(argc == 4 && !argv[argc]);
     assert(!strcmp(argv[0], "simulated") && !strcmp(argv[1], "--conf=fstack.ini"));
     assert(!strcmp(argv[2], "--proc-id=0") && !strcmp(argv[3], "--proc-type=primary"));
+    return 0;
+}
+/* FreeBSD's handler finds a setting's number by name, and its value by number. */
+static int persmin = 230;
+int simulated_sysctl(const int *name, unsigned count, void *old, size_t *len, const void *new, size_t newlen)
+{
+    if (count == 2 && !name[0] && name[1] == 3) {
+        assert(newlen == 20 && !memcmp(new, "net.inet.tcp.persmin", newlen) && *len >= 4 * sizeof(int));
+        memcpy(old, (int[]){4, 2, 6, 1000}, *len = 4 * sizeof(int));
+        return 0;
+    }
+    assert(count == 4 && name[3] == 1000 && !new && !newlen && *len == sizeof(int));
+    memcpy(old, &persmin, sizeof(persmin));
     return 0;
 }
 static int pending, reads;
@@ -279,7 +293,8 @@ static void check_pipelined_send(void)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "pipeline")));
+    int refused = argc == 2 && !strcmp(argv[1], "refused"), missing = argc == 2 && !strcmp(argv[1], "missing");
+    assert(argc == 1 || (argc == 2 && (refused || missing || !strcmp(argv[1], "pipeline"))));
     if (argc == 2) puts("SIMULATED: F-Stack socket-mux pipelined sends on a bounded so_snd double "
                         "(adapter source with native hooks replaced; no EAL, no native stack)");
     else puts("SIMULATED: F-Stack socket-mux readiness conversion fed with crafted kevents "
@@ -292,7 +307,19 @@ int main(int argc, char **argv)
     char program[] = "simulated";
     char *args[] = {"--conf=fstack.ini", "--proc-id=0", "--proc-type=primary"};
     struct mux_initializer init = {.program = program, .argc = 3, .argv = args};
-    assert(mux_init(&init) == 0);
+    static struct ff_freebsd_cfg other = {.name = "net.inet.tcp.msl", .str = "2000"},
+                                 set = {.name = "net.inet.tcp.persmin", .str = "230", .next = &other};
+    ff_global_cfg.freebsd.sysctl = missing ? &other : &set;
+    if (refused) persmin = 5000;
+#ifdef NETSTACKBENCH_FIXED
+    if (refused || missing) { /* the start ends, and no connection can follow */
+        ERROR(mux_init(&init), EINVAL);
+        ERROR(mux_socket(AF_INET, SOCK_STREAM, 0), ENODEV);
+        return 0;
+    }
+#endif
+    assert(mux_init(&init) == 0); /* the original never reads the setting back */
+    if (refused || missing) return 0;
     struct fstack_thread_initializer worker = {.index = 0};
     assert(mux_thread_init(&worker) == 0);
     if (argc == 2) {

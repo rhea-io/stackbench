@@ -109,6 +109,11 @@ if(BACKEND STREQUAL "fstack")
     add_test(NAME fstack_simulated_pipelined_send COMMAND fstack_events_simulated pipeline)
     set_tests_properties(fstack_simulated_pipelined_send PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "SIMULATED: pipelined send cases passed")
+    # SIMULATED start with net.inet.tcp.persmin refused by F-Stack, and with the setting missing.
+    foreach(case refused missing)
+        add_test(NAME fstack_simulated_setting_${case} COMMAND fstack_events_simulated ${case})
+        set_tests_properties(fstack_simulated_setting_${case} PROPERTIES TIMEOUT 30)
+    endforeach()
 endif()
 
 if(BACKEND STREQUAL "demikernel")

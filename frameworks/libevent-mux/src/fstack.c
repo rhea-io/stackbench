@@ -52,6 +52,12 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
     int rc = ff_init_single(argc + 1, args);
     free(args);
     if (rc) { atomic_store(&lifecycle, TERMINAL); return fail(rc < 0 ? -rc : EIO); }
+#ifdef NETSTACKBENCH_FIXED /* F-Stack only prints a line when it refuses a setting. This one is a repair, so read it back. */
+    int mib[24], ms = 0; size_t n = sizeof(mib), size = sizeof(ms); const struct ff_freebsd_cfg *set = ff_global_cfg.freebsd.sysctl;
+    while (set && strcmp(set->name, "net.inet.tcp.persmin")) set = set->next;
+    if (ff_sysctl((int[]){0, 3}, 2, mib, &n, "net.inet.tcp.persmin", 20) || ff_sysctl(mib, n / sizeof(int), &ms, &size, NULL, 0) || !set || ms != atoi(set->str))
+        return fprintf(stderr, "F-Stack: net.inet.tcp.persmin is %d ms, the launcher set %s\n", ms, set ? set->str : "nothing"), fail(EINVAL);
+#endif
     init_owner = pthread_self();
     native_thread = pcurthread;
     atomic_store(&lifecycle, READY);
