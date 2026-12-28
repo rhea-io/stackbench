@@ -56,7 +56,8 @@ def record(ld, *args):
     if code or not (here / "map").exists():
         sys.exit(code)
     loaded = re.findall(r"^LOAD (.+)$", (here / "map").read_text(), re.M)
-    made = [name for name in loaded if name.endswith(".o") and name not in args]
+    # ThinLTO numbers the objects after the first: .o, .o1, .o2, ...
+    made = [name for name in loaded if re.search(r"\.o\d*$", name) and name not in args]
     inputs = loaded + [arg.split("=", 1)[-1] for arg in args]
     kept, gone = [], []
     for path in dict.fromkeys(os.path.abspath(name) for name in inputs):
@@ -235,7 +236,7 @@ def script(item, key, tree):
                 lines.append(f". += {steps * step + sum(size - size % step for size in large)};")
                 steps, large = 0, []
         # libx.a(y.o) in the map is libx.a:y.o in a script. A pattern for what LTO made: ld would open a plain name at once.
-        name = re.sub(r"o$", "[o]", file) if file in item["made"] else re.sub(r"\((.*)\)$", r":\1", inside(tree, item, file))
+        name = re.sub(r"o(?=\d*$)", "[o]", file) if file in item["made"] else re.sub(r"\((.*)\)$", r":\1", inside(tree, item, file))
         lines.append(f"{name}({section})")
     text = ".text :\n{\n" + "\n".join(lines) + "\n}\n"
     return f"SECTIONS {{\n{text}}} INSERT BEFORE .init;\n" if lld(item) else text
