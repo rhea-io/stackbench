@@ -240,7 +240,7 @@ static void request(void)
     CHECK(ntcp_mux_write(c, REQUEST, 2) == 2);
     CHECK(ntcp_mux_sync() == 0);
     usleep(10000);
-    CHECK(ntcp_mux_write(c, REQUEST + 2, strlen(REQUEST) - 2) == (ssize_t)strlen(REQUEST) - 2);
+    CHECK(ntcp_mux_write(c, &REQUEST[2], strlen(REQUEST) - 2) == (ssize_t)strlen(REQUEST) - 2);
     char reply[64];
     size_t got = 0;
     while (got < strlen(REPLY)) {
