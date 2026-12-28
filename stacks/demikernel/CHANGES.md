@@ -14,6 +14,7 @@ Demikernel runs inside the application, on the thread that serves the requests, 
 | F3 | Give a cut buffer its own memory and keep the order of writes | | ✓ | [bc8265d](https://github.com/rhea-io/stackbench/commit/bc8265d6e) |
 | F4 | Take over overlapping segments exactly once | | ✓ | [daf5207](https://github.com/rhea-io/stackbench/commit/daf5207ed) |
 | F5 | Give a wake-up to the task it was meant for | | ✓ | [ad2f389](https://github.com/rhea-io/stackbench/commit/ad2f3897b), [9422f08](https://github.com/rhea-io/stackbench/commit/9422f08d5) |
+| F6 | Take the client's window together with its ACK | | ✓ | [34fb9e0](https://github.com/rhea-io/stackbench/commit/34fb9e01e) |
 | **Faults our side avoids** | | | | |
 | A1 | Read each result where the library puts it | in our adapters | in our adapters | [9e04bd7](https://github.com/rhea-io/stackbench/commit/9e04bd7b3), [0aad94d](https://github.com/rhea-io/stackbench/commit/0aad94d22) |
 | A2 | Ask for a client's address with a buffer of the right size | in our adapters | in our adapters | [bc7f289](https://github.com/rhea-io/stackbench/commit/bc7f28949), [6392594](https://github.com/rhea-io/stackbench/commit/63925942f) |
@@ -145,6 +146,24 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 - **Upstream:** not fixed at 4974d516.
 - **Commit:** [ad2f389](https://github.com/rhea-io/stackbench/commit/ad2f3897b), [9422f08](https://github.com/rhea-io/stackbench/commit/9422f08d5)
 
+### F6 · Take the client's window together with its ACK
+- **Problem** — Demikernel can send past the client's advertised window when segments arrive out of order.
+- **Who meets it** — SPDK, when a segment of a client's write is lost while read replies fill the window on the same connection.
+- **Why we repair it** — The client can discard the excess data, forcing the server to send it again.
+- **Reason** — The ACK number marks the start of the advertised window. When a segment fills a gap, Demikernel can take its newer ACK but count the previous window from it.
+- **Change** — A newer ACK sets both the window and the sequence number of the last update (WL1), even when the segment fills an earlier gap. Older ACKs are ignored. With the same ACK, a segment at the same or a later sequence number can shrink the window. An earlier segment can only widen it, leaving WL1 unchanged. Demikernel answers an ACK for unsent data with its current ACK and discards the segment.
+- **Test** — We compared two release builds on a simulated link with the earlier fixes enabled in both. The original stops earlier in the SPDK case at F1. The tests exclude one-byte probes and can count a segment beyond the window at both ends.
+
+  | | Without F6 | With F6 |
+  |---|---|---|
+  | Two segments arrive out of order with the window full | sends through byte 128,270 | stops at the window limit of 65,535 |
+  | SPDK case, 16 requests, second client data segment lost, ACK before reading | 10 segments reported beyond the window | none reported |
+  | Idle connection, ACK half the sequence space ahead | sender panics | replies and accepts the next valid ACK |
+
+- **Side effect** — These tests did not measure the cost of the checks.
+- **Upstream** — Present at 4974d516.
+- **Commit** — [34fb9e0](https://github.com/rhea-io/stackbench/commit/34fb9e01e)
+
 ## Faults our side avoids
 
 ### A1 · Read each result where the library puts it
@@ -228,6 +247,8 @@ Both versions have them.
 - **A write can overtake older bytes that wait (F3),** also with a right checksum. The application has to write on while the client's window has cut a segment, or hand over more than a segment at once.
 - **Lost packets use up the packet buffers (F4):** the client has to have at least four small requests open on a connection and lose the first.
 - **A connection stands still for good without any loss (F5):** a client meets this if it has large answers open on a connection, as SPDK's does, and more than 65 tasks of all connections are ready at once.
+- **The server can send beyond the client's window (F6).** This can happen if a client segment is lost or reordered while replies fill the window, as in the SPDK case.
+- **An ACK for unsent data can make the sender panic (F6).** This requires an invalid ACK, which our client does not send.
 - **At most 1,024 segments are kept behind a lost one (P1):** the client has to have more than about 1.4 MiB under way on one connection. It sends the rest again.
 
 ## Known faults we don't repair
