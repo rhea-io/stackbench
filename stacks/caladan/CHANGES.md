@@ -24,6 +24,7 @@ Caladan's network code runs inside the application. A separate process, the ioke
 | I7 | Compile with the authors' optimisations | ✓ | ✓ | [4ab6db1](https://github.com/rhea-io/stackbench/commit/4ab6db102) |
 | I8 | Use DPDK 26.03 and hand it on to the applications | ✓ | ✓ | [fce486d](https://github.com/rhea-io/stackbench/commit/fce486dc8) |
 | I9 | Receive as often as Caladan's scheduler would | ✓ | ✓ | [fc042b5](https://github.com/rhea-io/stackbench/commit/fc042b563), [d3ca795](https://github.com/rhea-io/stackbench/commit/d3ca795dc), [ef25cb8](https://github.com/rhea-io/stackbench/commit/ef25cb894), [4c8bdc8](https://github.com/rhea-io/stackbench/commit/4c8bdc8f2) |
+| I10 | Build with Clang as well as GCC (Clang tested offline only) | ✓ | ✓ | [9a0d771](https://github.com/rhea-io/stackbench/commit/9a0d77123), [fb1b973](https://github.com/rhea-io/stackbench/commit/fb1b97348), [591b08c](https://github.com/rhea-io/stackbench/commit/591b08cd4) |
 | **Improvements** | | | | |
 | Imp1 | Let a client have 32 MiB under way to the storage server (SPDK) | | ✓ | [2029ef6](https://github.com/rhea-io/stackbench/commit/2029ef688), [854c3b6](https://github.com/rhea-io/stackbench/commit/854c3b651) |
 
@@ -93,7 +94,7 @@ The authors fix a connection's receive window in the source (`TCP_DEFAULT_WIN`, 
 - **Reason:** all threads on a CPU take the buffers for small packets from one pool. If the iokernel stops a thread while it takes one, and the next thread gives buffers back, the pool hands out some buffers twice.
 - **Change:** hold off the switch while a buffer is taken, as all other users of the pool do.
 - **Why we repair it:** it breaks the data. A client gets an answer that belongs to somebody else.
-- **Test:** the cause is repaired and shown in simulation, not measured on a card. `tests/sim/mbuf_caches.c` stops the compiled code after each instruction at which a switch can come, lets another thread run and compares every byte received afterwards. It also lets the thread go on on another CPU, and asks for a switch while it is held off. A second simulation runs Knot with 256 connections. Without the fix it stops the thread at the seven instructions in question, with the fix at any instruction.
+- **Test:** the cause is repaired and shown in simulation, not measured on a card. `tests/sim/mbuf_caches.c` stops the compiled code after each instruction at which a switch can come, lets another thread run and compares every byte received afterwards. It also lets the thread go on on another CPU, and asks for a switch while it is held off. A second simulation runs Knot with 256 connections. Without the fix it stops the thread at the seven instructions in question, with the fix at any instruction. The instruction count and the table are for the GCC build we tested.
 
   | | Without the fix | With the fix |
   |---|---|---|
@@ -201,6 +202,14 @@ The authors fix a connection's receive window in the source (`TCP_DEFAULT_WIN`, 
   At 415,000 requests per second no packet was lost in either. For SPDK with 32 MiB the change doesn't replace the older helps: packets get lost again (see the [known faults](#known-faults)).
 - **Commits:** [fc042b5](https://github.com/rhea-io/stackbench/commit/fc042b563), [d3ca795](https://github.com/rhea-io/stackbench/commit/d3ca795dc), [ef25cb8](https://github.com/rhea-io/stackbench/commit/ef25cb894), [4c8bdc8](https://github.com/rhea-io/stackbench/commit/4c8bdc8f2)
 
+### I10 · Build with Clang as well as GCC
+- **State:** we tested the Clang builds offline only.
+- **Reason:** Clang rejected the cast in the instruction that reads the current thread's pointer through `%gs`.
+- **Change:** cast the address and dereference it so the instruction reads the same pointer. Only the scheduler simulation needs `-no-pie` with Clang. The flake and Knot now allow Clang for both versions.
+- **Test:** in Release, Clang 19.1.7 used full link-time optimisation (LTO) for `-flto=auto`. With `-ffat-lto-objects` all three libraries contained both LLVM bitcode (`.llvm.lto`) and machine code. The F4 test used the machine code before LTO. The simulations reproduced F2 to F5 in `caladan` and all passed in `caladan-fixed`.
+- **Link:** we linked a small C program against each version with `clang` and `clang++` at `-O3`. All four links passed `-plugin-opt=O3` to the LLVMgold 19.1.7 plugin. Each resolution file listed 45 modules from the archives. The programs ran without starting Caladan.
+- **Commits:** [9a0d771](https://github.com/rhea-io/stackbench/commit/9a0d77123), [fb1b973](https://github.com/rhea-io/stackbench/commit/fb1b97348), [591b08c](https://github.com/rhea-io/stackbench/commit/591b08cd4)
+
 ## Improvements
 
 ### Imp1 · Let a client have 32 MiB under way to the storage server (SPDK)
@@ -224,7 +233,7 @@ We ran the authors' code in simulations or read it; only two faults have also sh
 
 `caladan-fixed` repairs them.
 
-- **A connection can get the answer to somebody else's request** (F4). Caladan fetches the buffer for a small packet, of at most 128 bytes with its headers, without keeping forced switches away. The iokernel forces one when a thread has run for 100 µs while others wait, also with a single core. If it falls within seven instructions of the receiving thread, and the application gives many buffers back meanwhile, Caladan hands out some buffers twice. A new request then overwrites one that hasn't been read yet: one connection gets the whole answer to the other's request, and neither gets its own.
+- **A connection can get the answer to somebody else's request** (F4). Caladan fetches the buffer for a small packet, of at most 128 bytes with its headers, without keeping forced switches away. The iokernel forces one when a thread has run for 100 µs while others wait, also with a single core. If the switch comes while the thread takes a buffer (seven instructions in the GCC build we tested) and the application gives many buffers back meanwhile, Caladan hands out some buffers twice. A new request then overwrites one that hasn't been read yet: one connection gets the whole answer to the other's request, and neither gets its own.
   - On a network card it happened in one of four runs of Knot, after 33.8 s and about 17 million answers: five client threads got one such answer each within 0.05 ms. The server went on, but one thread stayed busy until it was stopped. The other three runs were right, with 15.2 million answers each.
   - Simulated with the code that served, a switch within those instructions gave such answers in 271 of 1,300 cases, on 1 to 5 connections. If the client stopped at once, as ours does, the server lived on in 218 of the 271, and in 146 with a thread that never rested. In the other 53 it crashed or hung. While requests kept coming it always crashed, within 25 ms, in 34 of 34 cases. We didn't record the forced switch on the card itself.
   - It takes an application that sends or receives such small packets, as all five do. Masstree's client checks the number of each answer, and 28.9 million were right. The clients of memcached and h2o don't compare the contents, so they wouldn't notice.

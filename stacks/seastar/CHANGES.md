@@ -20,6 +20,7 @@ There are two versions, built from the same files. `seastar` is the authors' net
 | I2 | Keep Seastar's memory allocator apart from the application's | ✓ | ✓ | [6d2c16a](https://github.com/rhea-io/stackbench/commit/6d2c16a00) |
 | I3 | Start on the chosen network card, with our queue size and MTU | ✓ | ✓ | [93e8b64](https://github.com/rhea-io/stackbench/commit/93e8b6494) |
 | I4 | Use the application's own limit for waiting connections | ✓ | ✓ | [efb294b](https://github.com/rhea-io/stackbench/commit/efb294b12) |
+| I5 | Build with Clang as well as GCC (Clang tested offline only) | ✓ | ✓ | [49c668a](https://github.com/rhea-io/stackbench/commit/49c668ab1), [591b08c](https://github.com/rhea-io/stackbench/commit/591b08cd4) |
 | **Improvements** | | | | |
 | P1 | Set the size of both buffers at the start | | ✓ | [6cd55bf](https://github.com/rhea-io/stackbench/commit/6cd55bf2a) |
 
@@ -199,6 +200,13 @@ Every byte was compared, and every segment with the highest edge of the client's
 - **Reason:** an application says with `listen()` how many connections may wait for it. Seastar took 100 instead, without a word.
 - **Change:** hand the application's number to Seastar's TCP.
 - **Commit:** [efb294b](https://github.com/rhea-io/stackbench/commit/efb294b12)
+
+### I5 · Build with Clang as well as GCC
+- **State:** we tested Clang 19.1.7 offline only. The Release build keeps the shared C++23 library and shared DPDK 26.03, with the default linker (GNU `ld.bfd` 2.44 here) and no link-time optimisation.
+- **Reason:** in `seastar-fixed` Clang treated the unused constant for the number of send buffers as an error.
+- **Change:** allow Clang for both versions. In `seastar-fixed` reuse the constant for twice the default ring size (2,048 send buffers). The pool still holds four times that ring size (4,096 buffers) only on `mlx5` with the huge page memory backend. With the private allocator (I2), remap the allocator symbols in both test objects before linking, as our adapters do. Otherwise code generated from Seastar's templates can free Seastar's memory through the system allocator.
+- **Test:** with the private allocator on and off, the simulated `mlx5` and TCP tests passed in `seastar-fixed`. In both Clang builds of `seastar`, the `mlx5` test reported the VFIO attempt and zero registered pools (F1), then exited on `SIGSEGV`. The test of the original requires a failure message and a nonzero exit. The TCP test reported the same 22 failures with either allocator.
+- **Commits:** [49c668a](https://github.com/rhea-io/stackbench/commit/49c668ab1), [591b08c](https://github.com/rhea-io/stackbench/commit/591b08cd4)
 
 ## Improvements
 

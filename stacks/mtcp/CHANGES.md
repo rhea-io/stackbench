@@ -21,6 +21,7 @@ Authors' commit: [0463aad5](https://github.com/mtcp-stack/mtcp/commit/0463aad5ec
 | I3 | Load config before CPU cap, fault-lock memory lazily, and run workers as pthreads | ✓ | ✓ | [9943438](https://github.com/rhea-io/stackbench/commit/99434380b) |
 | I4 | Add adapter interface for init, context lookup, half-close, abort, and drain | ✓ | ✓ | [823958c](https://github.com/rhea-io/stackbench/commit/823958cdf) |
 | I5 | Ask again for sockets with unread data | ✓ | ✓ | [744fcb0](https://github.com/rhea-io/stackbench/commit/744fcb0a2) |
+| I6 | Build with Clang as well as GCC (Clang tested offline only) | ✓ | ✓ | [591b08c](https://github.com/rhea-io/stackbench/commit/591b08cd4) |
 | **Improvements** | | | | |
 | P1 | Let a client have 32 MiB under way to the storage server | | ✓ | [b17039e](https://github.com/rhea-io/stackbench/commit/b17039e87) |
 
@@ -175,6 +176,13 @@ The two adapters between applications and mTCP do this with `mtcp` and with `mtc
 - **Side effect:** every event costs 2.4 ns more in one adapter (57.0 to 59.4) and 4.6 ns in the other, which memcached uses (80.8 to 85.4) (256 connections, a busy machine). An application that reads at every event makes no further call.
 - **Commit:** [744fcb0](https://github.com/rhea-io/stackbench/commit/744fcb0a2)
 
+### I6 · Build with Clang as well as GCC
+- **State:** we tested the Clang builds offline only.
+- **Reason:** the flake refused mTCP with Clang.
+- **Change:** allow both versions in the Clang build. The library source and its tests are unchanged.
+- **Test:** with Clang 19.1.7 in Release, `mtcp` passed 13 of the 23 cases in `tests/spdk-case.py`. The other 10 each exited with status 1 and the expected message. `mtcp-fixed` passed all 23. With stand-ins for mTCP, both adapters passed their tests with GCC and Clang. We tested half-close in `socket-mux` and sockets and `epoll` waits in `libevent-mux`.
+- **Commit:** [591b08c](https://github.com/rhea-io/stackbench/commit/591b08cd4)
+
 ## Improvements
 
 ### P1 · Let a client have 32 MiB under way to the storage server
@@ -219,4 +227,6 @@ Both versions have these. We called the authors' functions directly, used the si
 - **A new connection can receive an event of a closed one.** An application meets this if it closes connections and accepts new ones that get the same number.
 - **After a reset, the connection counts as closed by the client in order,** and `SO_ERROR` gives wrong values. An application meets this if it wants to tell the two apart.
 - **A number in the configuration that is too large for 64 bits becomes -1,** and a core outside the configured set is accepted. Only a wrong configuration meets this.
+- **Workers share the packet length and buffer pointer** (`len` and `pktbuf` in `RunMainLoop`). When two workers receive at once, one can change the length before the other reads it. The GCC and Clang builds we inspected both reload that length for the byte count. TCP takes its length from the IP header.
+- **`free_pkts` reads one pointer past the end of the array** to prefetch the next buffer. We saw this in the code for both builds. It takes a full batch of 64 received packets or the release of the 64 send buffers at shutdown.
 - **The queues between the application's thread and the network's don't tell the compiler to keep their order.** A checker for such races (ThreadSanitizer) reports it; we saw no wrong result. This can matter on a CPU that reorders writes, such as Arm.
