@@ -55,6 +55,11 @@ let
         '';
         postConfigure = ''
           patchShebangs ../tools/ ../vpp-api/
+        '' + pkgs.lib.optionalString (build_type == "Release") ''
+          if ! grep -q -- -flto build.ninja; then
+            echo "VPP is configured without link-time optimization, which a release build has (stackbenchBuild)" >&2
+            exit 1
+          fi
         '';
         nativeBuildInputs = with pkgs; [ cmake ninja pkg-config (python3.withPackages (ps: [ ps.ply ])) ];
         buildInputs = [ dpdk pkgs.openssl ];
@@ -67,8 +72,9 @@ let
           "-DVPP_BUILD_PYTHON_API=OFF"
           "-DVPP_ENABLE_SANITIZE_ADDR=${if sanitizer == "address" then "ON" else "OFF"}"
         ]
-        # CMake's own check wants llvm-ar, which the compiler wrapper lacks, and would leave LTO out.
-        ++ pkgs.lib.optional (compiler == "clang" && build_type == "Release") "-DVPP_USE_LTO=ON"
+        # VPP leaves LTO out without a word if CMake's check fails, as with Clang: it wants llvm-ar, which the
+        # compiler wrapper lacks.
+        ++ pkgs.lib.optional (build_type == "Release") "-DVPP_USE_LTO=ON"
         ++ pkgs.lib.optional profiling
           "-DCMAKE_C_FLAGS=-fno-omit-frame-pointer -fno-optimize-sibling-calls";
         # The workers' useful time, printed to stderr at the end (vlib/main.c).
