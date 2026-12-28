@@ -24,6 +24,7 @@ TAS is a separate process that handles TCP on CPUs of its own. Applications reac
 | I3 | Start the control thread on its own CPU, after the packet threads | ✓ | ✓ | [a4d3d9a](https://github.com/rhea-io/stackbench/commit/a4d3d9ad3) |
 | I4 | Let our socket adapters use the library | ✓ | ✓ | [ade72c3](https://github.com/rhea-io/stackbench/commit/ade72c37b) |
 | I5 | Count the CPU time spent on real work | ✓ | ✓ | [514c132](https://github.com/rhea-io/stackbench/commit/514c132af), [4d6b88f](https://github.com/rhea-io/stackbench/commit/4d6b88f3a) |
+| I6 | Build with Clang as well as GCC | ✓ | ✓ | [9266a95](https://github.com/rhea-io/stackbench/commit/9266a9580) |
 | **Improvements** | | | | |
 | P1 | Use 32 MiB each way on a connection | | ✓ | [1d70118](https://github.com/rhea-io/stackbench/commit/1d7011824) |
 
@@ -194,6 +195,11 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **Change:** count the cycles of the rounds that handled something and print them with TAS's own load report. A round of the control thread that only updated connections for congestion control counts just these updates: with many connections nearly every round has one due, but spends its time on looking at empty queues and at connections that aren't. Measurements before [4d6b88f](https://github.com/rhea-io/stackbench/commit/4d6b88f3a) counted such rounds whole, so their figure for the control thread is too high. Only compiled with `USEFUL_CPU`, which our build sets.
 - **Commit:** [514c132](https://github.com/rhea-io/stackbench/commit/514c132af), [4d6b88f](https://github.com/rhea-io/stackbench/commit/4d6b88f3a)
 
+### I6 · Build with Clang as well as GCC
+- **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. TAS answers a packet that belongs to no connection with a reset. If the packet has no time stamp, the authors' code passes on a value it never set, which C leaves undefined: Clang drops the check for the time stamp, and TAS crashes on such a packet.
+- **Change:** `ts_val` in `send_reset()` starts at 0. It is only used when `ts_opt` is set, so only for a packet with a time stamp. GCC's build sends the same packets as before.
+- **Commit:** [9266a95](https://github.com/rhea-io/stackbench/commit/9266a9580)
+
 ## Improvements
 
 ### P1 · Use 32 MiB each way on a connection
@@ -249,4 +255,6 @@ Both versions have them, unless we say otherwise. SPDK can meet the first one, a
 - **Different lengths of the control thread's two queues.** TAS uses the length of the one for the other, too. *Met when* TAS is started with different values for `--nic-rx-len` and `--nic-tx-len`. We set neither.
 - **More than 65,536 connections.** The packet thread keeps their number in 16 bits and mixes them up. *Met when* an application has more than that open at once.
 - **Errors of `epoll_ctl()` and of moves between threads.** A failed `epoll_ctl()` still changes the count of watched sockets. A connection that can't be moved to another thread counts as moved, or the error has no number. *Met when* an application adds a socket twice, removes one it hasn't added, or moves a connection that is just closing.
+- **A failed read from an application's connection to TAS.** TAS looks at the control buffer before it checks that `recvmsg()` succeeded (`tas/slow/appif.c`), and so reads memory it never set. *Met when* TAS is built with assertions, which can then end it. Ours is built without them, and then the value isn't used.
+- **Copies of an `epoll` descriptor.** `tas_dup()`, `tas_dup2()` and `tas_dup3()` release a lock through a pointer that they never set (`lib/sockets/manage_fd.c`). With GCC the application crashes, with Clang its next `epoll` call hangs. *Met when* an application copies the descriptor of a TAS `epoll`. Neither of our adapters does.
 - **Order of writes to shared memory.** TAS's queues rely on the CPU to keep it. *Met when* TAS runs on a CPU that doesn't, such as ARM. Ours are x86.
