@@ -1763,7 +1763,13 @@ void tcp<InetTraits>::tcb::output_one(bool data_retransmit) {
     // if advertised TCP receive window is 0 we may only transmit zero window probing segment.
     // Payload size of this segment is 1. Queueing anything bigger when _snd.window == 0 is bug
     // and violation of RFC
+#ifdef NETSTACKBENCH_FIXED
+    // Data sent again had room when it was new. A window in units of 1 KiB can
+    // say 0 while less than one unit of it is still open.
+    SEASTAR_ASSERT(data_retransmit || _snd.window > 0 || len <= 1);
+#else
     SEASTAR_ASSERT((_snd.window > 0) || ((_snd.window == 0) && (len <= 1)));
+#endif
     queue_packet(std::move(p));
 }
 

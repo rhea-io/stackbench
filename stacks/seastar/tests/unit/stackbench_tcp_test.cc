@@ -926,6 +926,34 @@ void reopening_lost() {
     check_bytes("the ACK that reopens the window lost", o);
 }
 
+// A packet of an answer is lost, then the next one that starts less than 1,024
+// bytes before the edge of the client's window. The ACK up to there says 0,
+// because the window counts in units of 1,024, and asks for that packet again.
+void closed_over_a_loss() {
+    std::signal(SIGABRT, [] (int) {
+        constexpr char message[] = "FAIL: a packet lost at the edge of the window: the server's program ended on an assertion\n";
+        (void)!write(1, message, sizeof(message) - 1);
+        _exit(1);
+    });
+    for (bool tso : {false, true}) {
+        auto o = runs({.tso = tso, .grow = false, .requests = 16, .writes = 0}, 100, [] (int64_t i) {
+            return [=, edge = int64_t(65536), lost = 0] (bool to_client, int64_t number, const segment& g) mutable {
+                if (!to_client) {
+                    edge = std::max(edge, g.ack + g.window * 1024);
+                    return false;
+                }
+                bool now = (lost == 0 && number == 40 + 4 * i) || (lost == 1 && number >= 0 && g.seq > edge - 1024);
+                lost += now;
+                return now;
+            };
+        });
+        auto what = fmt::format("a packet lost at the edge of the window, TSO {}", tso ? "on" : "off");
+        check((what + ": packets").c_str(), o.dropped, 200, 100);
+        check((what + ": waits").c_str(), o.late, 0);
+        check_bytes(what, o);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -946,6 +974,7 @@ int main() {
             window_after_a_timeout();
             write_lost();
             reopening_lost();
+            closed_over_a_loss();
             return failures ? 1 : 0;
         });
     });
