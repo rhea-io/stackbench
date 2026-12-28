@@ -128,6 +128,10 @@ We tested the fixes on one machine, not over a real network card.
 
 None.
 
+## Settings of the network card
+
+gVisor gets its packets through the kernel's driver, as `linux` does, so the card is set the same way: one receive queue with its interrupt on the application's CPU, queues that are rebuilt before each run, and no pause frames. The adaptive interrupts, the rings of 1,024 and the flags `rx_striding_rq` and `rx_no_csum_complete` are as Ubuntu has them. The reasons are in [our settings for Linux](../linux/CHANGES.md).
+
 ## Known faults of the original
 
 `gvisor` still has these faults; `gvisor-fixed` repairs them.
