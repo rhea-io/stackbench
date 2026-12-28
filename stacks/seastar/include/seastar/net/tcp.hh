@@ -363,6 +363,10 @@ private:
             uint32_t limited_transfer = 0;
             uint32_t partial_ack = 0;
             tcp_seq recover;
+#ifdef NETSTACKBENCH_FIXED
+            // From a retransmission timeout until recover is acknowledged.
+            bool timeout_recovery = false;
+#endif
             bool window_probe = false;
             uint8_t zero_window_probing_out = 0;
         } _snd;
@@ -1031,6 +1035,9 @@ void tcp<InetTraits>::respond_with_reset(tcp_hdr* rth, ipaddr local_ip, ipaddr f
 template <typename InetTraits>
 uint32_t tcp<InetTraits>::tcb::data_segment_acked(tcp_seq seg_ack) {
     uint32_t total_acked_bytes = 0;
+#ifdef NETSTACKBENCH_FIXED
+    const uint32_t cwnd = _snd.cwnd;
+#endif
     // Full ACK of segment
     while (!_snd.data.empty()
             && (_snd.unacknowledged + _snd.data.front().p.len() <= seg_ack)) {
@@ -1057,6 +1064,13 @@ uint32_t tcp<InetTraits>::tcb::data_segment_acked(tcp_seq seg_ack) {
         update_cwnd(acked_bytes);
         total_acked_bytes += acked_bytes;
     }
+#ifdef NETSTACKBENCH_FIXED
+    if (_snd.timeout_recovery) {
+        // RFC 5681 3.1: by one SMSS for each ACK, not for each segment.
+        _snd.cwnd = cwnd;
+        update_cwnd(total_acked_bytes);
+    }
+#endif
     return total_acked_bytes;
 }
 
@@ -1405,6 +1419,10 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                     set_retransmit_timer();
                 }
             } else if ((packets_out > 0) && !_snd.data.empty() && seg_len == 0 &&
+#ifdef NETSTACKBENCH_FIXED
+                // RFC 6582 4: after a timeout they are no sign of a new loss.
+                !_snd.timeout_recovery &&
+#endif
                 th->f_fin == 0 && th->f_syn == 0 &&
                 th->ack == _snd.unacknowledged &&
                 uint32_t(th->window << _snd.window_scale) == _snd.window) {
@@ -1432,6 +1450,10 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                     if (seg_ack - 1 > _snd.recover) {
                         _snd.recover = _snd.next - 1;
                         // RFC5681 Step 3.2
+#ifdef NETSTACKBENCH_FIXED
+                        // can_send() adds up what it allows, sent or not.
+                        _snd.limited_transfer = std::min(_snd.limited_transfer, flight_size());
+#endif
                         _snd.ssthresh = std::max((flight_size() - _snd.limited_transfer) / 2, 2 * smss);
                         fast_retransmit();
                     } else {
@@ -1465,6 +1487,11 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                 update_window();
                 do_output_data = true;
             }
+#ifdef NETSTACKBENCH_FIXED
+            if (_snd.unacknowledged > _snd.recover) {
+                _snd.timeout_recovery = false;
+            }
+#endif
         }
         // FIN_WAIT_1 STATE
         if (in_state(FIN_WAIT_1)) {
@@ -2021,6 +2048,9 @@ void tcp<InetTraits>::tcb::retransmit() {
         return;
     }
     retransmit_one();
+#ifdef NETSTACKBENCH_FIXED
+    _snd.timeout_recovery = true;
+#endif
 
     output_update_rto();
 }

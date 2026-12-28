@@ -853,6 +853,43 @@ void late_window() {
     }
 }
 
+// After a timeout cwnd is one segment. It grows by one for each ACK of new
+// data, whatever that covers, and not at all for duplicate ACKs.
+void window_after_a_timeout() {
+    {
+        receiver c;
+        check("packets under way before the timeout", c.send_24(), 24, 24);
+        c.pass(1100 * ms);
+        c.ack(c.sent);
+        check("timeout, then one ACK for all: packets under way", c.packets, 2, 2);
+    }
+    {
+        receiver c;
+        c.arrives = false;
+        c.send(mss);
+        c.pass(1100 * ms);
+        c.send(128 << 10);
+        int packets = 0;
+        for (int i = 0; i < 2; ++i) {
+            c.ack(0);
+            packets += c.packets;
+        }
+        check("timeout with one packet under way, two duplicate ACKs: packets sent", packets, 0);
+    }
+    {
+        receiver c;
+        c.send(6 * mss);
+        int64_t acked = c.got;
+        c.ack(acked);
+        c.ack(acked); // the first of three packets is lost; the server gets more to send after one duplicate ACK
+        c.send(128 << 10);
+        for (int i = 0; i < 3; ++i) {
+            c.ack(acked);
+        }
+        check("four duplicate ACKs with little under way: packets under way", (c.sent - acked) / mss, 8, 8);
+    }
+}
+
 // The client's thread was away, its window is used up and ends inside a
 // segment. It reads and offers 64 KiB again; that ACK is lost, once.
 void reopening_lost() {
@@ -897,6 +934,7 @@ int main() {
             duplicates_without_a_repair();
             one_lost();
             late_window();
+            window_after_a_timeout();
             reopening_lost();
             return failures ? 1 : 0;
         });
