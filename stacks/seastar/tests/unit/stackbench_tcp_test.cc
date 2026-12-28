@@ -890,6 +890,15 @@ void window_after_a_timeout() {
     }
 }
 
+void write_lost() {
+    for (bool grow : {true, false}) {
+        auto o = runs({.grow = grow, .writes = 100}, 100, [] (int64_t i) { return in_a_row(false, 7 * i, 3); });
+        auto what = fmt::format("three packets of a write lost, {}", window(grow));
+        check((what + ", 100 runs: waits").c_str(), o.late, 0);
+        check_bytes(what, o);
+    }
+}
+
 // The client's thread was away, its window is used up and ends inside a
 // segment. It reads and offers 64 KiB again; that ACK is lost, once.
 void reopening_lost() {
@@ -935,6 +944,7 @@ int main() {
             one_lost();
             late_window();
             window_after_a_timeout();
+            write_lost();
             reopening_lost();
             return failures ? 1 : 0;
         });

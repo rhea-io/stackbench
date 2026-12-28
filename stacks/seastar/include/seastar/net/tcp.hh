@@ -1932,6 +1932,10 @@ bool tcp<InetTraits>::tcb::merge_out_of_order() {
     if (_rcv.out_of_order.map.empty()) {
         return merged;
     }
+#ifdef NETSTACKBENCH_FIXED
+    // RFC 5681 4.2: what fills a part of a gap is acknowledged at once, too.
+    merged = true;
+#endif
     for (auto it = _rcv.out_of_order.map.begin(); it != _rcv.out_of_order.map.end();) {
         auto& p = it->second;
         auto seg_beg = it->first;
