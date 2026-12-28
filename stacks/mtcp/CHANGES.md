@@ -11,6 +11,7 @@ Authors' commit: [0463aad5](https://github.com/mtcp-stack/mtcp/commit/0463aad5ec
 | F2 | Keep the newest window when an older ACK arrives late | | ✓ | [f3ebea8](https://github.com/rhea-io/stackbench/commit/f3ebea8ed) |
 | F3 | Forget which bytes the client had once they are acknowledged | | ✓ | [1a43701](https://github.com/rhea-io/stackbench/commit/1a4370195) |
 | F4 | Ignore an ACK that a newer one has overtaken | | ✓ | [fb124b1](https://github.com/rhea-io/stackbench/commit/fb124b174) |
+| F5 | Take a segment that others have overtaken | | ✓ | [8fa3dea](https://github.com/rhea-io/stackbench/commit/8fa3deac6) |
 | **Faults our side avoids** | | | | |
 | A1 | Leave listening sockets and the `epoll` object open until the process ends | ✓ | ✓ | [15e9380](https://github.com/rhea-io/stackbench/commit/15e9380a0) |
 | A2 | Give an accepted connection the server's address | ✓ | ✓ | [2e83702](https://github.com/rhea-io/stackbench/commit/2e83702c4) |
@@ -25,7 +26,7 @@ Authors' commit: [0463aad5](https://github.com/mtcp-stack/mtcp/commit/0463aad5ec
 
 ## Fixes
 
-We ran the same tests on both versions on one machine ([409ee9a](https://github.com/rhea-io/stackbench/commit/409ee9a1b), [992fd3d](https://github.com/rhea-io/stackbench/commit/992fd3dd4)). mTCP's own code answers a simulated client that keeps four reads of 128 KiB open, as the storage server (SPDK) gets them, and every byte is compared. The client offers its receive window as our load generator does: 64 KiB at first, and it never repeats an ACK that says that there is room again. It drops a segment whose time stamp is older than one before, and that fails the test. A round trip takes 0.1 ms. No traffic went over a network card.
+We ran the same tests on both versions on one machine ([409ee9a](https://github.com/rhea-io/stackbench/commit/409ee9a1b), [992fd3d](https://github.com/rhea-io/stackbench/commit/992fd3dd4), [8fa3dea](https://github.com/rhea-io/stackbench/commit/8fa3deac6)). mTCP's own code answers a simulated client that keeps four reads of 128 KiB open, as the storage server (SPDK) gets them, and every byte is compared. The client offers its receive window as our load generator does: 64 KiB at first, and it never repeats an ACK that says that there is room again. It drops a segment whose time stamp is older than one before, and that fails the test. A round trip takes 0.1 ms. mTCP is compiled for these tests with the flags of the installed library: `-O3`, without assertions ([ba7d5a4](https://github.com/rhea-io/stackbench/commit/ba7d5a4ad)). No traffic went over a network card.
 
 ### F1 · Send a reply that is written while the last one leaves
 - **Needed by:** SPDK, and the key-value stores memcached and masstree, the web server h2o and the name server Knot when several requests are open on one connection.
@@ -93,6 +94,23 @@ We ran the same tests on both versions on one machine ([409ee9a](https://github.
 - **Side effect:** one comparison for each ACK. What an overtaken ACK says about bytes behind a gap (SACK) isn't read.
 - **Upstream:** [not fixed](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/tcp_in.c).
 - **Commit:** [fb124b1](https://github.com/rhea-io/stackbench/commit/fb124b174)
+
+### F5 · Take a segment that others have overtaken
+- **Needed by:** above all SPDK. A client that writes 128 KiB blocks sends many segments at once, and the network can deliver them in another order. The other four applications can meet it when a client has several requests open on one connection.
+- **Why we repair it:** it goes against [RFC 7323, section 4.3](https://www.rfc-editor.org/rfc/rfc7323#section-4.3), which takes a time stamp as the reference only from a segment that begins at or before the last ACK sent, and SPDK's writes meet it without any loss.
+- **Problem:** the server drops a segment that arrives late, and waits until the client sends it again, about 200 ms.
+- **Reason:** mTCP drops a segment whose time stamp is older than its reference, and takes that reference from [every segment](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/tcp_in.c#L143), also from one beyond a gap. The missing segment left earlier. If the clock of 1 ms has moved on in between, it looks too old.
+- **Change:** take the stamp only from a segment that begins at the next expected byte or before it. The RFC says that this byte differs from the last ACK sent only while ACKs are delayed, and mTCP sends its ACKs in the round in which the data came. Really old duplicates are still dropped.
+- **Test:** the fourth request arrives before the third, which left two ticks earlier, and nothing is lost. We also ran the TCP of our load generator against mTCP's code, with half reads and half writes and 1 % of the client's segments up to 0.1 ms late.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Longest time without data, one late request | 199.8 ms | 0.1 ms |
+  | Runs with a pause of about 200 ms, our load generator's TCP | 46 of 60 | 0 of 60 |
+
+- **Side effect:** one comparison for each segment. While a segment is missing, mTCP's ACKs echo the stamp of the last one in order, not of the newest, as the RFC asks.
+- **Upstream:** [not fixed](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/tcp_in.c).
+- **Commit:** [8fa3dea](https://github.com/rhea-io/stackbench/commit/8fa3deac6)
 
 ## Faults our side avoids
 
@@ -174,7 +192,7 @@ The two adapters between applications and mTCP do this with `mtcp` and with `mtc
 
 ## Known faults of the original
 
-`mtcp` keeps F1, F2, F3, F4 and the limit of 8 MiB in P1. Our runs notice a connection that stands still. No reply had a wrong byte in the tests of either version.
+`mtcp` keeps F1, F2, F3, F4, F5 and the limit of 8 MiB in P1. Our runs notice a connection that stands still. No reply had a wrong byte in the tests of either version.
 
 ## Known faults we don't repair
 
@@ -185,8 +203,8 @@ Both versions have these. We called the authors' functions directly, used the si
 - **Closed listening and `epoll` sockets are freed while mTCP's thread still uses them.** An application meets this if it closes one before mTCP has ended. Our adapters leave them open (A1). A closed listening socket also keeps its port and the connections nobody has accepted.
 - **A lost ACK costs 500 ms if it was the one that reopens the client's closed window.** All bytes arrive and are right: mTCP asks again after that time. A client meets this if it fills its window and that one packet is lost.
 - **Several lost segments wait for the timer.** When mTCP comes to a byte that the client already has, it skips all that wait behind it. With two lost segments the longest pause was 3 ms, and all bytes were right. A client meets this if it reports what it has behind a gap (SACK).
-- **mTCP agrees to SACK but never sends a block.** A client that uses SACK then waits for its timer: about 200 ms for each lost segment of its own, and seconds if its first packet (SYN) was lost too. All bytes arrive and are right, and the connection goes on. [RFC 2018, section 4](https://www.rfc-editor.org/rfc/rfc2018#section-4), leaves it to the receiver to send blocks, and the authors' [comment](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/include/mtcp.h#L53) says that only the receiving side is implemented. A client meets this if it uses SACK and data on its way to the server is lost.
-- **A client's data that arrives late is dropped; repair to follow in `mtcp-fixed`.** mTCP takes the time stamp to compare with also from packets beyond a gap, which [RFC 7323, section 4.3](https://www.rfc-editor.org/rfc/rfc7323#section-4.3), doesn't do. A packet that others have overtaken then looks too old. The client sends it again after about 200 ms, and all bytes are right. A client meets this without any loss if two of its packets change places; SPDK's writes are long enough for it. Simulated, with 1 % of the client's packets up to 0.1 ms late: 26 of 30 runs paused.
+- **mTCP agrees to SACK but never sends a block.** A client that uses SACK then waits for its timer: about 200 ms for each lost segment of its own, and seconds if its first packet (SYN) was lost too. All bytes arrive and are right, and the connection goes on. [RFC 2018, section 4](https://www.rfc-editor.org/rfc/rfc2018#section-4), leaves it to the receiver to send blocks, and the authors' [comment](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/include/mtcp.h#L53) says that only the receiving side is implemented. A client meets this if it uses SACK and data on its way to the server is lost, with `mtcp` also if it only arrives late (F5).
+- **An old packet that arrives a second time can make a late one look too old.** mTCP takes the time stamp to compare with before it checks whether the packet lies in the window. We only read this in the code and haven't shown it. A client meets this if the network delivers one of its packets twice and another one late; it then sends the late one again after about 200 ms.
 - **The timeout grows with each of several pauses in a row,** because mTCP measures round trips also from packets that it sent again. If that takes longer than `tcp_timeout`, 30 s in our settings, mTCP closes the connection although the client still answers. We saw it with 10 % of the packets lost and 40 % out of order. A client meets this if packets sent again, or their ACKs, are lost again and again.
 - **The edge of the offered window can move back,** by less than 128 bytes, or 1,024 with 32 MiB. A client meets this if it drops data or resets the connection when that happens.
 - **The window is wrong for a client that doesn't ask for window scaling.** mTCP scales it anyway, so such a client sees only a small part of it.
