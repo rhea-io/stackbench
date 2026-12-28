@@ -14,6 +14,7 @@ Authors' release: [v2.0](https://github.com/F-Stack/f-stack/tree/v2.0). Settings
 | I2 | Give the network card the same queue capacity as the other stacks | ✓ | ✓ | [a030e09](https://github.com/rhea-io/stackbench/commit/a030e09b7) |
 | I3 | Let one application thread drive the network loop | ✓ | ✓ | [27b87cc](https://github.com/rhea-io/stackbench/commit/27b87cc54) |
 | I4 | Build with Clang as well as GCC | ✓ | ✓ | [8aab6b6](https://github.com/rhea-io/stackbench/commit/8aab6b6bc) |
+| I5 | End a run without packet buffers with an error | ✓ | ✓ | [aa75b78](https://github.com/rhea-io/stackbench/commit/aa75b7868), [56642f0](https://github.com/rhea-io/stackbench/commit/56642f0ea), [d938c92](https://github.com/rhea-io/stackbench/commit/d938c9283), [f49ce6b](https://github.com/rhea-io/stackbench/commit/f49ce6b93) |
 | **Improvements** | none | | | |
 
 ## Fixes
@@ -87,6 +88,11 @@ The TCP is that of the package's own library, built as it is installed: `-O3 -ma
 - **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. Clang rejects a few of the authors' options and warns about sources that GCC accepts.
 - **Change:** in the build files, for Clang alone, leave out three optimization options and two built-in macros, turn off two warnings that are off for GCC too, and keep six further warnings nonfatal, each by its name. The authors' sources are unchanged, and GCC's machine code is the same as before.
 - **Commit:** [8aab6b6](https://github.com/rhea-io/stackbench/commit/8aab6b6bc)
+
+### I5 · End a run without packet buffers with an error
+- **Reason:** when F-Stack finds no packet buffer, it drops the packet or even the connection and says nothing. Such a run would look like a good one.
+- **Change:** this is ours, not the authors', and it only counts. When the server ends, it prints how often there was no buffer to send with, no mbuf, page or cluster of FreeBSD's own, or nothing for the network card to receive into, also if that is 0. Packets that the card drops because a queue is full are not part of it. Only what has already failed is counted, so a request costs no instruction more. If it happened, the server ends with exit status 97, which no server uses for anything else. Three ends don't get there. If the server leaves a connection open, it ends with another error, without the line. On a second SIGTERM h2o leaves at once with 1. An error of the application's own comes before 97. If FreeBSD's own clusters ran out, a write would wait for one and never end. That takes 64 Mi of them (128 GiB), which our loads don't reach.
+- **Commits:** [aa75b78](https://github.com/rhea-io/stackbench/commit/aa75b7868), [56642f0](https://github.com/rhea-io/stackbench/commit/56642f0ea) (test), [d938c92](https://github.com/rhea-io/stackbench/commit/d938c9283) (adapters), [f49ce6b](https://github.com/rhea-io/stackbench/commit/f49ce6b93) (exit status)
 
 ## Improvements
 
