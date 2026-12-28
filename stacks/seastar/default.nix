@@ -22,7 +22,7 @@ let
         # latency_trace has no part here: DPDK's trace patch is for 25.07.
         dpdk = libs.makeDPDK { version = "26.03"; inherit compiler profiling sanitizer build_type; };
       in
-      stdenv.mkDerivation {
+      stdenv.mkDerivation (finalAttrs: {
         pname = "seastar${pkgs.lib.optionalString fixed "-fixed"}";
         version = "0-unstable-7cbf032d";
         # Vendored scylladb/seastar (upstream.json).
@@ -71,6 +71,44 @@ let
           inherit dpdk fixed;
           cxxStandard = 23;
           nativeAllocatorSymbols = ./native-allocator-symbols.map;
+          # Our two tests of the repairs, compiled as this library and linked to it: simulated, without hugepages, a
+          # network card or /sys. On the original each must fail with its own message.
+          # nix build .#stacks.seastar.{default,fixed}.tests.simulated
+          tests.simulated = stdenv.mkDerivation {
+            pname = "${finalAttrs.pname}-simulated-tests";
+            inherit (finalAttrs) version;
+            src = pkgs.lib.fileset.toSource {
+              root = ./tests/unit;
+              fileset = pkgs.lib.fileset.unions [ ./tests/unit/stackbench_mlx5_test.cc ./tests/unit/stackbench_tcp_test.cc ];
+            };
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ finalAttrs.finalPackage ];
+            # Seastar's seastar.pc puts the prefix before Nix's libdir, which has it already.
+            PKG_CONFIG_SEASTAR_LIBDIR = "${finalAttrs.finalPackage}/lib";
+            NIX_ENFORCE_NO_NATIVE = 0;
+            hardeningDisable = [ "all" ];
+            buildPhase = ''
+              for t in mlx5 tcp; do
+                $CXX -std=c++23 ${libs.buildType.cflags build_type} -DNDEBUG -w -rdynamic -o $t stackbench_''${t}_test.cc $(pkg-config --cflags --libs seastar libdpdk) -ldl
+              done
+            '';
+            doCheck = true;
+            checkPhase = ''
+              mkdir hugepages
+              mlx5="./mlx5 --reactor-backend linux-aio --network-stack native --dpdk-pmd --smp 1 --memory 512M
+                --hugepages $PWD/hugepages --lro off --mtu 1500"
+            '' + (if fixed then ''
+              $mlx5 2>&1 | tee mlx5.log
+              ./tcp 2>&1 | tee tcp.log
+            '' else ''
+              for t in "$mlx5" ./tcp; do
+                log=$(echo $t | cut -d" " -f1).log
+                if $t > $log 2>&1; then echo "$t passes on the original" >&2; exit 1; fi
+                grep 'FAIL: ' $log
+              done
+            '');
+            installPhase = "install -Dm644 *.log -t $out";
+          };
           stackbenchBuild = libs.buildType.follows {
             inherit build_type profiling;
             source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (Seastar's own flags are for its Dev, Sanitize and Fuzz types)";
@@ -82,7 +120,7 @@ let
           license = pkgs.lib.licenses.asl20;
           platforms = [ "x86_64-linux" ];
         };
-      };
+      });
 in
 {
   inherit makeSeastar;
