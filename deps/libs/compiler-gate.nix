@@ -1,15 +1,16 @@
 # No program mixes compilers (compiler_gate.py). Reads the programs' .drv files and builds none of them.
-# sets: { gcc, clang } = { <label> = program; }; a program whose stack refuses the compiler is not in the set.
+# sets: { gcc, clang } = { <label> = program; }; every label must evaluate in both sets.
 { pkgs, sets }:
 let
   inherit (pkgs) lib;
-  drvOf = program: builtins.tryEval (builtins.unsafeDiscardOutputDependency program.drvPath);
 in
 pkgs.runCommand "compiler-gate"
 {
   __structuredAttrs = true;
   sets = builtins.mapAttrs
-    (_: programs: builtins.mapAttrs (_: drv: drv.value) (lib.filterAttrs (_: drv: drv.success) (builtins.mapAttrs (_: drvOf) programs)))
+    (compiler: builtins.mapAttrs (label: program:
+      builtins.addErrorContext "compiler gate: ${compiler}.${label}"
+        (builtins.unsafeDiscardOutputDependency program.drvPath)))
     sets;
   # What nixpkgs builds with its own GCC, whichever compiler the set has: libraries, tools, and evalsync's
   # Python environment. Caladan's rdma-core-private-headers is rdma-core's configure step, no code.
@@ -30,5 +31,6 @@ pkgs.runCommand "compiler-gate"
   ];
   nativeBuildInputs = [ pkgs.python3 ];
 } ''
+  set -o pipefail
   python3 -I ${./compiler_gate.py} "$NIX_ATTRS_JSON_FILE" | tee "$out"
 ''

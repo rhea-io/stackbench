@@ -81,7 +81,9 @@
         ntcpLineTables = rustflags: stack: stack // {
           makeNtcp = options:
             let shim = stack.makeNtcp options; in
-            assert pkgs.lib.assertMsg (shim.CARGO_PROFILE_RELEASE_DEBUG == "0")
+            # RelWithDebInfo already emits and checks Rust debug info. Keep Cargo's measured flags here too.
+            if options.build_type == "RelWithDebInfo" then shim.overrideAttrs { RUSTFLAGS = rustflags; }
+            else assert pkgs.lib.assertMsg (shim.CARGO_PROFILE_RELEASE_DEBUG == "0")
               "benchmarks-symbols: ntcp's line tables are for Release only";
             shim.overrideAttrs (final: old: {
               RUSTFLAGS = rustflags;
@@ -131,8 +133,8 @@
             (libs.selectStdenv args);
         };
 
-        # pkgs for the libs of a debugInfo set. clang's -g changes code (19.1.7: ten functions of
-        # Knot's Seastar), -gline-tables-only doesn't: without variables, with every line and
+        # pkgs for the libs of a debugInfo set. For Knot's Seastar, Clang 19.1.7's -g changes
+        # ten functions and -gline-tables-only preserves them: without variables, with every line and
         # inlined call (whose function's name lacks its namespace and parameters). It replaces the
         # -g that deps/libs/native gives each compiler wrapper.
         clangLineTables = pkgs // {
@@ -222,7 +224,13 @@
             # Every benchmark links its C++ library, built for the same CPU.
             evalsync = import ./frameworks/evalsync {
               inherit pkgs pyproject-nix uv2nix pyproject-build-systems;
-              stdenv = libs.selectStdenv { };
+              # Even line tables change Clang 19's code in sync.pb.cc. Match the twin's switch
+              # in the measured library too, then let the usual fixup strip it.
+              stdenv =
+                let env = libs.selectStdenv { }; in
+                if compiler == "clang" && !debugInfo then
+                  pkgs.stdenvAdapters.addAttrsToDerivation { NIX_CFLAGS_COMPILE = "-gline-tables-only"; } env
+                else env;
             };
             ix = import ./stacks/ix { inherit pkgs libs; };
             mtcp = import ./stacks/mtcp { inherit pkgs libs; };
@@ -250,6 +258,7 @@
         native = stacksFor null false "gcc";
         inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack rdma;
 
+        tableBackends = [ "linux" "gvisor" "ntcp" "caladan" "seastar" "fstack" "mtcp" "iip" "demikernel" "ix" "tas" "vpp" ];
         fixedStacks = [ "caladan" "demikernel" "fstack" "gvisor" "iip" "ix" "mtcp" "seastar" "tas" ];
         fixedNames = map (stack: "${stack}-fixed") fixedStacks;
         # Everything a run builds, of one build type (libs.buildType: the run's
@@ -294,7 +303,7 @@
             # The programs of a benchmark table, recorded with perf: benchmarks.<application>.<stack>'s
             # bin/<program>.
             tablePrograms = { masstree = "mtd"; memcached = "memcached"; h2o = "h2o"; spdk = "nvmf_tgt_userspace"; knot = "knot-bench"; };
-            tableStacks = [ "linux" "gvisor" "ntcp" "caladan" "seastar" "fstack" "mtcp" "iip" "demikernel" "ix" "tas" "vpp" ] ++ fixedNames;
+            tableStacks = tableBackends ++ fixedNames;
             fixedPrograms = (tree (inputs // { fixed = true; }) build_type).lib;
             measuredPrograms = lib.mapAttrs (app: variants: variants // lib.genAttrs fixedNames
               (name: fixedPrograms.${app}.${lib.removeSuffix "-fixed" name})) { inherit masstree memcached h2o spdk knot; };
@@ -538,26 +547,21 @@
               fixed = make { inherit build_type; inherit (libs) compiler; fixed = true; };
             };
             ntcpBuild = ntcpStack.makeBuild { inherit build_type; inherit (libs) compiler; };
-          in
-          {
-            inherit tests benchmarks-trace benchmarks-symbols benchmarks-symbols-of;
-            # nix build .#launch.masstree.linux: how a cell starts on a server (launch)
-            inherit launch;
 
             stacks = {
-              gvisor = stackOf gvisor.makeGvisor;
+              gvisor = stackWithFixed gvisor.makeGvisor;
               # nix build .#stacks.{ix,seastar,tas}.{default,fixed}.tests.simulated
               ix = stackWithFixed ix.makeIX;
               mtcp = stackWithFixed mtcp.makeMTCP;
               tas = stackWithFixed tas.makeTAS;
               caladan = stackWithFixed caladan.makeCaladan;
               seastar = stackWithFixed seastar.makeSeastar;
-              iip = stackOf iip.makeIIP;
+              iip = stackWithFixed iip.makeIIP;
               vpp = stackOf vpp.makeVPP;
-              fstack = stackOf fstack.makeFStack;
-              demikernel = stackOf demikernel.makeDemikernel;
+              fstack = stackWithFixed fstack.makeFStack;
+              demikernel = stackWithFixed demikernel.makeDemikernel;
               # the shim and ntcp's DPDK example of the type
-              ntcp = { default = ntcpBuild.shim; make = ntcpStack.makeNtcp; } // builtins.removeAttrs ntcpBuild [ "shim" ];
+              ntcp = { default = ntcpBuild.shim; inherit (stackOf ntcpStack.makeNtcp) make; } // builtins.removeAttrs ntcpBuild [ "shim" ];
               rdma = stackOf rdma.makeRdma;
             };
 
@@ -565,6 +569,8 @@
               evalsync = evalsync.combined;
               stack-executor = {
                 inherit (stack-executor) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp rdma;
+                # nix build .#frameworks.stack-executor.demikernel-fixed.tests.lifecycle
+                demikernel-fixed = stack-executor.makeStackExecutor { backend = "demikernel"; fixed = true; };
                 make = stack-executor.makeStackExecutor;
               };
               libevent-mux = {
@@ -582,16 +588,17 @@
                 inherit (haproxy) default linux gvisor tas vpp fstack seastar mtcp ix demikernel caladan ntcp stock source tests;
                 make = haproxy.makeHaproxy;
               };
-              knot = {
-                inherit (knot) default linux ix mtcp tas caladan seastar vpp iip fstack demikernel gvisor ntcp stock tests;
-                make = knot.makeKnot;
-              };
               clickhouse = {
                 inherit (clickhouse) default linux ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor ntcp source;
                 stock = clickhouse.stockReference;
                 make = clickhouse.makeClickHouse;
               };
               inherit tensorflow-serving manticore;
+            } // lib.mapAttrs (app: variants: lib.attrsets.unionOfDisjoint variants (lib.getAttrs fixedNames measuredPrograms.${app})) {
+              knot = {
+                inherit (knot) default linux ix mtcp tas caladan seastar vpp iip fstack demikernel gvisor ntcp stock tests;
+                make = knot.makeKnot;
+              };
               masstree = {
                 inherit (masstree) default gvisor ix mtcp tas caladan seastar vpp iip fstack demikernel linux ntcp ntcp-rx-poll-window rdma lyco epoll_uring stock;
                 make = masstree.makeMasstree;
@@ -610,10 +617,75 @@
               };
             };
 
+          in
+          {
+            inherit stacks frameworks benchmarks tests benchmarks-trace benchmarks-symbols benchmarks-symbols-of;
+            checks = {
+              application-compilers = applicationCompilers libs build_type benchmarks;
+              fstack-fixed = import ./tests/selftest/fstack-fixed.nix { inherit pkgs measuredPrograms; };
+              mtcp-fixed = import ./tests/selftest/mtcp-fixed.nix { inherit pkgs measuredPrograms; };
+              caladan = measuredPrograms.masstree.caladan.backendLibs.tests.faults;
+              caladan-fixed = measuredPrograms.masstree.caladan-fixed.backendLibs.tests.faults;
+            };
+            # nix build .#launch.masstree.linux: how a cell starts on a server (launch)
+            inherit launch;
+
             lib = {
               inherit measuredPrograms stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot haproxy;
             };
           };
+
+        # The other four applications have their own compiler policies. Check the named programs
+        # against their factories and the wrappers of their cores and adapters, without building them.
+        # TF Serving's variant replays its Bazel link, and ClickHouse's stock copies its core.
+        applicationCompilers = libs: build_type: benchmarks:
+          let
+            check = app: variants:
+              let
+                programs = removeAttrs variants [ "make" "tests" "source" "model" "client" ];
+                names = [ "default" "stock" ] ++ (if app == "haproxy" then lib.remove "iip" tableBackends else tableBackends);
+                checkProgram = name: program:
+                  let
+                    label = "${libs.compiler}.${build_type}.${app}.${name}";
+                    backend = if name == "default" then "linux" else name;
+                    stock = name == "stock";
+                    tf = app == "tensorflow-serving";
+                    followsTree = if app == "haproxy" then backend != "seastar"
+                      else builtins.elem backend [ "caladan" "demikernel" "fstack" "ix" "ntcp" ];
+                    adapterCC = (libs.selectStdenv { compiler = if followsTree then libs.compiler else "clang"; }).cc;
+                    coreCC = if app == "haproxy" then adapterCC else (libs.native.stdenv
+                      (if app == "clickhouse" then pkgs.llvmPackages_21.stdenv else pkgs.llvmPackages_18.stdenv)).cc;
+                    core = if tf then variants.stock.build else if app == "clickhouse" && stock then program.core else program;
+                    owner = if tf then program.ownerCore else program;
+                    find = layer: pred: lib.findSingle pred (throw "${label}: missing ${layer}") (throw "${label}: multiple ${layer} inputs");
+                    mux = find "socket-mux" (input: input ? stackbenchLayers) owner.buildInputs;
+                    adapter = builtins.head mux.joined;
+                    executor = find "stack-executor" (input: input ? stackbench_backend) adapter.propagatedBuildInputs;
+                    dpdk = if tf then owner.dpdk else program.custom_dpdk;
+                    layers = [ adapter executor mux.custom_dpdk dpdk ] ++ lib.optional (backend != "linux") mux.backendLibs
+                      ++ lib.optional tf owner;
+                  in
+                  assert lib.assertMsg (program.stackbenchVariantBuild.requested == libs.buildType.name build_type
+                    && (if stock then program.drvPath != variants.linux.drvPath else
+                      program.backend == backend && program.drvPath == (variants.make { inherit backend; }).drvPath))
+                    "${label}: wrong build type, backend or factory result";
+                  assert lib.assertMsg (core.stdenv.cc.drvPath == coreCC.drvPath) "${label}: wrong core compiler";
+                  assert lib.assertMsg (stock || (adapter.stackbench_backend == backend && executor.stackbench_backend == backend
+                    && lib.all (layer: layer.stdenv.cc.drvPath == adapterCC.drvPath) layers))
+                    "${label}: wrong socket-mux backend or compiler";
+                  {
+                    drv = builtins.unsafeDiscardStringContext program.drvPath;
+                    core = coreCC.name;
+                    adapter = if stock then null else adapterCC.name;
+                  };
+              in
+              assert lib.assertMsg (builtins.attrNames programs == lib.sort builtins.lessThan names)
+                "${app}: unexpected variants ${builtins.toJSON (builtins.attrNames programs)}";
+              assert lib.assertMsg ((variants.make { }).drvPath == variants.linux.drvPath) "${app}: factory default is not Linux";
+              lib.mapAttrs checkProgram programs;
+          in
+          pkgs.writeText "application-compilers.json" (builtins.toJSON (lib.mapAttrs check
+            (lib.getAttrs [ "haproxy" "clickhouse" "manticore" "tensorflow-serving" ] benchmarks)));
 
         # The release tree is the flake's own; buildTypes.<name> is each type's.
         trees = builtins.mapAttrs (_: tree native) libs.buildType.switch;
@@ -622,17 +694,17 @@
         machines = builtins.listToAttrs (map
           (cpu: { name = cpu; value = builtins.mapAttrs (_: tree (stacksFor cpu false "gcc")) libs.buildType.switch // { clang = clangOf cpu; }; })
           [ "skylake-avx512" "broadwell" ]);
-        # The programs beside GCC's that Clang compiles: clang.<build type>. Not the four applications
-        # whose Nix files pin compilers of their own, nor the live tests, which take them.
+        # clang.<build type> selects Clang throughout the five table programs. The other applications
+        # retain their own toolchain APIs and core pins. Live tests belong to the default tree.
         clangStacks = machine: stacksFor machine false "clang";
         clangTrees = machine: builtins.mapAttrs (_: tree (clangStacks machine)) libs.buildType.switch;
         clangOf = machine: builtins.mapAttrs
           (_: set: {
-            inherit (set) stacks frameworks benchmarks-trace benchmarks-symbols benchmarks-symbols-of launch;
-            benchmarks = lib.genAttrs apps (app: set.benchmarks.${app});
+            inherit (set) stacks frameworks benchmarks benchmarks-trace benchmarks-symbols benchmarks-symbols-of launch checks;
             deps = { inherit ((clangStacks machine).libs) dpdk dpdk2603; };
           })
           (clangTrees machine);
+        clang = clangOf null;
         release = trees.release;
 
       in
@@ -649,31 +721,28 @@
 
           # nix build .#buildTypes.relwithdebinfo.benchmarks.h2o.ntcp
           buildTypes = trees;
-          inherit machines;
-          clang = clangOf null;
+          inherit machines clang;
 
           deps = {
             dpdk = libs.dpdk;
           };
         };
 
-        checks.compilers = import ./deps/libs/compiler-gate.nix {
-          inherit pkgs;
-          sets = builtins.mapAttrs
-            (_: lib.concatMapAttrs (type: set: lib.concatMapAttrs
-              (app: variants: lib.mapAttrs' (stack: lib.nameValuePair "${type}.${app}.${stack}")
-                (removeAttrs set.benchmarks.${app} [ "make" "tests" ] // lib.filterAttrs (stack: _: lib.hasSuffix "-fixed" stack) variants))
-              set.lib.measuredPrograms))
-            { gcc = trees; clang = clangTrees null; };
+        checks = release.checks // lib.mapAttrs' (name: lib.nameValuePair "${name}-clang") clang.release.checks // {
+          compilers = import ./deps/libs/compiler-gate.nix {
+            inherit pkgs;
+            # Walk the public variants of the five table programs, including default and stock.
+            sets =
+              assert lib.assertMsg (lib.unique apps == apps && lib.unique fixedStacks == fixedStacks)
+                "compiler gate: duplicate application or fixed stack";
+              builtins.mapAttrs
+                (_: lib.concatMapAttrs (type: set: lib.concatMapAttrs
+                  (app: variants: lib.mapAttrs' (stack: lib.nameValuePair "${type}.${app}.${stack}")
+                    (removeAttrs variants [ "make" "tests" ]))
+                  (lib.getAttrs apps set.benchmarks)))
+                { gcc = trees; inherit clang; };
+          };
         };
-        checks.fstack-fixed = import ./tests/selftest/fstack-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
-        checks.mtcp-fixed = import ./tests/selftest/mtcp-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
-        checks.mtcp-fixed-clang = import ./tests/selftest/mtcp-fixed.nix {
-          inherit pkgs;
-          inherit ((clangTrees null).release.lib) measuredPrograms;
-        };
-        checks.caladan = release.lib.measuredPrograms.masstree.caladan.backendLibs.tests.faults;
-        checks.caladan-fixed = release.lib.measuredPrograms.masstree.caladan-fixed.backendLibs.tests.faults;
         # packages must contain only derivations (for nix flake check)
         packages = {
           workloads-table = pkgs.writeText "workloads.md" (lib.concatMapStrings table ([ "common" ] ++ apps));
