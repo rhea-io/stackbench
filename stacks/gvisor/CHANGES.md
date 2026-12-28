@@ -128,6 +128,12 @@ We tested the fixes on one machine, not over a real network card.
 
 None.
 
+## Waiting for packets
+
+Both versions keep gVisor's direct `ppoll` call in `BlockingPollUntilStopped`. While waiting for a packet, the receiver can keep a Go processor slot that another goroutine needs. On amd64, gVisor's `BlockingPoll` makes the same system call and gives up the slot when it enters the kernel. In two experiments with masstree on one core, using `BlockingPoll` increased mean throughput by 7.9% and 8.1%. Each experiment used five starts per version, 256 connections and one open request per connection.
+
+Go can use more processor slots on a multi-core server by raising `GOMAXPROCS` at launch without changing gVisor. Our launcher sets it to the number of application cores. In the eight-core experiment, using 16 slots and one receive processor per packet socket increased throughput by 32.5% with the original call. That result includes both settings.
+
 ## Settings of the network card
 
 gVisor gets its packets through the kernel's driver, as `linux` does, so the card is set the same way: one receive queue with its interrupt on the application's CPU, queues that are rebuilt before each run, and no pause frames. The adaptive interrupts, the rings of 1,024 and the flags `rx_striding_rq` and `rx_no_csum_complete` are as Ubuntu has them. The reasons are in [our settings for Linux](../linux/CHANGES.md).
