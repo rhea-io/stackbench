@@ -73,18 +73,19 @@
             (args // { passthru = (args.passthru or { }) // { joined = args.paths; }; });
         };
 
-        # ntcp of a debugInfo set: libs.native.rustflags (the shim's RUSTFLAGS) carry the
-        # line tables. Not the Cargo profile's debug level: Cargo hashes that into -C
-        # metadata (crate disambiguators, so symbol names and the fat-LTO object's
-        # function order) and sets DEBUG, for which cc-rs builds ntcp-io-dpdk's shim.c
-        # with frame pointers. RUSTFLAGS reach the target's crates only and stay out of
-        # the hash; the status file's "build" still reports Cargo's profile (debug false).
-        ntcpLineTables = stack: stack // {
+        # Cargo hashes RUSTFLAGS into -C extra-filename. In fat LTO that can swap
+        # the order of two crates of the same name (memchr from std and from Cargo).
+        # Keep the measured flags and let the Nix rustc wrapper add the line tables.
+        # Changing the profile instead also changes crate IDs and makes cc-rs build
+        # ntcp-io-dpdk's shim.c with frame pointers.
+        ntcpLineTables = rustflags: stack: stack // {
           makeNtcp = options:
             let shim = stack.makeNtcp options; in
             assert pkgs.lib.assertMsg (shim.CARGO_PROFILE_RELEASE_DEBUG == "0")
               "benchmarks-symbols: ntcp's line tables are for Release only";
-            shim.overrideAttrs (old: {
+            shim.overrideAttrs (final: old: {
+              RUSTFLAGS = rustflags;
+              NIX_RUSTFLAGS = "-C debuginfo=line-tables-only";
               postBuild = old.postBuild + ''
                 $AR p "$archive" "$(cat rust-objects)" > lto.o
                 [[ $($READELF -S -W lto.o) == *" .debug_info "* ]] || { echo "the fat-LTO object has no debug info" >&2; exit 1; }
@@ -93,7 +94,8 @@
               passthru = old.passthru // {
                 stackbenchBuild = old.passthru.stackbenchBuild // {
                   debug = true;
-                  source = old.passthru.stackbenchBuild.source + ", RUSTFLAGS=${shim.RUSTFLAGS}, unstripped (flake.nix benchmarks-symbols)";
+                  source = old.passthru.stackbenchBuild.source
+                  + ", RUSTFLAGS=${final.RUSTFLAGS}, NIX_RUSTFLAGS=${final.NIX_RUSTFLAGS}, unstripped (flake.nix benchmarks-symbols)";
                 };
               };
             });
@@ -231,7 +233,9 @@
                     };
                   }))
               else demikernelOf libs;
-            ntcpStack = if debugInfo then ntcpLineTables ntcpOf else ntcpOf;
+            ntcpStack =
+              if debugInfo then ntcpLineTables (stacksFor machine false compiler).libs.native.rustflags ntcpOf
+              else ntcpOf;
             rdma = import ./stacks/rdma { inherit pkgs libs ntcp xylem-rdma; };
             symbols = if debugInfo then null else stacksFor machine true compiler;
           }
@@ -298,7 +302,7 @@
             # application, socket-mux or libevent-mux, stack-executor, the stack's library and
             # daemons, DPDK with its mlx5 PMD, masstree's jemalloc, SPDK, Knot's core, Rust and Go
             # code) built as this tree's, plus debug info (C/C++: the compiler wrapper's -g, or
-            # clangLineTables; Rust: RUSTFLAGS -C debuginfo=line-tables-only; Go: its DWARF kept),
+            # clangLineTables; Rust: ntcpLineTables and demikernelWithDebugInfo; Go: its DWARF kept),
             # unstripped, for perf's symbol, srcline and inline views. The code is this tree's: no
             # optimisation level, frame pointers, sibling-call or profiling switch differs (call
             # stacks come from LBR, perf record --call-graph lbr, so no frame pointers are needed).
