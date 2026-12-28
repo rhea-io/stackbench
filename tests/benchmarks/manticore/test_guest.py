@@ -177,11 +177,11 @@ FAKE_SEARCHD = textwrap.dedent('''\
                 answer = bodies["wrong"]
             out = answer.encode()
             close = headers.get("connection", "").lower() == "close"
-            conn.sendall(b"HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: "
-                         + str(len(out)).encode() + b"\\r\\n\\r\\n" + out)
-            with lock:
+            with lock:  # counted first: who has the answer may read the statistics at once
                 owner["received_bytes"] += len(line) + len(data) + 100
                 owner["sent_bytes"] += len(out) + 60
+            conn.sendall(b"HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: "
+                         + str(len(out)).encode() + b"\\r\\n\\r\\n" + out)
             if close:
                 if os.environ.get("FAKE_KEEP_OPEN"):
                     time.sleep(3)
