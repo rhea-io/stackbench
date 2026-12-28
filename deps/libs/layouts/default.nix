@@ -23,7 +23,12 @@ let
   recorder = bintools: pkgs.runCommand "recording-ld" { } ''
     mkdir -p $out/bin
     substitute ${bintools}/bin/ld $out/bin/ld --replace-fail ${bintools.bintools}/bin/ld '${tool} record ${bintools.bintools}/bin/ld'
-    chmod +x $out/bin/ld
+    # rustc has gcc take the LLD of its toolchain: the next one where gcc looks.
+    echo 'for dir in ''${COMPILER_PATH//:/ }; do
+      [ $dir/ld.lld -ef $0 ] || [ ! -x $dir/ld.lld ] || exec ${tool} record $dir/ld.lld "$@"
+    done; exit 1' > $out/bin/ld.lld
+    sed -i '1i #!${pkgs.runtimeShell}' $out/bin/ld.lld
+    chmod +x $out/bin/ld{,.lld}
   '';
 
   # The package's own build as far as its links, with the package's store path as its $out: the compiler's seed, the

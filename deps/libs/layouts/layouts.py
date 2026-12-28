@@ -44,6 +44,9 @@ def record(ld, *args):
         os.execv(ld, [ld, *args])
     if any(arg.startswith("-Map") for arg in args):
         sys.exit("layouts: this link writes a map of its own")
+    if any(arg.endswith("/LLVMgold.so") for arg in args):
+        # Clang's plugin makes its object again in a layout's link, under this name; its own choice is another each time.
+        args += [f"-plugin-opt=obj-path={TOP}/{os.path.basename(args[args.index('-o') + 1])}.lto.o"]
     here = LINKS / str(os.getpid())
     here.mkdir(parents=True)
     # gcc's plugin then keeps the objects that it makes of the LTO ones.
@@ -86,6 +89,11 @@ def inside(tree, item, file):
     return tree + file if file.startswith(item["top"] + "/") else file
 
 
+def lld(item):
+    """Whether LLD made ITEM: rustc's linker, with another map and no --section-ordering-file."""
+    return item["ld"].endswith("/ld.lld")
+
+
 def link(kit, item, target, script=None):
     """Link ITEM of KIT again to TARGET, finished as Nix's fixup does; its .text sections: [(section, file, size, address)]."""
     tree = f"{kit}/tree"
@@ -103,12 +111,17 @@ def link(kit, item, target, script=None):
             # A RUNPATH goes into the file and keeps its length; ld finds the libraries' own libraries in the kit.
             args += [arg, "-rpath-link", here] if before == "-rpath" else [here]
     args[args.index("-o") + 1] = str(target)
-    run(item["ld"], *args, f"-Map={target}.map", *([f"--section-ordering-file={script}"] if script else []),
+    run(item["ld"], *args, f"-Map={target}.map", *([f"{'-T' if lld(item) else '--section-ordering-file='}{script}"] if script else []),
         cwd=tree + item["cwd"], env={**os.environ, "COLLECT_GCC_OPTIONS": "'-save-temps'"})
-    text = re.search(r"^\.text\s.*?(?=^\.)", Path(f"{target}.map").read_text(), re.M | re.S)[0]
+    text = Path(f"{target}.map").read_text()
     os.remove(f"{target}.map")
     Path(f"{target}.lto_wrapper_args").unlink(missing_ok=True)
-    found = re.findall(r"^ (\.\S+)\s+0x([0-9a-f]+)\s+0x([0-9a-f]+) (.+)$", text, re.M)
+    if lld(item):
+        found = re.findall(r"^ *(\w+) +\w+ +(\w+) +\d+ {9}(\S.*):\((\.text\S*)\)$", text, re.M)
+        found = [(section, address, size, file) for address, size, file, section in found]
+    else:
+        text = re.search(r"^\.text\s.*?(?=^\.)", text, re.M | re.S)[0]
+        found = re.findall(r"^ (\.\S+)\s+0x([0-9a-f]+)\s+0x([0-9a-f]+) (.+)$", text, re.M)
     return [(section, file.removeprefix(tree), int(size, 16), int(address, 16)) for section, address, size, file in found]
 
 
@@ -224,7 +237,8 @@ def script(item, key, tree):
         # libx.a(y.o) in the map is libx.a:y.o in a script. A pattern for what LTO made: ld would open a plain name at once.
         name = re.sub(r"o$", "[o]", file) if file in item["made"] else re.sub(r"\((.*)\)$", r":\1", inside(tree, item, file))
         lines.append(f"{name}({section})")
-    return ".text :\n{\n" + "\n".join(lines) + "\n}\n"
+    text = ".text :\n{\n" + "\n".join(lines) + "\n}\n"
+    return f"SECTIONS {{\n{text}}} INSERT BEFORE .init;\n" if lld(item) else text
 
 
 def shift(number, package, program, kit, out, *names):
