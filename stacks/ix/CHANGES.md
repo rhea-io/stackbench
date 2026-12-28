@@ -42,7 +42,7 @@ An ACK is the client's message that data has arrived; it also carries the window
   | SPDK: connections that only F5 gets going again | 11 of 80 | 0 |
   | SPDK: longest wait for the next byte | 1,528 ms | 5.8 ms, the client's own pause |
 
-- **Side effect:** after two lost packets of the client, a wait of 1.5 s; it is the last of the known faults below.
+- **Side effect:** SPDK can wait 1.5 s if the client loses both a request and the ACK that reopens its window. See the known faults below.
 - **Upstream:** not fixed in IX. lwIP, from which IX's TCP comes, has fixed it since.
 - **Commit:** [c3d913c](https://github.com/rhea-io/stackbench/commit/c3d913cdf)
 
@@ -183,8 +183,8 @@ An ACK is the client's message that data has arrived; it also carries the window
 
 ### I6 · Build with Clang as well as GCC
 - **State:** built, not yet run on a network card. Until it has, use GCC's build.
-- **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. IX keeps a copy of some variables for every CPU and collects them in a section of the program. Its source writes that section's name in a way that only GCC reads as meant. With Clang the section stayed empty, so all CPUs shared one copy, and neither compiler nor linker said a word.
-- **Change:** the linker script (`dp/ix.ld`) takes the section under both names. The build links a program with all of IX and stops if one of these variables lies elsewhere. The simulated tests use checks that both compilers have. The IX code itself is unchanged, and a program linked from GCC's build is the same, byte for byte, with the old script and the new one.
+- **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. IX keeps a copy of some variables for every CPU and collects them in a section of the program. Its source writes that section's name in a way that only GCC reads as meant. With Clang, `.percpu` stayed empty and the variables' addresses were no longer valid offsets into each CPU's own memory. Neither compiler nor linker said a word.
+- **Change:** the linker script (`dp/ix.ld`) takes the section under both names. The build links a program with all of IX and stops if one of these variables lies elsewhere. In the simulated tests GCC checks array bounds with `-fsanitize=bounds-strict` and Clang with `-fsanitize=bounds -fstrict-flex-arrays=3`. We turn off Clang's check of function types only where IX dispatches its system calls (`bsys_dispatch_one()`). The IX code itself is unchanged, and a program linked from GCC's build is the same, byte for byte, with the old script and the new one.
 - **Test:** All 26 variables are in the section with both compilers. The simulated tests give the same results with both. With both compilers, both versions answered all 256,000 small requests. In the SPDK test with packet loss, `ix-fixed` answered all 14,400 requests. In `ix`, all 24 connections opened and 16 finished within 60 seconds.
 - **Commits:** [e5c9f21](https://github.com/rhea-io/stackbench/commit/e5c9f21bc), [01a6207](https://github.com/rhea-io/stackbench/commit/01a620773)
 
@@ -213,7 +213,7 @@ An ACK is the client's message that data has arrived; it also carries the window
 
 ## Known faults we don't repair
 
-Both versions have them, unless we say otherwise. None of our five applications is harmed by them, except for the last one: masstree, memcached, h2o, Knot and SPDK open no connections themselves, and our client opens its connections once, keeps them for the whole Run and always reads. Each entry says what an application or its client has to do to meet the fault.
+Both versions have them, unless we say otherwise. Only one of these faults is known to affect any of our five applications. In `ix-fixed`, SPDK can wait 1.5 s after the client loses two packets (F1). masstree, memcached, h2o, Knot and SPDK open no connections themselves, and our client opens its connections once, keeps them for the whole Run and always reads. Each entry says what an application or its client has to do to meet the fault.
 
 - **Connections that are never fully opened stay for ever.** *Met when* a client sends the first packet of a connection and never answers IX's reply.
 - **A client that vanishes.** After 12 retries IX forgets the connection without telling the application, whose next answer uses memory that has been freed. In `ix`, F4 comes first. In a simulation of `ix-fixed` this took 45 minutes. If the client's window was closed, `ix-fixed` asks once a minute for ever. *Met when* a client disappears without a word while an answer is under way, and the application still sends more than 20 minutes later.
@@ -225,7 +225,7 @@ Both versions have them, unless we say otherwise. None of our five applications 
 - **The first window is too small** (`ix` only): 40,960 bytes instead of 65,535. *Met by* every client, but it only matters to one that sends more than 40,960 bytes before IX's first ACK.
 - **Clients without window scaling** (`ix` only) read a wrong window, which can be 0 though there is room. *Met by* a client that doesn't offer this option. Linux and our client always do.
 - **Two lost packets of the client while its window is closed** (`ix-fixed` only, from F1): IX goes on after 1.5 s; `ix` goes on at once. SPDK can meet it. *Met when* the client loses a request, closes its window with a later packet, and also loses the ACK that opens it, so that IX hears of the open window only from the request that is sent again, without a new ACK.
-- **System calls through another type.** IX calls its system calls through a table whose type isn't theirs (`dp/core/syscall.c`), which C leaves undefined. It does no harm on x86-64, where the arguments travel in the same registers. *Met by* every application.
+- **System calls through another type.** IX calls its system call handlers through pointers of the wrong type (`dp/core/syscall.c`), which C leaves undefined. In our x86-64 builds the arguments travel in the registers the functions expect, and we saw no ill effects in our tests. *Met by* every application.
 - **A wait with a negative limit other than -1.** `ix_epoll_wait()` then compares the time with a value it never set, and returns early or keeps waiting (`sockets/epoll.c`). *Met when* an application passes a limit below -1. Ours pass -1, 0 or more.
-- **No port given.** The function that should choose a free port returns a value it never set (`dp/net/tcp.c`). *Met when* an application listens on port 0. The launcher takes only ports from 1 to 65,535, and for outgoing connections IX chooses the port elsewhere.
+- **No port given.** `tcp_new_port()` in `dp/net/tcp.c` stops at an assertion or, with assertions off, reaches the end without returning a value. *Met when* IX's internal `tcp_bind()` is given port 0 or `tcp_connect()` finds the local port still 0. Our socket calls never reach `tcp_new_port()`. A listener given port 0 keeps it. The launcher takes only ports from 1 to 65,535, and for outgoing connections IX chooses a nonzero local port before calling `tcp_bind()`.
 - **Moving connections to another CPU while IX runs.** IX can take the wrong receive queue if none belongs to the connection's card, and can log a wrong error for a card number that it never set (`dp/core/ethfg.c`, two places). *Met when* the authors' control program `cp/ixcp.py` moves connections. We don't run it.

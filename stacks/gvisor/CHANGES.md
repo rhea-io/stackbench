@@ -129,7 +129,7 @@ We tested the fixes on one machine, not over a real network card.
 - **State:** built, not yet run on a network card. Until it has, use GCC's build.
 - **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. gVisor is written in Go; the C compiler builds the interface to it, our adapters and the applications.
 - **Change:** the set with Clang no longer refuses gVisor. In the set with debug info, Clang writes it in full for gVisor, because Go reads the C types from it.
-- **Test:** gVisor's own tests and those of our adapters pass with both compilers. masstree, h2o, memcached and Knot answered every request right over gVisor on a virtual network link. SPDK was only compiled.
+- **Test:** the part of gVisor we ship has no Go test files of its own. With both compilers our adapter tests pass, as does our `./bridge` suite on `gvisor-fixed`. On `gvisor` we skip the burst loss test that uses a real clock and check that five named tests fail for the expected reasons. masstree, h2o, memcached and Knot answered every request right over gVisor on a virtual network link. SPDK was only compiled.
 - **Commit:** [876c18c](https://github.com/rhea-io/stackbench/commit/876c18cd0e4871ab57608334d33275b347a921ff)
 
 ## Improvements
