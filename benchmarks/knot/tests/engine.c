@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <lmdb.h>
 
 static _Thread_local unsigned guarded, registered, read_depth, ending;
 static unsigned enters, exits, registrations, unregistrations;
@@ -24,6 +25,12 @@ void __real_urcu_memb_unregister_thread(void);
 void __real_urcu_memb_read_lock(void);
 void __real_urcu_memb_read_unlock(void);
 void *__real_mp_alloc(void *, size_t);
+/* The configuration's database isn't synced, as in tests/owners.c. */
+int __real_mdb_env_open(MDB_env *, const char *, unsigned, mdb_mode_t);
+int __wrap_mdb_env_open(MDB_env *env, const char *path, unsigned flags, mdb_mode_t mode)
+{
+	return __real_mdb_env_open(env, path, flags | MDB_NOSYNC, mode);
+}
 void __wrap_urcu_memb_register_thread(void)
 {
 	assert(guarded && !registered);

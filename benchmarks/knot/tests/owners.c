@@ -14,6 +14,7 @@
 #include <time.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <lmdb.h>
 #include <socket_mux.h>
 #include <socket_mux_worker.h>
 
@@ -131,6 +132,14 @@ void __wrap_kb_free(void *ptr)
 {
 	if (ptr && current && ptr == current->pending) { current->pending = NULL; }
 	__real_kb_free(ptr);
+}
+/* Every controller loads its configuration into a database that Knot unlinks
+ * once it is open. Nothing can read it after a crash, so it isn't synced: 35
+ * controllers' 140 synced writes make this test's time that of a busy disk. */
+int __real_mdb_env_open(MDB_env *, const char *, unsigned, mdb_mode_t);
+int __wrap_mdb_env_open(MDB_env *env, const char *path, unsigned flags, mdb_mode_t mode)
+{
+	return __real_mdb_env_open(env, path, flags | MDB_NOSYNC, mode);
 }
 int mux_socket(int domain, int type, int protocol)
 {
