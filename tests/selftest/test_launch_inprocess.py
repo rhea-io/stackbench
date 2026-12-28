@@ -747,11 +747,29 @@ class NtcpRetransmitsTest(test_launch.Host):
 
     def test_several_without_an_answer_take_no_longer_than_one(self):
         self.shim([1], delays=[None])
-        started = time.monotonic()
-        with ThreadPoolExecutor(8) as pool, mock.patch.object(native, "NTCP_SNAPSHOT_SECONDS", 0.5):
-            for future in [pool.submit(self.count) for _ in range(8)]:
+        # Let every reader set its deadline before any takes the lock. Only the holder advances the clock.
+        readers = threading.Barrier(8, timeout=30)
+        fcntl = native.fcntl
+        now, timeout = 0, 0.5
+
+        def lock(fd, operation):
+            readers.wait()
+            fcntl.flock(fd, operation)
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def snapshot(server, token):
+            return native.snapshot(server, token, sleep=sleep, poll=timeout)
+
+        with mock.patch.object(native, "time", monotonic=lambda: now), \
+                mock.patch.object(native, "fcntl", flock=lock, LOCK_EX=fcntl.LOCK_EX), \
+                mock.patch.object(native, "NTCP_SNAPSHOT_SECONDS", timeout), \
+                mock.patch.object(stack_ntcp, "snapshot", snapshot), ThreadPoolExecutor(readers.parties) as pool:
+            for future in [pool.submit(self.count) for _ in range(readers.parties)]:
                 self.assertRaisesRegex(StackError, "owner 0 did not answer", future.result)
-        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(now, timeout)
 
 
 class InDirectoryTest(test_launch.Host):
