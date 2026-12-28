@@ -1264,8 +1264,10 @@ class ReceiveWindowsTest(unittest.TestCase):
         (self.tmp / "samples.json").write_text(json.dumps(dict(port=4420, samples=samples)))
         self.python = self.tmp / "python"
         self.python.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f'''\
-            import shutil, sys, time
-            shutil.copy({str(self.tmp / "samples.json")!r}, sys.argv[sys.argv.index("--out") + 1])
+            import os, shutil, sys, time
+            out = sys.argv[sys.argv.index("--out") + 1]
+            shutil.copy({str(self.tmp / "samples.json")!r}, out + ".partial")
+            os.replace(out + ".partial", out)  # window() goes on as soon as the file is there
             time.sleep(60)
         '''))
         self.python.chmod(0o755)
