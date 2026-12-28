@@ -1850,6 +1850,17 @@ void tcp<InetTraits>::tcb::connect() {
 
 template <typename InetTraits>
 packet tcp<InetTraits>::tcb::read() {
+#ifdef NETSTACKBENCH_FIXED
+    // One segment a call: freeing a packet recurses once per segment in it.
+    if (_rcv.data.empty()) {
+        return packet();
+    }
+    packet p = std::move(_rcv.data.front());
+    _rcv.data.pop_front();
+    _rcv.data_size -= p.len();
+    _rcv.window = get_modified_receive_window_size();
+    return p;
+#else
     packet p;
     for (auto&& q : _rcv.data) {
         p.append(std::move(q));
@@ -1858,6 +1869,7 @@ packet tcp<InetTraits>::tcb::read() {
     _rcv.data.clear();
     _rcv.window = get_default_receive_window_size();
     return p;
+#endif
 }
 
 template <typename InetTraits>
