@@ -20,6 +20,17 @@ let
         inherit compiler profiling build_type sanitizer;
       };
 
+      # Only the simulated tests use this exception. In dp/core/syscall.c the dispatcher
+      # calls handlers with different signatures through bsysfn_t.
+      dispatchIgnorelist = builtins.toFile "ix-ubsan-ignorelist" ''
+        [function]
+        fun:bsys_dispatch_one
+      '';
+      simulatedChecks =
+        if selectedStdenv.cc.isClang
+        then "bounds -fstrict-flex-arrays=3 -fsanitize-ignorelist=${dispatchIgnorelist}"
+        else "bounds-strict";
+
       custom_dpdk = libs.makeDPDK {
         version = "26.03";
         inherit profiling build_type compiler sanitizer;
@@ -82,7 +93,7 @@ let
         echo 'int main(void) { return 0; }' > percpu.c
         $CC -no-pie -T $out/share/ix.ld -o percpu percpu.c -Wl,--whole-archive $out/lib/libix_kernel.a \
           $out/lib/libix_socket.a -Wl,--no-whole-archive $(pkg-config --libs libdpdk) -lconfig -lnuma -lm -lrt -lpthread
-        python3 ${./tests/percpu.py} percpu dp
+        python3 ${./tests/percpu.py} percpu
         runHook postInstallCheck
       '';
 
@@ -109,7 +120,7 @@ let
             ./dp/core/cfg.c
             ./dp/core/syscall.c
             ./dp/core/timer.c
-            ./tests
+            (pkgs.lib.fileset.difference ./tests ./tests/percpu.py)
           ];
         };
         nativeBuildInputs = [ pkgs.pkg-config ];
@@ -119,13 +130,10 @@ let
         dontConfigure = true;
         faults = "window_update window_on_resend rto_reset rexmit_coalesce timer_wheel window_32m spdk_window tcp_buffer_key";
         # Non-PIE as the package's programs (dp/ix.ld): .percpu variables are offsets from address 0.
-        # lwIP's TCP options are misaligned by design, so UBSan's alignment check is left out. So is Clang's check
-        # of the type a function is called through, which GCC doesn't have: IX calls its system calls through one
-        # type (dp/core/syscall.c), which does no harm on x86-64.
+        # lwIP's TCP options are misaligned by design, so UBSan's alignment check is left out.
         buildPhase = ''
           runHook preBuild
-          sanitized="-O1 -fsanitize=address,undefined,bounds -fstrict-flex-arrays=3
-            -fno-sanitize=alignment${pkgs.lib.optionalString selectedStdenv.cc.isClang ",function"} -fno-sanitize-recover=undefined
+          sanitized="-O1 -fsanitize=address,undefined,${simulatedChecks} -fno-sanitize=alignment -fno-sanitize-recover=undefined
             -fno-omit-frame-pointer -UNDEBUG"
           optimized="-O3 -DNDEBUG -fno-dwarf2-cfi-asm -fno-asynchronous-unwind-tables -mno-red-zone"
           common="-g -w -fno-pie -DNO_DUNE -Iinc $(pkg-config --cflags libdpdk)
