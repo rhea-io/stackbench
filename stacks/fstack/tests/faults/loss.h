@@ -40,8 +40,8 @@ static struct rte_mbuf *take(struct rte_mempool *)
     m->next = NULL; m->nb_segs = 1; m->data_off = 128; m->ol_flags = 0; m->vlan_tci = 0; m->tx_offload = 0;
     return m;
 }
-static int empty; /* no buffer left for F-Stack */
-static struct rte_mbuf *allocate(struct rte_mempool *p) { return empty ? NULL : take(p); }
+static int empty, spare; /* no buffer left for F-Stack, but for so many */
+static struct rte_mbuf *allocate(struct rte_mempool *p) { return empty && spare-- <= 0 ? NULL : take(p); }
 static void give(struct rte_mbuf *m) { must(nunused < POOL && !m->next); unused[nunused++] = m; }
 static uint16_t receive(uint16_t, uint16_t, struct rte_mbuf **m, uint16_t n)
 {
@@ -86,9 +86,13 @@ int ff_dpdk_init(int, char **)
     port->hw_features.rx_csum = port->hw_features.tx_csum_ip = port->hw_features.tx_csum_l4 = 1;
     return init_clock();
 }
+#ifndef SETTINGS
+#define SETTINGS "" /* a test's own */
+#endif
 /* The launcher's settings for SPDK, as far as they touch TCP. */
 static const char config[] = "[dpdk]\nlcore_mask=1\nchannel=4\npkt_tx_delay=100\nport_list=0\n[port0]\naddr=10.0.0.1\n"
     "netmask=255.255.255.0\nbroadcast=10.0.0.255\ngateway=10.0.0.2\n[freebsd.boot]\nhz=100\nkern.ncallout=262144\n"
+    SETTINGS
     "[freebsd.sysctl]\nkern.ipc.maxsockbuf=67108864\nnet.inet.tcp.sendspace=16384\nnet.inet.tcp.recvspace=8192\n"
     "net.inet.tcp.sendbuf_max=33554432\nnet.inet.tcp.recvbuf_max=33554432\nnet.inet.tcp.cc.algorithm=cubic\n"
     "net.inet.tcp.sack.enable=1\nnet.inet.tcp.delayed_ack=1\nnet.inet.tcp.rfc1323=1\nnet.inet.tcp.blackhole=1\n"
