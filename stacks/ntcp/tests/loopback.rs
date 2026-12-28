@@ -5619,6 +5619,7 @@ fn served_rounds(
     }
     let (ready_tx, ready_rx) = channel();
     let (go_tx, go_rx) = channel();
+    let (queued_tx, queued_rx) = channel();
     let (done_tx, done_rx) = channel();
     owners_config(
         name,
@@ -5663,8 +5664,12 @@ fn served_rounds(
                 while start.elapsed() < Duration::from_millis(400) {
                     epoll_wait(epfd, 20);
                 }
-                go_tx.send(()).unwrap();
                 for round in 0..rounds {
+                    // The link stamps a request on receive. Keep both out of
+                    // the previous round's last poll and queue both before
+                    // this one so a pause between writes costs neither reply.
+                    go_tx.send(()).unwrap();
+                    queued_rx.recv_timeout(PATIENCE).unwrap();
                     let mut readable = [false; 2];
                     let start = Instant::now();
                     while readable != [true, true] {
@@ -5692,26 +5697,38 @@ fn served_rounds(
                 assert_eq!(ntcp_mux_close(epfd), 0);
             }),
             Box::new(move || {
-                ready_rx.recv().unwrap();
+                ready_rx.recv_timeout(PATIENCE).unwrap();
+                // Keep driving while waiting for the other owner, with a
+                // deadline even if it fails before sending a reply.
+                let epfd = ntcp_mux_epoll_create();
+                assert!(epfd >= 0);
                 let fds: Vec<i32> = (0..2)
                     .map(|i| {
-                        let fd = tcp_socket(0);
-                        assert_eq!(connect(fd, A, port), 0, "connection {i}");
+                        let fd = tcp_socket(libc::SOCK_NONBLOCK);
+                        assert_eq!(connect(fd, A, port), -libc::EINPROGRESS, "connection {i}");
+                        let key = fd as u64;
+                        assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, key), 0);
+                        assert_eq!(wait_for(epfd, key), EPOLLOUT);
+                        assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_MOD, fd, EPOLLIN, key), 0);
                         assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
                         fd
                     })
                     .collect();
-                pump(&go_rx);
                 for _ in 0..rounds {
+                    pump(&go_rx);
                     for &fd in &fds {
                         assert_eq!(write(fd, b"q"), 1);
                     }
                     assert_eq!(ntcp_mux_sync(), 0);
+                    queued_tx.send(()).unwrap();
                     for &fd in &fds {
+                        wait_for(epfd, fd as u64);
                         assert_eq!(read_exact(fd, 1), b"r");
                     }
                 }
+                wait_for(epfd, fds[0] as u64);
                 assert_eq!(read_exact(fds[0], 1), b"!");
+                assert_eq!(ntcp_mux_close(epfd), 0);
                 for fd in fds {
                     assert_eq!(ntcp_mux_close(fd), 0);
                 }
