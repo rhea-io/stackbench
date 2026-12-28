@@ -3,7 +3,7 @@
 # launcher's edit builds no application, and the package holds the program alone, which names the variant and what
 # the stack needs beside it by their store paths. The program is the live tests' own code: launch/stacks and each
 # plugin's <app>_server.py.
-{ pkgs, evalsync, benchmarks, orders, workloads, fixedNames ? [ ] }:
+{ pkgs, evalsync, benchmarks, layout, workloads, fixedNames ? [ ] }:
 let
   inherit (pkgs) lib;
 
@@ -58,25 +58,26 @@ let
     }}/{tests/launch,tests/benchmarks/*,launch}/*.py
   '';
 
-  makeLaunch = app: stack: order:
+  # number: null, or the layout of the application and of what it loads or is started beside it, its daemon.
+  makeLaunch = app: stack: number:
     let
       backend = lib.removeSuffix "-fixed" stack;
       variant = benchmarks.${app}.${stack};
-      batch = orders.${app};
+      shifted = if number == null then lib.id else layout app stack number;
       cell = lib.optionalAttrs (data ? ${app}) { data = data.${app}; } // {
         inherit app;
         stack = backend;
         fixed = backend != stack;
         workload = (workloads.${app}.server or { }) // workloads.${app}.shared;
-        variant = if order == null then "${variant}" else "${batch}/${order}";
+        variant = "${shifted variant}";
         # What native.render() needs of the variant beside it (stacks.PASSTHRU_ROOTS): nothing on Linux and rdma.
         paths = lib.optionalAttrs (!(builtins.elem stack [ "linux" "rdma" ])) {
-          backendLibs = "${variant.backendLibs}";
-          custom_dpdk = "${variant.custom_dpdk}";
+          backendLibs = "${shifted variant.backendLibs}";
+          custom_dpdk = "${shifted variant.custom_dpdk}";
         };
       } // lib.optionalAttrs (builtins.elem backend [ "linux" "gvisor" ]) { ethtool = "${pkgs.ethtool}/bin/ethtool"; };
       package = pkgs.writeTextFile {
-        name = "stackbench-launch-${app}-${stack}" + lib.optionalString (order != null) "-${order}";
+        name = "stackbench-launch-${app}-${stack}" + lib.optionalString (number != null) "-layout-${toString number}";
         destination = "/bin/stackbench-launch";
         executable = true;
         # -I: neither the environment nor the caller's directory adds a module; -B: nothing is written.
@@ -120,15 +121,10 @@ let
           ${variant.backendLibs.vm}/bin/rdma-vm work started.sh || { cat work/console.log; exit 1; }
           install -Dm444 work/console.log $out
         '';
-      } // lib.optionalAttrs (order == "normal") {
-        # Only this test needs a separate compilation of the ordinary package.
-        identical = pkgs.runCommand "${app}-normal-identical" { } ''
-          cmp ${variant}/bin/${batch.elf} ${batch}/normal/bin/${batch.elf}
-          touch $out
-        '';
       };
-    } // lib.optionalAttrs (stack == "ntcp" && order == null) {
-      orders = lib.genAttrs ([ "normal" ] ++ map (n: "n${toString n}") (lib.range 1 30)) (makeLaunch app stack);
+    } // lib.optionalAttrs (number == null) {
+      # nix build .#launch.knot.ntcp.layouts.\"7\"
+      layouts = lib.listToAttrs (map (k: lib.nameValuePair (toString k) (makeLaunch app stack k)) (lib.range 1 60));
     };
 in
 lib.genAttrs applications (app: lib.genAttrs
