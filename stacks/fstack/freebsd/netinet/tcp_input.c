@@ -1884,6 +1884,9 @@ tcp_do_segment(struct tcpcb *tp, struct mbuf *m, struct tcphdr *th,
 				goto check_delack;
 			}
 		} else if (th->th_ack == tp->snd_una &&
+#ifdef NETSTACKBENCH_FIXED
+		    (to.to_flags & TOF_SACK) == 0 &&
+#endif
 		    tlen <= sbspace(&so->so_rcv)) {
 			int newsize = 0;	/* automatic sockbuf scaling */
 
@@ -2642,6 +2645,17 @@ tcp_do_segment(struct tcpcb *tp, struct mbuf *m, struct tcphdr *th,
 					tp->snd_cwnd += maxseg;
 				}
 				(void) tcp_output(tp);
+#ifdef NETSTACKBENCH_FIXED
+				/*
+				 * A segment that reports a new gap (SACK) can
+				 * carry data or a FIN, too.  They go on to
+				 * step6, unless tcp_output() just dropped the
+				 * connection.
+				 */
+				if ((tlen > 0 || (thflags & TH_FIN)) &&
+				    (inp->inp_flags & INP_DROPPED) == 0)
+					break;
+#endif
 				goto drop;
 			} else if (tp->t_dupacks == tcprexmtthresh ||
 				    (tp->t_flags & TF_SACK_PERMIT &&
@@ -2720,6 +2734,15 @@ enter_recovery:
 					(void) tcp_output(tp);
 					/* Set cwnd to the expected flightsize */
 					tp->snd_cwnd = tp->snd_ssthresh;
+#ifdef NETSTACKBENCH_FIXED
+					if ((tlen > 0 || (thflags & TH_FIN)) &&
+					    (inp->inp_flags & INP_DROPPED) == 0) {
+						/* SND.UNA moves with the window. */
+						if (SEQ_GT(th->th_ack, tp->snd_una))
+							goto process_ACK;
+						break;
+					}
+#endif
 					goto drop;
 				}
 				tp->snd_nxt = th->th_ack;
@@ -2792,6 +2815,11 @@ enter_recovery:
 					++tp->snd_limited;
 				}
 				tp->snd_cwnd = oldcwnd;
+#ifdef NETSTACKBENCH_FIXED
+				if ((tlen > 0 || (thflags & TH_FIN)) &&
+				    (inp->inp_flags & INP_DROPPED) == 0)
+					break;
+#endif
 				goto drop;
 			}
 			break;
