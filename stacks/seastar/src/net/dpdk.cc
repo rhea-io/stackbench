@@ -1136,7 +1136,7 @@ build_mbuf_cluster:
             // so a 1,024-packet ring needs 2,048 descriptors and 4,096 mbufs.
             const uint16_t mbufs_per_queue_tx =
                     (HugetlbfsMemBackend && dev->is_mlx5_hugepages())
-                    ? 4 * default_ring_size : 2 * default_ring_size;
+                    ? 4 * default_ring_size : seastar::dpdk::mbufs_per_queue_tx;
 #endif
             printf("Creating Tx mbuf pool '%s' [%u mbufs] ...\n",
                    name.c_str(), mbufs_per_queue_tx);

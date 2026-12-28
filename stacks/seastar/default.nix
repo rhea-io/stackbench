@@ -87,7 +87,14 @@ let
             PKG_CONFIG_SEASTAR_LIBDIR = "${finalAttrs.finalPackage}/lib";
             NIX_ENFORCE_NO_NATIVE = 0;
             hardeningDisable = [ "all" ];
-            buildPhase = ''
+            # The tests instantiate Seastar templates too. Use its private allocator as the adapters do.
+            buildPhase = if privateAllocator then ''
+              for t in mlx5 tcp; do
+                $CXX -std=c++23 ${libs.buildType.cflags build_type} -DNDEBUG -w -c -o $t.o stackbench_''${t}_test.cc $(pkg-config --cflags seastar libdpdk)
+                ${pkgs.binutils}/bin/objcopy --redefine-syms=${finalAttrs.finalPackage.nativeAllocatorSymbols} $t.o
+                $CXX ${libs.buildType.cflags build_type} -rdynamic -o $t $t.o $(pkg-config --libs seastar libdpdk) -ldl
+              done
+            '' else ''
               for t in mlx5 tcp; do
                 $CXX -std=c++23 ${libs.buildType.cflags build_type} -DNDEBUG -w -rdynamic -o $t stackbench_''${t}_test.cc $(pkg-config --cflags --libs seastar libdpdk) -ldl
               done
