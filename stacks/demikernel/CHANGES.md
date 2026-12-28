@@ -9,11 +9,11 @@ Demikernel runs inside the application, on the thread that serves the requests, 
 | | Change | In `demikernel` | In `demikernel-fixed` | Commit |
 |---|---|:-:|:-:|---|
 | **Fixes** | | | | |
-| F1 | Return the part of a segment that a read asked for, and at most 20 segments | | ✓ | [006556a](https://github.com/rhea-io/stackbench/commit/006556a91) |
-| F2 | Keep writes at a closed window and probe it correctly | | ✓ | [40e8c1f](https://github.com/rhea-io/stackbench/commit/40e8c1f05) |
-| F3 | Give a cut buffer its own memory and keep the order of writes | | ✓ | [35bd210](https://github.com/rhea-io/stackbench/commit/35bd2102d) |
-| F4 | Take over overlapping segments exactly once | | ✓ | [74d104d](https://github.com/rhea-io/stackbench/commit/74d104d77) |
-| F5 | Give a wake-up to the task it was meant for | | ✓ | [9cbf11d](https://github.com/rhea-io/stackbench/commit/9cbf11d2d) |
+| F1 | Return the part of a segment that a read asked for, and at most 20 segments | | ✓ | [7802669](https://github.com/rhea-io/stackbench/commit/7802669c8) |
+| F2 | Keep writes at a closed window and probe it correctly | | ✓ | [01d3651](https://github.com/rhea-io/stackbench/commit/01d3651f6) |
+| F3 | Give a cut buffer its own memory and keep the order of writes | | ✓ | [bc8265d](https://github.com/rhea-io/stackbench/commit/bc8265d6e) |
+| F4 | Take over overlapping segments exactly once | | ✓ | [daf5207](https://github.com/rhea-io/stackbench/commit/daf5207ed) |
+| F5 | Give a wake-up to the task it was meant for | | ✓ | [ad2f389](https://github.com/rhea-io/stackbench/commit/ad2f3897b), [9422f08](https://github.com/rhea-io/stackbench/commit/9422f08d5) |
 | **Faults our side avoids** | | | | |
 | A1 | Read each result where the library puts it | in our adapters | in our adapters | [9e04bd7](https://github.com/rhea-io/stackbench/commit/9e04bd7b3), [0aad94d](https://github.com/rhea-io/stackbench/commit/0aad94d22) |
 | A2 | Ask for a client's address with a buffer of the right size | in our adapters | in our adapters | [bc7f289](https://github.com/rhea-io/stackbench/commit/bc7f28949), [6392594](https://github.com/rhea-io/stackbench/commit/63925942f) |
@@ -24,9 +24,9 @@ Demikernel runs inside the application, on the thread that serves the requests, 
 | I3 | Collect ready operations in a nonblocking batch | ✓ | ✓ | [cc53c74](https://github.com/rhea-io/stackbench/commit/cc53c740e) |
 | I4 | Give C applications the bound address and a close that doesn't wait | ✓ | ✓ | [9876da2](https://github.com/rhea-io/stackbench/commit/9876da2cf) |
 | I5 | Tell C applications the segment size and the room to send | ✓ | ✓ | [da9edfe](https://github.com/rhea-io/stackbench/commit/da9edfed7) |
-| I6 | Build the repaired version from the same source | ✓ | ✓ | [bbd491d](https://github.com/rhea-io/stackbench/commit/bbd491d3b) |
+| I6 | Build the repaired version from the same source | ✓ | ✓ | [bdb3af2](https://github.com/rhea-io/stackbench/commit/bdb3af26d) |
 | **Improvements** | | | | |
-| P1 | Let the start-up settings carry 32 MiB each way | | ✓ | [6cf1478](https://github.com/rhea-io/stackbench/commit/6cf147894) |
+| P1 | Let the start-up settings carry 32 MiB each way | | ✓ | [d35ad76](https://github.com/rhea-io/stackbench/commit/d35ad760a) |
 
 ## What doesn't run
 
@@ -74,7 +74,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 
 - **Side effect:** none found.
 - **Upstream:** not fixed at 4974d516.
-- **Commit:** [006556a](https://github.com/rhea-io/stackbench/commit/006556a91)
+- **Commit:** [7802669](https://github.com/rhea-io/stackbench/commit/7802669c8)
 
 ### F2 · Keep writes at a closed window and probe it correctly
 - **Problem:** while the client's receive window is closed, a write disappears, and the byte that asks for a new window carries a wrong sequence number. If the ACK that opens the window again is lost, the connection stands still.
@@ -93,7 +93,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 
 - **Side effect:** none found.
 - **Upstream:** not fixed at 4974d516.
-- **Commit:** [40e8c1f](https://github.com/rhea-io/stackbench/commit/40e8c1f05)
+- **Commit:** [01d3651](https://github.com/rhea-io/stackbench/commit/01d3651f6)
 
 ### F3 · Give a cut buffer its own memory and keep the order of writes
 - **Problem:** if the client's window ends inside a buffer and a segment is lost there, the client gets wrong bytes with a right checksum. A new write can also overtake older bytes that wait.
@@ -104,7 +104,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 - **Test:** the SPDK case, in the table above.
 - **Side effect:** one copy for each buffer that is cut. Buffers that fit the window aren't copied.
 - **Upstream:** not fixed at 4974d516.
-- **Commit:** [35bd210](https://github.com/rhea-io/stackbench/commit/35bd2102d)
+- **Commit:** [bc8265d](https://github.com/rhea-io/stackbench/commit/bc8265d6e)
 
 ### F4 · Take over overlapping segments exactly once
 - **Problem:** each lost packet can leave packet buffers behind that never come back, and once all 8,191 are gone the process ends.
@@ -122,14 +122,14 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 
 - **Side effect:** none found.
 - **Upstream:** not fixed at 4974d516.
-- **Commit:** [74d104d](https://github.com/rhea-io/stackbench/commit/74d104d77)
+- **Commit:** [daf5207](https://github.com/rhea-io/stackbench/commit/daf5207ed)
 
 ### F5 · Give a wake-up to the task it was meant for
 - **Problem:** a connection can stand still for good without any loss. The client has acknowledged every byte, but the server never hears that its write is done, so it sends nothing more.
 - **Who meets it:** SPDK. One answer of 128 KiB opens about 90 writes at once on its connection, more than fit the client's first window. masstree, memcached, h2o and Knot don't: our adapters start a new send on a connection only when the last one is acknowledged, and then no other task can take its wake-up. Only a client window smaller than one send of masstree's, 20 KiB, could change that.
 - **Why we repair it:** it breaks the connection.
 - **Reason:** Demikernel wakes all tasks that wait for an ACK, empties their list and only counts them (`runtime/condition_variable.rs`). Any task that asks takes one from the count, even if it began to wait later and nobody woke it. The start of a write leaves its task marked as ready, so it asks too early; the connection's sending task does so when it runs for something else. The task that was woken then finds the count at 0 and is in no list any more. The scheduler runs 65 ready tasks per turn, of all connections together. As long as no more are ready, each woken task has its turn before another can take its wake-up.
-- **Change:** a task is ready only if it was taken from the list itself. The scheduler and its limit are as before.
+- **Change:** a task is ready only if it was taken from the list itself, and it looks there only while it waits. The scheduler and its limit are as before.
 - **Test:** the TCP code alone, without loss. The first row is one connection whose writes are acknowledged one by one, the next two are chance runs with a window that opens in steps. The last two are 256 connections in overload, with thousands of tasks ready at once:
 
   | | Without the fix | With the fix |
@@ -141,9 +141,9 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
   | The same with up to 60 writes open, or a client window of 8,000 bytes | 40 of 40 runs stand still | 0 of 40 |
 
   With the whole library, 16 SPDK connections from eight client addresses and 9,600 requests, one connection stood still in 1 of 83 runs without the fix, most likely for this reason, and in 0 of 250 with it. If 1 in 83 were the true rate, that many clean runs would come by chance only once in 20 times.
-- **Side effect:** up to 58 instructions more per request, if each send holds one small answer, as h2o's and Knot's do. With several answers per send it is between 7 fewer and 1 more. Counted in the simulation of the TCP code alone.
+- **Side effect:** up to 40 instructions more per request, if each send holds one small answer, as h2o's and Knot's do. With several answers per send it is between 12 fewer and 1 more. Counted in the simulation of the TCP code alone.
 - **Upstream:** not fixed at 4974d516.
-- **Commit:** [9cbf11d](https://github.com/rhea-io/stackbench/commit/9cbf11d2d)
+- **Commit:** [ad2f389](https://github.com/rhea-io/stackbench/commit/ad2f3897b), [9422f08](https://github.com/rhea-io/stackbench/commit/9422f08d5)
 
 ## Faults our side avoids
 
@@ -195,7 +195,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 ### I6 · Build the repaired version from the same source
 - **Reason:** the repairs must not change the original.
 - **Change:** a Cargo feature `fixed`, off by default, and a build argument that turns it on. All fixes and improvements stand behind it. Built from one path and without line numbers, the original's library is byte for byte the one before the repairs.
-- **Commit:** [bbd491d](https://github.com/rhea-io/stackbench/commit/bbd491d3b)
+- **Commit:** [bdb3af2](https://github.com/rhea-io/stackbench/commit/bdb3af26d)
 
 ## Improvements
 
@@ -209,7 +209,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
   | Segments kept | 1,024 | 3,000 |
 
 - **Side effect:** each packet buffer takes 2.5 KB of huge pages.
-- **Commit:** [6cf1478](https://github.com/rhea-io/stackbench/commit/6cf147894)
+- **Commit:** [d35ad76](https://github.com/rhea-io/stackbench/commit/d35ad760a)
 
 ## Limits
 
