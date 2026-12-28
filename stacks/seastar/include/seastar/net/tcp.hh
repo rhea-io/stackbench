@@ -364,8 +364,10 @@ private:
             uint32_t partial_ack = 0;
             tcp_seq recover;
 #ifdef NETSTACKBENCH_FIXED
-            // From a retransmission timeout until recover is acknowledged.
+            // From a retransmission timeout until recover is acknowledged: the
+            // first sequence number that was not sent again yet.
             bool timeout_recovery = false;
+            tcp_seq resend_next;
 #endif
             bool window_probe = false;
             uint8_t zero_window_probing_out = 0;
@@ -430,7 +432,14 @@ private:
         void input_handle_listen_state(tcp_hdr* th, packet p);
         void input_handle_syn_sent_state(tcp_hdr* th, packet p);
         void input_handle_other_state(tcp_hdr* th, packet p);
+#ifdef NETSTACKBENCH_FIXED
+        // again: data to send again, offset bytes after _snd.unacknowledged;
+        // empty: all of the first unacknowledged segment.
+        void output_one(bool data_retransmit = false, uint32_t offset = 0, packet again = packet());
+        void retransmit_after_timeout();
+#else
         void output_one(bool data_retransmit = false);
+#endif
         future<> wait_for_data();
         future<> wait_input_shutdown();
         void abort_reader() noexcept;
@@ -1488,9 +1497,7 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                 do_output_data = true;
             }
 #ifdef NETSTACKBENCH_FIXED
-            if (_snd.unacknowledged > _snd.recover) {
-                _snd.timeout_recovery = false;
-            }
+            retransmit_after_timeout();
 #endif
         }
         // FIN_WAIT_1 STATE
@@ -1656,12 +1663,20 @@ packet tcp<InetTraits>::tcb::get_transmit_packet() {
 }
 
 template <typename InetTraits>
+#ifdef NETSTACKBENCH_FIXED
+void tcp<InetTraits>::tcb::output_one(bool data_retransmit, uint32_t offset, packet again) {
+#else
 void tcp<InetTraits>::tcb::output_one(bool data_retransmit) {
+#endif
     if (in_state(CLOSED)) {
         return;
     }
 
+#ifdef NETSTACKBENCH_FIXED
+    packet p = again.len() ? std::move(again) : data_retransmit ? _snd.data.front().p.share() : get_transmit_packet();
+#else
     packet p = data_retransmit ? _snd.data.front().p.share() : get_transmit_packet();
+#endif
     packet clone = p.share();  // early clone to prevent share() from calling packet::unuse_internal_data() on header.
     uint16_t len = p.len();
     bool syn_on = syn_needs_on();
@@ -1684,7 +1699,11 @@ void tcp<InetTraits>::tcb::output_one(bool data_retransmit) {
 
     tcp_seq seq;
     if (data_retransmit) {
+#ifdef NETSTACKBENCH_FIXED
+        seq = _snd.unacknowledged + offset;
+#else
         seq = _snd.unacknowledged;
+#endif
     } else {
         seq = syn_on ? _snd.initial : _snd.next;
         _snd.next += len;
@@ -2057,13 +2076,49 @@ void tcp<InetTraits>::tcb::retransmit() {
         do_reset();
         return;
     }
-    retransmit_one();
 #ifdef NETSTACKBENCH_FIXED
     _snd.timeout_recovery = true;
+    _snd.resend_next = _snd.unacknowledged;
+    retransmit_after_timeout();
+#else
+    retransmit_one();
 #endif
 
     output_update_rto();
 }
+
+#ifdef NETSTACKBENCH_FIXED
+template <typename InetTraits>
+void tcp<InetTraits>::tcb::retransmit_after_timeout() {
+    if (!_snd.timeout_recovery) {
+        return;
+    }
+    if (_snd.unacknowledged > _snd.recover) {
+        // All that was outstanding at the timeout is acknowledged.
+        _snd.timeout_recovery = false;
+        return;
+    }
+    // RFC 5681 3.1: slow start from the lost segment on. Nothing is sent
+    // beyond cwnd, so a piece made for TSO goes out in single segments.
+    _snd.resend_next = std::max(_snd.resend_next, _snd.unacknowledged);
+    uint32_t begin = 0;
+    for (auto& unacked_seg : _snd.data) {
+        const uint32_t end = begin + unacked_seg.p.len();
+        while (_snd.resend_next < _snd.unacknowledged + end && _snd.resend_next <= _snd.recover) {
+            const uint32_t offset = _snd.resend_next - _snd.unacknowledged;
+            const uint32_t len = std::min<uint32_t>(end - offset, _snd.mss);
+            if (offset + len > _snd.cwnd) {
+                return;
+            }
+            unacked_seg.nr_transmits = std::max(unacked_seg.nr_transmits, 1u);
+            output_one(true, offset, unacked_seg.p.share(offset - begin, len));
+            _snd.resend_next += len;
+            output();
+        }
+        begin = end;
+    }
+}
+#endif
 
 template <typename InetTraits>
 void tcp<InetTraits>::tcb::fast_retransmit() {

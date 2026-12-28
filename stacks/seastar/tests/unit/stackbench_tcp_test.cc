@@ -899,6 +899,67 @@ void write_lost() {
     }
 }
 
+void burst_lost() {
+    for (bool grow : {true, false}) {
+        auto o = runs({.grow = grow}, 200, [] (int64_t i) { return in_a_row(true, 2 * i, 4); });
+        auto what = fmt::format("four packets of an answer lost, {}", window(grow));
+        check((what + ", 200 runs: waits").c_str(), o.late, grow ? 8 : 11);
+        check((what + ": longest wait, ms").c_str(), o.longest / ms, 1000);
+        check((what + ": most bytes at once after a timeout").c_str(), o.after_wait, mss);
+        check_bytes(what, o);
+    }
+}
+
+void resends_after_a_timeout() {
+    {
+        receiver c;
+        c.send_24();
+        int64_t lost = c.got;
+        c.pass(1100 * ms);
+        c.ack(lost + 5 * mss);
+        check("timeout, then an ACK for five packets: packets sent again", c.again, 2, 2);
+    }
+    {
+        // All 24 are lost and arrive when they are sent again. Their ACKs say
+        // nothing about the round trip (RFC 6298, 3), so after the first ACK for
+        // a new packet the timeout is 1 s as before.
+        receiver c;
+        c.send_24();
+        int64_t end = c.sent;
+        c.arrives = true;
+        c.pass(1100 * ms);
+        for (int i = 0; i < 24 && c.got < end; ++i) {
+            c.ack(c.got);
+        }
+        c.ack(end);
+        c.ack(end + mss);
+        int waited = 0;
+        for (c.again = 0; !c.again && waited < 5000; ++waited) {
+            c.pass(ms);
+        }
+        check("all sent again after a timeout, then the next timeout, ms", waited, 1001, 1000);
+    }
+}
+
+// 60 runs are a small sample: any change that moves the losses to other packets
+// changes the waits. In 3,000 runs with each window, 50 times 60, the waits with
+// 0.1 % lost were 12 and 13 on average and at most 20 and 24, the limits here.
+// Without F2, 300 runs with each window had 51 to 88 of them in every 60 runs.
+void random_loss() {
+    for (bool grow : {true, false}) {
+        for (auto [rate, waits] : {std::pair(0.0001, 2), std::pair(0.001, grow ? 20 : 24)}) {
+            auto o = runs({.grow = grow, .requests = 64, .random_loss = rate}, 60);
+            auto what = fmt::format("SPDK, {} % lost at random, {}", rate * 100, window(grow));
+            check((what + ", 60 runs: waits").c_str(), o.late, waits);
+            check_bytes(what, o);
+            o = runs({.grow = grow, .requests = 3000, .small = true, .random_loss = rate}, 60);
+            what = fmt::format("small answers, {} % lost at random, {}", rate * 100, window(grow));
+            check((what + ": answers later than 5 ms, of 180000").c_str(), o.late, 0);
+            check_bytes(what, o);
+        }
+    }
+}
+
 // The client's thread was away, its window is used up and ends inside a
 // segment. It reads and offers 64 KiB again; that ACK is lost, once.
 void reopening_lost() {
@@ -973,6 +1034,9 @@ int main() {
             late_window();
             window_after_a_timeout();
             write_lost();
+            burst_lost();
+            resends_after_a_timeout();
+            random_loss();
             reopening_lost();
             closed_over_a_loss();
             return failures ? 1 : 0;
