@@ -87,5 +87,6 @@ static inline void set_uthread_specific(uint64_t val)
  */
 
 extern void thread_yield(void);
+extern void thread_yield_due(void);
 extern int thread_spawn(thread_fn_t fn, void *arg);
 extern void thread_exit(void) __noreturn;

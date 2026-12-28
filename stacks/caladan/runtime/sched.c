@@ -877,6 +877,23 @@ void thread_yield(void)
 	enter_schedule(curth);
 }
 
+/**
+ * thread_yield_due - yields if a pass through the scheduler would run softirqs
+ *
+ * For a thread that serves many connections. Called where a thread of the
+ * connection's own would block, it lets packets in as often as enter_schedule()
+ * does for a thread per connection.
+ */
+void thread_yield_due(void)
+{
+	uint64_t since_tsc = rdtsc() - getk()->last_softirq_tsc;
+
+	putk();
+	if (!disable_watchdog &&
+	    unlikely(since_tsc > cycles_per_us * RUNTIME_WATCHDOG_US))
+		thread_yield();
+}
+
 static __always_inline thread_t *__thread_create(void)
 {
 	struct thread *th;

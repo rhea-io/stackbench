@@ -165,6 +165,7 @@ let
             for test in ask_for_room window_on_resend writev_segments window_32mib; do
               $CC $flags $tcp tests/sim/$test.c -o $test
             done
+            $CC $flags runtime/{sched,softirq}.c runtime/switch.S -Wl,--unresolved-symbols=ignore-all tests/sim/yield_due.c -o yield_due
             # The machine code of this build's archives, as it is before link-time optimization.
             $CC $flags -fno-lto -fno-use-linker-plugin \
               tests/sim/mbuf_caches.c ${caladan}/lib/lib{runtime,net,base}.a -Wl,-T,base/base.ld \
@@ -176,6 +177,7 @@ let
             runHook preCheck
             ./poll_rearm
             ./window_32mib
+            ./yield_due
             fault() {
               status=0
               ./$1 > $1.log 2>&1 || status=$?
