@@ -205,7 +205,7 @@ let
         '' + pkgs.lib.optionalString pic ''
           # A PIE cannot hold 32-bit absolute relocations.
           for archive in "$out"/lib*/*.a; do
-            ${pkgs.binutils}/bin/readelf -rW "$archive" > relocations.txt
+            ${libs.picRelocations { inherit compiler build_type; archive = ''"$archive"''; }}
             if grep -m 5 -E 'R_X86_64_32S? ' relocations.txt; then
               echo "$archive is not PIC" >&2
               exit 1
