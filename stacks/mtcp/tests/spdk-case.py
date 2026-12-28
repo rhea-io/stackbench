@@ -33,6 +33,8 @@ CASES = {
     "overtaken-and-lost": "976 bytes sent beyond the offered window",
     "old-acks": "stands still for good after 65160 bytes",
     "request-lost": "28584 bytes sent beyond the offered window",
+    "late-request": "nothing arrived for 199.8 ms",
+    "old-duplicate": None,
     "4-gib-after-loss": "stands still for good after 4295169264 bytes",
     "4-gib-after-7-losses": "stands still for good after 4297327984 bytes",
     "window": "the client can have 8388480 bytes under way, not 32 MiB",

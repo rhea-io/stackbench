@@ -90,6 +90,7 @@ static struct client {
 	int lost, lose_update, overtake, last;	/* last: it asks for nothing more */
 	uint32_t most, resend;		/* segments it takes in a turn; request bytes that its next ACK carries */
 	int hold;			/* the segment isn't lost but comes last, and the ACKs that miss it after it */
+	uint64_t timer;			/* when it sends again what isn't acknowledged */
 	uint32_t told, stamp, stale;	/* last ACK sent, time stamp of reference, segments with an older one */
 	uint64_t away_until;
 } c;
@@ -151,6 +152,8 @@ static void client_send(uint32_t payload, int syn)
 	th->doff = 5 + n;
 	memcpy(&opt[n], &bytes[c.sent % PERIOD], payload);
 	f->len = 20 + 4 * n + payload;
+	if (acked == c.isn + 1 + c.sent)
+		c.timer = now_us + 200000;
 	c.sent += payload;
 
 	/* the ACK that opens a closed window again gets lost, once */
@@ -198,6 +201,8 @@ static int server_sent(struct tcphdr *th)
 	}
 	if (th->syn || (int32_t)(ntohl(th->seq) - c.told) <= 0)
 		c.stamp = ntohl(*stamp);
+	if (acked != ntohl(th->ack_seq))
+		c.timer = now_us + 200000;
 	acked = ntohl(th->ack_seq);
 	window_edge_sent(&offered, acked, ntohs(th->window), shift, th->syn);
 	return 0;
@@ -406,7 +411,7 @@ static tcp_stream *start(uint32_t buffer)
 	must(!mtcp_listen(&app, listener, 16));
 
 	now_us = 1000000;
-	c = (struct client){ .isn = 0x10000000, .edge = 65536, .room = 65536, .growth = 65536, .per_rtt = 14480, .most = 64 };
+	c = (struct client){ .isn = -300, .edge = 65536, .room = 65536, .growth = 65536, .per_rtt = 14480, .most = 64 };
 	client_send(0, 1);
 	network_turn();
 	f = get(&to_client);
@@ -451,6 +456,38 @@ static void lose_request(void)
 	swap_last();
 }
 
+/* The network delivers the fourth request before the third, which left two ticks earlier. Or both left in the
+ * same tick, and between them comes an old duplicate: the third's numbers, other bytes, a tick before the second's. */
+static void late_request(int duplicate)
+{
+	network_turn();
+	now_us += duplicate ? 2000 : 900;
+	client_send(REQUEST, 0);
+	now_us += duplicate ? 0 : 1100;
+	client_send(REQUEST, 0);
+	swap_last();
+	if (duplicate) {
+		now_us -= 3000;
+		c.sent -= 2 * REQUEST;
+		client_send(REQUEST, 0);
+		to_server.f[(to_server.tail - 1) % FRAMES].tcp[100] ^= 1;
+		c.sent += REQUEST;
+		now_us += 3000;
+		swap_last();
+	}
+}
+
+/* its timer runs out: mTCP agreed to SACK and names no segment, so it doesn't count the repeated ACKs */
+static void client_timer(void)
+{
+	uint32_t all = c.sent;
+
+	c.sent = acked - c.isn - 1;
+	client_send(REQUEST, 0);
+	c.sent = all;
+	c.timer = now_us + 200000;
+}
+
 /* until the client has <goal> bytes: the longest pause in ms, or -1 if nothing moves for 20 s */
 static double run(uint64_t goal)
 {
@@ -467,6 +504,8 @@ static double run(uint64_t goal)
 			while (to_client.head != to_client.tail || c.unread);
 		if (c.overtake && to_server.tail - to_server.head >= 2)
 			swap_last();
+		if (acked != c.isn + 1 + c.sent && now_us >= c.timer)
+			client_timer();
 		while (!c.blocks && (f = get(&held)))
 			*put(&to_server) = *f;
 		now_us += 100;
@@ -576,7 +615,7 @@ static const struct {
 	uint32_t cwnd;		/* mTCP's own after some hundred round trips without loss */
 	uint64_t goal, lose[2];
 	int again;		/* so many times more, every 700,000 bytes */
-	int take, lose_update, overtake, away, late, early, before_acks, plain, old_acks, lose_request;
+	int take, lose_update, overtake, away, late, early, before_acks, plain, old_acks, lose_request, late_request;
 } cases[] = {
 	{ "steady", .1, 1000000, 64 * REPLY },
 	{ "away", 5.1, 1000000, 64 * REPLY, .away = 1 },
@@ -594,6 +633,8 @@ static const struct {
 	{ "overtaken-and-lost", 10, 200000, 64 * REPLY, { 300000 }, .overtake = 1 },
 	{ "old-acks", .1, 1000000, 64 * REPLY, { 1 }, .take = 5, .old_acks = 1 },
 	{ "request-lost", .1, 1000000, 64 * REPLY, .lose_request = 1 },
+	{ "late-request", .1, 1000000, 64 * REPLY, .late_request = 1 },
+	{ "old-duplicate", .1, 1000000, 64 * REPLY, .late_request = 2 },
 	{ "4-gib-after-loss", 10, 0, (1ull << 32) + 64 * REPLY, { 200000, 260000 } },
 	{ "4-gib-after-7-losses", 10, 0, (1ull << 32) + 64 * REPLY, { 200000, 260000 }, .again = 6 },
 };
@@ -619,9 +660,13 @@ static int transfer(tcp_stream *s, const char *name)
 	c.hold = cases[i].old_acks;
 	c.most = cases[i].take ? cases[i].take : 64;
 	client_send(REQUEST, 0);
+	if (cases[i].late_request)
+		now_us += 1000;		/* the first request's tick is older */
 	client_send(REQUEST, 0);
 	if (cases[i].lose_request)
 		lose_request();
+	else if (cases[i].late_request)
+		late_request(cases[i].late_request == 2);
 	else {
 		client_send(REQUEST, 0);
 		client_send(REQUEST, 0);

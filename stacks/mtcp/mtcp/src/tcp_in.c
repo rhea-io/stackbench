@@ -140,6 +140,10 @@ ValidateSequence(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t cur_ts,
 				cur_stream->rcvvar->ts_last_ts_upd = cur_ts;
 			}
 
+#ifdef NETSTACKBENCH_FIXED
+			/* the stamp of a segment beyond a gap would make the missing one look old */
+			if (TCP_SEQ_LEQ(seq, cur_stream->rcv_nxt))
+#endif
 			cur_stream->rcvvar->ts_recent = ts.ts_val;
 			cur_stream->rcvvar->ts_lastack_rcvd = ts.ts_ref;
 		}
