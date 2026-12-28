@@ -136,7 +136,15 @@ impl Future for YieldPoint {
     /// ready.
     fn poll(self: Pin<&mut Self>, context: &mut Context) -> Poll<Self::Output> {
         let state = self.state;
+        #[cfg(not(feature = "fixed"))]
         let num_ready = self.condition_variable.num_ready;
+        // A wake-up belongs to the waiter that was taken from the list, whoever is polled first. The list is in the order
+        // of the ids, so it still holds this waiter unless it begins with a later one.
+        #[cfg(feature = "fixed")]
+        let num_ready = match self.condition_variable.waiters.front() {
+            Some((first, _)) if first.0 <= self.id.0 => 0,
+            _ => self.condition_variable.num_ready,
+        };
         let self_ = self.get_mut();
         match state {
             YieldState::Running => {
@@ -163,5 +171,49 @@ impl Drop for YieldPoint {
 impl Drop for ConditionVariable {
     fn drop(&mut self) {
         debug_assert!(self.waiters.is_empty());
+    }
+}
+
+//======================================================================================================================
+// Unit Tests
+//======================================================================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::futures::task::noop_waker_ref;
+
+    type Waiter = Pin<Box<dyn Future<Output = ()>>>;
+
+    fn waiter(condition: &SharedConditionVariable) -> Waiter {
+        let mut condition = condition.clone();
+        Box::pin(async move { condition.wait().await })
+    }
+
+    fn ready(waiter: &mut Waiter) -> bool {
+        waiter
+            .as_mut()
+            .poll(&mut Context::from_waker(noop_waker_ref()))
+            .is_ready()
+    }
+
+    /// A task is also polled for other reasons than this condition variable, so waiters can come in any order.
+    #[test]
+    fn tcp_fault_a_wake_up_goes_to_the_waiter_it_woke() {
+        let mut condition = SharedConditionVariable::default();
+        let (mut first, mut second, mut third) = (waiter(&condition), waiter(&condition), waiter(&condition));
+
+        assert!(!ready(&mut first) && !ready(&mut second), "ready before any wake-up");
+        condition.signal();
+        assert!(!ready(&mut second), "the second waiter took the first one's wake-up");
+        assert!(ready(&mut first), "the first waiter was woken and forgotten");
+        condition.broadcast();
+        assert!(
+            !ready(&mut third) && !ready(&mut third),
+            "a later waiter took the second one's wake-up"
+        );
+        assert!(ready(&mut second), "the second waiter was woken and forgotten");
+        condition.signal();
+        assert!(ready(&mut third), "the third waiter was woken and forgotten");
     }
 }

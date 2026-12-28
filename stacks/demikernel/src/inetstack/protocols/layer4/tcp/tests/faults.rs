@@ -344,6 +344,20 @@ enum End {
     WrongBytes,
 }
 
+/// More writes are open than the scheduler polls in one turn (65), and the client acknowledges them one by one.
+#[test]
+fn tcp_fault_every_woken_write_completes() -> Result<()> {
+    let (mut engine, _, child) = connection(Instant::now())?;
+    engine.push_frame(packet(ack(5000, FIRST), &[])?);
+    let writes: Vec<_> = (0..128).map(|i| push(&mut engine, child, i * 100, 100)).collect::<Result<_>>()?;
+    for i in 1..=128 {
+        engine.push_frame(packet(ack(5000, FIRST + i * 100), &[])?);
+    }
+    let open = writes.into_iter().filter(|write| engine.wait(*write).is_err()).count();
+    ensure!(open == 0, "{open} of 128 writes never complete, though all their bytes are acknowledged");
+    Ok(())
+}
+
 /// The last segment comes behind a gap, and its data are stored already. The original has no fault here.
 #[test]
 fn a_fin_behind_a_gap_ends_the_connection_once() -> Result<()> {
