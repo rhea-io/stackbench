@@ -8,6 +8,10 @@
 #define kern_sys_register_thread sim_eal_register_thread
 #define kern_sys_init_ix sim_eal_init_ix
 #include "../dp/core/syscall.c"
+
+/* The checks of the tests stay on where the code under test has no assertions. */
+#undef NDEBUG
+#include <assert.h>
 #undef kern_sys_register_thread
 #undef kern_sys_init_ix
 

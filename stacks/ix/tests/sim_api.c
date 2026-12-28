@@ -57,6 +57,10 @@ static inline uint32_t sim_softrss(uint32_t *input_tuple, uint32_t input_len, co
 #define tcp_new sim_tcp_new
 #define tcp_bind sim_tcp_bind
 #include "../dp/net/tcp_api.c"
+
+/* The checks of the tests stay on where the code under test has no assertions. */
+#undef NDEBUG
+#include <assert.h>
 #undef tcp_bind
 #undef tcp_new
 #undef tcp_output_packet

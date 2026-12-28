@@ -18,6 +18,8 @@
  */
 
 #include <arpa/inet.h>
+/* The checks of the tests stay on where the code under test has no assertions. */
+#undef NDEBUG
 #include <assert.h>
 #include <fcntl.h>
 #include <netinet/in.h>

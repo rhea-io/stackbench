@@ -9,6 +9,8 @@
  * eth_process_recv(), once per kern_sys_bpoll(), on the flow group RSS
  * steers them to.
  */
+/* The checks of the tests stay on where the code under test has no assertions. */
+#undef NDEBUG
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>

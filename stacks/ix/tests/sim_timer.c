@@ -21,6 +21,10 @@ static uint64_t sim_clock_us = 1000000;
 #include "../dp/core/timer.c"
 #undef rdtsc
 
+/* The checks of the tests stay on where the code under test has no assertions. */
+#undef NDEBUG
+#include <assert.h>
+
 uint64_t sim_now(void)
 {
 	return sim_clock_us;

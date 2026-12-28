@@ -8,6 +8,10 @@
  */
 #include "../sockets/kern.c"
 
+/* The checks of the tests stay on where the code under test has no assertions. */
+#undef NDEBUG
+#include <assert.h>
+
 #include "sim.h"
 
 static long sim_sock_objects;

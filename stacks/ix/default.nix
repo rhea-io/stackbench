@@ -80,8 +80,8 @@ let
         source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (stacks/ix CMakeLists.txt)";
       };
       # SIMULATED: this tree's TCP, batched syscalls and socket layer against a scripted peer, once with
-      # AddressSanitizer and UndefinedBehaviorSanitizer and once optimized as the package is (a fault that
-      # only the optimizer brings out passes the first); no EAL, hugepages, privileges or NIC.
+      # AddressSanitizer and UndefinedBehaviorSanitizer and once with the package's flags, without assertions
+      # (a fault that only the optimizer brings out passes the first); no EAL, hugepages, privileges or NIC.
       # The test of each repair must fail on the original with its own message.
       # nix build .#stacks.ix.{default,fixed}.tests.simulated
       passthru.tests.simulated = selectedStdenv.mkDerivation {
@@ -111,9 +111,9 @@ let
         buildPhase = ''
           runHook preBuild
           sanitized="-O1 -fsanitize=address,undefined,bounds-strict -fno-sanitize=alignment -fno-sanitize-recover=undefined
-            -fno-omit-frame-pointer"
-          optimized="-O3"
-          common="-g -w -fno-pie -UNDEBUG -DNO_DUNE -Iinc $(pkg-config --cflags libdpdk)
+            -fno-omit-frame-pointer -UNDEBUG"
+          optimized="-O3 -DNDEBUG -fno-dwarf2-cfi-asm -fno-asynchronous-unwind-tables -mno-red-zone"
+          common="-g -w -fno-pie -DNO_DUNE -Iinc $(pkg-config --cflags libdpdk)
             ${pkgs.lib.optionalString fixed "-DNETSTACKBENCH_FIXED"}"
           dp="-D__KERNEL__ -Iinc/lwip -Iinc/lwip/ipv4 -Iinc/lwip/ipv6 -include tests/mempool_shim.h"
           sock="-Isockets -Isockets/include -Iinc/lwip -include tests/socket_shim.h"
