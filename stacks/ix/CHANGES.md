@@ -21,6 +21,7 @@ Authors' version: commit [550bf28](https://github.com/ix-project/ix/tree/550bf28
 | I3 | Map large memory pages directly | ✓ | ✓ | [8c73178](https://github.com/rhea-io/stackbench/commit/8c731784b) |
 | I4 | Drive the network card through DPDK | ✓ | ✓ | [36d5266](https://github.com/rhea-io/stackbench/commit/36d52660b), [ca554a1](https://github.com/rhea-io/stackbench/commit/ca554a164) |
 | I5 | Give C applications sockets and `epoll` | ✓ | ✓ | [f2478ff](https://github.com/rhea-io/stackbench/commit/f2478ff82) |
+| I6 | Build with Clang as well as GCC (built, not yet run on a network card) | ✓ | ✓ | [e5c9f21](https://github.com/rhea-io/stackbench/commit/e5c9f21bc), [01a6207](https://github.com/rhea-io/stackbench/commit/01a620773) |
 | **Improvements** | | | | |
 | P1 | Use 32 MiB each way on a connection | | ✓ | [3c6e41d](https://github.com/rhea-io/stackbench/commit/3c6e41d35) |
 
@@ -180,6 +181,13 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **Change:** open ports at run time, and a layer that offers socket calls and `epoll`. It holds no TCP logic.
 - **Commit:** [f2478ff](https://github.com/rhea-io/stackbench/commit/f2478ff82)
 
+### I6 · Build with Clang as well as GCC
+- **State:** built, not yet run on a network card. Until it has, use GCC's build.
+- **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. IX keeps a copy of some variables for every CPU and collects them in a section of the program. Its source writes that section's name in a way that only GCC reads as meant. With Clang the section stayed empty, so all CPUs shared one copy, and neither compiler nor linker said a word.
+- **Change:** the linker script (`dp/ix.ld`) takes the section under both names. The build links a program with all of IX and stops if one of these variables lies elsewhere. The simulated tests use checks that both compilers have. The IX code itself is unchanged, and a program linked from GCC's build is the same, byte for byte, with the old script and the new one.
+- **Test:** All 26 variables are in the section with both compilers. The simulated tests give the same results with both. With both compilers, both versions answered all 256,000 small requests. In the SPDK test with packet loss, `ix-fixed` answered all 14,400 requests. In `ix`, all 24 connections opened and 16 finished within 60 seconds.
+- **Commits:** [e5c9f21](https://github.com/rhea-io/stackbench/commit/e5c9f21bc), [01a6207](https://github.com/rhea-io/stackbench/commit/01a620773)
+
 ## Improvements
 
 ### P1 · Use 32 MiB each way on a connection
@@ -217,3 +225,7 @@ Both versions have them, unless we say otherwise. None of our five applications 
 - **The first window is too small** (`ix` only): 40,960 bytes instead of 65,535. *Met by* every client, but it only matters to one that sends more than 40,960 bytes before IX's first ACK.
 - **Clients without window scaling** (`ix` only) read a wrong window, which can be 0 though there is room. *Met by* a client that doesn't offer this option. Linux and our client always do.
 - **Two lost packets of the client while its window is closed** (`ix-fixed` only, from F1): IX goes on after 1.5 s; `ix` goes on at once. SPDK can meet it. *Met when* the client loses a request, closes its window with a later packet, and also loses the ACK that opens it, so that IX hears of the open window only from the request that is sent again, without a new ACK.
+- **System calls through another type.** IX calls its system calls through a table whose type isn't theirs (`dp/core/syscall.c`), which C leaves undefined. It does no harm on x86-64, where the arguments travel in the same registers. *Met by* every application.
+- **A wait with a negative limit other than -1.** `ix_epoll_wait()` then compares the time with a value it never set, and returns early or keeps waiting (`sockets/epoll.c`). *Met when* an application passes a limit below -1. Ours pass -1, 0 or more.
+- **No port given.** The function that should choose a free port returns a value it never set (`dp/net/tcp.c`). *Met when* an application listens on port 0. The launcher takes only ports from 1 to 65,535, and for outgoing connections IX chooses the port elsewhere.
+- **Moving connections to another CPU while IX runs.** IX can take the wrong receive queue if none belongs to the connection's card, and can log a wrong error for a card number that it never set (`dp/core/ethfg.c`, two places). *Met when* the authors' control program `cp/ixcp.py` moves connections. We don't run it.
