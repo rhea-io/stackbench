@@ -1022,10 +1022,17 @@ tcp_receive(struct LWIP_Context *lwip_ctxt,struct tcp_pcb *pcb)
 
     /* Update window. */
 #ifdef NETSTACKBENCH_FIXED
-    if (TCP_SEQ_LT(pcb->snd_wl1, lwip_ctxt->seqno) ||
-       (pcb->snd_wl1 == lwip_ctxt->seqno && TCP_SEQ_LT(pcb->snd_wl2, lwip_ctxt->ackno)) ||
-       (pcb->snd_wl1 == lwip_ctxt->seqno && pcb->snd_wl2 == lwip_ctxt->ackno &&
-        SND_WND_SCALE(pcb, (u32_t)lwip_ctxt->tcphdr->wnd) > pcb->snd_wnd)) {
+    /* The window counts from the ACK: one of new data always brings its own,
+     * also on a segment sent again (Linux, tcp_may_update_window()), and an
+     * older one never does. Of the same ACK the newest segment counts. An ACK
+     * of data never sent counts for nothing, or all later ones would be older;
+     * snd_nxt leaves out the byte of a window probe. */
+    if (TCP_SEQ_LEQ(lwip_ctxt->ackno, pcb->snd_nxt + 1) &&
+        (TCP_SEQ_LT(pcb->snd_wl2, lwip_ctxt->ackno) ||
+         (pcb->snd_wl2 == lwip_ctxt->ackno &&
+          (TCP_SEQ_LT(pcb->snd_wl1, lwip_ctxt->seqno) ||
+           (pcb->snd_wl1 == lwip_ctxt->seqno &&
+            SND_WND_SCALE(pcb, (u32_t)lwip_ctxt->tcphdr->wnd) > pcb->snd_wnd))))) {
 #else
     if (TCP_SEQ_LT(pcb->snd_wl1, lwip_ctxt->seqno) ||
        (pcb->snd_wl1 == lwip_ctxt->seqno && TCP_SEQ_LT(pcb->snd_wl2, lwip_ctxt->ackno)) ||

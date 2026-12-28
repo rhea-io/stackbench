@@ -56,13 +56,16 @@ static int make_listener(uint16_t port)
     return fd;
 }
 
-static int accept_peer(int lfd, struct sim_peer *peer, uint16_t peer_port, int wscale)
+/* @iss: the peer's first sequence number, or 0 for the harness's own. */
+static int accept_peer(int lfd, struct sim_peer *peer, uint16_t peer_port, int wscale, uint32_t iss)
 {
     int fd = -1;
     int i;
 
     sim_peer_init(peer, peer_port);
     peer->wscale = wscale;
+    if (iss)
+        peer->iss = peer->snd_nxt = peer->snd_una = iss;
     sim_peer_connect(peer, 8080);
     for (i = 0; i < 16 && fd < 0; i++) {
         ix_loop();
@@ -83,7 +86,7 @@ static int test_sub_mss_update_ws10(int lfd)
 {
     struct sim_peer peer;
     unsigned char tx[16384];
-    int fd = accept_peer(lfd, &peer, 41001, 10);
+    int fd = accept_peer(lfd, &peer, 41001, 10, 0);
     int i;
     size_t i_b;
 
@@ -148,10 +151,10 @@ static int test_sub_mss_update_ws10(int lfd)
 
 /* Case 2: stale reordered segment with seqno < snd_wl1 (same ackno, larger wnd)
  * must not overwrite snd_wnd; and a smaller pure update must not shrink snd_wnd. */
-static int test_stale_and_shrink_updates(int lfd)
+static int test_stale_and_shrink_updates(int lfd, uint32_t iss)
 {
     struct sim_peer peer;
-    int fd = accept_peer(lfd, &peer, 41003, 10);
+    int fd = accept_peer(lfd, &peer, 41003, 10, iss);
     int i, failed = 0;
 
     /* Advance snd_wl1 by sending "a" then "b" carrying wnd=2048. */
@@ -222,7 +225,7 @@ static int test_opening_lost_late_answer(int lfd)
 {
     struct sim_peer peer;
     unsigned char tx[16384];
-    int fd = accept_peer(lfd, &peer, 41004, 10);
+    int fd = accept_peer(lfd, &peer, 41004, 10, 0);
     int i, waited, first = 0, failed = 0;
     char c[2];
 
@@ -275,7 +278,7 @@ static int test_opening_lost_with_data_in_flight(int lfd)
     enum { FIRST = SIM_MSS + 500 };
     struct sim_peer peer;
     unsigned char tx[16384];
-    int fd = accept_peer(lfd, &peer, 41005, 10);
+    int fd = accept_peer(lfd, &peer, 41005, 10, 0);
     int i, waited, failed = 0;
     uint32_t base;
 
@@ -331,7 +334,8 @@ int main(void)
 
     lfd = make_listener(8080);
     fails += test_sub_mss_update_ws10(lfd);
-    fails += test_stale_and_shrink_updates(lfd);
+    fails += test_stale_and_shrink_updates(lfd, 0);
+    fails += test_stale_and_shrink_updates(lfd, -2); /* the stale segment at -1, the newest at 1 */
     fails += test_opening_lost_late_answer(lfd);
     fails += test_opening_lost_with_data_in_flight(lfd);
 
@@ -339,9 +343,9 @@ int main(void)
     ix_loop();
 
     if (fails) {
-        fprintf(stderr, "FAIL: window_update (%d of 4 cases failed)\n", fails);
+        fprintf(stderr, "FAIL: window_update (%d of 5 cases failed)\n", fails);
         return 1;
     }
-    printf("PASS: window_update (all 4 cases)\n");
+    printf("PASS: window_update (all 5 cases)\n");
     return 0;
 }

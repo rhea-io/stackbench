@@ -11,7 +11,12 @@
  *
  *   whole_ix small  32 connections per address, 64-byte answers, 1024 flows
  *   whole_ix spdk   3 connections per address, 4 open requests of 128 KiB,
- *                   half of them writes, 64 flows, tcp_buffer = 32 MiB
+ *                   half of them writes, 64 flows, tcp_buffer = 32 MiB; one
+ *                   connection keeps its window at 64 KiB, one lets it grow
+ *                   from there to 32 MiB, one offers 32 MiB at once. Each
+ *                   loses one in 50 of its segments and sends it again.
+ *
+ * No segment of IX's may lie beyond the window (ACK + window) offered so far.
  *
  * Only what needs a card or privileges is replaced: the port (the client below
  * is its other end), EAL's arguments, and hugepages by ordinary memory. The
@@ -47,6 +52,8 @@ enum { ADDRESSES = 8, PORT = 8080, MSS = 1460, HEADER = 64, BLOCK = 128 * 1024, 
 #define SERVER RTE_IPV4(10, 10, 1, 1)
 #define CLIENT(a) (RTE_IPV4(10, 10, 1, 10) + (a))
 #define WINDOW (32u << 20)
+#define SMALL_WINDOW 65536u
+#define RESEND_US 100
 #define TIMEOUT_US 5000000
 
 extern struct rte_mempool *dpdk_pool;
@@ -70,6 +77,10 @@ struct conn {
 	uint64_t syn_us, to_send, sent, to_receive, received, asked, answered;
 	uint32_t acked;
 	int scale;
+	/* What it may hold, the edge up to which it takes data, the highest it has told IX. */
+	uint32_t window, edge, offered;
+	uint32_t lost_seq, lost_len, segments;
+	uint64_t lost_us;
 };
 
 static struct conn conns[ADDRESSES][64];
@@ -77,6 +88,8 @@ static struct { struct rte_mbuf *m; uint64_t due; } frames[FRAMES];
 static unsigned head, tail;
 static volatile unsigned long polls;
 static int started, asked_by_ix[ADDRESSES];
+static unsigned long data_segments, beyond, lost;
+static uint32_t beyond_by;
 
 static int is_write(uint64_t request)
 {
@@ -117,7 +130,7 @@ static void arp(int op, int a)
 	h->arp_data.arp_tip = htonl(SERVER);
 }
 
-static void segment(int a, int i, int flags, int len)
+static void segment_at(int a, int i, uint32_t seq, int flags, int len)
 {
 	static const uint8_t options[8] = { 2, 4, MSS >> 8, MSS & 255, 1, 3, 3, 10 };
 	struct conn *c = &conns[a][i];
@@ -134,17 +147,33 @@ static void segment(int a, int i, int flags, int len)
 	ip->dst_addr = htonl(SERVER);
 	tcp->src_port = htons(33000 + i);
 	tcp->dst_port = htons(PORT);
-	tcp->sent_seq = htonl(c->snd_nxt);
+	tcp->sent_seq = htonl(seq);
 	tcp->recv_ack = htonl(c->rcv_nxt);
 	tcp->data_off = (20 + opt) << 2;
 	tcp->tcp_flags = flags;
-	tcp->rx_win = htons(opt ? 65535 : WINDOW >> 10);
+	tcp->rx_win = htons(opt ? 65535 : (c->edge - c->rcv_nxt) >> 10);
 	memcpy(tcp + 1, options, opt);
 	memset((char *)(tcp + 1) + opt, 0, len);
 	m->hash.rss = (a * 64 + i) * 2654435761u >> 7;
 	m->ol_flags = RTE_MBUF_F_RX_RSS_HASH | RTE_MBUF_F_RX_IP_CKSUM_GOOD | RTE_MBUF_F_RX_L4_CKSUM_GOOD;
-	c->snd_nxt += len + !!opt;
 	c->acked = c->rcv_nxt;
+	if (!opt && (int32_t)(c->rcv_nxt + (ntohs(tcp->rx_win) << 10) - c->offered) > 0)
+		c->offered = c->rcv_nxt + (ntohs(tcp->rx_win) << 10);
+}
+
+static void segment(int a, int i, int flags, int len)
+{
+	struct conn *c = &conns[a][i];
+
+	if (payload && len && !c->lost_len && ++c->segments % 50 == 0) {
+		c->lost_seq = c->snd_nxt;
+		c->lost_len = len;
+		c->lost_us = now_us();
+		lost++;
+	} else {
+		segment_at(a, i, c->snd_nxt, flags, len);
+	}
+	c->snd_nxt += len + !!(flags & RTE_TCP_SYN_FLAG);
 }
 
 static void syn(int a, int i)
@@ -173,8 +202,19 @@ static void pump(int a, int i)
 		segment(a, i, RTE_TCP_ACK_FLAG, len);
 		c->sent += len;
 	}
+	if (c->lost_len && now_us() - c->lost_us > RESEND_US) {
+		segment_at(a, i, c->lost_seq, RTE_TCP_ACK_FLAG, c->lost_len);
+		c->lost_len = 0;
+	}
 	if (c->acked != c->rcv_nxt)
 		segment(a, i, RTE_TCP_ACK_FLAG, 0);
+	/* It reads what it holds when half of its window is used, and says so. */
+	if (c->edge - c->rcv_nxt <= c->window / 2) {
+		if (i % 3 == 1 && c->window < WINDOW)
+			c->window *= 2;
+		c->edge = c->rcv_nxt + c->window;
+		segment(a, i, RTE_TCP_ACK_FLAG, 0);
+	}
 }
 
 static void from_ix(struct rte_mbuf *m)
@@ -227,6 +267,8 @@ static void from_ix(struct rte_mbuf *m)
 			c->rcv_nxt = ntohl(tcp->sent_seq) + 1;
 			c->snd_una = ntohl(tcp->recv_ack);
 			c->wnd = ntohs(tcp->rx_win);
+			c->window = payload && i % 3 != 2 ? SMALL_WINDOW : WINDOW;
+			c->edge = c->offered = c->rcv_nxt + c->window;
 			segment(a, i, RTE_TCP_ACK_FLAG, 0);
 			/* A thread opens its connections one after the other. */
 			if (i + 1 < per_address)
@@ -238,6 +280,17 @@ static void from_ix(struct rte_mbuf *m)
 	}
 	c->snd_una = ntohl(tcp->recv_ack);
 	c->wnd = (uint32_t)ntohs(tcp->rx_win) << c->scale;
+	if (len > 0) {
+		uint32_t by = ntohl(tcp->sent_seq) + len - c->offered;
+
+		data_segments++;
+		/* One byte may probe a closed window (RFC 9293, 3.8.6.1). */
+		if ((int32_t)by > 0 && !(len == 1 && tcp->sent_seq == htonl(c->rcv_nxt))) {
+			beyond++;
+			beyond_by = RTE_MAX(beyond_by, by);
+			return;
+		}
+	}
 	if (len > 0 && tcp->sent_seq == htonl(c->rcv_nxt)) {
 		c->rcv_nxt += len;
 		c->received += len;
@@ -269,7 +322,8 @@ static void report(const char *what)
 		all += n == per_address;
 	}
 	fprintf(stderr, "%s: %d of %d connections open, %d of %d addresses with all of theirs, %d connections served, "
-		"%lu polls\n", what, open, ADDRESSES * per_address, all, ADDRESSES, served, polls);
+		"%lu polls; %lu client segments lost, %lu of %lu segments beyond the window offered, by up to %u bytes\n",
+		what, open, ADDRESSES * per_address, all, ADDRESSES, served, polls, lost, beyond, data_segments, beyond_by);
 }
 
 static void stood_still(int sig)
@@ -295,6 +349,8 @@ static uint16_t rx_burst(void *q, struct rte_mbuf **pkts, uint16_t n)
 				if (conns[a][i].state == SYN_SENT && now - conns[a][i].syn_us > TIMEOUT_US) {
 					report("FAIL: a connection got no answer for 5 s, but the poll loop goes on");
 					_exit(1);
+				} else if (conns[a][per_address - 1].state == OPEN) {
+					pump(a, i);
 				}
 	while (got < n && tail != head && frames[tail % FRAMES].due <= now)
 		pkts[got++] = frames[tail++ % FRAMES].m;
@@ -500,6 +556,10 @@ int main(int argc, char **argv)
 	}
 	for (i = n = 0; i < ADDRESSES; i++)
 		n += asked_by_ix[i] > 0;
+	if (beyond) {
+		report("FAIL: IX sent data beyond the window offered");
+		return 1;
+	}
 	report("PASS");
 	printf("PASS: whole_ix %s: %d requests in %.1f s, IX asked for %d addresses\n", spdk ? "spdk" : "small",
 	       ADDRESSES * per_address * requests, (now_us() - start) / 1e6, n);

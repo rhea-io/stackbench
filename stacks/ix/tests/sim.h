@@ -33,10 +33,13 @@ struct sim_peer {
     uint16_t ix_port; /* IX's port of the connection */
     int listen;       /* enum sim_peer_listen */
 
-    /* The network to IX is lossless, so the peer never retransmits. */
+    /* The network to IX loses only what lose_next says. */
     uint32_t iss, snd_nxt, snd_una, rcv_nxt;
     uint32_t right_edge; /* of IX's receive window */
     uint32_t adv_edge;   /* of the window the peer advertised */
+    uint32_t ix_ack, ix_edge; /* the highest ACK, and edge (ACK + window), that
+                                 IX has received */
+    int ix_edge_known;
     uint32_t wnd;        /* window the peer advertises, in bytes */
     int stalled;         /* its application stopped reading: the window's
                             right edge stays put, as on Linux */
@@ -67,6 +70,9 @@ struct sim_peer {
     unsigned char *tx; /* queued data, sent as IX's window allows */
     size_t tx_len, tx_off;
     int fin_queued, fin_sent;
+    unsigned lose_next; /* lose the lose_next-th data segment from now on; */
+    uint32_t lost_seq;  /* sim_peer_resend() sends it again, with the ACK and */
+    size_t lost_off, lost_len; /* the window of that moment */
 
     unsigned char *rx; /* in-order bytes received from IX */
     size_t rx_len;
@@ -74,7 +80,8 @@ struct sim_peer {
     unsigned char *rx_have; /* exact_edge: which bytes of rx[] have arrived,
                                2 for the last one of a segment */
     unsigned rx_segs;       /* exact_edge: segments that brought new bytes */
-    unsigned rx_wrong;      /* exact_edge: bytes sent again with another value */
+    unsigned rx_wrong;      /* exact_edge: bytes sent again with another value,
+                               but for those from before ix_ack */
 
     int established, wnd_known, got_fin, got_rst, refused;
     uint32_t fin_seq;
@@ -83,7 +90,10 @@ struct sim_peer {
     /* Counted where IX emits them. */
     unsigned data_segs, fin_segs, fin_data_segs, fin_early_segs;
     unsigned max_data_seg; /* bytes of IX's largest data segment */
-    unsigned fins_dropped, beyond_window;
+    unsigned fins_dropped;
+    unsigned beyond_window; /* data segments that end beyond ix_edge, those the
+                               network loses, too; not a probe of one byte */
+    uint32_t beyond_by;     /* and how far at most */
     unsigned byte_probes; /* exact_edge: segments of one byte at rcv_nxt */
     unsigned dropped; /* SYN, FIN or data segments the blackhole lost */
     unsigned wnd_updates; /* pure ACKs from IX that opened its window */
@@ -103,6 +113,8 @@ extern const int sim_tcp_maxrtx, sim_tcp_synmaxrtx;
 /* lwIP's LAST_ACK limit, 2*TCP_MSL, in tcp_slowtmr() ticks (tcp_impl.h). */
 extern const uint32_t sim_tcp_last_ack_ticks;
 
+/* The program then fails at its end if IX has sent a client data beyond the
+ * window it had offered. */
 void sim_dp_init(void);
 /* 2 MB pages of batched events syscall_init_cpu() took last. */
 extern unsigned sim_event_pages;
@@ -124,6 +136,7 @@ void sim_peer_init(struct sim_peer *p, uint16_t port);
 void sim_peer_fini(struct sim_peer *p);
 void sim_peer_connect(struct sim_peer *p, uint16_t ix_port);
 void sim_peer_send(struct sim_peer *p, const void *data, size_t len);
+void sim_peer_resend(struct sim_peer *p);
 void sim_peer_fin(struct sim_peer *p);
 void sim_peer_rst(struct sim_peer *p);
 void sim_peer_ack(struct sim_peer *p);
@@ -175,6 +188,8 @@ uint64_t sim_persist_us(int n);
 struct eth_fg;
 int sim_pcbs(void);
 int sim_fg_pcbs(struct eth_fg *fg);
+/* The first sequence number of IX's next connection. */
+void sim_set_iss(uint32_t iss);
 /* tcp_slowtmr() passes so far (the flow group's tcp_ticks). */
 uint32_t sim_tcp_ticks(void);
 

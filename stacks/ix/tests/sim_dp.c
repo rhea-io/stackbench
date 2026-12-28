@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <ix/cfg.h>
 #include <ix/control_plane.h>
@@ -245,6 +246,20 @@ static int ts_option(const unsigned char *seg, unsigned hlen, uint32_t *val, uin
 	return 0;
 }
 
+static unsigned long all_data, all_beyond;
+static uint32_t all_beyond_by;
+
+static void report_beyond(void)
+{
+	printf("every client          : %lu data segments from IX, %lu beyond the window offered, by up to %u bytes\n",
+	       all_data, all_beyond, all_beyond_by);
+	if (all_beyond)
+		fprintf(stderr, "FAIL: %lu segments beyond the window the client had offered\n", all_beyond);
+	fflush(NULL);
+	if (all_beyond)
+		_exit(1);
+}
+
 /* IX output for connections (data, ACK, SYN and FIN segments). */
 int tcp_output_packet(struct eth_fg *cur_fg, struct tcp_pcb *pcb, struct pbuf *p)
 {
@@ -283,6 +298,19 @@ int tcp_output_packet(struct eth_fg *cur_fg, struct tcp_pcb *pcb, struct pbuf *p
 		peer->data_segs++;
 		if (plen > peer->max_data_seg)
 			peer->max_data_seg = plen;
+		all_data++;
+		/* One byte at SND.UNA may probe a closed window (RFC 9293, 3.8.6.1). */
+		if (peer->ix_edge_known && TCP_SEQ_GT(ntohl(hdr.seqno) + plen, peer->ix_edge) &&
+		    !(plen == 1 && ntohl(hdr.seqno) == pcb->lastack)) {
+			uint32_t by = ntohl(hdr.seqno) + plen - peer->ix_edge;
+
+			peer->beyond_window++;
+			all_beyond++;
+			if (by > peer->beyond_by)
+				peer->beyond_by = by;
+			if (by > all_beyond_by)
+				all_beyond_by = by;
+		}
 	}
 	if (peer && !plen && TCPH_FLAGS(&hdr) == TCP_ACK)
 		peer->acks++;
@@ -462,6 +490,12 @@ void sim_peer_ack_at(struct sim_peer *p, uint32_t ack)
 	p->rcv_nxt = rcv_nxt;
 }
 
+void sim_peer_resend(struct sim_peer *p)
+{
+	peer_emit(p, TCP_ACK | TCP_PSH, p->lost_seq, p->tx + p->lost_off, p->lost_len);
+	p->lost_len = 0;
+}
+
 /* Send queued data within IX's window, then the FIN. */
 static void peer_transmit(struct sim_peer *p)
 {
@@ -478,7 +512,13 @@ static void peer_transmit(struct sim_peer *p)
 			n = SIM_MSS;
 		if (n > (size_t) space)
 			n = space;
-		peer_emit(p, TCP_ACK | TCP_PSH, p->snd_nxt, p->tx + p->tx_off, n);
+		if (p->lose_next && !--p->lose_next) {
+			p->lost_seq = p->snd_nxt;
+			p->lost_off = p->tx_off;
+			p->lost_len = n;
+		} else {
+			peer_emit(p, TCP_ACK | TCP_PSH, p->snd_nxt, p->tx + p->tx_off, n);
+		}
 		p->snd_nxt += n;
 		p->tx_off += n;
 	}
@@ -534,7 +574,8 @@ static void peer_keep(struct sim_peer *p, uint32_t seq, uint32_t end, const unsi
 		at = p->rx_len + (int32_t) (seq - p->rcv_nxt);
 		assert(at < SIM_RX_MAX);
 		if (p->rx_have[at]) {
-			p->rx_wrong += p->rx[at] != *data;
+			/* IX may have reused the memory of bytes it knows to be acknowledged. */
+			p->rx_wrong += p->rx[at] != *data && TCP_SEQ_GEQ(seq, p->ix_ack);
 			continue;
 		}
 		p->rx[at] = *data;
@@ -675,9 +716,7 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 		uint32_t end = seq + plen;
 
 		if (p->exact_edge && plen == 1 && seq == p->rcv_nxt)
-			p->byte_probes++; /* allowed at a closed window (RFC 9293 3.8.6.1) */
-		else if (TCP_SEQ_GT(end, p->adv_edge))
-			p->beyond_window++;
+			p->byte_probes++;
 		if (p->exact_edge) {
 			peer_keep(p, seq, TCP_SEQ_GT(end, p->adv_edge) ? p->adv_edge : end, data);
 		} else if (TCP_SEQ_LEQ(seq, p->rcv_nxt) && TCP_SEQ_GT(end, p->rcv_nxt)) {
@@ -750,6 +789,16 @@ static void deliver_to_ix(void)
 		peer = route(ntohs(hdr.src), ntohs(hdr.dest), TCPH_FLAGS(&hdr));
 		if (peer && ts_option(f->seg, TCPH_HDRLEN(&hdr) * 4, &tsval, &tsecr))
 			peer->ts_delivered = tsval;
+		if (peer && (TCPH_FLAGS(&hdr) & TCP_ACK)) {
+			int shift = peer->scaled && !(TCPH_FLAGS(&hdr) & TCP_SYN) ? peer->wscale : 0;
+			uint32_t edge = ntohl(hdr.ackno) + ((uint32_t) ntohs(hdr.wnd) << shift);
+
+			if (!peer->ix_edge_known || TCP_SEQ_GT(edge, peer->ix_edge))
+				peer->ix_edge = edge;
+			if (!peer->ix_edge_known || TCP_SEQ_GT(ntohl(hdr.ackno), peer->ix_ack))
+				peer->ix_ack = ntohl(hdr.ackno);
+			peer->ix_edge_known = 1;
+		}
 		if (sim_rx) {
 			sim_rx(rx_fg(f), f->src, f->dst, f->seg, f->len);
 			free(f);
@@ -1043,8 +1092,14 @@ int sim_pcbs(void)
 	return count;
 }
 
+void sim_set_iss(uint32_t iss)
+{
+	sim_fg.iss = iss - sim_fg.tcp_ticks; /* tcp_next_iss() adds them */
+}
+
 void sim_dp_init(void)
 {
+	atexit(report_beyond);
 	CFG.host_addr.addr = SIM_IX_IP;
 	CFG.mtu = SIM_MSS + 40;
 	CFG.num_cpus = 1;

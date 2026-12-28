@@ -12,10 +12,13 @@
  *    one ACK for them, before or after a read of up to 65,536 bytes;
  *  - an answer to every byte it already has or can't take, so to a probe.
  * Many connections, each with a client thread that is away at other times, in
- * four networks: nothing lost; ACKs that overtake each other; 1 to 4 data
+ * these networks: nothing lost; ACKs that overtake each other; 1 to 4 data
  * segments lost; the one ACK lost that reopens a window too small for a
- * segment, on every other connection one that acknowledges nothing new. Every byte is compared, also those sent twice, none may lie beyond
- * the window offered, and without a loss nothing may wait for a timer.
+ * segment, on every other connection one that acknowledges nothing new; the
+ * client's own segments lost, one after the other, and sent again with the ACK
+ * and window of that moment, also to a window that stays at 64 KiB. Every byte
+ * is compared, also those sent twice, none may lie beyond the window offered,
+ * and without a loss nothing may wait for a timer.
  */
 #include <arpa/inet.h>
 /* The checks of the tests stay on where the code under test has no assertions. */
@@ -47,7 +50,7 @@
 #define STEP_US     100                /* a round trip */
 #define SECOND      1000000ull
 
-enum network { LOSSLESS, REORDERED, DATA_LOST, OPENING_LOST };
+enum network { LOSSLESS, REORDERED, DATA_LOST, OPENING_LOST, REQUEST_LOST, REQUEST_LOST_64K, NETWORKS };
 enum kind { READ, WRITE, PLAIN };
 
 extern void ix_loop(void);
@@ -68,7 +71,7 @@ static unsigned below(unsigned n)
  * highest edge offered. */
 struct client {
     struct sim_peer *peer;
-    uint32_t capacity, growth;
+    uint32_t capacity, growth, limit; /* the capacity grows up to limit */
     unsigned segs, segs_read; /* of peer->rx_segs: seen, read */
     size_t taken;             /* bytes read */
     uint64_t round_trip;      /* the shortest time to fill a window, or 0 */
@@ -76,6 +79,7 @@ struct client {
     uint32_t timed_edge, read_before, read_now;
     uint32_t old_ack, old_edge;
     int lose_opening, lost;
+    uint64_t resend; /* when it sends its lost segment again, or 0 */
 };
 
 static uint32_t offer_room(const struct client *c)
@@ -138,8 +142,8 @@ static void client_read(struct client *c, enum network net, int announce)
 
         if (now > was) {
             want = 2 * now + (c->round_trip < 1000 ? 2 * now * c->round_trip / 1000 : 4 * now * (now - was) / was);
-            if (want > 32u << 20)
-                want = 32u << 20;
+            if (want > c->limit)
+                want = c->limit;
             if (want > c->capacity)
                 c->capacity = want;
             c->read_before = now;
@@ -171,6 +175,18 @@ static void client_run(struct client *c, enum network net)
         c->timed_from = sim_now();
         c->timed_edge = p->adv_edge;
     }
+    if (p->lost_len && !c->resend)
+        c->resend = sim_now() + (2 + below(20)) * STEP_US;
+    if (c->resend && c->resend <= sim_now()) {
+        /* Before it reads, with the ACK for what has arrived. */
+        offer(c);
+        sim_peer_resend(p);
+        c->resend = 0;
+        c->lost++;
+        p->lose_next = 1 + below(40);
+        p->ack_due = 0;
+        c->due = 0;
+    }
     if (below(2))
         client_read(c, net, 0);
     if (p->ack_due) {
@@ -200,6 +216,7 @@ static int call_fcntl(int fd, int cmd, ...)
 
 struct result {
     int stalled, wrong, beyond, waited, lost;
+    uint32_t beyond_by;
     long stalled_window;
     uint64_t longest;
 };
@@ -207,7 +224,8 @@ struct result {
 static void run(int lfd, unsigned seed, enum network net, struct result *res)
 {
     struct sim_peer peer;
-    struct client c = { .peer = &peer, .capacity = 65536, .growth = 65536, .read_before = 14480 };
+    struct client c = { .peer = &peer, .capacity = 65536, .growth = 65536, .limit = net == REQUEST_LOST_64K ? 65536 : 32 << 20,
+                        .read_before = 14480 };
     static unsigned char request[COMMAND + PDU], in[65536];
     size_t asked[COMMANDS + READS], answer[COMMANDS + READS], want = 0, got = 0, answers = 0, sent = 0, whole = 0;
     int kind[COMMANDS + READS], requests = seed % 2 ? COMMANDS + READS : MIXED, fd = -1, i, opened = 0, served = 0, finished = 0, away = 0, retransmitted = 0;
@@ -251,6 +269,8 @@ static void run(int lfd, unsigned seed, enum network net, struct result *res)
         peer.drop_data_skip = below(1 + whole / SIM_MSS);
         peer.drop_data_count = 1 + below(4);
     }
+    if (net >= REQUEST_LOST)
+        peer.lose_next = 1 + below(40);
 
     moved = sim_now();
     while (c.taken < whole) {
@@ -303,6 +323,8 @@ static void run(int lfd, unsigned seed, enum network net, struct result *res)
     res->lost += c.lost + peer.dropped;
     res->wrong += peer.rx_wrong || memcmp(peer.rx, bytes, peer.rx_len) != 0;
     res->beyond += peer.beyond_window != 0;
+    if (peer.beyond_by > res->beyond_by)
+        res->beyond_by = peer.beyond_by;
     res->waited += retransmitted || peer.byte_probes || peer.probes;
     ix_close(fd);
     ix_loop();
@@ -331,9 +353,9 @@ static int run_network(enum network net, const char *name)
         run(lfd, i + 1, net, &res);
 
     timers = net == LOSSLESS || net == REORDERED ? res.waited : 0;
-    printf("case %-13s: %d connections, %d lost, %d stand still (first with a window of %ld), %d wrong, "
-           "%d beyond the window, %d probed or sent again, longest wait %.1f ms\n",
-           name, CONNECTIONS, res.lost, res.stalled, res.stalled_window, res.wrong, res.beyond, res.waited,
+    printf("case %-16s: %d connections, %d lost, %d stand still (first with a window of %ld), %d wrong, "
+           "%d beyond the window by up to %u bytes, %d probed or sent again, longest wait %.1f ms\n",
+           name, CONNECTIONS, res.lost, res.stalled, res.stalled_window, res.wrong, res.beyond, res.beyond_by, res.waited,
            res.longest / 1000.0);
     if (res.stalled)
         fprintf(stderr, "FAIL [%s]: %d of %d connections stand still for good\n", name, res.stalled, CONNECTIONS);
@@ -345,21 +367,22 @@ static int run_network(enum network net, const char *name)
         fprintf(stderr, "FAIL [%s]: %d connections waited for a timer without a loss\n", name, timers);
     if (net >= DATA_LOST && !res.lost)
         fprintf(stderr, "FAIL [%s]: nothing was lost\n", name);
-    if (net == OPENING_LOST && res.longest > 2 * SECOND && !res.stalled)
+    if (net >= OPENING_LOST && res.longest > 2 * SECOND && !res.stalled)
         fprintf(stderr, "FAIL [%s]: the first probe came after %.1f ms\n", name, res.longest / 1000.0);
     return res.stalled || res.wrong || res.beyond || timers || (net >= DATA_LOST && !res.lost) ||
-           (net == OPENING_LOST && res.longest > 2 * SECOND);
+           (net >= OPENING_LOST && res.longest > 2 * SECOND);
 }
 
 int main(void)
 {
-    static const char *const names[] = { "lossless", "reordered", "data_lost", "opening_lost" };
+    static const char *const names[NETWORKS] = { "lossless", "reordered", "data_lost", "opening_lost", "request_lost",
+                                                 "request_lost_64k" };
     int net, status, failed = 0;
 
 #ifdef NETSTACKBENCH_FIXED
     CFG.tcp_buffer = 32 << 20;
 #endif
-    for (net = LOSSLESS; net <= OPENING_LOST; net++) {
+    for (net = LOSSLESS; net < NETWORKS; net++) {
         fflush(stdout);
         if (fork() == 0)
             exit(run_network(net, names[net]));
@@ -367,8 +390,8 @@ int main(void)
         failed += status != 0;
     }
     if (failed)
-        fprintf(stderr, "FAIL: spdk_window (%d of 4 networks)\n", failed);
+        fprintf(stderr, "FAIL: spdk_window (%d of %d networks)\n", failed, NETWORKS);
     else
-        printf("PASS: spdk_window (all 4 networks)\n");
+        printf("PASS: spdk_window (all %d networks)\n", NETWORKS);
     return failed != 0;
 }

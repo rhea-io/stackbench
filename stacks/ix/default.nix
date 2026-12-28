@@ -106,7 +106,7 @@ let
         NIX_ENFORCE_NO_NATIVE = 0;
         hardeningDisable = [ "all" ];
         dontConfigure = true;
-        faults = "window_update rto_reset rexmit_coalesce timer_wheel window_32m spdk_window tcp_buffer_key";
+        faults = "window_update window_on_resend rto_reset rexmit_coalesce timer_wheel window_32m spdk_window tcp_buffer_key";
         # Non-PIE as the package's programs (dp/ix.ld): .percpu variables are offsets from address 0.
         # lwIP's TCP options are misaligned by design, so UBSan's alignment check is left out.
         buildPhase = ''
@@ -163,7 +163,7 @@ let
       };
       # SIMULATED: the package's own libraries, whole, with eight client addresses at the other end of the
       # port; no hugepages, privileges or NIC, about 6 GB of memory. EAL reads the CPUs from /sys, which
-      # the build sandbox lacks, so Nix only builds it. For small and spdk, on both versions:
+      # the build sandbox lacks, so Nix only builds it. small passes on both versions, spdk on ix-fixed only:
       # $(nix build --no-link --print-out-paths .#stacks.ix.{default,fixed}.tests.whole)/bin/whole_ix small
       passthru.tests.whole = selectedStdenv.mkDerivation {
         pname = if fixed then "ix-fixed-whole-test" else "ix-whole-test";
