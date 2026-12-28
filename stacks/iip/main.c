@@ -182,7 +182,7 @@ static uint16_t helper_ip4_get_connection_affinity(uint16_t protocol, uint32_t l
 	}
 }
 
-/* How often no packet buffer was left; iip_dpdk_cleanup() tells it. Only the
+/* How often no packet buffer was left; iip_dpdk_release() tells it. Only the
  * branch of an allocation that has already failed counts, and not atomically,
  * which would add instructions to the others: two owners that fail at once may
  * count as one, never as none. */
@@ -418,7 +418,7 @@ static int __attribute__((unused)) iip_dpdk_engine_destroy(struct iip_dpdk_engin
  * Stop/close ports before checking pools: RX/TX rings still hold buffers
  * even when every engine is quiescent. Never free pools that still have
  * application- or driver-owned buffers after this teardown. */
-static int __attribute__((unused)) iip_dpdk_cleanup(void)
+static int iip_dpdk_release(void)
 {
 	if (rte_lcore_id() != rte_get_main_lcore())
 		return -EINVAL;
@@ -453,6 +453,15 @@ static int __attribute__((unused)) iip_dpdk_cleanup(void)
 		}
 	}
 	return rte_eal_cleanup();
+}
+
+/* The exit status of a server that ran out of packet buffers; nothing else ends with it. */
+#define IIP_DPDK_EXIT_NO_BUFFER 97
+
+static int __attribute__((unused)) iip_dpdk_cleanup(void)
+{
+	int ret = iip_dpdk_release();
+	return iip_dpdk_no_buffer ? IIP_DPDK_EXIT_NO_BUFFER : ret;
 }
 
 /* Original benchmark loop, including its interrupt wait/statistics/stop policy. */
