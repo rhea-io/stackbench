@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench. See upstream.json.
  * thread.h - support for user-level threads
  */
 

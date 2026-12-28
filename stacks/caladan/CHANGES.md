@@ -23,7 +23,7 @@ Caladan's network code runs inside the application. A separate process, the ioke
 | I6 | Mark changed files, as the licences ask | ✓ | ✓ | [ff67d46](https://github.com/rhea-io/stackbench/commit/ff67d46e7) |
 | I7 | Compile with the authors' optimisations | ✓ | ✓ | [4ab6db1](https://github.com/rhea-io/stackbench/commit/4ab6db102) |
 | I8 | Use DPDK 26.03 and hand it on to the applications | ✓ | ✓ | [fce486d](https://github.com/rhea-io/stackbench/commit/fce486dc8) |
-| I9 | Receive as often as Caladan's scheduler would | ✓ | ✓ | [800e2ce](https://github.com/rhea-io/stackbench/commit/800e2cea4), [f06dd18](https://github.com/rhea-io/stackbench/commit/f06dd184a), [fa9def8](https://github.com/rhea-io/stackbench/commit/fa9def8f6) |
+| I9 | Receive as often as Caladan's scheduler would | ✓ | ✓ | [fc042b5](https://github.com/rhea-io/stackbench/commit/fc042b563), [d3ca795](https://github.com/rhea-io/stackbench/commit/d3ca795dc), [ef25cb8](https://github.com/rhea-io/stackbench/commit/ef25cb894), [4c8bdc8](https://github.com/rhea-io/stackbench/commit/4c8bdc8f2) |
 | **Improvements** | | | | |
 | Imp1 | Let a client have 32 MiB under way to the storage server (SPDK) | | ✓ | [2029ef6](https://github.com/rhea-io/stackbench/commit/2029ef688), [854c3b6](https://github.com/rhea-io/stackbench/commit/854c3b651) |
 
@@ -178,9 +178,9 @@ The authors fix a connection's receive window in the source (`TCP_DEFAULT_WIN`, 
 ### I9 · Receive as often as Caladan's scheduler would
 - **Reason:** a server written for Caladan has a thread per connection. The scheduler takes up to 32 packets from the card when no thread is ready, and when one thread makes way for the next if it last did so 50 µs ago (`runtime/sched.c`, `schedule()` and `enter_schedule()`, with `RUNTIME_WATCHDOG_US`). Our applications serve all their connections in one thread, which never makes way. So Caladan could receive only when the application looked for new events, however long that took.
 - **Change:** where a connection's own thread would wait, both our adapters ask Caladan whether these 50 µs are over (`thread_yield_due()`, new in `runtime/sched.c`), and let it receive once if they are. They also let it receive once each time the application looks for events. This replaces two older helps of ours: the adapters emptied the card's queue at each look for events, and SPDK again every 200 µs between long writes and reads.
-- **Test:** `tests/sim/yield_due.c` on the authors' scheduler, and both adapters against stand-ins for Caladan (`frameworks/socket-mux/tests/caladan_ready_simulated.c`). The table is measured on a network card, with `caladan-fixed`; we haven't measured `caladan`. Without the change, Caladan receives once for each look for events and at no other time. The requests came at random times, whether or not earlier ones were answered.
+- **Test:** `tests/sim/yield_due.c` on the authors' scheduler, and both adapters against stand-ins for Caladan (`frameworks/socket-mux/tests/caladan_ready_simulated.c`). We measured both tables on a network card with `caladan-fixed`. We removed both older receive loops in both builds. The control build received once per event check. The other build also applied the 50 µs rule between connections. Both builds predate the fix for closing or transferring a waiting connection. We haven't measured `caladan`. The h2o requests came at random times, whether or not earlier ones were answered.
 
-  | | Without the change | With the change |
+  | | Event checks only | With the 50 µs rule |
   |---|---|---|
   | h2o, 300,000 requests per second for 240 s, two starts: packets lost at the card's queue | 11.0 and 9.0 million | 0 and 0 |
   | The same: the slowest 1 % of the answers took at least | 28.9 and 1.3 s | 5.7 and 5.6 ms |
@@ -191,7 +191,7 @@ The authors fix a connection's receive window in the source (`TCP_DEFAULT_WIN`, 
   How close this comes to the scheduler, we only simulated. With one open request on each of 256 connections, our adapters receive about as often as a small test program of ours with a thread per connection. With one busy connection they receive more often than the scheduler would, because each look for events receives without asking about the 50 µs. With several open requests on each of 256 connections they can receive less often: an application that leaves something to read on every connection passes no place where a thread would wait.
 - **Side effect:** Knot pays for it, measured in the same way:
 
-  | | Without the change | With the change |
+  | | Event checks only | With the 50 µs rule |
   |---|---|---|
   | One open request per connection, three starts: answers per second | 514,642 | 502,530 (2.4 % fewer) |
   | The same: CPU cycles per request | 4,630 | 4,742 |
@@ -199,7 +199,7 @@ The authors fix a connection's receive window in the source (`TCP_DEFAULT_WIN`, 
   | 415,000 requests per second, two starts: the slowest 1 % of the answers took at least | 107 µs | 122 µs |
 
   At 415,000 requests per second no packet was lost in either. For SPDK with 32 MiB the change doesn't replace the older helps: packets get lost again (see the [known faults](#known-faults)).
-- **Commits:** [800e2ce](https://github.com/rhea-io/stackbench/commit/800e2cea4), [f06dd18](https://github.com/rhea-io/stackbench/commit/f06dd184a), [fa9def8](https://github.com/rhea-io/stackbench/commit/fa9def8f6)
+- **Commits:** [fc042b5](https://github.com/rhea-io/stackbench/commit/fc042b563), [d3ca795](https://github.com/rhea-io/stackbench/commit/d3ca795dc), [ef25cb8](https://github.com/rhea-io/stackbench/commit/ef25cb894), [4c8bdc8](https://github.com/rhea-io/stackbench/commit/4c8bdc8f2)
 
 ## Improvements
 
