@@ -3632,17 +3632,38 @@ fn owners_config(name: &str, text: &str, bodies: Vec<Box<dyn FnOnce() + Send + '
     assert_eq!(init(name, text), 0);
     let _stack = Stack;
     assert_eq!(ntcp_mux_owner_count() as usize, bodies.len());
+    // Finish even on panic, before the scope ends and Stack tears down.
+    struct Owner;
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            let finished = ntcp_mux_thread_fini();
+            if !std::thread::panicking() {
+                assert_eq!(finished, 0);
+            }
+        }
+    }
     // No owner leaves the flows while another may still hand it packets.
-    let done = Barrier::new(bodies.len());
+    // A panic disconnects its channel and releases the other waiters as
+    // the scope unwinds. A Barrier would wait forever for the missing owner.
     std::thread::scope(|s| {
+        let mut owners = Vec::new();
         for (owner, body) in bodies.into_iter().enumerate() {
-            let done = &done;
+            let (done_tx, done_rx) = channel();
+            let (leave_tx, leave_rx) = channel();
+            owners.push((done_rx, leave_tx));
             s.spawn(move || {
                 assert_eq!(ntcp_mux_thread_init(owner as i32), 0);
+                let _owner = Owner;
                 body();
-                done.wait();
-                assert_eq!(ntcp_mux_thread_fini(), 0);
+                done_tx.send(()).unwrap();
+                leave_rx.recv().unwrap();
             });
+        }
+        for (done, _) in &owners {
+            done.recv().unwrap();
+        }
+        for (_, leave) in owners {
+            leave.send(()).unwrap();
         }
     });
 }
@@ -4248,6 +4269,9 @@ impl DirectoryWatch {
         let mut buffer = Buffer([0; 4096]);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
             let mut fd = libc::pollfd {
                 fd: self.0.as_raw_fd(),
                 events: libc::POLLIN,
@@ -4285,19 +4309,15 @@ impl DirectoryWatch {
     }
 }
 
-/// This owner thread's (owner `owner`'s) shim counts from a counter
-/// snapshot `token` of the status file at `path` it answers itself: once
-/// the status writer told the owners of the request (it closes the request
-/// file then), it syncs once, a full drive that answers it, and waits for
-/// its answer to be written. Returns the counts as they were before that
-/// sync and as they are after it (the answering drive, which the snapshot
-/// counts, and its clock read), without the empty polls, which the sync's
-/// are not told apart from.
-fn own_shim(
+/// Once the writer has told the owners of the request (it closes the
+/// request file then), drive them once and wait for their answers. If
+/// one answers late the writer may publish the answers separately.
+fn sync_snapshot(
     path: &std::path::Path,
-    owner: usize,
     token: &str,
-) -> (serde_json::Value, serde_json::Value) {
+    owners: &[usize],
+    sync: impl FnOnce(),
+) -> serde_json::Value {
     let request = std::path::PathBuf::from(format!("{}.snapshot", path.display()));
     let directory = DirectoryWatch::new(path.parent().unwrap());
     std::fs::write(format!("{}.tmp", request.display()), token).unwrap();
@@ -4311,26 +4331,39 @@ fn own_shim(
         ),
         "the status writer did not read the request {token}"
     );
-    assert_eq!(ntcp_mux_sync(), 0);
-    let syncs = 1;
+    sync();
     loop {
-        let now = status(path);
-        let snapshot = &now["members"][owner]["snapshot"];
-        if snapshot["token"] == token {
-            std::fs::remove_file(&request).unwrap();
-            let mut after = snapshot["shim"].clone();
-            after.as_object_mut().unwrap().remove("polls_empty");
-            let mut before = after.clone();
-            for synced in ["drives_service", "clock_reads"] {
-                before[synced] = (after[synced].as_u64().unwrap() - syncs).into();
-            }
-            return (before, after);
-        }
         assert!(
             directory.wait(path.file_name().unwrap(), libc::IN_MOVED_TO, deadline),
-            "unanswered snapshot: {now}"
+            "unanswered snapshot: {token}"
         );
+        let now = status(path);
+        if owners
+            .iter()
+            .all(|&owner| now["members"][owner]["snapshot"]["token"] == token)
+        {
+            std::fs::remove_file(&request).unwrap();
+            return now;
+        }
     }
+}
+
+/// This owner's shim counts before and after the sync that answers the
+/// snapshot (one service drive and its clock read), without the empty
+/// polls, which the sync's are not told apart from.
+fn own_shim(
+    path: &std::path::Path,
+    owner: usize,
+    token: &str,
+) -> (serde_json::Value, serde_json::Value) {
+    let now = sync_snapshot(path, token, &[owner], || assert_eq!(ntcp_mux_sync(), 0));
+    let mut after = now["members"][owner]["snapshot"]["shim"].clone();
+    after.as_object_mut().unwrap().remove("polls_empty");
+    let mut before = after.clone();
+    for synced in ["drives_service", "clock_reads"] {
+        before[synced] = (after[synced].as_u64().unwrap() - 1).into();
+    }
+    (before, after)
 }
 
 /// The growth of each count of shim counts `before` to `after`, nested
@@ -4529,41 +4562,17 @@ fn the_shim_counts_the_time_and_the_drives_of_each_epoll_wait() {
     std::fs::remove_file(&path).unwrap();
 }
 
-/// This owner thread's (owner `owner`'s) whole counter snapshot `token` of
-/// the status file at `path` it answers itself, syncing until its answer is
-/// there.
-fn own_snapshot(path: &std::path::Path, owner: usize, token: &str) -> serde_json::Value {
-    let request = format!("{}.snapshot", path.display());
-    std::fs::write(format!("{request}.tmp"), token).unwrap();
-    std::fs::rename(format!("{request}.tmp"), &request).unwrap();
-    let start = Instant::now();
-    loop {
-        assert_eq!(ntcp_mux_sync(), 0);
-        let now = status(path);
-        let snapshot = &now["members"][owner]["snapshot"];
-        if snapshot["token"] == token {
-            std::fs::remove_file(&request).unwrap();
-            return snapshot.clone();
-        }
-        assert!(start.elapsed() < PATIENCE, "unanswered snapshot: {now}");
-    }
-}
-
 #[test]
 fn full_drives_are_counted_by_the_frames_they_received() {
-    const CONNECTIONS: usize = 8;
-    // One-byte segments per connection, within its initial window: 72 in
-    // all, more than a drive's receive budget of 64.
-    const ROUNDS: usize = 9;
+    // 72 frames are more than a drive's receive budget of 64.
+    const BURSTS: [(usize, &str); 2] = [(3, "three"), (72, "burst")];
+    const CONNECTIONS: usize = 3 + 72;
     const PORT: u16 = 7107;
     let path = status_path("received");
-    // Every write of the peer goes out at once (its push), a segment of
-    // its own.
     let config = shared(1, CONNECTIONS, &path);
     let (ready_tx, ready_rx) = channel();
     let (go_tx, go_rx) = channel();
     let (sent_tx, sent_rx) = channel();
-    let (done_tx, done_rx) = channel();
     let (phases_tx, phases_rx) = channel();
     let status_file = path.clone();
     owners_config(
@@ -4572,70 +4581,75 @@ fn full_drives_are_counted_by_the_frames_they_received() {
         vec![
             Box::new(move || {
                 let path = status_file;
-                let listener = tcp_socket(0);
+                let listener = tcp_socket(libc::SOCK_NONBLOCK);
                 assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, PORT), 0);
-                assert_eq!(ntcp_mux_listen(listener, 16), 0);
+                assert_eq!(ntcp_mux_listen(listener, CONNECTIONS as i32), 0);
                 ready_tx.send(()).unwrap();
-                let accepted: Vec<i32> = (0..CONNECTIONS).map(|_| accept(listener, 0).0).collect();
-                assert!(accepted.iter().all(|&fd| fd >= 0), "{accepted:?}");
-                let mut snapshots = vec![own_snapshot(&path, 0, "start")];
-                // Idle: only empty drives.
-                snapshots.push(own_snapshot(&path, 0, "idle"));
-                // `segments` one-byte segments of the peer arrive while
-                // this owner does not drive; its syncs receive them.
-                let mut take = |segments: usize, token: &str| {
-                    go_tx.send(segments).unwrap();
-                    sent_rx.recv().unwrap();
-                    for _ in 0..segments.div_ceil(64) {
-                        assert_eq!(ntcp_mux_sync(), 0);
-                    }
-                    for &fd in &accepted[..segments.min(CONNECTIONS)] {
-                        read_exact(fd, segments / CONNECTIONS.min(segments));
-                    }
-                    snapshots.push(own_snapshot(&path, 0, token));
+                // Let the peer send the whole burst before we receive it.
+                // With zero resets this just drives each owner in turn.
+                let take = |frames: usize| {
+                    go_tx.send(Some(frames)).unwrap();
+                    sent_rx.recv_timeout(PATIENCE).unwrap();
+                    assert_eq!(ntcp_mux_sync(), 0);
                 };
-                take(3, "three");
-                take(CONNECTIONS * ROUNDS, "burst");
-                go_tx.send(0).unwrap();
+                let mut accepted = Vec::new();
+                let start = Instant::now();
+                while accepted.len() < CONNECTIONS {
+                    let (fd, _) = accept(listener, libc::SOCK_NONBLOCK);
+                    if fd == -libc::EAGAIN {
+                        assert!(start.elapsed() < PATIENCE, "accepted {accepted:?}");
+                        take(0);
+                    } else {
+                        assert!(fd >= 0, "accept: {fd}");
+                        accepted.push(fd);
+                    }
+                }
+                // Drain any duplicate handshake packets and their replies
+                // before the first snapshot. Answer each on an idle link.
+                take(0);
+                take(0);
+                let snapshot = |token| {
+                    let mut now = sync_snapshot(&path, token, &[0, 1], || take(0));
+                    now["members"][0]["snapshot"].take()
+                };
+                let mut snapshots = vec![snapshot("start"), snapshot("idle")];
+                for (frames, token) in BURSTS {
+                    take(frames);
+                    snapshots.push(snapshot(token));
+                }
+                go_tx.send(None).unwrap();
                 for fd in accepted {
+                    assert_eq!(read(fd, &mut [0]), -(libc::ECONNRESET as isize));
                     assert_eq!(ntcp_mux_close(fd), 0);
                 }
                 assert_eq!(ntcp_mux_close(listener), 0);
                 phases_tx.send(snapshots).unwrap();
             }),
             Box::new(move || {
-                ready_rx.recv().unwrap();
-                let fds: Vec<i32> = (0..CONNECTIONS)
+                ready_rx.recv_timeout(PATIENCE).unwrap();
+                let mut fds: Vec<i32> = (0..CONNECTIONS)
                     .map(|i| {
-                        let fd = tcp_socket(0);
-                        assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
-                        assert_eq!(connect(fd, A, PORT), 0, "connection {i}");
+                        let fd = tcp_socket(libc::SOCK_NONBLOCK);
+                        assert_eq!(set_linger(fd, 1, 0, LINGER_LEN), 0);
+                        assert_eq!(connect(fd, A, PORT), -libc::EINPROGRESS, "connection {i}");
                         fd
                     })
                     .collect();
-                // Driving while waiting: the owner's ACKs come in at once,
-                // so nothing waits for a retransmission.
-                loop {
-                    let segments = pump(&go_rx);
-                    if segments == 0 {
-                        break;
+                // Each frame is a reset. Data would come again if the other
+                // owner took longer than the sender's timers wait, 2 ms for a
+                // loss probe; a reset is sent once, however late it is taken.
+                while let Some(frames) = go_rx.recv_timeout(PATIENCE).unwrap() {
+                    for fd in fds.drain(..frames) {
+                        assert_eq!(ntcp_mux_close(fd), 0);
                     }
-                    let used = segments.min(CONNECTIONS);
-                    for _ in 0..segments / used {
-                        for &fd in &fds[..used] {
-                            assert_eq!(write(fd, b"x"), 1);
-                        }
+                    for _ in 0..=frames / 64 {
+                        assert_eq!(ntcp_mux_sync(), 0);
                     }
                     sent_tx.send(()).unwrap();
                 }
-                for fd in fds {
-                    assert_eq!(ntcp_mux_close(fd), 0);
-                }
-                done_tx.send(()).unwrap();
             }),
         ],
     );
-    done_rx.recv().unwrap();
     let snapshots = phases_rx.recv().unwrap();
     // Per phase: the growth of the frames ntcp received and of each bucket.
     let growth = |phase: usize| {
@@ -4662,7 +4676,7 @@ fn full_drives_are_counted_by_the_frames_they_received() {
     let (received, idle) = growth(1);
     assert_eq!((received, filled(&idle)), (0, vec![]), "{idle}");
     assert!(idle["0"].as_u64().unwrap() >= 1, "{idle}");
-    // Three segments in one drive.
+    // Three frames in one drive.
     let (received, three) = growth(2);
     assert_eq!((received, filled(&three)), (3, vec![("2-3", 1)]), "{three}");
     // 72: the budget's 64 in one drive, the other 8 in the next.
