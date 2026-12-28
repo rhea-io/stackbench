@@ -1552,12 +1552,28 @@ impl Owner {
         (self.cycles)()
     }
 
-    fn drive(&mut self, budget: WorkBudget) -> Option<DriveReport> {
+    fn drive<const FLUSH: bool>(&mut self) -> Option<DriveReport> {
+        let (budget, kind) = if FLUSH {
+            self.shim.drives_flush += 1;
+            (FLUSH_BUDGET, "flush")
+        } else {
+            self.shim.drives_service += 1;
+            (WORK_BUDGET, "service")
+        };
         let now = self.now();
-        let flush = budget.receive == 0;
-        let kind = if flush { "flush" } else { "service" };
         let report = match self.net.drive(now, budget) {
-            Ok(report) => Some(report),
+            Ok(report) => {
+                // A snapshot below takes the stack counters through this drive.
+                let sent = transmit_bucket(report.transmitted);
+                if FLUSH {
+                    self.shim.transmitted_per_flush_drive[sent] += 1;
+                } else {
+                    let received = usize::from(RECEIVE_BUCKET[report.received]);
+                    self.shim.received_per_drive[received] += 1;
+                    self.shim.transmitted_per_service_drive[sent] += 1;
+                }
+                Some(report)
+            }
             // The network stopped, at this drive or before: since ntcp
             // 911b4d7 every drive error but Stopped and TimeWentBackwards
             // stops it first, its cause in failure(). The drain hands out
@@ -1572,7 +1588,7 @@ impl Owner {
             Err(e) => panic!("the {kind} drive failed and left the network running: {e}"),
         };
         if let Some(probe) = &mut self.probe {
-            probe.drove(&mut *self.net, now, flush, report.as_ref());
+            probe.drove(&mut *self.net, now, FLUSH, report.as_ref());
         }
         // The drive sent what the pushes since the last left; the network's
         // next deadline, theirs included, is asked for before a sleep.
@@ -1634,11 +1650,9 @@ impl Owner {
     /// backend pushes back.
     fn flush_now(&mut self) {
         loop {
-            self.shim.drives_flush += 1;
-            let Some(report) = self.drive(FLUSH_BUDGET) else {
+            let Some(report) = self.drive::<true>() else {
                 break;
             };
-            self.shim.transmitted_per_flush_drive[transmit_bucket(report.transmitted)] += 1;
             if report.transmitted < FLUSH_BUDGET.transmit || report.tx_blocked {
                 break;
             }
@@ -1786,13 +1800,10 @@ impl Owner {
         }
         let mut received = 0;
         let report = loop {
-            self.shim.drives_service += 1;
-            let report = self.drive(WORK_BUDGET);
+            let report = self.drive::<false>();
             let Some(r) = report else {
                 break report;
             };
-            self.shim.received_per_drive[usize::from(RECEIVE_BUCKET[r.received])] += 1;
-            self.shim.transmitted_per_service_drive[transmit_bucket(r.transmitted)] += 1;
             received += r.received;
             if r.received < WORK_BUDGET.receive
                 || !r.more_work
@@ -2334,8 +2345,7 @@ impl Owner {
                 }
                 Err(Error::Tcp(ntcp::EndpointError::AddressInUse)) if !picked && releases > 0 => {
                     releases -= 1;
-                    self.shim.drives_flush += 1;
-                    self.drive(FLUSH_BUDGET);
+                    self.drive::<true>();
                 }
                 Err(e) => return Err(errno::of(&e)),
             }
@@ -3495,6 +3505,8 @@ mod tests {
         /// Frames queued on the RX ring, which full drives take, up to
         /// their budget each, once `arrivals` ran out.
         ring: usize,
+        /// Frames the next full drive transmits.
+        to_send: usize,
     }
 
     /// An engine without connections that is busy-polled as DPDK is (no
@@ -3595,8 +3607,10 @@ mod tests {
                 }
                 let full = self.full_flushes > 0;
                 self.full_flushes -= usize::from(full);
+                let transmitted = if full { FLUSH_BUDGET.transmit } else { 0 };
+                drives.stack_counters.transmitted += transmitted as u64;
                 return Ok(DriveReport {
-                    transmitted: if full { FLUSH_BUDGET.transmit } else { 0 },
+                    transmitted,
                     ..Default::default()
                 });
             }
@@ -3609,8 +3623,12 @@ mod tests {
                 drives.ring -= taken;
                 taken
             });
+            let transmitted = std::mem::take(&mut drives.to_send);
+            drives.stack_counters.received += received as u64;
+            drives.stack_counters.transmitted += transmitted as u64;
             Ok(DriveReport {
                 received,
+                transmitted,
                 events_pending: pending,
                 // As ntcp's (driver.rs:1129 at 98d747ed): a drive that
                 // received its whole budget reports more work.
@@ -3793,6 +3811,69 @@ mod tests {
             None,
         );
         (owner, drives)
+    }
+
+    #[test]
+    fn live_snapshots_count_the_answering_drive_once() {
+        let (mut owner, drives) = busy_counted(1);
+        drives.borrow_mut().ring = 3;
+        drives.borrow_mut().to_send = 1;
+        let path = std::env::temp_dir().join(format!("ntcp-drives-{}.json", std::process::id()));
+        let (status, mut writer) = status::Status::unstarted(
+            path.clone(),
+            Default::default(),
+            &[Ipv4Addr::LOCALHOST],
+            None,
+        )
+        .unwrap();
+        let request = status.request_path();
+        owner.answerer = Some(status.answerer(0).unwrap());
+        let mut snapshot = |token: &str, drive: fn(&mut Owner)| {
+            std::fs::write(&request, token).unwrap();
+            writer.step(true, 0).unwrap();
+            drive(&mut owner);
+            assert!(writer.step(false, 0).unwrap());
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let snapshot = &value["members"][0]["snapshot"];
+            assert_eq!(snapshot["token"], token);
+            snapshot.clone()
+        };
+        let sync = |owner: &mut Owner| {
+            owner.sync().unwrap();
+        };
+        let service = snapshot("service", sync);
+        assert_eq!(service["counters"]["received"], 3);
+        assert_eq!(service["counters"]["transmitted"], 1);
+        let shim = &service["shim"];
+        assert_eq!(shim["drives_service"], 1);
+        assert_eq!(shim["received_per_drive"]["2-3"], 1);
+        assert_eq!(shim["transmitted_per_service_drive"]["1"], 1);
+
+        // The first flush drive answers. Its full budget causes a second,
+        // empty flush drive that belongs only in the next snapshot.
+        let flush = snapshot("flush", Owner::flush_now);
+        assert_eq!(flush["counters"]["transmitted"], 65);
+        let shim = &flush["shim"];
+        assert_eq!(shim["drives_flush"], 1);
+        assert_eq!(shim["transmitted_per_flush_drive"]["33-64"], 1);
+        assert_eq!(shim["transmitted_per_flush_drive"]["0"], 0);
+        assert_eq!(shim["polls_empty"], 0);
+
+        let empty = snapshot("empty", sync);
+        let shim = &empty["shim"];
+        assert_eq!(shim["drives_service"], 2);
+        assert_eq!(shim["drives_flush"], 2);
+        assert_eq!(shim["polls_empty"], 1);
+        assert_eq!(shim["received_per_drive"]["0"], 1);
+        assert_eq!(shim["transmitted_per_service_drive"]["0"], 1);
+        assert_eq!(shim["transmitted_per_flush_drive"]["0"], 1);
+        let counts = owner.shim();
+        assert_eq!(counts.received_per_drive.iter().sum::<u64>(), 2);
+        assert_eq!(counts.transmitted_per_service_drive.iter().sum::<u64>(), 2);
+        assert_eq!(counts.transmitted_per_flush_drive.iter().sum::<u64>(), 2);
+        std::fs::remove_file(request).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -4918,6 +4999,7 @@ mod tests {
         assert_eq!(owner.listen(fd, 1), Err(libc::EADDRINUSE));
         assert_eq!(drives.borrow().flush, 3);
         assert_eq!(owner.shim().received_per_drive, shim.received_per_drive);
+        assert_eq!(owner.shim().transmitted_per_flush_drive[0], 3);
     }
 
     #[test]
