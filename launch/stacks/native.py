@@ -362,7 +362,7 @@ IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip
                    "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp.h", "inc/lwip/lwip/tcp_impl.h",
                    "inc/lwip/lwipopts.h",
                    "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
-IX_SOURCE = "0c731959af5e47780c4f715d83f1edcbeb0d181aa5b5c96a53ac88b98fa1ab19"
+IX_SOURCE = "a34897ee0dd235ae833f6061bec0a32626da38082065b38e7d73fe06274ef4ae"
 # ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
 IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
 
@@ -423,7 +423,7 @@ def ix_tcp(buffer=None):
         socket_send_buffer=buffer or 65536,
         # dp/net/tcp_in.c:798,867: cwnd 1 at creation (dp/net/tcp.c:1542) becomes 2 MSS at the handshake
         initial_window=2 * mss,
-        # tcp_in.c:1103-1112: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first new ACK
+        # tcp_in.c:1110-1119: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first new ACK
         # (Reno: no NewReno partial-ACK retransmit, no limited transmit)
         congestion_control="reno",
         # inc/lwip/lwip/tcp_impl.h:591: a delayed ACK after TCP_ACK_DELAY, 1 ms (lwipopts.h:78), at once on the 2nd
@@ -431,7 +431,7 @@ def ix_tcp(buffer=None):
         delayed_ack_us=1000,
         delayed_ack_segments=2,
         # The RTO counts tcp_slowtmr ticks of 500 ms (tcp_impl.h:146 TCP_SLOW_INTERVAL, lwipopts.h:79 RTO_UNITS): rto =
-        # srtt + 4 rttvar (tcp_in.c:1140,1305, tcp.c:1164) from 6 ticks, 3 s, at creation (tcp.c:1539), shifted per
+        # srtt + 4 rttvar (tcp_in.c:1147,1312, tcp.c:1164) from 6 ticks, 3 s, at creation (tcp.c:1539), shifted per
         # retransmit by tcp_backoff, at most 7 (tcp.c:129,1185). No explicit floor: the variance term decays by a
         # quarter, which is 0 from 3 ticks down, so the RTO stays at least 1.5 s
         rto_tick_us=500000,
