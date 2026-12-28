@@ -69,6 +69,13 @@ let
             ''}'${if build_type == "Debug" then "DEBUG" else "CONF_CFLAGS"}=${flags}${pkgs.lib.optionalString fixed fixedFlag}'
           runHook postBuild
         '';
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          make -C lib -j "$NIX_BUILD_CORES" -f Makefile -f ../tests/faults/Makefile \
+            check-faults CC=${compiler} MK_SSP=no 'CONF_CFLAGS=${flags}${pkgs.lib.optionalString fixed fixedFlag}'
+          runHook postCheck
+        '';
         # Do not invoke upstream install: it writes /etc and installs ff_start.
         installPhase = ''
           runHook preInstall
