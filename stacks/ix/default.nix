@@ -189,6 +189,8 @@ let
         NIX_ENFORCE_NO_NATIVE = 0;
         hardeningDisable = [ "all" ];
         ix = makeIX { inherit build_type compiler fixed; };
+        # strip damages GCC's program, whose .percpu has no contents: Linux doesn't load it any more.
+        dontStrip = true;
         buildPhase = ''
           runHook preBuild
           $CC -O2 -w -fno-pie -DNO_DUNE -D_GNU_SOURCE $(pkg-config --cflags libdpdk) -I$ix/include \
