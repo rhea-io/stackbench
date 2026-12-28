@@ -239,16 +239,11 @@ ff_event_to_epoll(void **ev, struct kevent *kev)
     }
 
     (*ppev)->events   = event_one;
-#ifdef NETSTACKBENCH_FIXED
-    /* Zero is valid epoll userdata too. */
-    (*ppev)->data.u64 = (uint64_t)(uintptr_t)kev->udata;
-#else
     // Fix #124: get user data
     if (kev->udata != NULL)
         (*ppev)->data.ptr  = kev->udata;
     else
         (*ppev)->data.fd = kev->ident;
-#endif
     (*ppev)++;
 }
 

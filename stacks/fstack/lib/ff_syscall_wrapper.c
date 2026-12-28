@@ -882,11 +882,7 @@ linux2freebsd_msghdr(const struct linux_msghdr *linux_msg, struct msghdr *freebs
         return -1;;
     }
 
-#ifdef NETSTACKBENCH_FIXED
-    if (send_flag && linux_msg->msg_name && freebsd_msg->msg_name) {
-#else
     if (linux_msg->msg_name && freebsd_msg->msg_name && send_flag) {
-#endif
         linux2freebsd_sockaddr(linux_msg->msg_name, linux_msg->msg_namelen, freebsd_msg->msg_name);
     } else {
         freebsd_msg->msg_name = linux_msg->msg_name;
@@ -996,31 +992,6 @@ ff_getsockopt(int s, int level, int optname, void *optval,
         rc = EINVAL;
         goto kern_fail;
     }
-
-#ifdef NETSTACKBENCH_FIXED
-    /* The Linux-facing option carries a host errno, not a FreeBSD errno. */
-    if (level == SOL_SOCKET && optname == SO_ERROR) {
-        int error;
-        socklen_t size = sizeof(error);
-        if (optlen == NULL || (optval == NULL && *optlen != 0)) {
-            rc = EFAULT;
-            goto kern_fail;
-        }
-        if ((int)*optlen < 0) {
-            rc = EINVAL;
-            goto kern_fail;
-        }
-        if ((rc = kern_getsockopt(curthread, s, level, optname,
-                &error, UIO_SYSSPACE, &size)))
-            goto kern_fail;
-        error = ff_os_errno_value(error);
-        size = MIN(*optlen, sizeof(error));
-        if (size)
-            memcpy(optval, &error, size);
-        *optlen = size;
-        return 0;
-    }
-#endif
 
     if ((rc = kern_getsockopt(curthread, s, level, optname,
             optval, UIO_USERSPACE, optlen)))
@@ -1634,9 +1605,6 @@ ff_fcntl(int fd, int cmd, ...)
 
     cmd = linux2freebsd_fcntl(cmd, &argp);
 
-#ifdef NETSTACKBENCH_FIXED
-    curthread->td_retval[0] = 0;
-#endif
     if ((rc = kern_fcntl(curthread, fd, cmd, argp)))
         goto kern_fail;
     rc = freebsd2linux_fcntl(cmd, curthread->td_retval[0]);

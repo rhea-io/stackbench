@@ -2139,19 +2139,7 @@ ff_dpdk_init(int argc, char **argv)
         exit(1);
     }
 
-#ifdef NETSTACKBENCH_FIXED
-    /* rte_eal_init() permutes argv and overwrites argv[optind - 1] with argv[0],
-     * so two slots would alias one string and ff_unload_config(), which frees
-     * every dpdk_argv[] entry, would free it twice. Give EAL a scratch copy. */
-    char *eal_argv[DPDK_CONFIG_NUM + 1] = {NULL};
-    if (argc > DPDK_CONFIG_NUM) {
-        rte_exit(EXIT_FAILURE, "too many EAL arguments: %d\n", argc);
-    }
-    memcpy(eal_argv, argv, sizeof(char *) * argc);
-    int ret = rte_eal_init(argc, eal_argv);
-#else
     int ret = rte_eal_init(argc, argv);
-#endif
     if (ret < 0) {
         rte_exit(EXIT_FAILURE, "Error with EAL initialization\n");
     }
@@ -2411,14 +2399,8 @@ ff_veth_input(struct ff_dpdk_if_context *ctx, struct rte_mbuf *pkt)
 
         void *mb = ff_mbuf_get(prev, pn, data, len);
         if (mb == NULL) {
-#ifdef NETSTACKBENCH_FIXED
-            ff_mbuf_free(hdr);
-            /* The wrappers already released the segments before pn. */
-            rte_pktmbuf_free(pn);
-#else
             ff_mbuf_free(hdr);
             rte_pktmbuf_free(pkt);
-#endif
             return;
         }
         pn = pn->next;
@@ -3425,11 +3407,7 @@ ff_dpdk_if_send(struct ff_dpdk_if_context *ctx, void *m,
     if (head == NULL) {
         ff_traffic.tx_dropped++;
         ff_mbuf_free(m);
-#ifdef NETSTACKBENCH_FIXED
-        return ff_ENOBUFS;
-#else
         return -1;
-#endif
     }
 
     head->pkt_len = total;
@@ -3444,11 +3422,7 @@ ff_dpdk_if_send(struct ff_dpdk_if_context *ctx, void *m,
                 ff_traffic.tx_dropped += head->nb_segs + 1;
                 rte_pktmbuf_free(head);
                 ff_mbuf_free(m);
-#ifdef NETSTACKBENCH_FIXED
-                return ff_ENOBUFS;
-#else
                 return -1;
-#endif
             }
         }
 

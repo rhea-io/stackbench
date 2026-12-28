@@ -1354,12 +1354,7 @@ ff_parse_args(struct ff_config *cfg, int argc, char *const argv[])
 {
     int c;
     int index = 0;
-#ifdef NETSTACKBENCH_FIXED
-    /* Also discard glibc's cursor in an unfinished short-option cluster. */
-    optind = 0;
-#else
     optind = 1;
-#endif
     while((c = getopt_long(argc, argv, short_options, long_options, &index)) != -1) {
         switch (c) {
             case 'c':
