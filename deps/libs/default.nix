@@ -18,6 +18,7 @@ let
   profile-stdenv = import ./profile-stdenv { inherit pkgs; };
   profile-clang-stdenv = import ./profile-clang-stdenv { inherit pkgs; };
   buildType = import ./build-type { inherit pkgs; };
+  layouts = import ./layouts { inherit pkgs; };
   # `dir`'s sources (cleanSource) without its own Nix files: a derivation whose
   # recipe sits in its source changes with its build only, not with every edit
   # of the recipe.
@@ -50,7 +51,7 @@ let
     else throw "upstream.json: ${source.url}: fetch is \"git\" or \"archive\", not \"${source.fetch}\"";
 in
 {
-  inherit compiler native sourceOf fetchUpstream makeDPDK intel-ipsec-mb selectStdenv likwid profile-stdenv profile-clang-stdenv buildType;
+  inherit compiler native sourceOf fetchUpstream makeDPDK intel-ipsec-mb selectStdenv likwid profile-stdenv profile-clang-stdenv buildType layouts;
 
   # Default DPDK package
   dpdk = makeDPDK { };
