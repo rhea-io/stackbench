@@ -252,19 +252,20 @@ void timer_add_for_next_tick(struct timer *t, struct eth_fg *cur_fg)
 static void timer_run_bucket(struct timerwheel *tw, struct hlist_head *h)
 {
 #ifdef NETSTACKBENCH_FIXED
-	struct hlist_head list;
+	/* The head is a node, as hlist_del() writes it: with a hlist_head the
+	 * compiler may miss that write (strict aliasing) and never move on. */
+	struct hlist_node list = { .next = h->head };
 	struct timer *t;
 #ifdef ENABLE_KSTATS
 	kstats_accumulate save;
 #endif
 
-	list.head = h->head;
-	if (list.head)
-		list.head->prev = (struct hlist_node *)&list;
+	if (list.next)
+		list.next->prev = &list;
 	h->head = NULL;
 
-	while (!hlist_empty(&list)) {
-		t = hlist_entry(list.head, struct timer, link);
+	while (list.next) {
+		t = hlist_entry(list.next, struct timer, link);
 		__timer_del(t);
 		KSTATS_PUSH(timer_handler, &save);
 		if (t->fg_id >= 0)
@@ -295,20 +296,21 @@ static void timer_run_bucket(struct timerwheel *tw, struct hlist_head *h)
 static int timer_reinsert_bucket(struct timerwheel *tw, struct hlist_head *h, uint64_t now_us)
 {
 #ifdef NETSTACKBENCH_FIXED
-	struct hlist_head list;
+	/* The head is a node, as hlist_del() writes it: with a hlist_head the
+	 * compiler may miss that write (strict aliasing) and never move on. */
+	struct hlist_node list = { .next = h->head };
 	struct timer *t;
 #ifdef ENABLE_KSTATS
 	kstats_accumulate save;
 #endif
 	int count = 0;
 
-	list.head = h->head;
-	if (list.head)
-		list.head->prev = (struct hlist_node *)&list;
+	if (list.next)
+		list.next->prev = &list;
 	h->head = NULL;
 
-	while (!hlist_empty(&list)) {
-		t = hlist_entry(list.head, struct timer, link);
+	while (list.next) {
+		t = hlist_entry(list.next, struct timer, link);
 		__timer_del(t);
 		count++;
 		if (timer_expired(tw, t)) {
