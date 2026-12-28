@@ -4,15 +4,13 @@ Authors' version: commit [550bf28](https://github.com/ix-project/ix/tree/550bf28
 
 `ix` is the authors' code and what it needs to run here. `ix-fixed` is the same source with the repairs and the improvement.
 
-**`ix-fixed` doesn't serve our benchmark client yet.** On the measuring machine all five applications started, but the client, which connects from eight IP addresses at once, didn't get all its connections and gave up. `ix` runs with the same client. One of our repairs is the cause; which one is being looked into.
-
 | | Change | In `ix` | In `ix-fixed` | Commit |
 |---|---|:-:|:-:|---|
 | **Fixes** | | | | |
 | F1 | Notice an ACK that only opens the client's window | | ✓ | [c3d913c](https://github.com/rhea-io/stackbench/commit/c3d913cdf) |
 | F2 | Let the timer for lost packets run while new ones are sent | | ✓ | [e9abcb4](https://github.com/rhea-io/stackbench/commit/e9abcb487) |
 | F3 | Keep packets that are sent again apart from new data, and in order | | ✓ | [6984f45](https://github.com/rhea-io/stackbench/commit/6984f456a) |
-| F4 | Place timers without losing one or writing out of bounds | | ✓ | [90171b1](https://github.com/rhea-io/stackbench/commit/90171b1af) |
+| F4 | Place timers without losing one or writing out of bounds | | ✓ | [90171b1](https://github.com/rhea-io/stackbench/commit/90171b1af), [d553dc7](https://github.com/rhea-io/stackbench/commit/d553dc78c) |
 | F5 | Ask again when the ACK that opens the client's window is lost | | ✓ | [c6a87e7](https://github.com/rhea-io/stackbench/commit/c6a87e75a) |
 | **Faults our side avoids** | | | | |
 | A1 | Report received data to IX only when all of it has been read | ✓ | ✓ | [7c745a0](https://github.com/rhea-io/stackbench/commit/7c745a05d) |
@@ -93,9 +91,10 @@ An ACK is the client's message that data has arrived; it also carries the window
   | A silent client: retries before IX gives up | written out of bounds at the seventh | all 12 |
   | The SPDK case with 1 to 4 lost packets: connections that stand still | 4 of 80 | 0 of 80 |
 
+  A seventh runs all of IX as it is installed: eight client addresses open 256 connections with small requests at once, or 24 that read and write 128 KiB with 32 MiB each way. Both versions serve every one. The first version of this fix stood still there for good, because it relied on something the compiler doesn't promise.
 - **Side effect:** none found.
 - **Upstream:** not fixed.
-- **Commit:** [90171b1](https://github.com/rhea-io/stackbench/commit/90171b1af)
+- **Commit:** [90171b1](https://github.com/rhea-io/stackbench/commit/90171b1af), [d553dc7](https://github.com/rhea-io/stackbench/commit/d553dc78c)
 
 ### F5 · Ask again when the ACK that opens the client's window is lost
 - **Problem:** if the client's window is closed, or smaller than the next segment, and the one ACK that opens it is lost, the connection stands still for good.
