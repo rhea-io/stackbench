@@ -50,6 +50,7 @@ FAKE_MTD = textwrap.dedent(f'''\
         sys.exit(1)
     tree, lock = {{}}, threading.Lock()
     accepted = [0] * owners
+    written = threading.Event()
 
     def write_stats(path):
         while True:
@@ -57,10 +58,12 @@ FAKE_MTD = textwrap.dedent(f'''\
             with open(path + ".tmp", "w") as f, lock:
                 f.write(json.dumps({{"owners": [{{"accepted": n}} for n in accepted]}}))
             os.rename(path + ".tmp", path)
+            written.set()
             time.sleep(0.1)
 
     if os.environ.get("MASSTREE_MUX_STATS"):
         threading.Thread(target=write_stats, args=(os.environ["MASSTREE_MUX_STATS"],), daemon=True).start()
+        written.wait()  # before the port opens, which is all that the tests wait for
 
     def answer(command, args):
         with lock:
