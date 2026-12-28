@@ -17,11 +17,16 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-/* As in the package: with assertions on, GCC passes only because the old stack contents happen to fit. */
+#ifndef NETSTACKBENCH_FIXED
+/* Poisoned req_rx makes recvmsg fail in the original. Disable assertions as
+ * in the package because uxsocket_receive checks the control buffer before rx < 0. */
 #define NDEBUG
+#endif
 #include "../../tas/slow/appif.c"
+#ifndef NETSTACKBENCH_FIXED
 #undef NDEBUG
 #include <assert.h>
+#endif
 
 struct configuration config;
 struct flexnic_info *tas_info = NULL;
