@@ -109,7 +109,7 @@ int stack_exec_fstack_global_fini(void)
     int rc = ff_run_fini();
     /* EIO means native EAL cleanup failed after terminal transition. Other
      * errors reject cleanup without changing native lifecycle state. */
-    if (!rc || rc == -EIO) atomic_store(&phase, 3);
+    if (rc >= 0 || rc == -EIO) atomic_store(&phase, 3);
     return rc;
 }
 int mux_fini(void) { return result(stack_exec_fstack_global_fini()); }

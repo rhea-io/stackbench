@@ -33,12 +33,12 @@ int mux_backend;
 __thread struct thread *simulated_curthread;
 static char thread_marker;
 int simulated_argc = 4;
-static int stopped, finalized;
+static int stopped, finalized, status;
 void simulated_stop_run(void) { assert(!stopped++); }
 int simulated_run_fini(void)
 {
     assert(stopped && !simulated_argc && !finalized++);
-    return 0;
+    return status;
 }
 static int runs, waits, ctls, native_op, native_null, crafted_count;
 static struct epoll_event native_event;
@@ -324,6 +324,11 @@ int main(int argc, char **argv)
     assert(mux_thread_init(&worker) == 0);
     if (argc == 2) {
         check_pipelined_send();
+        /* The packet buffers ran out: that is the end's result, and still the end. */
+        status = 97;
+        assert(!mux_fstack_worker_fini());
+        assert(mux_fini() == 97 && finalized == 1);
+        ERROR(mux_fini(), ESHUTDOWN);
         puts("SIMULATED: pipelined send cases passed");
         return 0;
     }

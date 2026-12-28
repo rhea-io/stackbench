@@ -87,7 +87,7 @@ int stack_exec_fstack_global_fini(void)
     /* Leave EAL's possibly aliased arguments to process exit, not free(). */
     dpdk_argc = 0;
     int rc = ff_run_fini();
-    if (!rc || rc == -EIO) atomic_store(&lifecycle, TERMINAL);
+    if (rc >= 0 || rc == -EIO) atomic_store(&lifecycle, TERMINAL);
     return rc;
 }
 
