@@ -246,12 +246,7 @@
               else ntcpOf;
             rdma = import ./stacks/rdma { inherit pkgs libs ntcp xylem-rdma; };
             symbols = if debugInfo then null else stacksFor machine true compiler;
-          }
-          # Not ported yet. Refused by the set, as GCC's ClickHouse, Manticore, TensorFlow Serving and HAProxy
-          # take some of them from Clang.
-          // lib.optionalAttrs (compiler == "clang") (lib.genAttrs
-            [ "mtcp" "caladan" "seastar" ]
-            (stack: throw "${stack} is not ported to Clang yet"));
+          };
         native = stacksFor null false "gcc";
         inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack rdma;
 
@@ -539,6 +534,9 @@
 
             # (a stack's own default compiler is gcc)
             stackOf = make: { default = make { inherit build_type; inherit (libs) compiler; }; make = args: make ({ inherit (libs) compiler; } // args); };
+            stackWithFixed = make: stackOf make // {
+              fixed = make { inherit build_type; inherit (libs) compiler; fixed = true; };
+            };
             ntcpBuild = ntcpStack.makeBuild { inherit build_type; inherit (libs) compiler; };
           in
           {
@@ -548,12 +546,12 @@
 
             stacks = {
               gvisor = stackOf gvisor.makeGvisor;
-              # the C tests of both versions: nix build .#stacks.{ix,seastar,tas}.{default,fixed}.tests.simulated
-              ix = stackOf ix.makeIX // { fixed = ix.makeIX { inherit build_type; inherit (libs) compiler; fixed = true; }; };
-              mtcp = stackOf mtcp.makeMTCP;
-              tas = stackOf tas.makeTAS // { fixed = tas.makeTAS { inherit build_type; inherit (libs) compiler; fixed = true; }; };
-              caladan = stackOf caladan.makeCaladan;
-              seastar = stackOf seastar.makeSeastar // { fixed = seastar.makeSeastar { inherit build_type; fixed = true; }; };
+              # nix build .#stacks.{ix,seastar,tas}.{default,fixed}.tests.simulated
+              ix = stackWithFixed ix.makeIX;
+              mtcp = stackWithFixed mtcp.makeMTCP;
+              tas = stackWithFixed tas.makeTAS;
+              caladan = stackWithFixed caladan.makeCaladan;
+              seastar = stackWithFixed seastar.makeSeastar;
               iip = stackOf iip.makeIIP;
               vpp = stackOf vpp.makeVPP;
               fstack = stackOf fstack.makeFStack;
@@ -670,6 +668,10 @@
         };
         checks.fstack-fixed = import ./tests/selftest/fstack-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
         checks.mtcp-fixed = import ./tests/selftest/mtcp-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
+        checks.mtcp-fixed-clang = import ./tests/selftest/mtcp-fixed.nix {
+          inherit pkgs;
+          inherit ((clangTrees null).release.lib) measuredPrograms;
+        };
         checks.caladan = release.lib.measuredPrograms.masstree.caladan.backendLibs.tests.faults;
         checks.caladan-fixed = release.lib.measuredPrograms.masstree.caladan-fixed.backendLibs.tests.faults;
         # packages must contain only derivations (for nix flake check)
