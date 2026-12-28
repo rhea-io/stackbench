@@ -87,7 +87,7 @@ FAKE_TARGET = textwrap.dedent(f'''\
     blocks = int(os.environ.get("FAKE_BLOCKS", malloc["num_blocks"]))
     block_size = malloc["block_size"]
     in_capsule = calls["nvmf_create_transport"]["in_capsule_data_size"]
-    lock, stopping = threading.Lock(), threading.Event()
+    lock, stopping, written = threading.Lock(), threading.Event(), threading.Event()
     groups = [dict(name=f"nvmf_tgt_poll_group_{{i:03}}", admin_qpairs=0, io_qpairs=0, completed_nvme_io=0)
               for i in range(owners)]
     accepted = [0] * owners
@@ -100,6 +100,7 @@ FAKE_TARGET = textwrap.dedent(f'''\
             with open(path + ".tmp", "w") as f, lock:
                 f.write(json.dumps({{"owners": [{{"accepted": n}} for n in accepted]}}))
             os.rename(path + ".tmp", path)
+            written.set()
             if last:
                 os._exit(0)
             stopping.wait(0.1)
@@ -255,6 +256,7 @@ FAKE_TARGET = textwrap.dedent(f'''\
 
     if os.environ.get("SPDK_MUX_STATS"):
         threading.Thread(target=write_stats, args=(os.environ["SPDK_MUX_STATS"],), daemon=True).start()
+        written.wait()  # before the TCP port opens, too
     # before the TCP port opens, which is all that FakeTarget waits for
     rpc = socket.socket(socket.AF_UNIX)
     if os.path.exists(value("--rpc-socket")):
@@ -1250,8 +1252,8 @@ class ReceiveWindowsTest(unittest.TestCase):
         tcpdump = self.root / guest_module.TCPDUMP
         tcpdump.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f'''\
             import shutil, sys, time
-            print("listening on enp0s4", file=sys.stderr, flush=True)
             shutil.copy({str(self.tmp / "capture.pcap")!r}, sys.argv[sys.argv.index("-w") + 1])
+            print("listening on enp0s4", file=sys.stderr, flush=True)  # last: the test may end it from then on
             time.sleep(60)
         '''))
         tcpdump.chmod(0o755)
