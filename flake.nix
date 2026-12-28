@@ -148,22 +148,32 @@
         };
 
         demikernelOf = libs: import ./stacks/demikernel { inherit pkgs libs; };
-        # demikernel of a debugInfo set. The debug build takes debuginfo=1 (line tables
-        # and function scopes). Its release profile aborts on panic, so its Rust
-        # functions have no unwind tables, and with debug info LLVM writes their CFI into
-        # .eh_frame (the module's CFI section, as other functions need unwinding): .text
-        # keeps its addresses but every section after .eh_frame moves. The library is
-        # therefore the measured build's, byte for byte, plus the debug build's .debug_*
-        # sections: their line and inline information is about the same instructions at
-        # the same addresses (only RIP displacements into the moved data differ); their
-        # addresses of static data are not the library's. text-identity.py compares the code
-        # of the two (debugBuild) but for those displacements. Its RUNPATH names the twin's
-        # DPDK (a store path of the same length).
+        # Keep Cargo's measured flags and profile as for ntcp. Demikernel's nightly
+        # has no Nix rustc wrapper. Override Cargo's -C strip=debuginfo and keep
+        # MIR inlining's no-debug behaviour even while emitting line tables.
+        # With panic=abort, debug info adds CFI to .eh_frame. LLD puts it before
+        # the code, so move it past the data and start the code at the measured
+        # .init. text-identity.py checks this donor (debugBuild) as well as the
+        # measured library with its .debug_* sections and the twin's DPDK path.
         demikernelWithDebugInfo = measured: debug: debug // {
           makeDemikernel = options:
             let
               m = measured.makeDemikernel options;
-              d = debug.makeDemikernel options;
+              d = (debug.makeDemikernel options).overrideAttrs (_: {
+                inherit (m) RUSTFLAGS;
+                RUSTC_WRAPPER = pkgs.writeShellScript "demikernel-rustc" ''
+                  set -e
+                  if [[ $CARGO_CRATE_NAME == demikernel ]]; then
+                    init=$(objdump -h ${m}/lib/libdemikernel.so | awk '$2 == ".init" { print "0x" $4 }')
+                    cat > "$TMPDIR/demikernel.ld" <<EOF
+                  SECTIONS { .eh_frame : { *(.eh_frame) } } INSERT AFTER .bss;
+                  SECTIONS { .init ''${init:?} : { KEEP(*(.init)) } } INSERT BEFORE .fini;
+                  EOF
+                    set -- "$@" -C "link-arg=-Wl,-T,$TMPDIR/demikernel.ld"
+                  fi
+                  exec "$@" -C debuginfo=line-tables-only -C strip=none -Zinline-mir-preserve-debug=no
+                '';
+              });
             in
             assert pkgs.lib.assertMsg (builtins.stringLength "${m.dpdk}" == builtins.stringLength "${d.dpdk}")
               "benchmarks-symbols: demikernel's DPDK store paths differ in length";
@@ -192,6 +202,8 @@
               [ ''${#args[@]} -gt 0 ] || { echo "the debug build has no debug sections" >&2; exit 1; }
               objcopy "''${args[@]}" $lib
               [[ $(readelf -SW $lib) == *" .debug_line "* ]] || { echo "no line tables in $lib" >&2; exit 1; }
+              socket=$(nm -D --defined-only $lib | awk '$3 == "demi_socket" { print $1 }')
+              [[ $(addr2line -e $lib "0x''${socket:?}") == */src/*.rs:[1-9]* ]] || { echo "no Rust line for demi_socket in $lib" >&2; exit 1; }
             '';
         };
 
@@ -227,11 +239,7 @@
             demikernel =
               if debugInfo then
                 demikernelWithDebugInfo (stacksFor machine false compiler).demikernel
-                  (demikernelOf (libs // {
-                    native = libs.native // {
-                      rustflags = builtins.replaceStrings [ "debuginfo=line-tables-only" ] [ "debuginfo=1" ] libs.native.rustflags;
-                    };
-                  }))
+                  (demikernelOf libs)
               else demikernelOf libs;
             ntcpStack =
               if debugInfo then ntcpLineTables (stacksFor machine false compiler).libs.native.rustflags ntcpOf
