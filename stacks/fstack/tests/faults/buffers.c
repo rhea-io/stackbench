@@ -1,6 +1,6 @@
 /* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
 /* Every way to be refused a packet buffer, once each. The end of the run tells
- * how often that was, also if it never was. */
+ * how often that was, also if it never was, and returns 97 if it was. */
 #include <rte_eal.h>
 #include <rte_ethdev.h>
 #include <rte_timer.h>
@@ -101,7 +101,7 @@ int main(void)
         fclose(f);
         must(waitpid(child, &status, 0) == child && WIFEXITED(status));
         /* No line is an error, and so is a second one. */
-        must(kind == UNKNOWN ? !lines && WEXITSTATUS(status) == 1 : lines == 1 && !WEXITSTATUS(status));
+        must(kind == UNKNOWN ? !lines && WEXITSTATUS(status) == 1 : lines == 1 && WEXITSTATUS(status) == (told ? 97 : 0));
         printf("%s %s %s", kind ? "," : "", what[kind], kind == MBUF && told == 2 ? "1+1" : "");
         if (kind != MBUF || told != 2) printf("%d", told);
     }

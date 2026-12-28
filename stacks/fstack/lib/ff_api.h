@@ -74,7 +74,8 @@ void ff_stop_run(void);
 int ff_run_once(void);
 
 /* After ff_stop_run, submit staged TX once and perform terminal cleanup
- * on the owner. A cleanup error returns -EIO and cannot be retried. */
+ * on the owner. A cleanup error returns -EIO and cannot be retried. If the
+ * packet buffers ever ran out, it returns 97 instead, the exit status. */
 int ff_run_fini(void);
 
 /*

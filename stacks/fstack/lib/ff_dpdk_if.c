@@ -331,6 +331,8 @@ static struct ff_traffic_args ff_traffic;
 /* How often no packet buffer was left; ff_run_fini() tells it. Only the branch
  * of an allocation that has already failed counts. */
 static uint64_t no_buffer;
+/* What a server then ends with; none does so for another reason. */
+#define EXIT_NO_BUFFER 97
 extern void ff_hardclock(void);
 extern void ff_hardclock_worker(void);
 extern void ff_tcp_hpts_softclock(void);
@@ -4294,7 +4296,7 @@ ff_run_fini(void)
     ff_unload_config();
     ret = rte_eal_cleanup();
     ff_log_close();
-    return ret < 0 ? -EIO : told;
+    return no_buffer ? EXIT_NO_BUFFER : ret < 0 ? -EIO : told;
 }
 
 int
