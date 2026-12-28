@@ -182,12 +182,36 @@ static uint16_t helper_ip4_get_connection_affinity(uint16_t protocol, uint32_t l
 	}
 }
 
+/* How often no packet buffer was left; iip_dpdk_cleanup() tells it. Only the
+ * branch of an allocation that has already failed counts, and not atomically,
+ * which would add instructions to the others: two owners that fail at once may
+ * count as one, never as none. */
+static uint64_t iip_dpdk_no_buffer;
+
+static IIP_PKT_P iip_dpdk_got(IIP_PKT_P pkt)
+{
+	if (unlikely(!pkt))
+		iip_dpdk_no_buffer++;
+	return pkt;
+}
+
+/* The engine's own packets, which run out before DPDK's buffers do: the engine,
+ * which is included after this file, takes them here. */
+static enum iip_rc iip_dpdk_alloc_pb(struct ii_pb__pool *pool, II_PB_P *pb_id)
+{
+	enum iip_rc rc = ii_alloc_pb(pool, pb_id);
+	if (unlikely(rc != IIP_ERR_OK))
+		iip_dpdk_no_buffer++;
+	return rc;
+}
+#define ii_alloc_pb iip_dpdk_alloc_pb
+
 static IIP_PKT_P dpdk_iip_ops_pkt_alloc(IIP_OPAQUE_P opaque)
 {
 	void **opaque_array = (void **) opaque;
 	struct io_opaque *iop = (struct io_opaque *) opaque_array[0];
 	assert(pktmbuf_pool[iop->socketid]);
-	return rte_pktmbuf_alloc(pktmbuf_pool[iop->socketid]);
+	return iip_dpdk_got(rte_pktmbuf_alloc(pktmbuf_pool[iop->socketid]));
 }
 
 static IIP_PKT_P dpdk_iip_ops_pkt_clone(IIP_PKT_P pkt, IIP_OPAQUE_P opaque)
@@ -196,7 +220,7 @@ static IIP_PKT_P dpdk_iip_ops_pkt_clone(IIP_PKT_P pkt, IIP_OPAQUE_P opaque)
 	struct io_opaque *iop = (struct io_opaque *) opaque_array[0];
 	assert(pktmbuf_pool[iop->socketid]);
 	assert(pkt);
-	return rte_pktmbuf_clone((struct rte_mbuf *) pkt, pktmbuf_pool[iop->socketid]);
+	return iip_dpdk_got(rte_pktmbuf_clone((struct rte_mbuf *) pkt, pktmbuf_pool[iop->socketid]));
 }
 
 static int dpdk_iip_ops_ethernet_flush(IIP_OPAQUE_P opaque)
@@ -403,6 +427,15 @@ static int __attribute__((unused)) iip_dpdk_cleanup(void)
 			return -EBUSY;
 	}
 	uint16_t portid;
+	/* What the driver could not refill its RX rings with counts too. */
+	RTE_ETH_FOREACH_DEV(portid) {
+		struct rte_eth_stats stats;
+		int ret = rte_eth_stats_get(portid, &stats);
+		if (ret)
+			return ret;
+		iip_dpdk_no_buffer += stats.rx_nombuf;
+	}
+	fprintf(stderr, "iip: packet buffers ran out %" PRIu64 " times\n", iip_dpdk_no_buffer);
 	RTE_ETH_FOREACH_DEV(portid) {
 		int ret = rte_eth_dev_stop(portid);
 		if (ret)
