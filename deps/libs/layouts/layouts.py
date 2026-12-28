@@ -137,13 +137,19 @@ def runpath(file):
 
 
 def finish(item, target, ordinary):
-    """What came after ORDINARY's link: strip, and the edits of its RUNPATH, which leave its length as linked."""
+    """What came after ORDINARY's link: strip and the edits of its RUNPATH."""
     if item["strip"]:
         run("strip", "-p", *(["-S"] if " .symtab " in run("readelf", "-SW", ordinary) else []), target)
     (data, here), (source, there) = runpath(target), runpath(ordinary)
     if here:
         length = data.index(b"\0", here) - here
-        Path(target).write_bytes(data[:here] + source[there:there + length] + data[here + length:])
+        # Demikernel sets a longer RUNPATH after Nix has shrunk it. patchelf moves the string table for it.
+        path = source[there:source.index(b"\0", there)]
+        if len(path) > length:
+            run("patchelf", "--shrink-rpath", target)
+            run("patchelf", "--set-rpath", os.fsdecode(path), target)
+        else:
+            Path(target).write_bytes(data[:here] + source[there:there + length] + data[here + length:])
 
 
 def same(*files):
