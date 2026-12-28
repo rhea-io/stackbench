@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -1415,6 +1415,11 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                 // The TCP sender SHOULD use the "fast retransmit" algorithm to detect
                 // and repair loss, based on incoming duplicate ACKs.
                 // Here, We follow RFC5681.
+#ifdef NETSTACKBENCH_FIXED
+                // RFC 6582 3.2, step 2: a third one that can't start a repair
+                // doesn't raise cwnd either, so it isn't counted.
+                if (_snd.dupacks != 2 || seg_ack - 1 > _snd.recover)
+#endif
                 _snd.dupacks++;
                 uint32_t smss = _snd.mss;
                 // 3 duplicated ACKs trigger a fast retransmit
