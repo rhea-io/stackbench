@@ -1449,7 +1449,19 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                 // If the ACK acks something not yet sent (SEG.ACK > SND.NXT)
                 // then send an ACK, drop the segment, and return
                 return output();
+#ifdef NETSTACKBENCH_FIXED
+            } else if (seg_ack == _snd.unacknowledged &&
+                (_snd.wl1 < seg_seq || (_snd.wl1 == seg_seq && _snd.wl2 <= seg_ack)) &&
+                (_rcv.out_of_order.map.empty() || _snd.window == 0) &&
+                uint32_t(th->window << _snd.window_scale) != _snd.window) {
+                // RFC 9293 3.10.7.4: an ACK that acknowledges nothing new
+                // updates the send window too, unless it is an older one. The
+                // window of a segment beyond a gap isn't read, so while one
+                // waits, only a closed window is updated, as upstream does.
+                // The same window again must not restart the persist timer.
+#else
             } else if (_snd.window == 0 && th->window > 0) {
+#endif
                 update_window();
                 do_output_data = true;
             }

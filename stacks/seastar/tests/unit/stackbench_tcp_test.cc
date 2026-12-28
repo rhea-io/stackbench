@@ -810,6 +810,49 @@ void duplicates_without_a_repair() {
     }
 }
 
+// After a loss the waits that remain are TCP's own: where fewer than three
+// duplicate ACKs follow, or the lost packet is the first of its connection,
+// Seastar waits for its retransmission timeout of at least 1 s.
+void one_lost() {
+    for (bool grow : {true, false}) {
+        auto o = runs({.grow = grow, .writes = 0}, 100, [] (int64_t i) { return in_a_row(true, 7 * i, 1); });
+        auto what = fmt::format("one packet of an answer lost, {}", window(grow));
+        check((what + ", 100 runs: waits").c_str(), o.late, 1);
+        check_bytes(what, o);
+    }
+}
+
+// The client's second packet arrives behind its third and offers 60 KiB, the
+// first and the third 2 KiB. The third is newer, so 2 KiB it stays. But if they
+// said 0, nothing would go on without the 60.
+void late_window() {
+    for (auto [newer, expected] : {std::pair(2, 2048), std::pair(0, 60 * 1024)}) {
+        server s(false, 32 << 20);
+        peer p(s, ipv4_address(0x0a000002), 5001);
+        s.connect();
+        int64_t sent = 0;
+        p.out = [&] (segment g) { sent = std::max(sent, g.seq + int64_t(g.data.size())); };
+        temporary_buffer<char> b(192 << 10);
+        std::memset(b.get_write(), 0, b.size());
+        auto sending = p.conn->send({&b, 1});
+        s.transmit();
+        auto client = [&] (int64_t seq, unsigned length, int64_t ack, uint16_t window) {
+            p.deliver({0, seq, ack, window, false, false, std::string(length, 0)});
+            s.transmit();
+        };
+        while (65536 - sent >= mss) {
+            client(0, 0, sent, (65536 - sent) / 1024);
+        }
+        int64_t acked = sent;
+        client(0, mss, acked, newer);
+        client(2 * mss, mss, acked, newer);
+        client(mss, mss, acked, 60);
+        check(fmt::format("a late packet offers 60 KiB, a newer one {}: bytes under way", newer).c_str(), sent - acked, expected, expected);
+        p.reset(3 * mss);
+        (void)std::move(sending).handle_exception([] (std::exception_ptr) {});
+    }
+}
+
 // The client's thread was away, its window is used up and ends inside a
 // segment. It reads and offers 64 KiB again; that ACK is lost, once.
 void reopening_lost() {
@@ -852,6 +895,8 @@ int main() {
             nothing_lost();
             eight_clients();
             duplicates_without_a_repair();
+            one_lost();
+            late_window();
             reopening_lost();
             return failures ? 1 : 0;
         });
