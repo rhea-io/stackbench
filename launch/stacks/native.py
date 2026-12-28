@@ -319,6 +319,10 @@ VPP_BUFFERS = 16384
 # default. A fifo takes its memory as it fills (svm/svm_fifo.c f_try_chunk_alloc()) but advertises its whole size, so a
 # segment that did not hold them all full would drop what the window let in.
 VPP_SEGMENT = 256 << 20
+# How long F-Stack with our repairs waits at least before it asks about a closed window (net.inet.tcp.persmin, in ms):
+# one resend timeout, which FreeBSD doesn't let fall below rexmit_slop + rexmit_min = 200 + 30 (stacks/fstack
+# freebsd/netinet/tcp_timer.h). The original keeps FreeBSD's 5,000.
+FSTACK_PERSMIN = 230
 # Seastar's memory in the guest (--memory); any other Server names its own.
 # Native profile: 1-2 owners at MTU 1500, in ordinary memory; BUF32 ran Rhea's render (9G).
 SEASTAR_MEMORY = "1G"
@@ -505,7 +509,7 @@ class Server:
     # The memory of a stack that takes a fixed amount (Seastar's --memory).
     memory: str = None
     # Whether the variant is the one with our repairs: of TAS (tas_buffer()), IX (ix_tables()), Demikernel
-    # (catnip_sizes()) or Caladan, whose receive window it sets.
+    # (catnip_sizes()), Caladan, whose receive window it sets, or F-Stack (FSTACK_PERSMIN).
     fixed: bool = False
     # rdma's receive slots per connection, the messages a client may have on their way to it, and its places beyond the
     # load's connections: one that ended keeps its place until the server has closed it. Every place takes slots + 3
@@ -1020,7 +1024,7 @@ net.inet6.ip6.dad_count=0
 net.inet.tcp.functions_default=freebsd
 net.inet.tcp.hpts.minsleep=250
 net.inet.tcp.hpts.maxsleep=51200
-''')
+''' + (f"net.inet.tcp.persmin={FSTACK_PERSMIN}\n" if server.fixed else ""))
         native.args = ["--conf=" + config, "--proc-id=0", "--proc-type=primary"]
     elif stack == "demikernel":
         # The keys src/demikernel/config.rs requires, the settings with the values of the authors' template
