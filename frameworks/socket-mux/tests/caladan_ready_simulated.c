@@ -48,10 +48,11 @@ static thread_t *sim_self(void) { return (thread_t *)&specific; }
 #define preempt_enable() ((void)0)
 /* Counts what the adapter has allocated: none is left when a worker has ended. */
 static atomic_long allocated;
-static void *sim_calloc(size_t n, size_t size) { ++allocated; return calloc(n, size); }
+static _Thread_local struct handle *reuse; /* keep this handle's storage for the next accept */
+static void *sim_calloc(size_t n, size_t size);
 static void *sim_reallocarray(void *p, size_t n, size_t size)
 { if (!p) ++allocated; return reallocarray(p, n, size); }
-static void sim_free(void *p) { if (p) --allocated; free(p); }
+static void sim_free(void *p) { if (p && p != reuse) { --allocated; free(p); } }
 #define calloc sim_calloc
 #define reallocarray sim_reallocarray
 #define free sim_free
@@ -65,6 +66,17 @@ int mux_backend;
 #undef reallocarray
 #undef free
 
+static void *sim_calloc(size_t n, size_t size)
+{
+    if (reuse && n == 1 && size == sizeof(*reuse)) {
+        struct handle *h = reuse;
+        reuse = NULL;
+        return memset(h, 0, size);
+    }
+    ++allocated;
+    return calloc(n, size);
+}
+
 #define CHECK(x) do { if (!(x)) { \
     printf("FAILED line %d: %s\n", __LINE__, #x); fflush(stdout); _Exit(1); } } while (0)
 enum { IN = EPOLLIN, OUT = EPOLLOUT, ERR = EPOLLERR, HUP = EPOLLHUP, RDHUP = EPOLLRDHUP };
@@ -76,11 +88,11 @@ int runtime_set_initializers(initializer_fn_t g, initializer_fn_t t, initializer
 { (void)g; (void)t; (void)l; return -1; }
 void tcp_set_default_window(uint32_t window) { (void)window; }
 static _Thread_local void (*on_yield)(void); /* the runtime's receive work */
-static _Thread_local int yields;
+static _Thread_local int yields, due_checks;
 static _Thread_local unsigned int clock_us, received_us; /* reads and writes take 2 us each */
 static _Thread_local size_t write_room = SIZE_MAX; /* what a write takes at most */
 void thread_yield(void) { ++yields; received_us = clock_us; if (on_yield) on_yield(); }
-void thread_yield_due(void) { if (clock_us - received_us > 50) thread_yield(); }
+void thread_yield_due(void) { ++due_checks; if (clock_us - received_us > 50) thread_yield(); }
 
 static _Thread_local int rounds, round_events; /* what the wait reported last */
 void useful_cpu_poll_done(int n) { ++rounds; round_events = n; }
@@ -630,6 +642,37 @@ static void transfers(void)
     CHECK(!x_close(fd));
     puts("  transfer to another worker and back");
 }
+/* After detach the same address can serve a new connection or come back in a transfer. */
+static void detached_wait(void)
+{
+    struct listener l = listener();
+    for (int transfer = 0; transfer <= 1; transfer++) {
+        for (int waits = 0; waits <= 1; waits++) {
+            tcpconn_t *c;
+            int fd = connected(l, &c);
+            struct handle *h = lookup(fd);
+            char b;
+            post(c, waits ? 1 : 2);
+            CHECK(x_read(fd, &b, 1) == 1); /* waits only if it read the last byte */
+            due_checks = yields = 0;
+            if (transfer) {
+                transfer_t token;
+                CHECK(!x_release(fd, &token));
+                fd = x_acquire(token);
+            } else {
+                reuse = h;
+                CHECK(!x_close(fd));
+                fd = connected(l, &c);
+            }
+            CHECK(lookup(fd) == h && !reuse && !due_checks && !yields);
+            clock_us += 51;
+            CHECK(x_write(fd, "x", 1) == 1);
+            CHECK(due_checks == waits && yields == waits);
+            CHECK(!x_close(fd));
+        }
+    }
+    puts("  a wait survives close and transfer even when the handle address is reused");
+}
 static tcpconn_t *late;
 static void late_post(void) { post(late, 1); }
 static void windows(void)
@@ -978,7 +1021,7 @@ int main(int argc, char **argv)
     int scale = argc > 1 ? atoi(argv[1]) : 1;
     setvbuf(stdout, NULL, _IOLBF, 0);
     printf("SIMULATED: ready list of Caladan's %s adapter on doubles of the runtime\n", ADAPTER);
-    void (*cases[])(void) = {levels, ends, pollers, changes, transfers, windows, backlog, long_round,
+    void (*cases[])(void) = {levels, ends, pollers, changes, transfers, detached_wait, windows, backlog, long_round,
 #ifndef TEST_LIBEVENT_MUX
         fairness,
 #endif

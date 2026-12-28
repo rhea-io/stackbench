@@ -192,6 +192,9 @@ static int attach(struct handle *h)
 static void detach(struct handle *h)
 {
     struct worker_context *w = context();
+    /* Keep the next yield check even if a close or transfer lets another handle reuse h's address. */
+    static struct handle detached;
+    if (w->waiting == h) w->waiting = &detached;
     struct handle **p = &w->handles;
     while (*p != h) p = &(*p)->next;
     *p = h->next;
