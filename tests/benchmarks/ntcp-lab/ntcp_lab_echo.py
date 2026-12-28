@@ -33,9 +33,10 @@ def main(argv=None):
             connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             try:
                 while data := connection.recv(CHUNK):
-                    connection.sendall(data)
+                    # counted first: who has the last octets may stop this process at once
                     with lock:
                         totals["bytes"] += len(data)
+                    connection.sendall(data)
             except OSError:
                 pass
 
