@@ -18,7 +18,9 @@ section headers), a wrapper it cannot read, a DPDK that is loaded but is not the
 
 Two differences in the bytes of an executable section are masked, and each is reported (`masked`), nothing else:
   - a store path fragment in instructions at the same offset in an unambiguous pair of measured and twin paths.
-    Each fragment must include at least four hash bytes.
+    Four or more hash bytes suffice. At either edge, a word with only one to three hash bytes requires both full
+    hashes of that pair in order across nearby four-byte words. Up to 15 identical bytes may separate successive
+    words. Only the fragment covering the difference is masked.
     Numbered layouts pair the paths that move with the relink and the inputs intentionally fixed across layouts
     (ntcp's static DPDK and Masstree's jemalloc). The Demikernel donor check pairs only the measured and donor
     libraries and their own dependencies. Both checks reject even identical code containing eight consecutive
@@ -249,14 +251,44 @@ class StorePaths:
 
 def store_path_piece(ours, theirs, at, paths):
     """The end of the piece of a store path in instructions that covers the difference at <at>, and what it is."""
-    for length in (32, 16, 8, 4):
-        for start in range(max(0, at - length + 1), at + 1):
+    def complete_hash(measured, twin, place, start):
+        # A word straddling '/' or '-' has only 1–3 hash bytes. Check the whole hash of this pair
+        # in order, four bytes at a time (two words in movabs, four in a 16-byte literal). Allow up to
+        # 15 identical instruction bytes between words. Only the original word is masked here.
+        if not STORE_PATH.fullmatch(measured) or not STORE_PATH.fullmatch(twin):
+            return False
+        direction = 1 if place < HASH else -1
+        for _ in range((NAME - HASH) // 4):
+            place += direction * 4
+            left, right = measured[place:place + 4], twin[place:place + 4]
+            for gap in range(16):
+                offset = start + direction * (4 + gap)
+                if not 0 <= offset <= len(ours) - len(left):
+                    return False
+                if ours.startswith(left, offset) and theirs.startswith(right, offset):
+                    start = offset
+                    break
+                skip = offset if direction > 0 else offset + 3
+                if ours[skip] != theirs[skip]:
+                    return False
+            else:
+                return False
+        return True
+
+    for length in (32, 16, 8, 4, 3):
+        for start in range(max(0, at - length + 1), min(at, len(ours) - length) + 1):
             piece, other = ours[start:start + length], theirs[start:start + length]
             for measured, twin in paths:
-                place = measured.find(piece) if len(piece) == length else -1
-                if place < 0 or min(place + length, NAME) - max(place, HASH) < 4:
+                place = measured.find(piece)
+                while place >= 0 and twin[place:place + length] != other:
+                    place = measured.find(piece, place + 1)
+                if place < 0:
                     continue
-                if twin[place:place + length] == other:
+                # For a one-letter name the last word may have only three path bytes: "h-x".
+                if length == 3 and not (place == NAME - 1 and place + length == len(measured)):
+                    continue
+                overlap = min(place + length, NAME) - max(place, HASH)
+                if overlap >= 4 or (length <= 4 and overlap > 0 and complete_hash(measured, twin, place, start)):
                     return start + length, (f"pieces of {measured.decode()} in instructions, of {twin.decode()} in the "
                                             "twin's")
     return None
@@ -611,16 +643,104 @@ class Tests(unittest.TestCase):
         differences, _ = compare(*self.changed(headers=False))
         self.assertEqual(["no section of code" in line for line in differences], [True, True])
 
-    def immediate(self, path, size=8, offset=0):
-        """Two pieces of a path in .text, with the whole path elsewhere in the file as a decoy."""
+    def immediate_elf(self, pieces, path=b""):
         data = bytearray(self.OWN.read_bytes())
         text = Elf(bytes(data)).sections[".text"]
         start = text["sh_offset"]
-        path = os.fsencode(path)
-        pieces = b"".join(b"\x48\xb8" + path[i:i + size] for i in (HASH + offset, HASH + offset + size))
         self.assertLessEqual(len(pieces), text["sh_size"])
         data[start:start + len(pieces)] = pieces
         return Elf(bytes(data) + b"\0" + path + b"\0")
+
+    def immediate(self, path, size=8, offset=0):
+        """Two pieces of a path in .text, with the whole path elsewhere in the file as a decoy."""
+        path = os.fsencode(path)
+        pieces = b"".join(b"\x48\xb8" + path[i:i + size] for i in (HASH + offset, HASH + offset + size))
+        return self.immediate_elf(pieces, path)
+
+    def packed_path(self, path, size=8, prefix=0):
+        """Copy a string to (%rdi) with movl, movabs and a store, or movdqu via an inline 16-byte literal."""
+        string = b"x" * prefix + path + b"/lib\0"
+        code = b""
+        for offset in range(0, len(string), size):
+            chunk = string[offset:offset + size].ljust(size, b"\0")
+            disp = bytes([offset])
+            if size == 4:
+                code += b"\xc7\x47" + disp + chunk
+            elif size == 8:
+                code += b"\x48\xb8" + chunk + b"\x48\x89\x47" + disp
+            else:
+                code += b"\xf3\x0f\x6f\x05\x02\0\0\0\xeb\x10" + chunk + b"\xf3\x0f\x7f\x47" + disp
+        return code
+
+    UNMOVED = (b"/nix/store/1r4l0ml67smnxb4abbym0mhl3m8bfzg6-jemalloc-5.3.0",
+               b"/nix/store/4kdgd688iyd0anzjrs4hchazbzcm68xb-jemalloc-5.3.0")
+    SHIFTED = (b"/nix/store/0y0a237sanqm3l1q0j1pn9wr6xzi7nbm-dpdk-25.11",
+               b"/nix/store/387myfsb6jygi5l26gp2jzld5646z9ph-dpdk-25.11")
+    REPLACED = (b"/nix/store/42pzy4ahwk8p41hwfmz2nldgvsdws8q1-dpdk-25.11",
+                b"/nix/store/9g2b8fcf4y04ijvfzaa7bkjf01nr7m0k-dpdk-25.11")
+
+    def test_packed_store_paths(self):
+        layout = StorePaths(zip(self.UNMOVED, self.SHIFTED), self.REPLACED)
+        for size in (4, 8, 16):
+            for prefix in range(size):
+                for what, paths, known in (("ordinary", self.UNMOVED, StorePaths()), ("unmoved", self.UNMOVED, layout),
+                                           ("shifted", self.SHIFTED, layout), ("stale", self.REPLACED, layout)):
+                    with self.subTest(size=size, prefix=prefix, what=what):
+                        code = [self.immediate_elf(self.packed_path(path, size, prefix), path) for path in paths]
+                        differences, masked = compare(*code, known)
+                        if what == "stale":
+                            self.assertTrue(differences)
+                            self.assertFalse(masked)
+                        else:
+                            self.assertEqual(differences, [])
+                            self.assertTrue(masked)
+
+    def test_repeated_words_and_short_name(self):
+        # A measured word can occur at several offsets with a different twin word at each.
+        paths = [b"/nix/store/" + value + b"-x" for value in (b"1" * 32, b"23456789" * 4)]
+        for prefix in range(4):
+            with self.subTest(prefix=prefix):
+                code = [self.immediate_elf(self.packed_path(path, 4, prefix), path) for path in paths]
+                self.assertEqual(compare(*code)[0], [])
+        self.assertIsNone(store_path_piece(b"1-x/", b"9-x/", 0, [paths]))
+
+    def test_isolated_hash_edges(self):
+        truncated = [(b"/nix/store/a", b"/nix/store/b")]
+        self.assertIsNone(store_path_piece(b"re/a" + bytes(64), b"re/b" + bytes(64), 3, truncated))
+        paths = [self.UNMOVED]
+        for count in (1, 2, 3):
+            for start in (HASH + count - 4, NAME - count):
+                with self.subTest(count=count, start=start):
+                    left, right = (b"\xc7\x47\x04" + path[start:start + 4] for path in paths[0])
+                    at = first_difference(left, right, 0)
+                    self.assertIsNone(store_path_piece(left, right, at, paths))
+                    # A separate, valid copy elsewhere in this section cannot vouch for the fragment.
+                    copies = [self.packed_path(path) for path in self.UNMOVED]
+                    if start < HASH:
+                        left, right = left + copies[0], right + copies[1]
+                    else:
+                        left, right = copies[0] + left, copies[1] + right
+                        at += len(copies[0])
+                    self.assertIsNone(store_path_piece(left, right, at, paths))
+
+    def test_wrong_packed_store_paths(self):
+        measured, twin = self.UNMOVED
+        other, debug = self.SHIFTED
+        pack = self.packed_path
+        for replaced in (None, self.REPLACED):
+            known = StorePaths(zip(self.UNMOVED, self.SHIFTED), replaced)
+            for what, left, right in (
+                    ("stale", pack(self.REPLACED[0]), pack(debug)),
+                    ("reversed", pack(twin), pack(measured)),
+                    ("swapped shifts", pack(debug), pack(other)),
+                    ("crossed", pack(measured), pack(debug)),
+                    ("mixed", pack(measured[:24] + other[24:32] + measured[32:]),
+                     pack(twin[:24] + debug[24:32] + twin[32:])),
+                    ("swapped", pack(measured), pack(twin[:16] + twin[24:32] + twin[16:24] + twin[32:])),
+                    ("store opcode", pack(measured), pack(twin).replace(b"\x48\x89\x47\x18", b"\x49\x89\x47\x18"))):
+                with self.subTest(what=what, numbered=known.numbered):
+                    differences, _ = compare(self.immediate_elf(left), self.immediate_elf(right), known)
+                    self.assertTrue(differences)
 
     def test_layout_path_pieces(self):
         self.package("")
