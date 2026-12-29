@@ -536,11 +536,12 @@
                     $quicly/misc/probe2trace.pl -a tracer < $quicly/quicly-probes.d > $out/source/build/quicly-tracer.h
                   '' + lib.optionalString (lib.getName package == "knot-native-core") (
                     let flags = lib.filter (lib.hasInfix "fastparser") package.configureFlags; in
-                    assert lib.assertMsg (package.version == "3.6.2") "check Knot's FAST_PARSER selection for ${package.version}";
                     ''
-                      # configure defaults to the fast parser outside a Git checkout.
                       case ${lib.escapeShellArg (lib.concatStringsSep " " flags)} in
-                        "") if [ -d $out/upstream/.git ]; then variant=t0; else variant=g2; fi ;;
+                        "")
+                          grep -Fq 'AS_IF([test -d ".git"], [enable_fastparser=no], [enable_fastparser=yes])' \
+                            "$out/upstream/configure.ac" || { echo "unknown Knot fastparser default" >&2; exit 1; }
+                          if [ -d "$out/upstream/.git" ]; then variant=t0; else variant=g2; fi ;;
                         --enable-fastparser|--enable-fastparser=yes) variant=g2 ;;
                         --disable-fastparser|--enable-fastparser=no) variant=t0 ;;
                         *) echo "unknown Knot fastparser flags" >&2; exit 1 ;;
