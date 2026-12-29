@@ -630,6 +630,12 @@ class FlowOwnerTest(unittest.TestCase):
 
 TOKEN = "case-before-stop"
 
+# Four of the 19 timeouts had no category.
+LOSS_COUNTS = dict(retransmitted_segments=31, timeout_retransmitted_segments=21, timeouts=19,
+                   reno_failures=1, sack_failures=2, reno_recovery_failures=3, sack_recovery_failures=4,
+                   loss_failures=5, loss_probes=9, loss_probe_recoveries=6, sack_recoveries=7,
+                   reno_recoveries=8, dsack_received=10)
+
 
 def shim(events=None, received=None, **counts):
     """An owner's shim counts: <counts>, the epoll_waits of each bucket of <events> over none and the full
@@ -793,8 +799,8 @@ class StatusFileTest(unittest.TestCase):
             "ntcp owner 3 did not answer the counter snapshot", "ntcp owner 4: redirects_dropped = 3",
             "ntcp owner 5: memory_throttled_writes = 6", "ntcp owner 6: memory_refused_opens = 2"])
         # SYNs redirected to a listening owner, retransmissions and checksum errors are only recorded
-        lossy = ntcp_status(finished(redirected=12, **{name: 5 for name in (*native.LOSS_COUNTERS,
-                                                                           *native.CHECKSUM_COUNTERS)}))
+        self.assertCountEqual(native.LOSS_COUNTERS, LOSS_COUNTS)
+        lossy = ntcp_status(finished(redirected=12, **LOSS_COUNTS, **dict.fromkeys(native.CHECKSUM_COUNTERS, 5)))
         self.assertEqual((native.status_problems(lossy, TOKEN), native.status_deviations(lossy, TOKEN)), ([], []))
         # a snapshot of a shim before ntcp cdcd692, without the checksum counters, is refused
         old = ntcp_status(finished())

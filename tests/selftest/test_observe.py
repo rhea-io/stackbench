@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 
 import selftest.support  # noqa: F401  (paths)
-from selftest.test_stacks import VERIFICATION_KEY, VERIFICATION_SUITE
+from selftest.test_stacks import LOSS_COUNTS, VERIFICATION_KEY, VERIFICATION_SUITE
 
 import load
 import observe
@@ -1276,11 +1276,13 @@ class HooksTest(unittest.TestCase):
         # listen_overflows alone: ntcp counts each in listen_drops too, which is the window's problem; a TCP
         # checksum or IPv4 header error is in discarded too (TCP_CSUM, IP_INHDR: a reason grows discarded in
         # the fake), recorded as well
-        growth = dict(redirected=3, listen_overflows=4, tcp_checksum_errors=2, ip_header_errors=3,
-                      **{name: 2 for name in native.LOSS_COUNTERS})
+        growth = dict(redirected=3, listen_overflows=4, tcp_checksum_errors=2, ip_header_errors=3, **LOSS_COUNTS)
         owners = Owners(self.status, growth={0: dict(growth, TCP_CSUM=2, IP_INHDR=3)})
-        _, (fields, problems) = self.window(self.hooks(owners))
+        hooks = self.hooks(owners)
+        _, (fields, problems) = self.window(hooks)
         self.assertEqual(problems, [])
+        _, marks, deviations = hooks[0].complete(fields, dict(completed=100))
+        self.assertEqual((marks, deviations), (dict(memory_constrained=False), []))
         counters = fields["owners"]["0"]["counters"]
         self.assertEqual({name: counters[name] for name in growth}, growth)
         self.assertEqual(counters["discarded"], 5)
