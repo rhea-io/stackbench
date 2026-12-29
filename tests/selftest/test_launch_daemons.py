@@ -93,11 +93,12 @@ class CaladanTest(CaladanHost):
         argv, count = self.output("caladan", cpus=[1, 2, 3])["ring_losses"], self.tmp / "out_of_buffer"
         self.assertEqual(argv[-1], f"/sys/bus/pci/devices/{PCI}/infiniband/*/ports/1/hw_counters/out_of_buffer")
         argv[-1] = str(count)
-        for text, want in ((None, ""), ("0", "0\n"), ("7", "7\n")):
+        for text, want in ((None, ""), ("1_0", ""), ("0", "0\n"), ("7", "7\n")):
             if text:
                 count.write_text(f"{text}\n")
             run = subprocess.run(argv, cwd="/", env={}, capture_output=True, text=True, timeout=10)
-            self.assertEqual((run.returncode, run.stdout, bool(run.stderr)), (int(text is None), want, text is None))
+            self.assertEqual((run.returncode, run.stdout, bool(run.stderr)), (int(not want), want, not want))
+            self.assertFalse((self.dir / "ring_losses.source").exists())
 
     def test_iokernel(self):
         # one line of the configuration and the log line expected of the application, nothing else

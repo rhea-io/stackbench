@@ -1565,9 +1565,9 @@ class StatusFileTest(unittest.TestCase):
             tx_nombuf=1))
         self.assertEqual((native.status_problems(status, TOKEN), native.status_deviations(status, TOKEN)), ([], []))
         # neither a count with a reason nor a null without one, nor a reason that is not one
-        for port in (dict(unmeasured, rx_missed=0), dict(unmeasured, rx_missed_unmeasured=None),
-                     {k: v for k, v in unmeasured.items() if k != "rx_missed_unmeasured"},
-                     dict(unmeasured, rx_missed_unmeasured=""), dict(unmeasured, rx_missed_unmeasured=7)):
+        reasons = (None, "", " ", "\t\n", " no DevX", "no DevX ", 7)
+        for port in (dict(unmeasured, rx_missed=0), {k: v for k, v in unmeasured.items() if k != "rx_missed_unmeasured"},
+                     *(dict(unmeasured, rx_missed_unmeasured=value) for value in reasons)):
             with self.subTest(port=port), self.assertRaisesRegex(
                     stacks.StackError, "the snapshot: the port's read for .* has rx_missed .* with "
                                        "rx_missed_unmeasured .*: a count has no reason, an unmeasured one needs one"):

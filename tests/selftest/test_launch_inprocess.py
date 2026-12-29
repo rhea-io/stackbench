@@ -1,6 +1,7 @@
 """bin/stackbench-launch (launch) on the stacks that live in the application, with no daemon: what each cell
 prints and writes."""
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ from unittest import mock
 from selftest import test_launch
 from selftest.test_launch_daemons import JUMBO, SPDK, SPDK_LOAD
 
-from parts import in_directory
+from parts import counter_output, in_directory, port_losses
 import stack_ntcp
 import stacks
 from stacks import StackError, native
@@ -513,6 +514,105 @@ class SeastarTest(Eal):
         self.refusals("seastar")
 
 
+class CounterOutputTest(test_launch.Host):
+    measured = dict(count=0, source="rx_missed")
+
+    def setUp(self):
+        super().setUp()
+        self.pin = self.dir / "ring_losses.source"
+
+    def test_only_valid_readings_pin_a_source(self):
+        verbs = dict(count=7, source="verbs.out_of_buffer")
+        path = "/sys/mlx5_0/out_of_buffer"
+        invalid = [dict(self.measured, count=value) for value in (True, False, 0.0, -1, None, "7")]
+        invalid += [dict(source="rx_missed"), dict(count=7), dict(self.measured, source="unknown"),
+                    dict(self.measured, path=path), dict(self.measured, extra=1), dict(verbs, path=path, extra=1),
+                    dict(self.measured, rx_missed_unmeasured="no DevX"), verbs]
+        invalid += [dict(verbs, path=value) for value in (None, 7, "", " ", "relative", f"{path} ", f"{path}\0")]
+        invalid += [dict(verbs, path=path, rx_missed_unmeasured=value)
+                    for value in (None, 7, "", "   ", "\t\n", " no DevX", "no DevX ")]
+        for number, reading in enumerate(invalid):
+            with self.subTest(reading=reading):
+                pin = self.dir / str(number)
+                with self.assertRaises(StackError):
+                    counter_output(reading, pin)
+                self.assertFalse(pin.exists())
+        reason = dict(rx_missed_unmeasured="no DevX")
+        self.assertEqual(json.loads(counter_output(dict(verbs, path=path, **reason), self.pin)), verbs | reason)
+        self.assertEqual(self.pin.read_text(), f"verbs.out_of_buffer at {path}")
+
+    def test_only_an_unmeasured_rx_missed_takes_a_reason(self):
+        kernel = self.tmp / "out_of_buffer"
+        kernel.write_text("7")
+        for name, counters, reason in (("rx_missed", dict(rx_missed=0), "no DevX"), ("rx_missed", {}, "no DevX"),
+                                       ("rx_missed", dict(rx_missed=None), " "), ("rx_out_of_buffer", {}, ""),
+                                       ("rx_out_of_buffer", {}, "no DevX")):
+            with self.subTest(name=name, counters=counters, reason=reason), self.assertRaises(StackError):
+                port_losses(counters, name, str(kernel), reason)
+
+    def test_failed_encoding_or_publication_leaves_no_pin(self):
+        for module, name, error in ((json, "dumps", ValueError("encoding")), (os, "link", OSError("publication"))):
+            with self.subTest(name=name), mock.patch.object(module, name, side_effect=error):
+                with self.assertRaisesRegex(type(error), str(error)):
+                    counter_output(self.measured, self.pin)
+                self.assertEqual(list(self.dir.iterdir()), [])
+        self.assertEqual(json.loads(counter_output(self.measured, self.pin)), self.measured)
+        self.dir.chmod(0o555)
+        self.addCleanup(self.dir.chmod, 0o755)
+        self.assertEqual(json.loads(counter_output(self.measured, self.pin)), self.measured)
+        if not os.access(self.dir, os.W_OK):
+            with self.assertRaises(PermissionError):
+                counter_output(self.measured, self.dir / "new")
+            self.assertEqual(list(self.dir.iterdir()), [self.pin])
+
+    def test_another_reader_publishes_first(self):
+        link = os.link
+
+        def publish(temporary, destination):
+            # Both readers see no pin. The second finishes just before the first tries to publish.
+            self.assertFalse(self.pin.exists())
+            self.assertEqual(Path(temporary).parent, self.dir)
+            self.assertEqual(Path(temporary).read_text(), "rx_missed")
+            with mock.patch.object(os, "link", link):
+                self.assertEqual(json.loads(counter_output(other, self.pin)), other)
+            link(temporary, destination)
+
+        for source in ("rx_missed", "rx_missed_errors"):
+            other = dict(count=9, source=source)
+            self.pin.unlink(missing_ok=True)
+            with self.subTest(source=source), mock.patch.object(os, "link", side_effect=publish) as attempt:
+                if source == "rx_missed":
+                    self.assertEqual(json.loads(counter_output(self.measured, self.pin)), self.measured)
+                else:
+                    with self.assertRaisesRegex(StackError, "source changed"):
+                        counter_output(self.measured, self.pin)
+                attempt.assert_called_once()
+                self.assertEqual(self.pin.read_text(), source)
+                self.assertEqual(list(self.dir.iterdir()), [self.pin])
+
+    def test_an_unreadable_or_corrupt_pin_is_never_replaced(self):
+        target = self.tmp / "target"
+        self.pin.symlink_to(target)
+        for exists in (False, True):
+            if exists:
+                target.write_text("rx_missed")
+            with self.subTest(exists=exists):
+                with self.assertRaises(OSError) as error:
+                    counter_output(self.measured, self.pin)
+                self.assertEqual(error.exception.errno, errno.ELOOP)
+                self.assertTrue(self.pin.is_symlink())
+        self.pin.unlink()
+        for data in (b"", b"rx_miss", b"\xff"):
+            self.pin.write_bytes(data)
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                counter_output(self.measured, self.pin)
+            self.assertEqual(self.pin.read_bytes(), data)
+        self.pin.unlink()
+        self.pin.mkdir()
+        with self.assertRaises(IsADirectoryError):
+            counter_output(self.measured, self.pin)
+
+
 class Shim(threading.Thread):
     """ntcp's status writer (stacks/ntcp/src/status.rs): it answers the latest request alone, each token once, owner o
     <delays>[o] seconds after the request (None: never) with its counters, <counts>[o] more segments retransmitted at each
@@ -558,6 +658,7 @@ class NtcpRetransmitsTest(test_launch.Host):
     def setUp(self):
         super().setUp()
         self.status = self.dir / native.NTCP_STATUS
+        self.pin = self.dir / "ring_losses.source"
 
     def shim(self, *args, **options):
         shim = Shim(self.status, *args, **options)
@@ -574,10 +675,16 @@ class NtcpRetransmitsTest(test_launch.Host):
                 self.assertRaisesRegex(StackError, message):
             self.count()
 
-    def losses(self, argv, want):
+    def losses(self, argv, want, source=None, **details):
         run = subprocess.run(argv, cwd="/", env={}, capture_output=True, text=True, timeout=10)
         if want is None:
             self.assertTrue(run.returncode and run.stderr and not run.stdout, run)
+            return run.stderr
+        if source is not None:
+            self.assertEqual((run.returncode, run.stderr), (0, ""))
+            result = json.loads(run.stdout)
+            self.assertEqual(result, dict(count=want, source=source, **details))
+            self.assertIs(type(result["count"]), int)
         else:
             self.assertEqual((run.returncode, run.stdout, run.stderr), (0, f"{want}\n", ""))
 
@@ -592,7 +699,7 @@ class NtcpRetransmitsTest(test_launch.Host):
 
     def test_ring_losses(self):
         def answers(text):
-            fake.write_text(f"#!/bin/sh\necho '{text}'\n")
+            fake.write_text(f"#!{sys.executable} -IB\nprint({text!r})\n")
             fake.chmod(0o755)
 
         argv, fake = self.output()["ring_losses"], self.tmp / "ethtool"
@@ -601,57 +708,185 @@ class NtcpRetransmitsTest(test_launch.Host):
                            ("rx_out_of_buffer: ?", None)):
             answers(line)
             self.losses(argv, want)
-        argv, fake = self.output("vpp", cpus=[1, 2, 3])["ring_losses"], self.tmp / "vppctl"
-        argv[argv.index("/libs/bin/vppctl")] = str(fake)
-        kernel, stats = self.kernel(argv), "native0 1 up native0\n  extended stats:\n    rx_good_packets  5"
+
+        def vpp(**changes):
+            argv = self.output("vpp", cpus=[1, 2, 3], **changes)["ring_losses"]
+            argv[argv.index("/libs/bin/vppctl")] = str(fake)
+            return argv
+
+        fake = self.tmp / "vppctl"
+        stats = "native0 1 up native0\n  extended stats:\n    rx_good_packets  5"
+        for source in ("verbs.out_of_buffer", "rx_out_of_buffer"):
+            directory = self.tmp / source
+            directory.mkdir()
+            argv = vpp(dir=str(directory))
+            kernel = self.kernel(argv)
+            answers(stats)
+            self.losses(argv, None)
+            for count in (0, 9):
+                kernel.write_text(f"{count}\n")
+                for text in ("unknown interface", f"{stats}\n    rx_out_of_buffer  ?", f"{stats}\n    rx_out_of_buffer",
+                             f"{stats}\n    rx_out_of_buffer  0\n    rx_out_of_buffer  9"):
+                    answers(text)
+                    self.losses(argv, None)
+                if source == "verbs.out_of_buffer":
+                    answers(stats)
+                    self.losses(argv, count, source)
+                else:
+                    for value in (0, 7):
+                        answers(f"{stats}\n    rx_out_of_buffer  {value}")
+                        self.losses(argv, value, source)
+            # Use the source a misparsed line would select, so a source change cannot mask the error.
+            if source == "verbs.out_of_buffer":
+                invalid = ("    rx_good_bytes  -5", "    rx_out_of_buffer  7 extra", "rx_out_of_buffer  7")
+            else:
+                invalid = [f"    rx_out_of_buffer  {n}" for n in ("-1", "+7", "1_0", "٥")]
+            for line in invalid:
+                with self.subTest(line=line):
+                    answers(f"{stats}\n{line}")
+                    self.losses(argv, None)
+            answers(stats if source == "rx_out_of_buffer" else f"{stats}\n    rx_out_of_buffer  9")
+            self.assertIn("source changed", self.losses(argv, None))
+        argv = vpp(nic=dict(interface="eno1", pci=PCI, driver="i40e"))
         answers(stats)
         self.losses(argv, None)
-        # the kernel's count is taken for a list without the driver's, never for another answer
-        for count in (0, 9):
-            kernel.write_text(f"{count}\n")
-            for text, want in ((stats, count), (f"{stats}\n    rx_out_of_buffer  0", 0),
-                               (f"{stats}\n    rx_out_of_buffer  7", 7), (f"{stats}\n    rx_out_of_buffer  ?", None),
-                               ("unknown interface", None)):
-                answers(text)
-                self.losses(argv, want)
-        argv = self.output("ntcp", cpus=[1000, min(os.sched_getaffinity(0))])["ring_losses"]
-        kernel = self.kernel(argv)
+        answers(f"{stats}\n    rx_missed_errors  0")
+        self.losses(argv, 0, "rx_missed_errors")
+
+    def ntcp_losses(self, **changes):
+        argv = self.output("ntcp", cpus=[1000, min(os.sched_getaffinity(0))], **changes)["ring_losses"]
         self.losses(argv, None)
         read = dict(rx_nombuf=9)
-        self.shim([1], port=dict(since_start=dict(snapshot=read)))
-        for count, own, want in ((None, None, None), (0, None, 0), (7, None, 7), (9, 0, 0), (0, 7, 7), (9, 7, 7)):
-            if count is not None:
-                kernel.write_text(f"{count}\n")
-            read.update(rx_missed=own, rx_missed_unmeasured="no DevX" if own is None else None)
-            self.losses(argv, want)
+        shim = self.shim([1], port=dict(since_start=dict(snapshot=read)))
+        return argv, read, shim
+
+    def test_ntcp_rx_missed_including_zero_never_uses_verbs(self):
+        argv, read, shim = self.ntcp_losses()
+        kernel = self.kernel(argv)
+        for value, count in ((0, 9), (7, 0), (7, 9)):
+            kernel.write_text(f"{count}\n")
+            read.update(rx_missed=value)
+            self.losses(argv, value, "rx_missed")
+        read.update(rx_missed=None, rx_missed_unmeasured="no DevX")
+        self.assertIn("source changed", self.losses(argv, None))
+        self.assertEqual(len(shim.tokens), 4)
+
+    def test_ntcp_unmeasured_preserves_the_reason_and_verbs_count(self):
+        argv, read, shim = self.ntcp_losses()
+        kernel = self.kernel(argv)
+        reason = dict(rx_missed_unmeasured="no DevX")
+        read.update(rx_missed=None, **reason)
+        self.assertIn("no DevX", self.losses(argv, None))
+        for count in (0, 7):
+            kernel.write_text(f"{count}\n")
+            self.losses(argv, count, "verbs.out_of_buffer", **reason)
+        read.update(rx_missed=7, rx_missed_unmeasured=None)
+        self.assertIn("source changed", self.losses(argv, None))
+        self.assertEqual(len(shim.tokens), 4)
+
+    def test_ntcp_fallback_requires_one_stable_verbs_counter(self):
+        argv, read, _ = self.ntcp_losses()
+        read.update(rx_missed=None, rx_missed_unmeasured="no DevX")
+        kernel = self.kernel(argv)
+        for text in ("?", "-1", "1_0"):
+            kernel.write_text(text)
+            self.assertIn("no DevX", self.losses(argv, None))
+        kernel.write_text("0")
+        self.losses(argv, 0, "verbs.out_of_buffer", rx_missed_unmeasured="no DevX")
+        other = self.tmp / "mlx5_1/out_of_buffer"
+        other.parent.mkdir()
+        other.write_text("0")
+        self.assertIn("2 files", self.losses(argv, None))
+        kernel.unlink()
+        self.assertIn("source changed", self.losses(argv, None))
+
+    def test_ntcp_no_fallback_for_an_invalid_read(self):
+        argv, read, _ = self.ntcp_losses()
+        self.kernel(argv).write_text("7\n")
+        self.losses(argv, None)
+        for value, reason in ((None, None), (None, ""), (None, 7), (0, "no DevX"), (False, None), (True, None),
+                              (0.0, None), (-1, None), ("7", None), (None, "   "), (None, "\n"), (None, " no DevX ")):
+            with self.subTest(value=value, reason=reason):
+                read.update(rx_missed=value, rx_missed_unmeasured=reason)
+                self.losses(argv, None)
+                self.assertFalse(self.pin.exists())
+        read.update(rx_missed=None, rx_missed_unmeasured="no DevX")
+        self.losses(argv, 7, "verbs.out_of_buffer", rx_missed_unmeasured="no DevX")
+
+    def test_ntcp_unknown_source_and_no_verbs_on_an_intel_nic(self):
+        argv, read, _ = self.ntcp_losses(nic=dict(interface="eno1", pci=PCI, driver="i40e"))
+        read.update(rx_missed=None, rx_missed_unmeasured="unmeasured")
+        self.assertIn("no Verbs counter", self.losses(argv, None))
+        read.update(rx_missed=0, rx_missed_unmeasured=None)
+        self.losses(argv, 0, "rx_missed")
+        self.pin.write_text("unknown")
+        self.assertIn("source changed", self.losses(argv, None))
 
     def test_telemetry(self):
-        argv, path = self.output("iip")["ring_losses"], str(self.tmp / "socket")
-        argv[argv.index("/var/run/dpdk/rte/dpdk_telemetry.v2")] = path
+        path = str(self.tmp / "socket")
+
+        def command(**changes):
+            argv = self.output("iip", **changes)["ring_losses"]
+            argv[argv.index("/var/run/dpdk/rte/dpdk_telemetry.v2")] = path
+            self.assertFalse(self.pin.exists())
+            return argv
+
+        def read(stats, want=None, source=None, **invalid):
+            run = pool.submit(self.losses, argv, want, source)
+            with server.accept()[0] as client:
+                client.sendall(b'{"max_output_len":16384}')
+                self.assertEqual(client.recv(100), b"/ethdev/info,0")
+                info = dict(name=PCI, port_id=0, dev_started=1) | invalid
+                client.sendall(json.dumps({"/ethdev/info": info}).encode())
+                if invalid:
+                    self.assertEqual(client.recv(100), b"")
+                else:
+                    self.assertEqual(client.recv(100), b"/ethdev/xstats,0")
+                    client.sendall(b"?" if stats is None else json.dumps({"/ethdev/xstats": stats}).encode())
+            return run.result()
+
+        argv = command()
         kernel = self.kernel(argv)
         self.losses(argv, None)
+        absent = dict(rx_missed_errors=0)
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server, ThreadPoolExecutor(1) as pool:
             server.bind(path)
             server.listen()
             server.settimeout(10)
-            # the driver's count, the kernel's (None: no such file) and what is printed
-            for value, count, want in (
-                    (0, None, 0), (7, None, 7), (0, 9, 0), (7, 0, 7), (7, 9, 7), ("absent", 0, 0), ("absent", 7, 7),
-                    ("absent", None, None), (None, 9, None), (False, 9, None), ("wrong", 9, None), ("bad", 9, None)):
+            read(absent)
+            kernel.write_text("9")
+            for invalid in (dict(port_id=1), dict(port_id=False), dict(port_id=0.0), dict(dev_started=True),
+                            dict(dev_started=1.0)):
+                with self.subTest(info=invalid):
+                    read(None, **invalid)
+            for stats in (None, {}, dict(rx_out_of_buffer=None), dict(rx_out_of_buffer=False),
+                          dict(rx_good_packets=-1), dict(rx_good_packets=False, rx_out_of_buffer=0)):
+                with self.subTest(stats=stats):
+                    read(stats)
+            self.assertFalse(self.pin.exists())
+            for value, count in ((0, None), (7, None), (0, 9), (7, 0), (7, 9)):
                 kernel.unlink(missing_ok=True)
                 if count is not None:
                     kernel.write_text(f"{count}\n")
-                run = pool.submit(self.losses, argv, want)
-                with server.accept()[0] as client:
-                    client.sendall(b'{"max_output_len":16384}')
-                    self.assertEqual(client.recv(100), b"/ethdev/info,0")
-                    info = dict(name=PCI, port_id=int(value == "wrong"), dev_started=1)
-                    client.sendall(json.dumps({"/ethdev/info": info}).encode())
-                    if value != "wrong":
-                        self.assertEqual(client.recv(100), b"/ethdev/xstats,0")
-                        stats = dict(rx_missed_errors=0) if value == "absent" else dict(rx_out_of_buffer=value)
-                        client.sendall(b"?" if value == "bad" else json.dumps({"/ethdev/xstats": stats}).encode())
-                run.result()
+                read(dict(rx_out_of_buffer=value), value, "rx_out_of_buffer")
+            self.assertIn("source changed", read(absent))
+
+            # Generating the command again in the same directory starts a new cell with no previous source.
+            argv = command()
+            kernel = self.kernel(argv)
+            for count in (0, 7):
+                kernel.write_text(f"{count}\n")
+                read(absent, count, "verbs.out_of_buffer")
+            self.assertIn("source changed", read(dict(rx_out_of_buffer=0)))
+            kernel.unlink()
+            read(absent)
+            kernel.write_text("7")
+            kernel.parent.rename(self.tmp / "mlx5_1")
+            self.assertIn("source changed", read(absent))
+
+            argv = command(nic=dict(interface="eno1", pci=PCI, driver="i40e"))
+            read(dict(rx_out_of_buffer=0))
+            read(dict(rx_missed_errors=0), 0, "rx_missed_errors")
 
     def test_the_command_from_outside(self):
         # as a runner starts it: nothing but the output's own words, on a CPU this test may run on
