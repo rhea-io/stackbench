@@ -1,0 +1,29 @@
+# nix eval --impure '.#legacyPackages.x86_64-linux' --apply 'import ./tests/symbols/test-demikernel.nix'
+packages:
+let
+  check = graft: tree:
+    let
+      symbols = tree.benchmarks-symbols.masstree.demikernel;
+      ordinary = symbols.tests.text-identity;
+      numbered = symbols.layouts."1".tests.text-identity;
+      packaged = { measuredStack, twinStack, debugBuild, twinDpdk, ... }:
+        let
+          inputs = builtins.getContext twinStack.buildCommand;
+          uses = package: builtins.hasAttr (builtins.unsafeDiscardStringContext package.drvPath) inputs;
+        in
+        assert debugBuild != measuredStack && debugBuild != twinStack;
+        assert uses debugBuild && uses twinDpdk && uses measuredStack == graft;
+        assert (builtins.match ".*--add-section.*" twinStack.buildCommand != null) == graft;
+        true;
+    in
+    assert ordinary.debugBuild.RUSTFLAGS == ordinary.measuredStack.RUSTFLAGS;
+    assert (ordinary.debugBuild ? RUSTC_WRAPPER) == graft;
+    assert numbered.debugBuild != ordinary.debugBuild && numbered.twinDpdk != ordinary.twinDpdk;
+    assert (builtins.match ".*-demikernel-donor-kit .*" numbered.debugBuild.buildCommand != null) == graft;
+    packaged ordinary && packaged numbered;
+in
+assert check false packages.buildTypes.relwithdebinfo;
+assert check false packages.clang.relwithdebinfo;
+assert check true packages.buildTypes.release;
+assert check true packages.clang.release;
+true
