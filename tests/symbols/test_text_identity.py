@@ -108,6 +108,36 @@ class Dependencies(unittest.TestCase):
                                  f"{original}/include/api.h\0".encode())
         self.assertIsNone(identity["ordinary_path"](self.twin + "/lib/" + self.name, references))
 
+    def test_fixed_dpdk_dependencies(self):
+        dpdk = [f"/nix/store/{digit * 32}-dpdk-26.03" for digit in "45"]
+        left, right, old, debug = [f"/nix/store/{digit * 32}-intel-ipsec-mb-1.5" for digit in "6789"]
+        layouts = [dict(runtime=[root, driver], ordinary=[original, driver], replaced=[original, extra],
+                        fixedDpdkInputs=[original])
+                   for root, original, driver, extra in zip((left, right), (old, debug), dpdk, (self.measured, self.twin))]
+        self.given.update(measuredDpdk=dpdk[0], twinDpdk=dpdk[1], dependencyPairs=json.dumps([[left, right]]),
+                          layoutPaths=json.dumps(layouts), lineReferences=json.dumps([[right, debug]]))
+        check = identity["Check"](self.given)
+        drivers = tuple(root + "/lib/driver.so" for root in dpdk)
+        app = tuple(path for path, _, _ in check.programs)
+        lib = "/lib/libIPSec_MB.so.1.5.0"
+        numbered, ordinary = (left + lib, right + lib), (old + lib, debug + lib)
+        # Both providers have already been compared. Check every new requester before skipping the files.
+        check.seen.update([numbered, ordinary])
+        check.pair("ipsec", *numbered, app)
+        check.pair("ipsec", *ordinary, drivers)
+        self.assertFalse(check.failures)
+        for requester, paths in ((app, ordinary), (None, ordinary), (drivers, numbered),
+                                 ((drivers[0], app[1]), ordinary), ((app[0], drivers[1]), ordinary),
+                                 ((dpdk[0] + "-dev/lib/driver.so", drivers[1]), ordinary),
+                                 (drivers, ordinary[::-1]), (drivers, (old + lib, right + lib)),
+                                 (drivers, (old + lib, debug + "/other" + lib)),
+                                 (drivers, (self.measured + lib, self.twin + lib))):
+            with self.subTest(requester=requester, paths=paths):
+                check.seen.add(paths)
+                check.pair("ipsec", *paths, requester)
+                self.assertEqual(len(check.failures), 1)
+                check.failures.clear()
+
     def test_conflicting_dependency_pairs(self):
         self.given["dependencyPairs"] = json.dumps([[self.measured, self.shared]])
         with self.assertRaisesRegex(ValueError, "ambiguous dependency pair"):
