@@ -1069,6 +1069,11 @@ pub fn counters(counters: &ntcp_native::Counters, icmp: &ntcp_native::IcmpOutput
         retransmitted_segments,
         timeout_retransmitted_segments,
         timeouts,
+        reno_failures,
+        sack_failures,
+        reno_recovery_failures,
+        sack_recovery_failures,
+        loss_failures,
         loss_probes,
         loss_probe_recoveries,
         sack_recoveries,
@@ -1149,6 +1154,11 @@ pub fn counters(counters: &ntcp_native::Counters, icmp: &ntcp_native::IcmpOutput
         "drop_events_lost": drop_events_lost,
     });
     // Beside json!'s: one macro of them all passes its recursion limit.
+    value["reno_failures"] = reno_failures.into();
+    value["sack_failures"] = sack_failures.into();
+    value["reno_recovery_failures"] = reno_recovery_failures.into();
+    value["sack_recovery_failures"] = sack_recovery_failures.into();
+    value["loss_failures"] = loss_failures.into();
     value["tx_nombuf"] = tx_nombuf.into();
     value["autocorked"] = autocorked.into();
     value["out_segments"] = out_segments.into();
@@ -2321,6 +2331,27 @@ mod tests {
         pressure: 2048,
         high: 4096,
     };
+
+    #[test]
+    fn a_snapshot_keeps_timeouts_without_a_category_in_the_total() {
+        let mut raw = Raw::new();
+        raw.counters = ntcp_native::Counters {
+            timeouts: 19,
+            reno_failures: 1,
+            sack_failures: 2,
+            reno_recovery_failures: 3,
+            sack_recovery_failures: 4,
+            loss_failures: 5,
+            ..Default::default()
+        };
+        let [counts, ..] = answer_values(&mut raw, 0);
+        assert_eq!(counts["timeouts"], 19);
+        assert_eq!(counts["reno_failures"], 1);
+        assert_eq!(counts["sack_failures"], 2);
+        assert_eq!(counts["reno_recovery_failures"], 3);
+        assert_eq!(counts["sack_recovery_failures"], 4);
+        assert_eq!(counts["loss_failures"], 5);
+    }
 
     #[test]
     fn rewrites_the_whole_file_on_every_change() {
