@@ -971,6 +971,69 @@ class FunctionClaims(unittest.TestCase):
     def assert_cold_gap(self, *units, name="parse.cold"):
         self.assertIn(f"no source line starts inside {name} at 0x14 in its compilation unit", self.coverage(*units)[2])
 
+    def test_gcc_cleanup_requires_complete_call_records(self):
+        unit = self.cleanup_unit((10, 20), (30, 40, 50, 60))
+        _, _, split, _ = unit.iter_DIEs()
+        split.attributes["DW_AT_call_all_calls"].value = False
+        self.assert_cold_gap(unit)
+        del split.attributes["DW_AT_call_all_calls"]
+        self.assert_cold_gap(unit)
+
+    @contextlib.contextmanager
+    def sized_cleanup(self, size):
+        end = 20 + size
+        unit = self.cleanup_unit((10, 20), (end, 50, 60), parts=((50, 60), (20, end)))
+        _, _, split, terminal = unit.iter_DIEs()
+        terminal.attributes["DW_AT_call_return_pc"].value = end
+        symbols = [(10, 10, "first"), (20, size, "parse.cold"), (end, 50 - end, "middle"), (50, 10, "parse")]
+        with patch.object(self.Elf, "function_symbols", symbols):
+            yield unit, split, terminal
+
+    def test_gcc_cleanup_limits_fragment_size(self):
+        with self.sized_cleanup(24) as (unit, _, _):
+            self.assertEqual(self.coverage(unit), (26 / 50, ["parse.cold"], []))
+        with self.sized_cleanup(25) as (unit, _, _):
+            self.assert_cold_gap(unit)
+
+    def test_gcc_cleanup_checks_earlier_calls_even_inside_inline_scopes(self):
+        def call(pc, **attrs):
+            attrs["DW_AT_call_return_pc"] = SimpleNamespace(value=pc, form="DW_FORM_addr")
+            return SimpleNamespace(tag="DW_TAG_call_site", cu=unit, attributes=attrs)
+
+        with self.sized_cleanup(24) as (unit, split, terminal):
+            marker = call(31, DW_AT_call_target=SimpleNamespace(value=[0x30]))
+            origin = SimpleNamespace(tag="DW_TAG_subprogram", cu=unit, offset=80,
+                                     attributes={"DW_AT_linkage_name": SimpleNamespace(value=b"_ZdlPvm")})
+            helper = call(36, DW_AT_call_origin=SimpleNamespace(value=origin.offset))
+            helper.get_DIE_from_attribute = lambda key: origin
+            calls = [marker, helper]
+            block = SimpleNamespace(tag="DW_TAG_lexical_block", iter_children=lambda: calls)
+            inline = SimpleNamespace(tag="DW_TAG_inlined_subroutine", iter_children=lambda: [block])
+            split.iter_children = lambda: [inline, terminal]
+            self.assertEqual(self.coverage(unit), (26 / 50, ["parse.cold"], []))
+            with patch.object(origin.attributes["DW_AT_linkage_name"], "value", b"other"):
+                self.assert_cold_gap(unit)
+            with patch.object(marker.attributes["DW_AT_call_target"], "value", [0x31]):
+                self.assert_cold_gap(unit)
+            for pc in (38, 36, 44):
+                with self.subTest(extra=pc):
+                    calls = [marker, helper, call(pc)]
+                    self.assert_cold_gap(unit)
+            calls = [helper]
+            self.assert_cold_gap(unit)
+
+        with self.sized_cleanup(19) as (unit, split, terminal):
+            # GCC's artificial guard abort has only a name. Reject a conflicting explicit linkage.
+            origin = SimpleNamespace(tag="DW_TAG_subprogram", cu=unit, offset=80, attributes=dict(
+                DW_AT_name=SimpleNamespace(value=b"__cxa_guard_abort"), DW_AT_artificial=SimpleNamespace(value=True)))
+            marker = call(26, DW_AT_call_target=SimpleNamespace(value=[0x30]))
+            helper = call(31, DW_AT_call_origin=SimpleNamespace(value=origin.offset))
+            helper.get_DIE_from_attribute = lambda key: origin
+            split.iter_children = lambda: [marker, helper, terminal]
+            self.assertEqual(self.coverage(unit), (31 / 50, ["parse.cold"], []))
+            origin.attributes["DW_AT_linkage_name"] = SimpleNamespace(value=b"other")
+            self.assert_cold_gap(unit)
+
     def test_gcc_cleanup_requires_direct_unwind_call_at_cold_end(self):
         unit = self.cleanup_unit((10, 20), (30, 40, 50, 60))
         spec, origin, split, site = unit.iter_DIEs()
