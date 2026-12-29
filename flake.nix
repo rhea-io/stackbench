@@ -512,17 +512,26 @@
                     mkdir -p $out/source/cpp/build
                     ${pkgs.protobuf}/bin/protoc -I $out/source/proto --cpp_out=$out/source/cpp/build $out/source/proto/sync.proto
                   '' + lib.optionalString (lib.getName package == "fstack") ''
-                    # lib/Makefile passes this exact VPATH spelling to makeobjops.awk, which
-                    # prints it in the output and accepts a missing .m as empty input.
+                    # lib/Makefile's MHEADERS and MSRCS. makeobjops.awk prints the VPATH
+                    # spelling in the output. Both generators accept missing input as empty.
                     freebsd=$NIX_BUILD_TOP/source/lib/../freebsd
                     cd "$out/source/lib"
-                    test -s "$freebsd/opencrypto/cryptodev_if.m"
-                    test -s "$freebsd/kern/linker_if.m"
+                    for input in "$freebsd"/kern/{bus,device,linker}_if.m "$freebsd/opencrypto/cryptodev_if.m"; do
+                      test -f "$input"
+                      test -s "$input"
+                      awk -f "$freebsd/tools/makeobjops.awk" "$input" -h
+                    done
+                    awk -f "$freebsd/tools/makeobjops.awk" "$freebsd/kern/linker_if.m" -c
                     awk -f "$freebsd/tools/makeobjops.awk" "$freebsd/opencrypto/cryptodev_if.m" -c
-                    awk -f "$freebsd/tools/makeobjops.awk" "$freebsd/kern/linker_if.m" -h
-                    # mk/kern.pre.mk maps F-Stack's x86_64 build to MACHINE_CPUARCH=amd64.
-                    mkdir -p machine_include/machine
-                    cp "$freebsd"/amd64/include/{atomic.h,cpufunc.h} machine_include/machine/
+                    test -f "$freebsd/kern/vnode_if.src"
+                    test -s "$freebsd/kern/vnode_if.src"
+                    for mode in -p -q -h; do
+                      awk -f "$freebsd/tools/vnode_if.awk" "$freebsd/kern/vnode_if.src" "$mode"
+                    done
+                    # machine_includes on x86_64 has MACHINE_CPUARCH=amd64 and X86_INCLUDES=1.
+                    mkdir -p machine_include/{machine,x86}
+                    cp -r "$freebsd"/amd64/include/* machine_include/machine/
+                    cp -r "$freebsd"/x86/include/* machine_include/x86/
                   '' + lib.optionalString (builtins.elem (lib.getName package) [ "seastar" "seastar-fixed" ]) ''
                     # Seastar installs the Ragel headers. Generate metrics2.pb.* as in seastar_generate_protobuf.
                     gen=$out/source/build/gen
