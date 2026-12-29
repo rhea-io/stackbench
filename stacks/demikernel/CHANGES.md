@@ -26,7 +26,7 @@ Demikernel runs inside the application, on the thread that serves the requests, 
 | I4 | Give C applications the bound address and a close that doesn't wait | ✓ | ✓ | [9876da2](https://github.com/rhea-io/stackbench/commit/9876da2cf) |
 | I5 | Tell C applications the segment size and the room to send | ✓ | ✓ | [da9edfe](https://github.com/rhea-io/stackbench/commit/da9edfed7) |
 | I6 | Build the repaired version from the same source | ✓ | ✓ | [bdb3af2](https://github.com/rhea-io/stackbench/commit/bdb3af26d) |
-| I7 | Build the C code with Clang as well as GCC | ✓ | ✓ | [d2fffb9](https://github.com/rhea-io/stackbench/commit/d2fffb948) |
+| I7 | Build the C code with Clang as well as GCC | ✓ | ✓ | [fb9d63f](https://github.com/rhea-io/stackbench/commit/fb9d63ffb), [f3b9db7](https://github.com/rhea-io/stackbench/commit/f3b9db7cd) |
 | **Improvements** | | | | |
 | P1 | Let the start-up settings carry 32 MiB each way | | ✓ | [d35ad76](https://github.com/rhea-io/stackbench/commit/d35ad760a) |
 
@@ -219,10 +219,12 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 
 ### I7 · Build the C code with Clang as well as GCC
 - **Change** — Both versions can use Clang to build DPDK and compile its C wrapper `inlined.c` through `cc-rs`. Cargo uses Clang as the linker driver in these builds.
-- **Linker** — Selecting Clang explicitly drops Rust's default choice of LLD. The linker script for the build with debug information relies on LLD's section layout. `-Z linker-features=+lld` keeps the pinned Rust toolchain's LLD and `COMPILER_PATH` lets the wrapper that records the link find it.
+- **Linker** — Selecting Clang explicitly drops Rust's default choice of LLD. The linker script for the Release twin relies on LLD's section layout. `-Z linker-features=+lld` keeps the pinned Rust toolchain's LLD and `COMPILER_PATH` lets the wrapper that records the link find it.
 - **Runtime** — With either driver, `libdemikernel.so` needs `libgcc_s.so.1`. We put the same GCC runtime directory in its `RUNPATH` alongside DPDK's.
-- **Test** — With Clang 19.1.7 in Release, each version's measured `libdemikernel.so` and its copy with debug information had identical `.text` sections. This check does not exercise the TCP faults in F1 to F6.
-- **Commit** — [d2fffb9](https://github.com/rhea-io/stackbench/commit/d2fffb948)
+- **Debug twin** — In Clang RelWithDebInfo builds, Cargo already emits Rust debug information. Adding the sections again failed on `.debug_frame`. The twin uses the measured build's `RUSTFLAGS` and keeps its own `libdemikernel.so` and DPDK.
+- **Clang flags** — Choose the twin's flags by build type. Keep `-g` for RelWithDebInfo because replacing it with `-gline-tables-only` changes the code in Masstree and DPDK. Release twins still use `-gline-tables-only`. This includes evalsync, which always builds as Release.
+- **Test** — With Clang 19.1.7 in Release, each version's measured `libdemikernel.so` and its copy with debug information had identical `.text` sections. The same held for both versions in native RelWithDebInfo builds of Masstree. These checks do not exercise the TCP faults in F1 to F6.
+- **Commits** — [fb9d63f](https://github.com/rhea-io/stackbench/commit/fb9d63ffb), [f3b9db7](https://github.com/rhea-io/stackbench/commit/f3b9db7cd)
 
 ## Improvements
 
