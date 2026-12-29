@@ -17,6 +17,14 @@ let
     inherit root;
     fileset = lib.fileset.unions ([ ./. ] ++ map (p: root + "/${if lib.hasInfix "*" p then dirOf p else p}") named);
   };
+  # The upstream commit in ntcp's opening paragraph is the one Cargo and the flake build.
+  lock = lib.importJSON ../../flake.lock;
+  ntcp = lock.nodes.${lock.nodes.${lock.root}.inputs.ntcp}.locked;
+  ntcpUrl = "https://github.com/${ntcp.owner}/${ntcp.repo}";
+  ntcpLink = "[${builtins.substring 0 7 ntcp.rev}](${ntcpUrl}/commit/${ntcp.rev})";
+  intro = builtins.elemAt (lib.splitString "\n\n" (builtins.readFile ../../stacks/ntcp/CHANGES.md)) 1;
+  cargo = builtins.fromTOML (builtins.readFile ../../stacks/ntcp/Cargo.toml);
+  ntcpDeps = lib.filterAttrs (name: _: name == "ntcp" || lib.hasPrefix "ntcp-" name) cargo.dependencies;
   # The official SPDK and masstree (Ch.3) benchmarks.
   official = {
     spdk = [ "ntcp" "ix" "linux" "mtcp" "iip" "gvisor" "seastar" ];
@@ -39,6 +47,12 @@ let
     expectedFailures = lib.importJSON ./hardening_expected_failures.json;
   };
 in
+assert lib.assertMsg (ntcp.type == "github" && builtins.match "[0-9a-f]{40}" ntcp.rev != null)
+  "flake.lock: expected a GitHub commit for ntcp";
+assert lib.assertMsg (ntcpDeps ? ntcp && lib.all (dep: dep.git == ntcpUrl && dep.rev == ntcp.rev) (builtins.attrValues ntcpDeps))
+  "stacks/ntcp/Cargo.toml: all ntcp dependencies must pin ${ntcpUrl} at ${ntcp.rev} from flake.lock";
+assert lib.assertMsg (lib.hasInfix ntcpLink intro)
+  "stacks/ntcp/CHANGES.md: expected ${ntcpLink} from flake.lock in the opening paragraph";
 pkgs.runCommand "stackbench-tests-provenance" { nativeBuildInputs = [ pkgs.python310 pkgs.python3 ]; passthru = { inherit dpdkGate hardeningGate; }; } ''
   cat ${dpdkGate}
   cat ${hardeningGate}
