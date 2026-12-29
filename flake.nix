@@ -504,6 +504,11 @@
                     # protobuf_generate_cpp in cpp/CMakeLists.txt uses the basename of the proto.
                     mkdir -p $out/source/cpp/build
                     ${pkgs.protobuf}/bin/protoc -I $out/source/proto --cpp_out=$out/source/cpp/build $out/source/proto/sync.proto
+                  '' + lib.optionalString (lib.getName package == "h2o-${stack}") ''
+                    # CMakeLists.txt generates this header in the binary directory.
+                    quicly=$out/source/deps/quicly
+                    mkdir -p $out/source/build
+                    $quicly/misc/probe2trace.pl -a tracer < $quicly/quicly-probes.d > $out/source/build/quicly-tracer.h
                   '' + lib.optionalString (lib.getName package == "intel-ipsec-mb") ''
                     # Link only the assembly and include files that NASM's line tables name.
                     ${pkgs.python3.withPackages (ps: [ ps.pyelftools ])}/bin/python3 -I ${./symbols-sources.py} \
