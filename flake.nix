@@ -504,6 +504,18 @@
                     # protobuf_generate_cpp in cpp/CMakeLists.txt uses the basename of the proto.
                     mkdir -p $out/source/cpp/build
                     ${pkgs.protobuf}/bin/protoc -I $out/source/proto --cpp_out=$out/source/cpp/build $out/source/proto/sync.proto
+                  '' + lib.optionalString (lib.getName package == "fstack") ''
+                    # lib/Makefile passes this exact VPATH spelling to makeobjops.awk, which
+                    # prints it in the output and accepts a missing .m as empty input.
+                    freebsd=$NIX_BUILD_TOP/source/lib/../freebsd
+                    cd "$out/source/lib"
+                    test -s "$freebsd/opencrypto/cryptodev_if.m"
+                    test -s "$freebsd/kern/linker_if.m"
+                    awk -f "$freebsd/tools/makeobjops.awk" "$freebsd/opencrypto/cryptodev_if.m" -c
+                    awk -f "$freebsd/tools/makeobjops.awk" "$freebsd/kern/linker_if.m" -h
+                    # mk/kern.pre.mk maps F-Stack's x86_64 build to MACHINE_CPUARCH=amd64.
+                    mkdir -p machine_include/machine
+                    cp "$freebsd"/amd64/include/{atomic.h,cpufunc.h} machine_include/machine/
                   '' + lib.optionalString (lib.getName package == "h2o-${stack}") ''
                     # CMakeLists.txt generates this header in the binary directory.
                     quicly=$out/source/deps/quicly
