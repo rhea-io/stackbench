@@ -26,12 +26,14 @@ Two differences in the bytes of an executable section are masked, and each is re
 
 Line tables: each ELF and each object in a static library that the twin's build made itself has a .debug_line, but for
 objects assembled from a source of its own language (nasm, yasm) and the Rust toolchain's compiler_builtins, which are
-listed; and one covers the program's main().
+listed. A source row must start at a function entry in each ELF, including main() in executables and demi_socket() in
+Demikernel. Some code (startup files, some Rust libraries) legitimately has no lines.
 
 `text-identity.py test` runs the tests below instead, on this interpreter's own ELF.
 """
 import bisect
 import collections
+import copy
 import hashlib
 import io
 import json
@@ -43,7 +45,6 @@ import sys
 import tempfile
 import unittest
 
-from elftools.dwarf.ranges import BaseAddressEntry
 from elftools.elf.elffile import ELFFile
 
 EXECINSTR, ALLOC, PF_X = 0x4, 0x2, 0x1
@@ -111,32 +112,27 @@ class Elf:
         return next((segment.get_interp_name() for segment in self.elf.iter_segments("PT_INTERP")), None)
 
     def line_spans(self):
-        """The address ranges of its compilation units with a line table, merged and sorted."""
+        """The bytes of each source row up to the next row in the same line program sequence."""
         dwarf = self.elf.get_dwarf_info(relocate_dwarf_sections=False)
-        lists, spans = dwarf.range_lists(), []
+        seen = set()
         for unit in dwarf.iter_CUs():
-            top = unit.get_top_DIE()
-            if "DW_AT_stmt_list" not in top.attributes:
+            stmt = unit.get_top_DIE().attributes.get("DW_AT_stmt_list")
+            if not stmt or stmt.value in seen:
                 continue
-            low = top.attributes.get("DW_AT_low_pc")
-            base = low.value if low else 0
-            if "DW_AT_ranges" in top.attributes:
-                for entry in lists.get_range_list_at_offset(top.attributes["DW_AT_ranges"].value, unit):
-                    if isinstance(entry, BaseAddressEntry):
-                        base = entry.base_address
-                    else:
-                        start = 0 if getattr(entry, "is_absolute", False) else base
-                        spans.append((start + entry.begin_offset, start + entry.end_offset))
-            elif low and "DW_AT_high_pc" in top.attributes:
-                high = top.attributes["DW_AT_high_pc"]
-                spans.append((base, high.value if high.form == "DW_FORM_addr" else base + high.value))
-        merged = []
-        for low, high in sorted(spans):
-            if merged and low <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], high)
-            elif high > low:
-                merged.append([low, high])
-        return merged
+            seen.add(stmt.value)
+            # Decode a copy so pyelftools' cache doesn't retain every decoded row of a large executable.
+            program = copy.copy(dwarf.line_program_for_CU(unit))
+            entries = program.get_entries()
+            first = int(program["version"] < 5)
+            limit = first + len(program["file_entry"])
+            previous = None
+            for entry in entries:
+                row = entry.state
+                if not row:
+                    continue
+                if previous and previous.address < row.address and previous.line > 0 and first <= previous.file < limit:
+                    yield previous.address, row.address
+                previous = None if row.end_sequence else row
 
 
 def load(path):
@@ -329,20 +325,50 @@ def compare(measured, twin, known=StorePaths(), debug_build=False):
     return differences, masked
 
 
-def coverage(elf):
-    """The share of its functions' bytes that a line table covers, the largest functions without one, and whether one
-    covers main()."""
-    spans, functions = elf.line_spans(), elf.functions()
-    starts = [low for low, _ in spans]
+def coverage(elf, required=()):
+    """The share of function bytes with a source line, functions with none, and missing entry points."""
+    functions = elf.functions()
+    if not functions:
+        return 0, [], ["the twin has no sized function symbols"]
+    lines = elf.elf.get_section_by_name(".debug_line")
+    if not lines or not lines["sh_size"]:
+        return 0, [], ["the twin has no line table"]
 
-    def covered(address):
-        place = bisect.bisect_right(starts, address) - 1
-        return place >= 0 and address < spans[place][1]
-    total = sum(size for _, size, _ in functions)
-    without = sorted(((size, name) for address, size, name in functions if not covered(address)), reverse=True)
-    main = [covered(address) for address, _, name in functions if name == "main"]
-    share = 1 - sum(size for size, _ in without) / total if total else 1.0
-    return share, [name for _, name in without], bool(main) and all(main)
+    # A line range merely crossing a function can belong to a different layout. Require an actual row at an entry.
+    starts = {address for address, _, _ in functions}
+    entries, spans = set(), []
+    for low, high in elf.line_spans():
+        if low in starts:
+            entries.add(low)
+        # Coalesce adjacent rows before sorting the sequences of the different compilation units.
+        if spans and low == spans[-1][1]:
+            spans[-1][1] = high
+        else:
+            spans.append([low, high])
+    merged = []
+    for low, high in sorted(spans):
+        if merged and low <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], high)
+        else:
+            merged.append([low, high])
+
+    ends = [high for _, high in merged]
+    covered, total, without = 0, 0, []
+    for address, size, name in functions:
+        total += size
+        index = bisect.bisect_right(ends, address)
+        if index == len(merged) or merged[index][0] >= address + size:
+            without.append((size, name))
+        while index < len(merged) and merged[index][0] < address + size:
+            low, high = merged[index]
+            covered += min(high, address + size) - max(low, address)
+            index += 1
+    differences = [] if entries else ["no source line starts at any function entry"]
+    for name in required:
+        addresses = {address for address, _, symbol in functions if symbol == name}
+        if not addresses or not addresses <= entries:
+            differences.append(f"no source line at the entry of {name}()")
+    return covered / total, [name for _, name in sorted(without, reverse=True)], differences
 
 
 def members(path):
@@ -422,23 +448,26 @@ class Check:
         for reason, count in masked.items():
             print(f"masked {count} {reason}")
 
-    def pair(self, label, measured, twin):
+    def pair(self, label, measured, twin, direct=False):
         """Compares one pair, and returns what both need: [(name, measured, twin)]."""
         if (measured, twin) in self.seen:
             return []
         self.seen.add((measured, twin))
         both = ours, theirs = load(measured), load(twin)
-        if measured == twin:
+        if measured == twin and not direct:
             self.failures.extend(self.known.leaks(ours, measured))
             self.shared += 1
             print(f"shared {label} {measured}")
         else:
             self.compared += 1
             differences, masked = compare(ours, theirs, self.known)
-            share, without, _ = coverage(theirs)
-            lines = theirs.elf.get_section_by_name(".debug_line")
-            if ours.sections and not (lines and lines["sh_size"]):
-                differences.append("the twin has no line table")
+            required = []
+            if twin == self.programs[1][0] or theirs.interpreter() or theirs.elf["e_type"] == "ET_EXEC":
+                required.append("main")
+            if os.path.basename(twin) == "libdemikernel.so":
+                required.append("demi_socket")
+            share, without, missing = coverage(theirs, required)
+            differences.extend(missing)
             if differences:
                 self.fail(label, measured, twin, differences)
             else:
@@ -498,10 +527,10 @@ class Check:
     def run(self):
         given = self.given
         (measured, _, preloads), (twin, _, twin_preloads) = self.programs
-        todo = [(os.path.relpath(measured, given["measuredApp"]), measured, twin)]
+        direct = [(os.path.relpath(measured, given["measuredApp"]), measured, twin)]
         assert len(preloads) == len(twin_preloads), "the wrappers preload different objects"
-        todo += [(os.path.basename(path), os.path.realpath(path), os.path.realpath(other))
-                 for path, other in zip(preloads, twin_preloads)]
+        todo = [(os.path.basename(path), os.path.realpath(path), os.path.realpath(other))
+                for path, other in zip(preloads, twin_preloads)]
         for what, below in (("Stack", ""), ("Dpdk", "lib")):
             roots = [given[f"{side}{what}"] for side in ("measured", "twin")]
             assert bool(roots[0]) == bool(roots[1]), f"{what}: only one build has it"
@@ -511,7 +540,10 @@ class Check:
             if ours.keys() != theirs.keys():
                 self.fail(what, *roots, [f"ELF files: only measured {sorted(ours.keys() - theirs.keys())}, only the "
                                          f"twin's {sorted(theirs.keys() - ours.keys())}"])
-            todo += [(f"{what.lower()}/{name}", ours[name], theirs[name]) for name in ours if name in theirs]
+            direct += [(f"{what.lower()}/{name}", ours[name], theirs[name]) for name in ours if name in theirs]
+        # Check the supplied program, stack and drivers even if both paths resolve to the same file.
+        for pair in direct:
+            todo += self.pair(*pair, direct=True)
         while todo:
             todo += self.pair(*todo.pop(0))
         for side, loaded in zip(("measured", "twin"), zip(*self.seen)):
@@ -519,8 +551,6 @@ class Check:
             self.failures += [f"{path}: loaded, but the drivers compared are those of {dpdk or 'no DPDK'}"
                               for path in other_dpdk(loaded, dpdk)]
 
-        if not coverage(load(twin))[2]:
-            self.failures.append(f"{twin}: no line table covers main()")
         built = static_libraries(self.archives[1]) - static_libraries(self.archives[0])
         for path in sorted(built):
             missing, excused = objects_without_lines(path)
