@@ -708,7 +708,10 @@ helper:
         twin = self.given["twinApp"]
         self.same_basename(twin, str(self.root / "source"))
         self.check()
-        path = self.same_basename(twin, "source", cwd=ordinary)
+        self.same_basename(twin, "source", cwd=ordinary)
+        with self.assertRaisesRegex(ValueError, "unshifted DWARF source"):
+            self.check()
+        path = self.same_basename(twin, "source", cwd=Path(self.given["measuredApp"]))
         self.check("function-relative source lines differ")
         _, program = next(load(path).line_programs())
         with self.assertRaisesRegex(ValueError, "ambiguous DWARF source"):
