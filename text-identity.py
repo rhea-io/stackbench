@@ -31,8 +31,9 @@ Two differences in the bytes of an executable section are masked, and each is re
 
 Line tables: each ELF and each object in a static library that the twin's build made itself has a .debug_line, but for
 objects assembled from a source of its own language (nasm, yasm) and the Rust toolchain's compiler_builtins, which are
-listed. A source row must start at a function entry in each ELF, including main() in executables and demi_socket() in
-Demikernel. Some code (startup files, some Rust libraries) legitimately has no lines.
+listed. Check source rows against the compilation units and sized functions, including the exact entry of main() in
+executables and demi_socket() in Demikernel. A relink must keep the ordinary twin's source rows within each function.
+Some code (startup files, some Rust libraries) legitimately has no lines.
 
 `text-identity.py test` runs the tests below instead, on this interpreter's own ELF.
 """
@@ -50,6 +51,7 @@ import sys
 import tempfile
 import unittest
 
+from elftools.dwarf.ranges import BaseAddressEntry
 from elftools.elf.elffile import ELFFile
 
 EXECINSTR, ALLOC, PF_X = 0x4, 0x2, 0x1
@@ -94,14 +96,17 @@ class Elf:
                 found[section.name] = self.data[start:start + section["sh_size"]]
         return found
 
-    def functions(self):
+    def functions(self, required=()):
         """The functions of its symbol table, by address: [(address, size, name)]."""
         table = self.elf.get_section_by_name(".symtab")
         found = {}
         for symbol in table.iter_symbols() if table else ():
             if symbol["st_info"]["type"] in ("STT_FUNC", "STT_GNU_IFUNC") and symbol["st_shndx"] != "SHN_UNDEF" \
                     and symbol["st_size"]:
-                found.setdefault(symbol["st_value"], (symbol["st_value"], symbol["st_size"], symbol.name))
+                address = symbol["st_value"]
+                # A local alias in .symtab can precede the exported name we need to check.
+                if address not in found or symbol.name in required:
+                    found[address] = address, symbol["st_size"], symbol.name
         return sorted(found.values())
 
     def dynamic(self):
@@ -116,28 +121,65 @@ class Elf:
     def interpreter(self):
         return next((segment.get_interp_name() for segment in self.elf.iter_segments("PT_INTERP")), None)
 
-    def line_spans(self):
-        """The bytes of each source row up to the next row in the same line program sequence."""
+    def line_programs(self):
+        """The independent address ranges and line program of each compilation unit."""
         dwarf = self.elf.get_dwarf_info(relocate_dwarf_sections=False)
         seen = set()
         for unit in dwarf.iter_CUs():
-            stmt = unit.get_top_DIE().attributes.get("DW_AT_stmt_list")
+            attrs = unit.get_top_DIE().attributes
+            stmt = attrs.get("DW_AT_stmt_list")
             if not stmt or stmt.value in seen:
                 continue
             seen.add(stmt.value)
+            base = attrs["DW_AT_low_pc"].value if "DW_AT_low_pc" in attrs else 0
+            ranges = []
+            if "DW_AT_ranges" in attrs:
+                # Go can describe earlier code by a negative offset encoded modulo the address size.
+                mask = (1 << (8 * unit["address_size"])) - 1
+                for entry in dwarf.range_lists().get_range_list_at_offset(attrs["DW_AT_ranges"].value, unit):
+                    if isinstance(entry, BaseAddressEntry):
+                        base = entry.base_address
+                    else:
+                        offset = 0 if entry.is_absolute else base
+                        ranges.append(((offset + entry.begin_offset) & mask, (offset + entry.end_offset) & mask))
+            elif "DW_AT_high_pc" in attrs:
+                high = attrs["DW_AT_high_pc"]
+                absolute = high.form.startswith("DW_FORM_addr")
+                ranges.append((base, high.value if absolute else base + high.value))
             # Decode a copy so pyelftools' cache doesn't retain every decoded row of a large executable.
-            program = copy.copy(dwarf.line_program_for_CU(unit))
-            entries = program.get_entries()
-            first = int(program["version"] < 5)
-            limit = first + len(program["file_entry"])
-            previous = None
-            for entry in entries:
-                row = entry.state
-                if not row:
-                    continue
-                if previous and previous.address < row.address and previous.line > 0 and first <= previous.file < limit:
-                    yield previous.address, row.address
-                previous = None if row.end_sequence else row
+            yield sorted((a, b) for a, b in ranges if 1 < a < b), copy.copy(dwarf.line_program_for_CU(unit))
+
+    def line_spans(self):
+        """The bytes of each source row up to the next row in the same line program sequence."""
+        for _, program in self.line_programs():
+            for low, high, *_ in self.line_rows(program, []):
+                yield low, high
+
+    @staticmethod
+    def line_rows(program, sequences):
+        """Positive source rows, and the full extent of each sequence (including line zero)."""
+        entries = program.get_entries()
+        first = int(program["version"] < 5)
+        files = program["file_entry"]
+        previous = start = None
+        for entry in entries:
+            row = entry.state
+            if not row:
+                continue
+            if start is None:
+                start = row.address
+            # A linker can tombstone an entire discarded sequence at 0 or 1.
+            if start > 1 and previous and previous.address < row.address and previous.line > 0:
+                index = previous.file - first
+                if 0 <= index < len(files):
+                    yield previous.address, row.address, files[index].name, previous.line, previous.column
+            if row.end_sequence:
+                # Go can emit just the end marker for a line-free assembly stub.
+                if 1 < start <= row.address:
+                    sequences.append((start, row.address))
+                previous = start = None
+            else:
+                previous = row
 
 
 def load(path):
@@ -365,28 +407,65 @@ def compare(measured, twin, known=StorePaths(), debug_build=False):
     return differences, masked
 
 
-def coverage(elf, required=()):
-    """The share of function bytes with a source line, functions with none, and missing entry points."""
-    functions = elf.functions()
+class FunctionLines:
+    """Keep coverage and optional per-function evidence without retaining all the decoded rows."""
+
+    def __init__(self, elf, functions, fingerprint):
+        self.entries, self.expected, self.spans, self.errors = set(), set(), [], []
+        starts = [a for a, _, _ in functions]
+        addresses = set(starts)
+        ends = {a + size for a, size, _ in functions}
+        code = [(s["sh_addr"], s["sh_addr"] + s["sh_size"]) for s in elf.sections.values()]
+        hashes = [hashlib.sha256() for _ in functions] if fingerprint else []
+        for ranges, program in elf.line_programs():
+            sequences = []
+            for low, high, file, line, column in elf.line_rows(program, sequences):
+                if low in addresses:
+                    self.entries.add(low)
+                if hashes:
+                    i = bisect.bisect_right(starts, low) - 1
+                    if i >= 0 and low < starts[i] + functions[i][1]:
+                        # Filler changes absolute PCs and the gap to the next function. Store paths in
+                        # source names may be rewritten, but the file name and position must agree.
+                        hashes[i].update(struct.pack("<QQQQ", low - starts[i], min(high - starts[i], functions[i][1]),
+                                                     line, column) + os.path.basename(file) + b"\0")
+                if self.spans and low == self.spans[-1][1]:
+                    self.spans[-1][1] = high
+                else:
+                    self.spans.append([low, high])
+
+            # A cold fragment can start late. Its sequence must still end on an independent boundary.
+            # Go splits one range into functions, GCC can span multiple ranges with a single sequence.
+            boundaries = {b for _, b in ranges}
+            sequences.sort()
+            for low, high in sequences:
+                i = bisect.bisect_left(ranges, (high,)) - 1
+                if ranges and (low < ranges[0][0] or i < 0 or high > ranges[i][1]):
+                    self.errors.append(f"line sequence {low:#x}..{high:#x} outside its compilation unit")
+                elif not any(a <= low and high <= b for a, b in code):
+                    self.errors.append(f"line sequence {low:#x}..{high:#x} outside executable sections")
+                elif high not in boundaries and high not in ends:
+                    self.errors.append(f"line sequence {low:#x}..{high:#x} ends between function boundaries")
+            for low, high in ranges:
+                self.expected.update(starts[bisect.bisect_left(starts, low):bisect.bisect_left(starts, high)])
+                i = bisect.bisect_right(sequences, (high, high)) - 1
+                if high in ends and (i < 0 or sequences[i][1] < high):
+                    self.errors.append(f"no line sequence reaches function end {high:#x} in its compilation unit")
+        self.signatures = [(size, name, h.digest()) for (_, size, name), h in zip(functions, hashes)]
+
+
+def coverage(elf, required=(), reference=None):
+    """The share of function bytes with a source line, functions with none, and failures of correspondence."""
+    functions = elf.functions(required)
     if not functions:
         return 0, [], ["the twin has no sized function symbols"]
     lines = elf.elf.get_section_by_name(".debug_line")
     if not lines or not lines["sh_size"]:
         return 0, [], ["the twin has no line table"]
 
-    # A line range merely crossing a function can belong to a different layout. Require an actual row at an entry.
-    starts = {address for address, _, _ in functions}
-    entries, spans = set(), []
-    for low, high in elf.line_spans():
-        if low in starts:
-            entries.add(low)
-        # Coalesce adjacent rows before sorting the sequences of the different compilation units.
-        if spans and low == spans[-1][1]:
-            spans[-1][1] = high
-        else:
-            spans.append([low, high])
+    rows = FunctionLines(elf, functions, reference is not None)
     merged = []
-    for low, high in sorted(spans):
+    for low, high in sorted(rows.spans):
         if merged and low <= merged[-1][1]:
             merged[-1][1] = max(merged[-1][1], high)
         else:
@@ -394,20 +473,48 @@ def coverage(elf, required=()):
 
     ends = [high for _, high in merged]
     covered, total, without = 0, 0, []
+    text = elf.sections.get(".text")
+    expected = code = startup = 0
     for address, size, name in functions:
         total += size
         index = bisect.bisect_right(ends, address)
-        if index == len(merged) or merged[index][0] >= address + size:
-            without.append((size, name))
+        count = 0
         while index < len(merged) and merged[index][0] < address + size:
             low, high = merged[index]
-            covered += min(high, address + size) - max(low, address)
+            count += min(high, address + size) - max(low, address)
             index += 1
-    differences = [] if entries else ["no source line starts at any function entry"]
+        covered += count
+        if not count:
+            without.append((size, name))
+        # Count every sized function claimed by a unit, including ones with no rows. A linked
+        # dependency can lack DWARF altogether (e.g. libelf in DPDK BPF). Never count padding.
+        if address in rows.expected or count:
+            expected += 1
+            code += size
+        elif address == elf.elf["e_entry"]:
+            startup = size  # line-free CRT startup can dwarf a tiny main
+    differences = rows.errors[:5]
+    if not rows.entries:
+        differences.append("no source line starts at any function entry")
+    elif not text or not any(0 <= pc - text["sh_addr"] < text["sh_size"] for pc in rows.entries):
+        differences.append("no source line starts at a .text function entry")
     for name in required:
         addresses = {address for address, _, symbol in functions if symbol == name}
-        if not addresses or not addresses <= entries:
+        if not addresses or not addresses <= rows.entries:
             differences.append(f"no source line at the entry of {name}()")
+    # Require a majority by both measures within DWARF. Also bound missing units across the
+    # whole ELF: at least one in five entries and a third of the bytes, even with static dependencies.
+    entries = len(rows.entries)
+    count = len(functions) - bool(startup)
+    if 2 * entries <= expected or 2 * covered <= code or 5 * entries < count or 3 * covered < total - startup:
+        differences.append(f"insufficient source lines: {entries}/{count} function entries, "
+                           f"{covered}/{total - startup} function bytes ({expected} functions, {code} bytes in units)")
+    if reference is not None:
+        original = load(reference)
+        want = FunctionLines(original, original.functions(required), True).signatures
+        if want != rows.signatures:
+            first = next((a[1] for a, b in zip(want, rows.signatures) if a != b), "function count")
+            differences.append(f"function-relative source lines differ from {reference} at {first}")
     return covered / total, [name for _, name in sorted(without, reverse=True)], differences
 
 
@@ -511,7 +618,15 @@ class Check:
                 required.append("main")
             if os.path.basename(twin) == "libdemikernel.so":
                 required.append("demi_socket")
-            share, without, missing = coverage(theirs, required)
+            reference = None
+            if self.known.numbered:
+                for shifted, ordinary in json.loads(self.given.get("lineReferences") or "[]"):
+                    if Path(twin).is_relative_to(shifted):
+                        reference = Path(ordinary) / Path(twin).relative_to(shifted)
+                        break
+                if twin == self.programs[1][0] and not reference:
+                    differences.append("no ordinary line reference for the numbered program")
+            share, without, missing = coverage(theirs, required, reference)
             differences.extend(missing)
             if differences:
                 self.fail(label, measured, twin, differences)

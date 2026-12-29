@@ -686,6 +686,9 @@
                   twinDpdk = orNone twin.custom_dpdk;
                   measuredInputs = archiveInputs measured;
                   twinInputs = archiveInputs twin;
+                  # Independent DWARF evidence for each relink, never used to authorise a path in code.
+                  lineReferences = lib.optionalString (twin ? unshifted) (builtins.toJSON
+                    (map (input: [ "${twin.shift input}" "${input}" ]) (libs.layouts.moved twin.unshifted)));
                   layoutPaths = lib.optionalString (measured ? unshifted || twin ? unshifted)
                     (builtins.toJSON (map layoutPaths [ measured twin ]));
                   debugBuild =
