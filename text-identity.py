@@ -182,8 +182,9 @@ class Elf:
                 if 0 <= index < len(files):
                     yield previous.address, row.address, previous.file, previous.line, previous.column
             if row.end_sequence:
-                # Go can emit just the end marker for a line-free assembly stub.
-                if 1 < start <= row.address:
+                # Ignore rows spanning no bytes, just like empty CU ranges. Go can emit a bare
+                # end marker for a line-free assembly stub. Keep that boundary without a source row.
+                if start > 1 and (start < row.address or previous is None):
                     sequences.append((start, row.address))
                 previous = start = None
             else:
