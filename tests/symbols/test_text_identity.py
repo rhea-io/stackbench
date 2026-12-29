@@ -1,6 +1,7 @@
 """Focused ELF fixtures for text-identity.py. Run with pyelftools, a C compiler and GNU objcopy."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import runpy
@@ -118,7 +119,10 @@ class Identity(unittest.TestCase):
         (self.root / "lines").write_bytes(data)
         changed = self.root / "changed"
         objcopy(path, changed, "--update-section", f".debug_line={self.root / 'lines'}")
-        self.assertEqual(identity["coverage"](load(changed), ["f"]), (2 / size, [], []))
+        share, without, failures = identity["coverage"](load(changed), ["f"])
+        self.assertEqual((share, without), (2 / size, []))
+        self.assertIn("insufficient source lines", "\n".join(failures))
+        self.assertNotIn("entry of f()", "\n".join(failures))
 
     def test_line_program_moved_without_changing_cu(self):
         for package, name, symbol, flags in (("Stack", "lib/stack.so", "f", ["-shared", "-fPIC"]),
@@ -140,9 +144,126 @@ class Identity(unittest.TestCase):
                 path.write_bytes(changed)
                 if symbol == "main":
                     # A real row in another function alone must not satisfy the executable check.
-                    self.assertEqual(identity["coverage"](load(path), ["helper"])[2], [])
+                    failures = identity["coverage"](load(path), ["helper"])[2]
+                    self.assertNotIn("entry of helper()", "\n".join(failures))
+                    self.assertIn("outside its compilation unit", "\n".join(failures))
                 self.check("entry of main()" if symbol == "main" else "no source line starts at any function entry")
                 path.write_bytes(elf.data)
+
+    # One sequence for each of ten same-sized functions on the layout's 16-byte grid.
+    GRID = "\n".join(f"__attribute__((aligned(16))) int fn{i}(void) {{ return {i + 1}; }}" for i in range(10))
+    SHARED = ("-ffunction-sections", "-shared", "-fPIC", "-nostdlib")
+
+    def move_grid(self, path, move):
+        elf = load(path)
+        grid = sorted(pc for pc, _, name in elf.functions() if name.startswith("fn"))
+        self.assertEqual(grid, list(range(grid[0], grid[0] + 160, 16)))
+        section = elf.elf.get_section_by_name(".debug_line")
+        data = bytearray(elf.data)
+        for address in grid:
+            opcode = b"\x00\x09\x02" + struct.pack("<Q", address)
+            pos = section["sh_offset"] + section.data().index(opcode) + 3
+            struct.pack_into("<Q", data, pos, move(address, grid))
+        path.write_bytes(data)
+        return elf
+
+    def test_line_free_stub_has_only_an_end_marker(self):
+        path = self.build("Stack", "lib/stack.so", self.GRID, *self.SHARED)
+        elf = load(path)
+        _, program = next(elf.line_programs())
+        data = bytearray(elf.debug_sections()[".debug_line"][:program.program_start_offset])
+        functions = elf.functions()
+        for pc, size, _ in functions[:-1]:
+            # Set address, file zero, emit, advance by size and end the sequence.
+            data += b"\x00\x09\x02" + struct.pack("<Q", pc) + b"\x04\x00\x01\x02" + bytes([size]) + b"\x00\x01\x01"
+        pc, size, stub = functions[-1]
+        data += b"\x00\x09\x02" + struct.pack("<Q", pc + size) + b"\x00\x01\x01"
+        struct.pack_into("<I", data, 0, len(data) - 4)
+        (self.root / "lines").write_bytes(data)
+        objcopy(path, self.root / "changed", "--update-section", f".debug_line={self.root / 'lines'}")
+        changed = load(self.root / "changed")
+        self.assertEqual(identity["coverage"](changed), (0.9, [stub], []))
+        self.assertEqual(identity["coverage"](changed, [stub])[2], [f"no source line at the entry of {stub}()"])
+
+    def test_displaced_shared_library_with_nine_surviving_entries(self):
+        path = self.build("Stack", "lib/stack.so", self.GRID, *self.SHARED)
+        self.check()
+        original = self.move_grid(path, lambda pc, _: pc + 16)
+        self.assertEqual(identity["coverage"](original), (1, [], []))
+        moved = load(path)
+        starts = {pc for pc, _, _ in moved.functions()}
+        rows = {low for low, _ in moved.line_spans()}
+        self.assertEqual(len(starts & rows), 9)
+        share, without, _ = identity["coverage"](moved)
+        self.assertEqual((share, len(without)), (0.9, 1))
+        self.check("line sequence")
+
+    def test_entire_dwarf_from_adjacent_layout(self):
+        path = self.build("Stack", "lib/stack.so", self.GRID, *self.SHARED, "-Wl,-Ttext=0x5000")
+        other = self.root / "other.so"
+        compile_elf(other, self.GRID, *self.SHARED, "-Wl,-Ttext=0x5010")
+        self.check()
+        self.assertEqual(identity["coverage"](load(other)), (1, [], []))
+        # The CU ranges still agree with the rows when all of DWARF comes from the wrong layout.
+        args = []
+        for section, data in load(other).debug_sections().items():
+            (self.root / section).write_bytes(data)
+            args += ["--update-section", f"{section}={self.root / section}"]
+        objcopy(path, self.root / "graft", *args)
+        (self.root / "graft").replace(path)
+        self.assertEqual(identity["coverage"](load(path))[0], 0.9)
+        self.check("outside executable sections")
+
+    def test_most_sequences_missing_with_required_entry_intact(self):
+        for package, name in (("App", "bin/app"), ("Stack", "bin/daemon"), ("Stack", "lib/libdemikernel.so")):
+            with self.subTest(name=name):
+                library = name.endswith(".so")
+                symbol = "demi_socket" if library else "main"
+                source = self.GRID + f"\nint {symbol}(void) {{ return 42; }}"
+                path = self.build(package, name, source, *(self.SHARED if library else ["-ffunction-sections"]))
+                if library:
+                    self.given["debugBuild"] = str(self.root / "donor")
+                    donor = self.root / "donor" / name
+                    shutil.copytree(self.given["twinStack"], self.given["debugBuild"])
+                self.check()
+                original = self.move_grid(path, lambda pc, _: 0)
+                if library:
+                    shutil.copyfile(path, donor)  # donor/graft agreement alone cannot validate the rows
+                _, without, failures = identity["coverage"](load(path), [symbol])
+                self.assertTrue({f"fn{i}" for i in range(10)} <= set(without))
+                self.assertNotIn(f"entry of {symbol}()", "\n".join(failures))
+                self.check("insufficient source lines")
+                path.write_bytes(original.data)
+
+    def test_uninstrumented_dependency_and_lost_units(self):
+        # Same-sized functions without any CU, as with a statically linked dependency.
+        extra = self.root / "extra.o"
+        compile_elf(self.root / "full.o", self.GRID, "-c", "-fPIC")
+        objcopy(self.root / "full.o", extra, "--strip-debug")
+        source = self.GRID.replace("fn", "local")
+        path = self.build("Stack", "lib/stack.so", source, *self.SHARED, "-x", "none", extra)
+        self.assertEqual(identity["coverage"](load(path))[0], 0.5)
+        self.check()
+        self.build("Stack", "lib/stack.so", source.splitlines()[0], *self.SHARED, "-x", "none", extra)
+        self.check("insufficient source lines")
+
+    def test_numbered_function_rows_even_at_full_coverage(self):
+        name = "lib/stack.so"
+        ordinary = self.root / "ordinary"
+        compile_elf(ordinary / name, self.GRID, *self.SHARED)
+        path = self.build("Stack", name, self.GRID, *self.SHARED, "-Wl,-Ttext=0x5000")
+        self.assertNotEqual(load(path).functions(), load(ordinary / name).functions())
+        shutil.copytree(self.given["twinApp"], ordinary / "app")
+        self.given["lineReferences"] = json.dumps([[self.given["twinApp"], str(ordinary / "app")],
+                                                   [self.given["twinStack"], str(ordinary)]])
+        self.given["layoutPaths"] = json.dumps([dict(runtime=[f"/nix/store/{side * 32}-app"],
+                                                     replaced=[f"/nix/store/{old * 32}-app"])
+                                                for side, old in [("1", "2"), ("3", "4")]])
+        self.check()
+        # Exchange two equal-sized sequences. Every entry, byte and boundary still matches.
+        self.move_grid(path, lambda pc, grid: {grid[3]: grid[4], grid[4]: grid[3]}.get(pc, pc))
+        self.assertEqual(identity["coverage"](load(path)), (1, [], []))
+        self.check("function-relative source lines differ")
 
 
 if __name__ == "__main__":
