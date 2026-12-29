@@ -46,6 +46,22 @@ class Tests(unittest.TestCase):
         if error:
             self.assertIn(error, err.getvalue())
 
+    def test_dwarf_source_directories(self):
+        files = [SimpleNamespace(name=b"app.c", dir_index=0),
+                 SimpleNamespace(name=b"app.h", dir_index=1),
+                 SimpleNamespace(name=b"api.h", dir_index=2),
+                 SimpleNamespace(name=b"/lib/util.c", dir_index=0)]
+        name = sources["source_name"]
+        for version in (2, 3, 4, 5):
+            with self.subTest(version=version):
+                directories = [b"../inc", b"/usr/include"]
+                if version == 5:
+                    directories.insert(0, b"./src/build")
+                program = dict(version=version, include_directory=directories, file_entry=files)
+                first = 0 if version == 5 else 1
+                paths = [name(program, b"src/build", first + i) for i in range(len(files))]
+                self.assertEqual(paths, ["src/build/app.c", "src/inc/app.h", "/usr/include/api.h", "/lib/util.c"])
+
     def test_dwarf_paths(self):
         entry = SimpleNamespace(name=b"app.c", dir_index=0)
         program = dict(version=4, include_directory=[b"inc"], file_entry=[entry])
@@ -55,6 +71,7 @@ class Tests(unittest.TestCase):
             name(program, b"src", 0)
         program.update(version=5, include_directory=[b"src", b"inc"])
         self.assertEqual(name(program, b"src", 0), "src/app.c")
+        self.assertEqual(name(program, b"", 0), "src/app.c")
         entry.dir_index = 1
         self.assertEqual(name(program, b"src", 0), "src/inc/app.c")
         entry.dir_index = 2

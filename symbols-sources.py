@@ -26,8 +26,9 @@ def source_name(program, base, index):
         if not 0 <= entry.dir_index - old < len(directories):
             raise ValueError(f"invalid DWARF directory index {entry.dir_index}")
         directory = directories[entry.dir_index - old]
-        if entry.dir_index == 0 and directory == base:
-            directory = b""
+        if entry.dir_index == 0:
+            # DWARF 5 records the compilation directory itself here, even when relative.
+            base = b""
     return os.path.normpath(os.path.join(base, directory, entry.name)).decode()
 
 
