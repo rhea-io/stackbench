@@ -78,6 +78,16 @@ class Elf:
                 and not any(0 <= section["sh_addr"] - segment["p_vaddr"] < segment["p_memsz"]
                             for section in self.sections.values())]
 
+    def debug_sections(self):
+        """The exact bytes objcopy must graft, independent of section order."""
+        found = {}
+        for section in self.elf.iter_sections():
+            if section.name.startswith(".debug_"):
+                assert section.name not in found, f"two sections {section.name}"
+                start = section["sh_offset"]
+                found[section.name] = self.data[start:start + section["sh_size"]]
+        return found
+
     def functions(self):
         """The functions of its symbol table, by address: [(address, size, name)]."""
         table = self.elf.get_section_by_name(".symtab")
@@ -456,6 +466,35 @@ class Check:
                 found.append((name, *sides))
         return found
 
+    def donors(self, measured, twins):
+        """Match each donated ELF to the stack pair that uses its debug sections."""
+        root = self.given["debugBuild"]
+        if not root and "lib/libdemikernel.so" not in measured and "lib/libdemikernel.so" not in twins:
+            return
+        donors = elves(root) if root else {}
+        if not donors or donors.keys() != measured.keys() or donors.keys() != twins.keys():
+            self.failures.append(f"debugBuild {root or '(missing)'}: expected matching nonempty ELF sets, "
+                                 f"measured {sorted(measured)}, twin {sorted(twins)}, donor {sorted(donors)}")
+            return
+        for name, path in donors.items():
+            library, graft = measured[name], twins[name]
+            if path in (library, graft):
+                self.failures.append(f"debugBuild {path}: expected a separate donor for {name}")
+                continue
+            donor = load(path)
+            differences, masked = compare(load(library), donor, self.known, debug_build=True)
+            want, got = donor.debug_sections(), load(graft).debug_sections()
+            if not want.get(".debug_line"):
+                differences.append("the donor has no line table")
+            for section in sorted(want.keys() | got.keys()):
+                if want.get(section) != got.get(section):
+                    differences.append(f"{section}: graft in {graft} differs from donor")
+            if differences:
+                self.fail(f"debug build of {name}", library, path, differences)
+            else:
+                print(f"same debug build of {name} {library} {path}")
+                self.report(masked)
+
     def run(self):
         given = self.given
         (measured, _, preloads), (twin, _, twin_preloads) = self.programs
@@ -466,9 +505,9 @@ class Check:
         for what, below in (("Stack", ""), ("Dpdk", "lib")):
             roots = [given[f"{side}{what}"] for side in ("measured", "twin")]
             assert bool(roots[0]) == bool(roots[1]), f"{what}: only one build has it"
-            if not roots[0]:
-                continue
-            ours, theirs = (elves(root, below) for root in roots)
+            ours, theirs = (elves(root, below) if root else {} for root in roots)
+            if what == "Stack":
+                self.donors(ours, theirs)
             if ours.keys() != theirs.keys():
                 self.fail(what, *roots, [f"ELF files: only measured {sorted(ours.keys() - theirs.keys())}, only the "
                                          f"twin's {sorted(theirs.keys() - ours.keys())}"])
@@ -479,16 +518,6 @@ class Check:
             dpdk = given[f"{side}Dpdk"]
             self.failures += [f"{path}: loaded, but the drivers compared are those of {dpdk or 'no DPDK'}"
                               for path in other_dpdk(loaded, dpdk)]
-
-        if given["debugBuild"]:
-            for name, path in elves(given["debugBuild"]).items():
-                library = os.path.join(given["measuredStack"], name)
-                differences, masked = compare(load(library), load(path), self.known, debug_build=True)
-                if differences:
-                    self.fail(f"debug build of {name}", library, path, differences)
-                else:
-                    print(f"same debug build of {name} {library} {path}")
-                    self.report(masked)
 
         if not coverage(load(twin))[2]:
             self.failures.append(f"{twin}: no line table covers main()")

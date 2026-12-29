@@ -218,10 +218,10 @@
                     open(path, "wb").write(data.replace(old, new))
                     PY
                     args=()
-                    for section in $(readelf -SW ${debugBuild}/lib/libdemikernel.so | sed -nE 's/^ *\[ *[0-9]+\] (\.debug_[a-z_]+) .*/\1/p'); do
+                    while read -r section; do
                       objcopy --dump-section "$section=$section.bin" ${debugBuild}/lib/libdemikernel.so scratch.so
                       args+=(--add-section "$section=$section.bin")
-                    done
+                    done < <(readelf -SW ${debugBuild}/lib/libdemikernel.so | sed -nE 's/^ *\[ *[0-9]+\] (\.debug_[^[:space:]]+) .*/\1/p')
                     [ ''${#args[@]} -gt 0 ] || { echo "the debug build has no debug sections" >&2; exit 1; }
                     objcopy "''${args[@]}" $lib
                     ''}
@@ -610,7 +610,13 @@
                   twinInputs = archiveInputs twin;
                   layoutPaths = lib.optionalString (measured ? unshifted || twin ? unshifted)
                     (builtins.toJSON (map layoutPaths [ measured twin ]));
-                  debugBuild = twin.backendLibs.debugBuild or "";
+                  debugBuild =
+                    let donor = twin.backendLibs.debugBuild or null; in
+                    assert lib.assertMsg
+                      (twin.backend != "demikernel" ||
+                      (lib.isDerivation donor && (!(twin ? unshifted) || donor != twin.unshifted.backendLibs.debugBuild)))
+                      "benchmarks-symbols: missing or unshifted Demikernel debug donor";
+                    orNone donor;
                 } ''
                 python3 -I ${./text-identity.py} test
                 python3 -I ${./text-identity.py} | tee $out
