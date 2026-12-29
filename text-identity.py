@@ -613,6 +613,11 @@ class Check:
             if any(len(set(roots)) != len(roots) for roots in zip(*self.line_references)):
                 raise ValueError("ambiguous roots in lineReferences")
             layouts = json.loads(given["layoutPaths"])
+            twin = layouts[1]
+            moved = {(root, old) for root, old in zip(twin["runtime"], twin["ordinary"], strict=True) if root != old}
+            different = moved.symmetric_difference(map(tuple, self.line_references))
+            if different:
+                raise ValueError(f"lineReferences disagree with layoutPaths: {sorted(different)}")
             self.known = StorePaths.layout(layouts, "runtime")
             self.donor_paths = None
             if given.get("debugBuild"):
@@ -893,9 +898,9 @@ class Tests(unittest.TestCase):
         support.mkdir()
         (support / "propagated-build-inputs").write_text(debug)
         check = Check(dict(program="app", measuredApp=self.root, twinApp=self.root,
-                           measuredInputs=old, twinInputs=str(self.root), layoutPaths=json.dumps([
-                               dict(runtime=[measured], replaced=[old]), dict(runtime=[twin], replaced=[debug])
-                           ])))
+                           measuredInputs=old, twinInputs=str(self.root), lineReferences=json.dumps([[twin, debug]]),
+                           layoutPaths=json.dumps([dict(runtime=[measured], ordinary=[old], replaced=[old]),
+                                                   dict(runtime=[twin], ordinary=[debug], replaced=[debug])])))
         self.assertIn(debug, check.archives[1])
         for size in (4, 8, 16):
             code = {path: self.immediate(path, size) for path in (measured, twin, old, debug, wrong)}
@@ -974,12 +979,15 @@ class Tests(unittest.TestCase):
 
     def test_donor_layout_paths(self):
         self.package("")
-        measured, graft, donor, old, debug = [f"/nix/store/{digit * 32}-demikernel-1.5.13" for digit in "12345"]
-        dpdk, debug_dpdk, replaced = [f"/nix/store/{digit * 32}-dpdk" for digit in "678"]
-        layouts = [dict(runtime=[measured, dpdk], donorRuntime=[measured, dpdk], replaced=[old, replaced]),
-                   dict(runtime=[graft, debug_dpdk], donorRuntime=[donor, debug_dpdk], replaced=[debug])]
+        measured, graft, donor, old, debug, old_donor = [f"/nix/store/{digit * 32}-demikernel-1.5.13" for digit in "123450"]
+        dpdk, debug_dpdk, replaced, old_dpdk = [f"/nix/store/{digit * 32}-dpdk" for digit in "6789"]
+        layouts = [dict(runtime=[measured, dpdk], donorRuntime=[measured, dpdk], ordinary=[old, replaced],
+                        replaced=[old, replaced]),
+                   dict(runtime=[graft, debug_dpdk], donorRuntime=[donor, debug_dpdk], ordinary=[debug, old_dpdk],
+                        replaced=[debug, old_dpdk, old_donor])]
         given = dict(program="app", measuredApp=self.root, twinApp=self.root, measuredInputs="", twinInputs="",
-                     measuredStack=measured, twinStack=graft, debugBuild=donor, layoutPaths=json.dumps(layouts))
+                     measuredStack=measured, twinStack=graft, debugBuild=donor, layoutPaths=json.dumps(layouts),
+                     lineReferences=json.dumps([[graft, debug], [debug_dpdk, old_dpdk]]))
         check = Check(given)
         for paths, right, wrong in ((check.known, graft, donor), (check.donor_paths, donor, graft)):
             with self.subTest(right=right):

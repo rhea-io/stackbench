@@ -660,10 +660,13 @@
                     unmoved = lib.optional (package.backend == "ntcp") package.unshifted.custom_dpdk
                       ++ lib.optionals (program == tablePrograms.masstree)
                         (lib.filter (input: lib.getName input == "jemalloc") package.unshifted.buildInputs);
+                    runtimeInputs = moved ++ unmoved;
                     stack = package.unshifted.backendLibs;
                     donor = stack.debugBuild or null;
                   in {
-                    runtime = map (input: "${package.shift input}") (moved ++ unmoved);
+                    # Pair each runtime path with its original output. `replaced` also includes other outputs and the donor.
+                    runtime = map (input: "${package.shift input}") runtimeInputs;
+                    ordinary = map (input: "${input}") runtimeInputs;
                     replaced = lib.concatMap (input: map (output: "${input.${output}}") input.outputs)
                       (moved ++ lib.optional (donor != null) donor);
                   } // lib.optionalAttrs (package.backend == "demikernel") {
