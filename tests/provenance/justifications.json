@@ -961,6 +961,13 @@
     }
    ]
   },
+  "TCP buffer memory thresholds (low/pressure/max)": {
+   "modes": ["native", "render"],
+   "text": "ntcp's own formula, called by the shim: the limit with which all of an owner's connections can have full buffers of the configured sizes, or else of the largest a connection can get, without memory pressure. A fixed default is too small for large buffers.",
+   "cites": [{"file": "stacks/ntcp/src/lib.rs", "regex": "^    network\\.tcp\\.max_buffer_bytes = limit;$"},
+             {"file": "stacks/ntcp/src/lib.rs", "regex": "^fn largest_buffers\\($"},
+             {"file": "launch/stacks/native.py", "regex": "max_connections=ntcp_connections\\(server\\.connections, server\\.buffers\\)"}]
+  },
   "frames received per service (SERVICE_RECEIVE_BUDGET)": {
    "modes": [
     "native",
