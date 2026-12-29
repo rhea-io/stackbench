@@ -67,6 +67,7 @@ NAME = HASH + 32
 # they came with the Rust toolchain, whose compiler_builtins also has compiler-rt's C functions, this one among them.
 NO_LINES = re.compile(r"\.(asm|s)$|^compiler_builtins-")
 COMPILER_RT = "-absvdi2.o"
+C_LANGUAGES = {value for name, value in ENUM_DW_LANG.items() if re.fullmatch(r"DW_LANG_C[0-9]*", name)}
 
 
 def is_elf(path):
@@ -528,11 +529,26 @@ class LineBounds:
             bisect.bisect_left(self.gaps, low) == bisect.bisect_left(self.gaps, high))
 
 
+def unreachable_ranges(symbols, proof):
+    """Match the compiler's C functions before aliases are collapsed into one extent per entry."""
+    for name, size in proof.items():
+        matches = [(a, n) for a, n, symbol in symbols if symbol == name]
+        if len(matches) != 1 or matches[0][1] != size:
+            raise ValueError(f"jemallocUnreachable: expected one {name} of size {size}, found {matches}")
+        start, _ = matches[0]
+        end = start + size
+        for a, n, symbol in symbols:
+            if symbol != name and a < end and (a >= start or a + n > start):
+                raise ValueError(f"jemallocUnreachable: {symbol} overlaps {name} at {start:#x}")
+        yield start, end, name
+
+
 class FunctionLines:
     """Keep coverage and optional per-function evidence without retaining all the decoded rows."""
 
-    def __init__(self, elf, functions, fingerprint, references=()):
+    def __init__(self, elf, functions, fingerprint, references=(), unreachable=()):
         self.entries, self.expected, self.spans, self.errors = set(), set(), [], []
+        self.unreachable = set()
         starts = [a for a, _, _ in functions]
         addresses = set(starts)
         ends = {a + size for a, size, _ in functions}
@@ -570,19 +586,37 @@ class FunctionLines:
                     self.errors.append(f"line sequence {low:#x}..{high:#x} outside executable sections")
                 elif high not in boundaries and high not in ends:
                     self.errors.append(f"line sequence {low:#x}..{high:#x} ends between function boundaries")
+            # A proved prologue can inherit a preceding row, but cannot have one of its own.
+            # Excuse only the statement list claiming this whole function, including its end.
+            row_starts.sort()
+            line_free = set()
+            for start, end, name in unreachable:
+                i = bisect.bisect_left(row_starts, start)
+                if i < len(row_starts) and row_starts[i] < end:
+                    raise ValueError(f"jemallocUnreachable: source line starts inside {name}")
+                if not any(a <= start and end <= b for a, b in ranges or ()):
+                    continue
+                if len(units) != 1 or start in self.unreachable:
+                    raise ValueError(f"jemallocUnreachable: ambiguous compilation unit for {name}")
+                attrs = units[0].get_top_DIE().attributes
+                language, producer = attrs.get("DW_AT_language"), attrs.get("DW_AT_producer")
+                if not (language and language.value in C_LANGUAGES and
+                        producer and producer.value.startswith(b"clang ")):
+                    raise ValueError(f"jemallocUnreachable: expected Clang C for {name}")
+                self.unreachable.add(start)
+                line_free.add(end)
             if bounds is None:
                 continue
             # A later, nested sequence may end earlier than the enclosing one.
             reached = list(itertools.accumulate((b for _, b in sequences), max))
             unreached = set()
-            for high in sorted(boundaries & ends):
+            for high in sorted((boundaries & ends) - line_free):
                 i = bisect.bisect_right(sequences, (high, high)) - 1
                 if i < 0 or reached[i] < high:
                     self.errors.append(f"no line sequence reaches function end {high:#x} in its compilation unit")
                     unreached.add(high)
 
             # A row in a different statement list cannot satisfy this program's claims.
-            row_starts.sort()
             bare = {a for a, b in sequences if a == b}
             fragments = None
             for low, high in bounds.intervals:
@@ -590,7 +624,7 @@ class FunctionLines:
                     self.expected.add(start)
                     end = start + size
                     i = bisect.bisect_left(row_starts, start)
-                    if end in unreached or (i < len(row_starts) and row_starts[i] < end):
+                    if end in line_free or end in unreached or (i < len(row_starts) and row_starts[i] < end):
                         continue
                     # Go can mark only the end of a stub, with no sequence covering its bytes.
                     if end in bare:
@@ -605,11 +639,14 @@ class FunctionLines:
                         if (start, end) in fragments:
                             continue
                     missing.append(f"no source line starts inside {name} at {start:#x} in its compilation unit")
+        for start, _, name in unreachable:
+            if start not in self.unreachable:
+                raise ValueError(f"jemallocUnreachable: no compilation unit for {name}")
         self.errors.extend(missing)
         self.signatures = [(size, name, h.digest()) for (_, size, name), h in zip(functions, hashes)]
 
 
-def coverage(elf, required=(), reference=None, line_references=()):
+def coverage(elf, required=(), reference=None, line_references=(), unreachable=None):
     """The share of function bytes with a source line, functions with none, and failures of correspondence."""
     functions = elf.functions(required)
     if not functions:
@@ -618,7 +655,8 @@ def coverage(elf, required=(), reference=None, line_references=()):
     if not lines or not lines["sh_size"]:
         return 0, [], ["the twin has no line table"]
 
-    rows = FunctionLines(elf, functions, reference is not None, line_references)
+    proved = list(unreachable_ranges(elf.function_symbols, unreachable)) if unreachable else ()
+    rows = FunctionLines(elf, functions, reference is not None, line_references, proved)
     merged = []
     for low, high in sorted(rows.spans):
         if merged and low <= merged[-1][1]:
@@ -638,6 +676,8 @@ def coverage(elf, required=(), reference=None, line_references=()):
             low, high = merged[index]
             count += min(high, address + size) - max(low, address)
             index += 1
+        if address in rows.unreachable:
+            count = 0  # Never credit spans carried over from an earlier function.
         covered += count
         if not count:
             without.append((size, name))
@@ -739,6 +779,30 @@ def layout_moves(layout, providers):
     return moved
 
 
+def jemalloc_unreachable(given, dependencies):
+    """The Clang Masstree build supplies proof for one exact debug dependency."""
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("jemallocUnreachable: duplicate key")
+        return fields
+
+    with open(given["jemallocUnreachable"]) as file:
+        proof = json.load(file, object_pairs_hook=unique)
+    if not isinstance(proof, dict) or proof.keys() != {"library", "functions"}:
+        raise ValueError("jemallocUnreachable: expected library and functions")
+    library, functions = proof["library"], proof["functions"]
+    if (given["program"] != "mtd" or not isinstance(library, str) or library != os.path.realpath(library)
+            or library not in {root + "/lib/libjemalloc.so.2" for _, root in dependencies.values()}):
+        raise ValueError(f"jemallocUnreachable: expected Masstree's debug dependency, got {library}")
+    if not isinstance(functions, dict) or not functions:
+        raise ValueError("jemallocUnreachable: expected a nonempty function map")
+    for name, size in functions.items():
+        if not re.fullmatch(r"[A-Za-z_]\w*", name, re.ASCII) or type(size) is not int or size <= 0:
+            raise ValueError(f"jemallocUnreachable: invalid C function or size: {name} {size}")
+    return {library: functions}
+
+
 class Check:
     def __init__(self, given):
         self.given, self.failures, self.seen = given, [], set()
@@ -805,6 +869,7 @@ class Check:
                     if self.dependencies.setdefault(root, (measured, twin)) != (measured, twin):
                         raise ValueError(f"ambiguous dependency pair for {root}")
 
+        self.unreachable = jemalloc_unreachable(given, self.dependencies) if "jemallocUnreachable" in given else {}
         if given["layoutPaths"] and any(layout.get("fixedDpdkInputs") for layout in layouts):
             self.fixed_dpdk = given["measuredDpdk"], given["twinDpdk"]
             shifts = [dict(zip(layout["ordinary"], layout["runtime"], strict=True)) for layout in layouts]
@@ -871,7 +936,8 @@ class Check:
             reference = ordinary_path(twin, self.line_references)
             if self.known.numbered and twin == self.programs[1][0] and not reference:
                 differences.append("no ordinary line reference for the numbered program")
-            share, without, missing = coverage(theirs, required, reference, self.line_references)
+            proof = self.unreachable.pop(twin, None) if not direct else None
+            share, without, missing = coverage(theirs, required, reference, self.line_references, proof)
             differences.extend(missing)
             if differences:
                 self.fail(label, measured, twin, differences)
@@ -880,6 +946,8 @@ class Check:
                 print(f"same {label} {measured} {twin} .text={text} lines={100 * share:.1f}%")
                 if without:
                     print(f"  {len(without)} functions without lines, the largest: {' '.join(without[:8])}")
+                if proof:
+                    print(f"  {len(proof)} unreachable jemalloc C functions counted as uncovered")
         paths = measured, twin
         return [(*edge, paths) for edge in self.needed(label, both, paths)]
 
@@ -952,6 +1020,8 @@ class Check:
             todo += self.pair(*pair, direct=True)
         while todo:
             todo += self.pair(*todo.pop(0))
+        for library in self.unreachable:
+            self.failures.append(f"jemallocUnreachable: debug dependency not compared: {library}")
         for side, loaded in zip(("measured", "twin"), zip(*self.seen)):
             dpdk = given[f"{side}Dpdk"]
             self.failures += [f"{path}: loaded, but the drivers compared are those of {dpdk or 'no DPDK'}"
