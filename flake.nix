@@ -350,7 +350,10 @@
             # unstripped, for perf's symbol, srcline and inline views. The code is this tree's: no
             # optimisation level, frame pointers, sibling-call or profiling switch differs (call
             # stacks come from LBR, perf record --call-graph lbr, so no frame pointers are needed).
-            # The twin is a separate libs, so this tree's sources and derivations do not change.
+            # To match the twin's code generation, measured Clang 19 builds use
+            # -gline-tables-only for H2O's picotls.c (Release only) and evalsync's C++
+            # library (built as Release for both Release and RelWithDebInfo benchmarks).
+            # Fixup strips the line tables except for H2O on IX, where the linker does.
             # PCs of a record on the measured build resolve through it only if the code is the
             # same bytes: tests.text-identity (textIdentity) compares them. -march=native: both
             # sides must be built on the same host.
