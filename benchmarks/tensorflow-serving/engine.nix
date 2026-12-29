@@ -372,6 +372,7 @@ let
           mkdir -p "$dir"
           echo "{\"io\": \"loopback-pair\", \"address\": \"198.18.0.1\", \"owners\": $owners,
             \"peer\": \"198.18.0.2\", \"prefix_len\": 24, \"mtu\": 1500, \"max_connections\": 256,
+            \"rmem_max\": 212992, \"wmem_max\": 212992,
             \"status\": \"$dir/status.json\"}" > "$dir/ntcp.json"
           NTCP_MUX_CONFIG=$dir/ntcp.json ./ntcp-stop "$owners" "$dir/stats.json" > "logs/$owners.log" 2>&1 &
           pid=$!
