@@ -678,7 +678,20 @@ class Check:
             if interpreter:
                 paths.append(os.path.dirname(interpreter))
             self.fallback.append((first, paths))
-        self.archives = [layers(given[f"{side}Inputs"].split()) for side in ("measured", "twin")]
+        inputs = [given[f"{side}Inputs"].split() for side in ("measured", "twin")]
+        self.archives = [layers(paths) for paths in inputs]
+        # Only the explicit input lists correspond by position. Propagation and joins can change
+        # the order or omit a provider entirely, so take their pairs from the package graph.
+        pairs = [*zip(*inputs, strict=True), *json.loads(given.get("dependencyPairs", "[]"))]
+        pairs += [(given["measured" + key], given["twin" + key]) for key in ("Stack", "Dpdk")
+                  if given.get("measured" + key) and given.get("twin" + key)]
+        self.dependencies = {}
+        for measured, twin in pairs:
+            if measured != twin:
+                for root in (measured, twin):
+                    if self.dependencies.setdefault(root, (measured, twin)) != (measured, twin):
+                        raise ValueError(f"ambiguous dependency pair for {root}")
+        self.replaced = set()
         self.line_references = ()
         if given["layoutPaths"]:
             self.line_references = json.loads(given.get("lineReferences") or "[]")
@@ -686,6 +699,7 @@ class Check:
             if any(len(set(roots)) != len(roots) for roots in zip(*self.line_references)):
                 raise ValueError("ambiguous roots in lineReferences")
             layouts = json.loads(given["layoutPaths"])
+            self.replaced = {root for layout in layouts for root in layout["replaced"]}
             twin = layouts[1]
             moved = {(root, old) for root, old in zip(twin["runtime"], twin["ordinary"], strict=True) if root != old}
             different = moved.symmetric_difference(map(tuple, self.line_references))
@@ -710,8 +724,25 @@ class Check:
         for reason, count in masked.items():
             print(f"masked {count} {reason}")
 
+    def dependency_error(self, measured, twin):
+        """A dependency from either side of a paired input must resolve to the corresponding file on both."""
+        for path in (measured, twin):
+            for root in (path, *map(str, Path(path).parents)):
+                if root in self.replaced:
+                    return f"dependency resolves to an unshifted package: {root}"
+                pair = self.dependencies.get(root)
+                if pair:
+                    expected = tuple(package + path[len(root):] for package in pair)
+                    if (measured, twin) != expected:
+                        return f"expected dependency pair {expected[0]} and {expected[1]}"
+        return None
+
     def pair(self, label, measured, twin, direct=False):
         """Compares one pair, and returns what both need: [(name, measured, twin)]."""
+        # Both DT_NEEDED and LD_PRELOAD arrive here as real paths, including ones already seen directly.
+        if not direct and (error := self.dependency_error(measured, twin)):
+            self.fail(label, measured, twin, [error])
+            return []
         if (measured, twin) in self.seen:
             return []
         self.seen.add((measured, twin))
