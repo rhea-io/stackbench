@@ -68,6 +68,7 @@ NAME = HASH + 32
 NO_LINES = re.compile(r"\.(asm|s)$|^compiler_builtins-")
 COMPILER_RT = "-absvdi2.o"
 C_LANGUAGES = {value for name, value in ENUM_DW_LANG.items() if re.fullmatch(r"DW_LANG_C[0-9]*", name)}
+CXX_LANGUAGES = {value for name, value in ENUM_DW_LANG.items() if name.startswith("DW_LANG_C_plus_plus")}
 
 
 def is_elf(path):
@@ -90,15 +91,92 @@ def range_list(unit, offset):
             yield (origin + entry.begin_offset) & mask, (origin + entry.end_offset) & mask
 
 
-def split_fragments(units, row_starts):
-    """Ranges of split subprograms with a source row at a sibling's entry."""
+def subprogram_ranges(units):
     for unit in units:
         for die in unit.iter_DIEs():
-            if die.tag != "DW_TAG_subprogram" or "DW_AT_ranges" not in die.attributes:
+            if die.tag != "DW_TAG_subprogram":
                 continue
-            parts = [(a, b) for a, b in range_list(unit, die.attributes["DW_AT_ranges"].value) if 1 < a < b]
-            if len(parts) > 1 and any(a in row_starts for a, _ in parts):
-                yield from parts
+            attrs = die.attributes
+            if "DW_AT_ranges" in attrs:
+                yield die, list(range_list(unit, attrs["DW_AT_ranges"].value))
+            elif "DW_AT_low_pc" in attrs and "DW_AT_high_pc" in attrs:
+                start, high = attrs["DW_AT_low_pc"].value, attrs["DW_AT_high_pc"]
+                yield die, [(start, high.value if high.form.startswith("DW_FORM_addr") else start + high.value)]
+
+
+def split_fragments(units, row_starts):
+    """Ranges of split subprograms with a source row at a sibling's entry."""
+    for _, ranges in subprogram_ranges(units):
+        parts = [(a, b) for a, b in ranges if 1 < a < b]
+        if len(parts) > 1 and any(a in row_starts for a, _ in parts):
+            yield from parts
+
+
+def matches_linkage(unit, die, name, *, required):
+    """Check the subprogram, its declaration and abstract instance, without guessing from short names."""
+    seen, pending = set(), [die]
+    while pending:
+        die = pending.pop()
+        if die.tag != "DW_TAG_subprogram" or die.cu is not unit or die.offset in seen:
+            return False
+        seen.add(die.offset)
+        for key in ("DW_AT_linkage_name", "DW_AT_MIPS_linkage_name"):
+            if key in die.attributes:
+                if die.attributes[key].value != name:
+                    return False
+                required = False
+        for key in ("DW_AT_abstract_origin", "DW_AT_specification"):
+            if key in die.attributes:
+                pending.append(die.get_DIE_from_attribute(key))
+    return not required
+
+
+def resumes_unwind(unit, die, end):
+    """The split function itself must call _Unwind_Resume at the very end of the cold fragment."""
+    calls = [child for child in die.iter_children() if child.tag == "DW_TAG_call_site"
+             and "DW_AT_call_return_pc" in child.attributes and child.attributes["DW_AT_call_return_pc"].value == end]
+    if len(calls) != 1 or calls[0].cu is not unit or "DW_AT_call_origin" not in calls[0].attributes:
+        return False
+    if not calls[0].attributes["DW_AT_call_return_pc"].form.startswith("DW_FORM_addr"):
+        return False
+    origin = calls[0].get_DIE_from_attribute("DW_AT_call_origin")
+    return matches_linkage(unit, origin, b"_Unwind_Resume", required=True)
+
+
+def gcc_cleanups(units, ranges, symbols, row_starts, gaps):
+    """Prove only exact hot/cold pairs in a single GCC C++ CU, before collapsing any symbol aliases."""
+    if not gaps or len(units) != 1:
+        return
+    unit, = units
+    attrs = unit.get_top_DIE().attributes
+    language, producer = attrs.get("DW_AT_language"), attrs.get("DW_AT_producer")
+    if not (language and language.value in CXX_LANGUAGES and producer and re.match(rb"GNU C\+\+\d* ", producer.value)):
+        return
+    subprograms = None
+    for start, (end, name) in gaps.items():
+        base = name.removesuffix(".cold")
+        matches = [(a, a + n) for a, n, symbol in symbols if symbol == base and n]
+        if not base or len(matches) != 1:
+            continue
+        hot, = matches
+        if hot[0] not in row_starts:
+            continue
+        parts = [(start, end), hot]
+        if not all(any(a <= low and high <= b for a, b in ranges) for low, high in parts):
+            continue
+        # Reject aliases (even unsized ones), nested functions and overlaps from the left.
+        if any(sum(a < high and (a >= low or a + n > low) for a, n, _ in symbols) != 1 for low, high in parts):
+            continue
+        if subprograms is None:
+            subprograms = list(subprogram_ranges(units))
+        owners = [(die, spans) for die, spans in subprograms
+                  if any(a < high and low < b for a, b in spans for low, high in parts)]
+        if len(owners) != 1 or sorted(owners[0][1]) != sorted(parts):
+            continue
+        die, _ = owners[0]
+        # GCC can omit linkage names for local C++ entities, including lambdas.
+        if matches_linkage(unit, die, base.encode(), required=False) and resumes_unwind(unit, die, end):
+            yield (start, end), hot
 
 
 def go_stub(units, program, start, end, name):
@@ -242,7 +320,7 @@ class Elf:
                 yield low, high
 
     @staticmethod
-    def line_rows(program, sequences, errors=None, bounds=None):
+    def line_rows(program, sequences, errors=None, bounds=None, empty=None):
         """Credit positive rows only once their entire sequence has been checked."""
         entries = program.get_entries()
         first = int(program["version"] < 5)
@@ -265,6 +343,9 @@ class Elf:
             if any(a.address > b.address for a, b in itertools.pairwise(rows)):
                 errors.append(f"line sequence at {low:#x} has decreasing addresses")
                 continue
+            # A final zero-width row can sit exactly at the start of an otherwise line-free fragment.
+            if empty is not None and (low == high or rows[-2].address == high):
+                empty.add(high)
             # Ignore zero-width rows, but keep Go's bare end marker for a line-free assembly stub.
             if low == high and len(rows) > 1:
                 continue
@@ -548,7 +629,8 @@ class FunctionLines:
 
     def __init__(self, elf, functions, fingerprint, references=(), unreachable=()):
         self.entries, self.expected, self.spans, self.errors = set(), set(), [], []
-        self.unreachable = set()
+        self.unreachable, self.cleanups = set(), {}
+        claims, all_sequences, empty, owners = [], [], set(), {}
         starts = [a for a, _, _ in functions]
         addresses = set(starts)
         ends = {a + size for a, size, _ in functions}
@@ -559,7 +641,7 @@ class FunctionLines:
         for ranges, directories, program, units in elf.line_tables():
             sequences, names, row_starts, spans = [], {}, [], []
             bounds = LineBounds(ranges, starts, furthest) if ranges is not None else None
-            for low, high, index, line, column in elf.line_rows(program, sequences, self.errors, bounds):
+            for low, high, index, line, column in elf.line_rows(program, sequences, self.errors, bounds, empty):
                 row_starts.append(low)
                 if low in addresses:
                     self.entries.add(low)
@@ -576,6 +658,7 @@ class FunctionLines:
                 else:
                     spans.append([low, high])
             self.spans.extend(spans)
+            all_sequences.extend(sequences)
 
             # A cold fragment can start late. Its sequence must still end on an independent boundary.
             # Go splits one range into functions, GCC can span multiple ranges with a single sequence.
@@ -607,30 +690,34 @@ class FunctionLines:
                 line_free.add(end)
             if bounds is None:
                 continue
+            claims.append(ranges)
             # A later, nested sequence may end earlier than the enclosing one.
             reached = list(itertools.accumulate((b for _, b in sequences), max))
             unreached = set()
-            for high in sorted((boundaries & ends) - line_free):
+            for high in (boundaries & ends) - line_free:
                 i = bisect.bisect_right(sequences, (high, high)) - 1
                 if i < 0 or reached[i] < high:
-                    self.errors.append(f"no line sequence reaches function end {high:#x} in its compilation unit")
                     unreached.add(high)
 
             # A row in a different statement list cannot satisfy this program's claims.
             bare = {a for a, b in sequences if a == b}
-            fragments = None
+            fragments, gaps, absent = None, {}, {}
             for low, high in bounds.intervals:
                 for start, size, name in functions[bisect.bisect_left(starts, low):bisect.bisect_left(starts, high)]:
                     self.expected.add(start)
                     end = start + size
                     i = bisect.bisect_left(row_starts, start)
-                    if end in line_free or end in unreached or (i < len(row_starts) and row_starts[i] < end):
+                    if end in line_free or (i < len(row_starts) and row_starts[i] < end):
                         continue
-                    # Go can mark only the end of a stub, with no sequence covering its bytes.
-                    if end in bare:
-                        i = bisect.bisect_left(sequences, (end,)) - 1
-                        if (i < 0 or reached[i] <= start) and go_stub(units, program, start, end, name):
+                    i = bisect.bisect_left(sequences, (end,)) - 1
+                    if i < 0 or reached[i] <= start:
+                        # Go can mark only the end of a stub, with no sequence covering its bytes.
+                        if end in bare and go_stub(units, program, start, end, name):
                             continue
+                        if name.endswith(".cold"):
+                            gaps[start] = end, name
+                    if end in unreached:
+                        continue
                     # With no row starting inside, a span covering the whole fragment must
                     # come from one earlier row. Only then walk the CU's subprogram DIEs.
                     if name.endswith(".cold") and any(a < start and end <= b for a, b in spans):
@@ -638,15 +725,33 @@ class FunctionLines:
                             fragments = set(split_fragments(units, set(row_starts)))
                         if (start, end) in fragments:
                             continue
-                    missing.append(f"no source line starts inside {name} at {start:#x} in its compilation unit")
+                    absent[start] = name
+            for (start, end), hot in gcc_cleanups(units, ranges, elf.function_symbols, row_starts, gaps):
+                unreached.discard(end)
+                absent.pop(start, None)
+                self.cleanups[start] = end - start
+                owners[start] = ranges, hot
+            self.errors.extend(f"no line sequence reaches function end {high:#x} in its compilation unit"
+                               for high in sorted(unreached))
+            missing.extend(f"no source line starts inside {name} at {start:#x} in its compilation unit"
+                           for start, name in absent.items())
+        # Other statement lists can precede or follow the owner. Even their zero-line sequences conflict.
+        for start, (owner, hot) in owners.items():
+            end = start + self.cleanups[start]
+            if (any(a < end and start < b for a, b in all_sequences) or any(start <= pc <= end for pc in empty)
+                    or any(a < high and low < b for ranges in claims if ranges is not owner
+                           for a, b in ranges for low, high in ((start, end), hot))):
+                self.errors.append(f"conflicting sequence or CU for GCC exception cleanup at {start:#x}")
+                self.entries.discard(start)
         for start, _, name in unreachable:
             if start not in self.unreachable:
                 raise ValueError(f"jemallocUnreachable: no compilation unit for {name}")
         self.errors.extend(missing)
-        self.signatures = [(size, name, h.digest()) for (_, size, name), h in zip(functions, hashes)]
+        self.signatures = [(size, name, h.digest(), start in self.cleanups)
+                           for (start, size, name), h in zip(functions, hashes)]
 
 
-def coverage(elf, required=(), reference=None, line_references=(), unreachable=None):
+def coverage(elf, required=(), reference=None, line_references=(), unreachable=None, *, cleanups=None):
     """The share of function bytes with a source line, functions with none, and failures of correspondence."""
     functions = elf.functions(required)
     if not functions:
@@ -676,8 +781,8 @@ def coverage(elf, required=(), reference=None, line_references=(), unreachable=N
             low, high = merged[index]
             count += min(high, address + size) - max(low, address)
             index += 1
-        if address in rows.unreachable:
-            count = 0  # Never credit spans carried over from an earlier function.
+        if address in rows.unreachable or address in rows.cleanups:
+            count = 0  # Never credit carried or conflicting spans to a line-free function.
         covered += count
         if not count:
             without.append((size, name))
@@ -706,10 +811,14 @@ def coverage(elf, required=(), reference=None, line_references=(), unreachable=N
                            f"{covered}/{total - startup} function bytes ({expected} functions, {code} bytes in units)")
     if reference is not None:
         original = load(reference)
-        want = FunctionLines(original, original.functions(required), True).signatures
+        ordinary = FunctionLines(original, original.functions(required), True)
+        differences.extend(f"{reference}: {error}" for error in ordinary.errors[:5])
+        want = ordinary.signatures
         if want != rows.signatures:
             first = next((a[1] for a, b in zip(want, rows.signatures) if a != b), "function count")
             differences.append(f"function-relative source lines differ from {reference} at {first}")
+    if cleanups is not None:
+        cleanups.update(rows.cleanups)
     return covered / total, [name for _, name in sorted(without, reverse=True)], differences
 
 
@@ -937,7 +1046,9 @@ class Check:
             if self.known.numbered and twin == self.programs[1][0] and not reference:
                 differences.append("no ordinary line reference for the numbered program")
             proof = self.unreachable.pop(twin, None) if not direct else None
-            share, without, missing = coverage(theirs, required, reference, self.line_references, proof)
+            cleanups = {}
+            share, without, missing = coverage(theirs, required, reference, self.line_references, proof,
+                                               cleanups=cleanups)
             differences.extend(missing)
             if differences:
                 self.fail(label, measured, twin, differences)
@@ -948,6 +1059,9 @@ class Check:
                     print(f"  {len(without)} functions without lines, the largest: {' '.join(without[:8])}")
                 if proof:
                     print(f"  {len(proof)} unreachable jemalloc C functions counted as uncovered")
+                if cleanups:
+                    print(f"  GCC C++ exception cleanups: {len(cleanups)} fragments, "
+                          f"{sum(cleanups.values())} bytes uncovered")
         paths = measured, twin
         return [(*edge, paths) for edge in self.needed(label, both, paths)]
 
