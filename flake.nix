@@ -561,6 +561,7 @@
               map (package: { name = nameOf package; tree = patched package; }) built
               ++ lib.optional (rustSourcesOf ? ${stack}) { name = "rust"; tree = rustSourcesOf.${stack}; }
               ++ lib.optionals (stack == "gvisor") [
+                { name = "gvisor-cgo"; tree = "${named "gvisor"}/share/gvisor-cgo"; }
                 {
                   name = "go";
                   tree = pkgs.runCommand "go-sources" { } ''
