@@ -31,6 +31,9 @@ let
     chmod +x $out/bin/ld{,.lld}
   '';
 
+  # Native's debug hook sets dontStrip in the shell. Export it to record() in debug kits only, keeping measured kit.sh unchanged.
+  debugKit = package: lib.any (flag: lib.elem flag [ "-g" "-gline-tables-only" ]) (package.stdenv.cc.nixSupport.cc-cflags or [ ]);
+
   # The package's own build as far as its links, with the package's store path as its $out: the compiler's seed, the
   # RUNPATHs and the paths compiled in are the package's. Nothing is compiled for a package without an ELF file to load.
   # (.out: overrideAttrs of another output, libevent-mux's "dev", would give that output, which is the ordinary one here.)
@@ -44,7 +47,7 @@ let
       (pkgs.writeText "kit.sh" ''
         kit=$out
         export out=$ordinary
-        source $stdenv/setup
+        source $stdenv/setup${lib.optionalString (debugKit package) "\nexport dontStrip"}
         phases="''${prePhases[*]:-} unpackPhase patchPhase ''${preConfigurePhases[*]:-} configurePhase ''${preBuildPhases[*]:-} buildPhase"
         if ${tool} any $ordinary ${program}; then genericBuild; fi
         ${tool} kit $ordinary ${program} $kit
