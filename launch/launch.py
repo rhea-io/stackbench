@@ -155,7 +155,8 @@ def launch(cell, text, root=Path("/")):
             f"serves with 1 thread there, on the process's own CPU, not {len(cpus)}")
     require(name not in stacks.DPDK or nic["driver"] in stacks.NICS,
             f"no DPDK stack is known to run on a NIC of {nic['driver']} (only {', '.join(stacks.NICS)})")
-    most, why = native.connection_limit(name, app.listen_backlog, given["connections"]) or (given["connections"], "")
+    most, why = (native.connection_limit(name, app.listen_backlog, given["connections"], buffers)
+                 or (given["connections"], ""))
     require(given["connections"] <= most, f"{given['connections']} connections, more than {most} ({why})")
     own = app.hugepages(name, given, len(cpus))
     check_hugepages(name, stack.hugepages(given), own, root)

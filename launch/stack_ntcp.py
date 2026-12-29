@@ -7,8 +7,8 @@ process starts on the owners' alone. The application reports through evalsync on
 from listen(), so its readiness needs no look at the status file.
 
 Its rings hold 1,024 frames each way, a frame of any MTU in one buffer (dpdk.rs mbuf_room()). An owner keeps up to 9,671
-received frames there (3/4 of its rx_frame_budget), 13 MiB at MTU 1500 and 82 at 9000, and copies more. Its connections
-share 256 MiB for what they hold, under pressure from 171 MiB on (lib.rs GroupMemory), which no configuration changes.
+received frames there (3/4 of its rx_frame_budget), 13 MiB at MTU 1500 and 82 at 9000, and copies more. ntcp limits what
+its connections hold to twice what all of ntcp.json's "max_connections" take with full buffers (lib.rs build()).
 
 "retransmits" is this module as a program (COUNT), the live tests' own reader (native.snapshot()): each owner copies its
 counts once, in its next drive, with no lock to wait for and no I/O (status.rs "Snapshots"). The status writer does the
