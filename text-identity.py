@@ -10,8 +10,9 @@ shared object these need (DT_NEEDED, transitively, resolved the loader's way). A
                                                         that the twin's line tables cover
   shared LABEL FILE                                     one store file on both sides, not built by either
 
-Not compared, because the builds may differ in it: data, symbols, .eh_frame, .comment, notes. A store path in data has
-another hash of the same length in the twin; one of another length would move what follows it, and with that addresses.
+Function symbols must agree in name, address and size, including aliases. Intel IPsec MB strips the measured library
+on install, so only its exports can be checked. Data, other symbols, .eh_frame, .comment and notes can differ.
+A store path in data has another hash of the same length in the twin. A different length would move what follows it.
 
 What this cannot see is a failure too, not a match: an executable segment without a section of code (a file without
 section headers), a wrapper it cannot read, a DPDK that is loaded but is not the one whose drivers are compared.
@@ -58,6 +59,7 @@ sources = os.environ.get("symbolsSources", str(Path(__file__).with_name("symbols
 source_name = runpy.run_path(sources)["source_name"]
 
 EXECINSTR, ALLOC, PF_X = 0x4, 0x2, 0x1
+IPSEC_MB = re.compile(r"/nix/store/[0-9a-z]{32}-intel-ipsec-mb-1\.5/lib/libIPSec_MB\.so\.1\.5\.0")
 HASH = len("/nix/store/")
 NAME = HASH + 32
 # Objects without a line table in a static library: their source's language has none (an ELF's file symbol names it), or
@@ -100,7 +102,10 @@ class Elf:
 
     @cached_property
     def function_symbols(self):
-        table = self.elf.get_section_by_name(".symtab")
+        return self.function_symbols_in(".symtab")
+
+    def function_symbols_in(self, section):
+        table = self.elf.get_section_by_name(section)
         if not table:
             return []
         types = {"STT_FUNC", "STT_GNU_IFUNC"}
@@ -108,7 +113,9 @@ class Elf:
         if self.elf["e_ident"]["EI_OSABI"] in ("ELFOSABI_LINUX", "ELFOSABI_SYSV"):
             types.add("STT_LOOS")
         return [(s["st_value"], s["st_size"], s.name) for s in table.iter_symbols()
-                if s["st_info"]["type"] in types and s["st_shndx"] != "SHN_UNDEF"]
+                if s["st_info"]["type"] in types and s["st_shndx"] != "SHN_UNDEF"
+                and (section != ".dynsym" or (s["st_info"]["bind"] in ("STB_GLOBAL", "STB_WEAK")
+                                              and s["st_other"]["visibility"] in ("STV_DEFAULT", "STV_PROTECTED")))]
 
     def functions(self, required=()):
         """One extent per entry, with a stable name independent of symbol order."""
@@ -394,6 +401,31 @@ def compare(measured, twin, known=StorePaths(), debug_build=False):
             masked[f"{name}: {reason}"] += 1
             at = first_difference(ours, theirs, end)
     return differences, masked
+
+
+def function_differences(measured, twin, allow_stripped=False):
+    """Compare every (address, size, name), including shorter and zero-sized aliases, independent of table order."""
+    def first(symbols):
+        address, size, name = min(symbols)
+        return f"{name} at {address:#x} (size {size:#x})"
+
+    table = ".symtab"
+    ours, theirs = set(measured.function_symbols), set(twin.function_symbols)
+    if not theirs:
+        return ["the twin has no function symbols in .symtab"]
+    if not ours:
+        if not allow_stripped or measured.elf.get_section_by_name(table) is not None:
+            return ["the measured build has no function symbols in .symtab"]
+        # intel-ipsec-mb uses install -s on the measured side only (flake.nix, ipsecMbLineTables).
+        table = ".dynsym"
+        ours, exports = (set(elf.function_symbols_in(table)) for elf in (measured, twin))
+        if not any(size for _, size, _ in ours):
+            return ["the stripped measured build has no sized function exports in .dynsym"]
+        if missing := exports - theirs:
+            return [f"the twin's .symtab lacks exported function {first(missing)}"]
+        theirs = exports
+    return [f"{table}: function {first(only)} only in the {side}"
+            for side, only in (("measured build", ours - theirs), ("twin", theirs - ours)) if only]
 
 
 def ordinary_path(path, references):
@@ -706,6 +738,8 @@ class Check:
         else:
             self.compared += 1
             differences, _ = compare(ours, theirs, self.known)
+            ipsec = label == "libIPSec_MB.so.1" and all(IPSEC_MB.fullmatch(str(p)) for p in (measured, twin))
+            differences.extend(function_differences(ours, theirs, allow_stripped=ipsec))
             required = []
             if twin == self.programs[1][0] or theirs.executable():
                 required.append("main")
