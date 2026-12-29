@@ -92,7 +92,9 @@ def compared(twin, identity, runtime):
             raise ValueError(f"malformed text-identity record: {line}")
         label, measured, path = match.groups()
         elf = Path(path).resolve(strict=True)
-        if path == measured or not packages.intersection(elf.parents):
+        # Check.pair compares direct inputs even when both paths resolve to the same ELF.
+        direct = label.startswith(("bin/", "stack/", "dpdk/lib/"))
+        if (path == measured and not direct) or not packages.intersection(elf.parents):
             raise ValueError(f"{path} is not a compared ELF of {twin}")
         if label.startswith("bin/"):
             if Path(label).parent != Path("bin") or (Path(twin) / label).resolve(strict=True) != elf:

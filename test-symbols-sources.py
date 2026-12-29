@@ -34,9 +34,9 @@ class Tests(unittest.TestCase):
         self.moves = self.root / "moves"
         self.moves.touch()
 
-    def compile(self, *flags):
+    def compile(self, *flags, output=None):
         subprocess.run(["cc", *flags, "-fdebug-prefix-map=" + str(self.c.parent) + "=/build/source",
-                        self.c, "-o", self.elf], check=True)
+                        self.c, "-o", output or self.elf], check=True)
 
     def check(self, error=None):
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
@@ -100,8 +100,34 @@ class Tests(unittest.TestCase):
         self.compile("-g")
         self.check("no source lines")
 
+    def test_direct_comparisons(self):
+        self.compile("-g")
+        runtime = self.elf.parent.parent
+        daemon, driver = runtime / "stack/bin/daemon", runtime / "dpdk/lib/driver.so"
+        wrapped = self.root / "measured/bin/.app-wrapped"
+        for path in (daemon, driver, wrapped):
+            path.parent.mkdir(parents=True)
+        daemon.write_bytes(self.elf.read_bytes())
+        self.compile("-g", "-shared", "-fPIC", output=driver)
+        wrapped.write_bytes(self.elf.read_bytes())
+        wrapped.with_name("app").write_text(f'exec "{wrapped}" "$@"\n')
+        check = runpy.run_path(str(Path(__file__).with_name("text-identity.py")))["Check"]
+        for measured in (runtime, wrapped.parent.parent):
+            given = dict(program="app", debugBuild="", layoutPaths="", measuredApp=str(measured), twinApp=str(runtime))
+            for side in ("measured", "twin"):
+                given[side + "Stack"] = str(runtime / "stack")
+                given[side + "Dpdk"] = str(runtime / "dpdk")
+                given[side + "Inputs"] = ""
+            with self.identity.open("w") as report, redirect_stdout(report):
+                self.assertEqual(check(given).run(), [])
+            self.assertEqual(sources["compared"](self.twin, self.identity, self.runtime), [self.elf, daemon, driver])
+            self.check()
+
     def test_wrong_report(self):
         self.compile("-g")
+        self.identity.write_text(self.row + f"same lib.so {self.elf} {self.elf} .text=abc\n")
+        with self.assertRaisesRegex(ValueError, "not a compared ELF"):
+            self.check()
         for report in ("", "shared bin/app /unrelated\n", "same bin/app malformed\n"):
             self.identity.write_text(report)
             with self.assertRaises(ValueError):

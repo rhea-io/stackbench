@@ -527,7 +527,7 @@ class Check:
     def run(self):
         given = self.given
         (measured, _, preloads), (twin, _, twin_preloads) = self.programs
-        direct = [(os.path.relpath(measured, given["measuredApp"]), measured, twin)]
+        direct = [(os.path.relpath(twin, given["twinApp"]), measured, twin)]
         assert len(preloads) == len(twin_preloads), "the wrappers preload different objects"
         todo = [(os.path.basename(path), os.path.realpath(path), os.path.realpath(other))
                 for path, other in zip(preloads, twin_preloads)]
