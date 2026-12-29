@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 identity = runpy.run_path(str(Path(__file__).resolve().parents[2] / "text-identity.py"))
 load = identity["load"]
@@ -25,6 +26,71 @@ def compile_elf(path, source, *flags):
 def objcopy(source, dest, *args):
     dest.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["objcopy", *args, source, dest], check=True)
+
+
+class Dependencies(unittest.TestCase):
+    measured, twin, shared = [f"/nix/store/{digit * 32}-jemalloc-5.3.0" for digit in "123"]
+    name = "libjemalloc.so.2"
+
+    def setUp(self):
+        # Only the loader search paths need an ELF. Use the running interpreter.
+        exe = Path("/proc/self/exe").resolve()
+        self.given = dict(program=exe.name, measuredApp=str(exe.parents[1]), twinApp=str(exe.parents[1]),
+                          measuredInputs=self.measured, twinInputs=self.twin, layoutPaths="", debugBuild="",
+                          measuredStack="", twinStack="", measuredDpdk="", twinDpdk="")
+
+    def test_needed_input(self):
+        check = identity["Check"](self.given)
+        ours, theirs, other = [f"{root}/lib/{self.name}" for root in (self.measured, self.twin, self.shared)]
+        self.assertIsNone(check.dependency_error(ours, theirs))
+        for m, t in ((ours, ours), (theirs, theirs), (theirs, ours), (ours, other), (other, theirs),
+                     (ours, f"{self.twin}/other/{self.name}")):
+            with self.subTest(measured=m, twin=t):
+                parents = [SimpleNamespace(dynamic=lambda p=p: ([self.name], [os.path.dirname(p)])) for p in (m, t)]
+                with patch("os.path.exists", return_value=True):
+                    pair, = check.needed("app", parents, ("measured", "twin"))
+                self.assertEqual(pair, (self.name, m, t))
+                check.pair(*pair)
+                self.assertIn(f"expected dependency pair {ours} and {theirs}", check.failures.pop())
+        self.assertEqual(check.shared, 0)
+
+    def test_shared_inputs_and_external_libraries(self):
+        self.given.update(measuredInputs=f"{self.measured} {self.shared}", twinInputs=f"{self.twin} {self.shared}")
+        check = identity["Check"](self.given)
+        for path in (f"{self.shared}/lib/{self.name}", f"{self.measured}-dev/lib/{self.name}",
+                     f"/nix/store/{'4' * 32}-glibc/lib/libc.so.6"):
+            self.assertIsNone(check.dependency_error(path, path))
+
+    def test_preload_from_joined_package(self):
+        left, right = [f"/nix/store/{digit * 32}-evalsync-cpp-0.1.0" for digit in "45"]
+        self.given["dependencyPairs"] = json.dumps([[left, right]])
+        check = identity["Check"](self.given)
+        lib = left + "/lib/libevalsync.so"
+        app = check.programs[0][0]
+        check.programs = [(app, [], [lib]), (app, [], [lib])]
+        check.seen.update([(app, app), (lib, lib)])  # A direct comparison cannot excuse a wrong preload.
+        with contextlib.redirect_stdout(io.StringIO()):
+            failure, = check.run()
+        self.assertIn(right + "/lib/libevalsync.so", failure)
+
+    def test_numbered_dependencies(self):
+        left, right, old, debug = [f"/nix/store/{digit * 32}-intel-ipsec-mb-1.5" for digit in "4567"]
+        layouts = [dict(runtime=[left, self.measured], ordinary=[old, self.measured], replaced=[old]),
+                   dict(runtime=[right, self.twin], ordinary=[debug, self.twin], replaced=[debug])]
+        self.given.update(dependencyPairs=json.dumps([[left, right]]), lineReferences=json.dumps([[right, debug]]),
+                          layoutPaths=json.dumps(layouts))
+        check = identity["Check"](self.given)
+        lib = "/lib/libIPSec_MB.so.1.5.0"
+        self.assertIsNone(check.dependency_error(left + lib, right + lib))
+        self.assertIn("expected dependency pair", check.dependency_error(left + lib, left + lib))
+        self.assertIn("unshifted package", check.dependency_error(old + lib, debug + lib))
+        fixed = f"{self.measured}/lib/{self.name}"
+        self.assertIn("expected dependency pair", check.dependency_error(fixed, fixed))
+
+    def test_conflicting_dependency_pairs(self):
+        self.given["dependencyPairs"] = json.dumps([[self.measured, self.shared]])
+        with self.assertRaisesRegex(ValueError, "ambiguous dependency pair"):
+            identity["Check"](self.given)
 
 
 class Identity(unittest.TestCase):
