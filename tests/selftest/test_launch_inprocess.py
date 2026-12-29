@@ -551,7 +551,8 @@ class CounterOutputTest(test_launch.Host):
                 port_losses(counters, name, str(kernel), reason)
 
     def test_failed_encoding_or_publication_leaves_no_pin(self):
-        for module, name, error in ((json, "dumps", ValueError("encoding")), (os, "link", OSError("publication"))):
+        for module, name, error in ((json, "dumps", ValueError("encoding")), (os, "link", OSError("publication")),
+                                    (os, "fchmod", PermissionError("permissions"))):
             with self.subTest(name=name), mock.patch.object(module, name, side_effect=error):
                 with self.assertRaisesRegex(type(error), str(error)):
                     counter_output(self.measured, self.pin)
@@ -566,6 +567,7 @@ class CounterOutputTest(test_launch.Host):
             self.assertEqual(list(self.dir.iterdir()), [self.pin])
 
     def test_another_reader_publishes_first(self):
+        self.addCleanup(os.umask, os.umask(0o077))
         link = os.link
 
         def publish(temporary, destination):
@@ -573,6 +575,7 @@ class CounterOutputTest(test_launch.Host):
             self.assertFalse(self.pin.exists())
             self.assertEqual(Path(temporary).parent, self.dir)
             self.assertEqual(Path(temporary).read_text(), "rx_missed")
+            self.assertEqual(Path(temporary).stat().st_mode & 0o7777, 0o644)
             with mock.patch.object(os, "link", link):
                 self.assertEqual(json.loads(counter_output(other, self.pin)), other)
             link(temporary, destination)
@@ -588,6 +591,7 @@ class CounterOutputTest(test_launch.Host):
                         counter_output(self.measured, self.pin)
                 attempt.assert_called_once()
                 self.assertEqual(self.pin.read_text(), source)
+                self.assertEqual(self.pin.stat().st_mode & 0o7777, 0o644)
                 self.assertEqual(list(self.dir.iterdir()), [self.pin])
 
     def test_an_unreadable_or_corrupt_pin_is_never_replaced(self):
