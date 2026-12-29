@@ -143,6 +143,48 @@ def resumes_unwind(unit, die, end):
     return matches_linkage(unit, origin, b"_Unwind_Resume", required=True)
 
 
+def cleanup_prefix(unit, die, start, end):
+    """Allow no earlier calls, or GCC's zero target followed by one known cleanup helper."""
+    complete = die.attributes.get("DW_AT_call_all_calls")
+    if not complete or not complete.value:
+        return False
+    # A deallocation can be nested under several inlined functions covering the whole fragment.
+    scopes, earlier = [die], {}
+    while scopes:
+        scope = scopes.pop()
+        for child in scope.iter_children():
+            if child.tag in ("DW_TAG_inlined_subroutine", "DW_TAG_lexical_block",
+                             "DW_TAG_try_block", "DW_TAG_catch_block"):
+                scopes.append(child)
+            if child.tag != "DW_TAG_call_site":
+                continue
+            pc = child.attributes.get("DW_AT_call_return_pc")
+            if not pc or not pc.form.startswith("DW_FORM_addr") or child.cu is not unit:
+                return False
+            if pc.value == end and scope is not die:
+                return False
+            if start < pc.value < end:
+                if pc.value in earlier or "DW_AT_call_tail_call" in child.attributes:
+                    return False
+                earlier[pc.value] = child
+    if not earlier:
+        return True
+    if len(earlier) != 2:
+        return False
+    marker, helper = (earlier[pc] for pc in sorted(earlier))
+    # GCC emits a DW_OP_lit0 target before the helper, at the end of vzeroupper.
+    target = marker.attributes.get("DW_AT_call_target")
+    if (not target or target.value != [0x30] or "DW_AT_call_origin" in marker.attributes
+            or "DW_AT_call_target" in helper.attributes or "DW_AT_call_origin" not in helper.attributes):
+        return False
+    origin = helper.get_DIE_from_attribute("DW_AT_call_origin")
+    # GCC's artificial C++ guard declaration has only a name. Sized delete has a linkage name.
+    name, artificial = origin.attributes.get("DW_AT_name"), origin.attributes.get("DW_AT_artificial")
+    if name and name.value == b"__cxa_guard_abort" and artificial and artificial.value:
+        return matches_linkage(unit, origin, name.value, required=False)
+    return matches_linkage(unit, origin, b"_ZdlPvm", required=True)
+
+
 def gcc_cleanups(units, ranges, symbols, row_starts, gaps):
     """Prove only exact hot/cold pairs in a single GCC C++ CU, before collapsing any symbol aliases."""
     if not gaps or len(units) != 1:
@@ -154,6 +196,10 @@ def gcc_cleanups(units, ranges, symbols, row_starts, gaps):
         return
     subprograms = None
     for start, (end, name) in gaps.items():
+        # A terminal unwind alone says nothing about earlier logic. Bound the entire fragment
+        # by the largest independently checked GCC cleanup, including its argument setup.
+        if end - start > 24:
+            continue
         base = name.removesuffix(".cold")
         matches = [(a, a + n) for a, n, symbol in symbols if symbol == base and n]
         if not base or len(matches) != 1:
@@ -175,7 +221,8 @@ def gcc_cleanups(units, ranges, symbols, row_starts, gaps):
             continue
         die, _ = owners[0]
         # GCC can omit linkage names for local C++ entities, including lambdas.
-        if matches_linkage(unit, die, base.encode(), required=False) and resumes_unwind(unit, die, end):
+        if (matches_linkage(unit, die, base.encode(), required=False) and resumes_unwind(unit, die, end)
+                and cleanup_prefix(unit, die, start, end)):
             yield (start, end), hot
 
 
