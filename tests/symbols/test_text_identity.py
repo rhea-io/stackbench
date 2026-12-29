@@ -168,6 +168,32 @@ class Identity(unittest.TestCase):
         path.write_bytes(data)
         return elf
 
+    def test_empty_line_sequence_and_cu_range(self):
+        path = self.build("Stack", "lib/stack.so", self.GRID, *self.SHARED)
+        elf = load(path)
+        pc = elf.functions()[0][0] - 2
+        sections = elf.debug_sections()
+        # GCC emits empty ranges in jemalloc, with several rows at that same address.
+        # Insert DW_RLE_start_length before DW_RLE_end_of_list in the only CU.
+        ranges = bytearray(sections[".debug_rnglists"])
+        self.assertEqual(ranges[-1], 0)
+        ranges[-1:-1] = b"\x07" + struct.pack("<Q", pc) + b"\x00"
+        struct.pack_into("<I", ranges, 0, len(ranges) - 4)
+        (self.root / "ranges").write_bytes(ranges)
+        for width in (0, 1):
+            with self.subTest(width=width):
+                lines = bytearray(sections[".debug_line"])
+                # Set address and file, copy twice, advance the PC and end the sequence.
+                lines += b"\x00\x09\x02" + struct.pack("<Q", pc) + b"\x04\x00\x01\x01"
+                lines += b"\x02" + bytes([width]) + b"\x00\x01\x01"
+                struct.pack_into("<I", lines, 0, len(lines) - 4)
+                (self.root / "lines").write_bytes(lines)
+                changed = self.root / "changed"
+                objcopy(path, changed, "--update-section", f".debug_rnglists={self.root / 'ranges'}",
+                        "--update-section", f".debug_line={self.root / 'lines'}")
+                errors = [f"line sequence {pc:#x}..{pc + 1:#x} outside its compilation unit"] if width else []
+                self.assertEqual(identity["coverage"](load(changed), reference=path), (1, [], errors))
+
     def test_line_free_stub_has_only_an_end_marker(self):
         path = self.build("Stack", "lib/stack.so", self.GRID, *self.SHARED)
         elf = load(path)
@@ -185,6 +211,14 @@ class Identity(unittest.TestCase):
         changed = load(self.root / "changed")
         self.assertEqual(identity["coverage"](changed), (0.9, [stub], []))
         self.assertEqual(identity["coverage"](changed, [stub])[2], [f"no source line at the entry of {stub}()"])
+
+        # An empty source sequence at the same PC cannot stand in for the missing function's rows.
+        data[-3:-3] = b"\x01"  # DW_LNS_copy before the end marker
+        struct.pack_into("<I", data, 0, len(data) - 4)
+        (self.root / "lines").write_bytes(data)
+        objcopy(path, self.root / "changed", "--update-section", f".debug_line={self.root / 'lines'}")
+        error = f"no line sequence reaches function end {pc + size:#x} in its compilation unit"
+        self.assertEqual(identity["coverage"](load(self.root / "changed")), (0.9, [stub], [error]))
 
     def test_displaced_shared_library_with_nine_surviving_entries(self):
         path = self.build("Stack", "lib/stack.so", self.GRID, *self.SHARED)
