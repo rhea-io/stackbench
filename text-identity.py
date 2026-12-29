@@ -109,8 +109,12 @@ class Elf:
         table = self.elf.get_section_by_name(".symtab")
         if not table:
             return []
+        types = {"STT_FUNC", "STT_GNU_IFUNC"}
+        # pyelftools 0.32 calls GNU IFUNC (type 10) STT_LOOS. Linux linkers can leave the ABI at System V.
+        if self.elf["e_ident"]["EI_OSABI"] in ("ELFOSABI_LINUX", "ELFOSABI_SYSV"):
+            types.add("STT_LOOS")
         return [(s["st_value"], s["st_size"], s.name) for s in table.iter_symbols()
-                if s["st_info"]["type"] in ("STT_FUNC", "STT_GNU_IFUNC") and s["st_shndx"] != "SHN_UNDEF"]
+                if s["st_info"]["type"] in types and s["st_shndx"] != "SHN_UNDEF"]
 
     def functions(self, required=()):
         """One extent per entry, with a stable name independent of symbol order."""
@@ -669,7 +673,11 @@ class Check:
         self.fallback = []
         for path, first, _ in self.programs:
             elf = load(path)
-            self.fallback.append((first, [*elf.dynamic()[1], os.path.dirname(elf.interpreter())]))
+            _, paths = elf.dynamic()
+            interpreter = elf.interpreter()
+            if interpreter:
+                paths.append(os.path.dirname(interpreter))
+            self.fallback.append((first, paths))
         self.archives = [layers(given[f"{side}Inputs"].split()) for side in ("measured", "twin")]
         self.line_references = ()
         if given["layoutPaths"]:
