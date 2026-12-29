@@ -151,7 +151,7 @@
 
         demikernelOf = libs: import ./stacks/demikernel { inherit pkgs libs; };
         # Keep Cargo's measured flags and profile as for ntcp. Demikernel's nightly
-        # has no Nix rustc wrapper. Override Cargo's -C strip=debuginfo and keep
+        # has no Nix rustc wrapper. In Release, override -C strip=debuginfo and keep
         # MIR inlining's no-debug behaviour even while emitting line tables.
         # With panic=abort, debug info adds CFI to .eh_frame. LLD puts it before
         # the code, so move it past the data and start the code at the measured
@@ -161,9 +161,9 @@
           makeDemikernel = options:
             let
               m = measured.makeDemikernel options;
-              # Clang RelWithDebInfo already has Rust debug info. Use the twin's own
-              # library and DPDK, keeping Cargo's measured flags as for ntcp.
-              profileDebug = m.stdenv.cc.isClang && m.CARGO_PROFILE_RELEASE_DEBUG == "2";
+              # RelWithDebInfo keeps Cargo's debug sections with both GCC and Clang.
+              # Use the twin's own library and DPDK. A graft would add those sections twice.
+              profileDebug = m.CARGO_PROFILE_RELEASE_DEBUG == "2";
               d = (debug.makeDemikernel options).overrideAttrs (_: {
                 inherit (m) RUSTFLAGS;
               } // pkgs.lib.optionalAttrs (!profileDebug) {
@@ -185,7 +185,7 @@
                   # As backendLibs in the launcher's layout, including the empty shell argument for all programs.
                   real = if number == null then lib.id else layouts.layout number "''" m;
                   library = real m;
-                  # Clang RelWithDebInfo has no wrapper-generated demikernel.ld to retarget.
+                  # Only the Release wrapper generates a demikernel.ld to retarget.
                   donor = if number == null then lib.id
                     else if profileDebug then layouts.layout number "''" d
                     else layouts.demikernelDonor number library d;
