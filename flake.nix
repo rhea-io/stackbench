@@ -516,6 +516,13 @@
                     # mk/kern.pre.mk maps F-Stack's x86_64 build to MACHINE_CPUARCH=amd64.
                     mkdir -p machine_include/machine
                     cp "$freebsd"/amd64/include/{atomic.h,cpufunc.h} machine_include/machine/
+                  '' + lib.optionalString (builtins.elem (lib.getName package) [ "seastar" "seastar-fixed" ]) ''
+                    # Seastar installs the Ragel headers. Generate metrics2.pb.* as in seastar_generate_protobuf.
+                    gen=$out/source/build/gen
+                    proto=$out/source/src/proto
+                    mkdir -p $gen/include/seastar/http $gen/src/proto
+                    ln -s ${package}/include/seastar/http/{chunk_parsers,request_parser,response_parser}.hh $gen/include/seastar/http/
+                    ${pkgs.protobuf}/bin/protoc --cpp_out=$gen/src/proto -I$proto $proto/metrics2.proto
                   '' + lib.optionalString (lib.getName package == "h2o-${stack}") ''
                     # CMakeLists.txt generates this header in the binary directory.
                     quicly=$out/source/deps/quicly
