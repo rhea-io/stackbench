@@ -9,20 +9,33 @@ import sys
 def record(tool, lib, ld, *args):
     layouts = runpy.run_path(tool)
     args = list(layouts["expanded"](args))
-    archives = {f"{lib}/lib{name}.a" for name in ("runtime", "net", "base")}.intersection(args)
-    if not archives or "-o" not in args:
+    if "-o" not in args:
+        return layouts["record"](ld, *args)
+
+    # A link can name the same archive directly and through socket-mux's symlinkJoin.
+    output = args.index("-o") + 1
+    archives = {Path(lib, name).resolve(): name for name in ("libruntime.a", "libnet.a", "libbase.a")}
+    inputs = {}
+    for i, arg in enumerate(args):
+        if i == output or arg.startswith("-") or not os.path.isfile(arg):
+            continue
+        name = archives.get(Path(arg).resolve())
+        if name:
+            inputs[i] = name
+    if not inputs:
         return layouts["record"](ld, *args)
 
     # A directory per output keeps concurrent links apart. Replay uses the recorded working directory.
-    folder = Path(os.path.relpath(args[args.index("-o") + 1] + ".caladan-lto"))
+    folder = Path(os.path.relpath(args[output] + ".caladan-lto"))
     if not folder.resolve().is_relative_to(layouts["TOP"]):
         sys.exit(f"layouts: {folder} is outside the build tree")
     folder.mkdir()
     try:
-        copies = {src: str(folder / Path(src).name) for src in archives}
-        for src, dest in copies.items():
-            shutil.copyfile(src, dest)
-        layouts["record"](ld, *(copies.get(arg, arg) for arg in args))
+        for name in set(inputs.values()):
+            shutil.copyfile(Path(lib, name), folder / name)
+        for i, name in inputs.items():
+            args[i] = str(folder / name)
+        layouts["record"](ld, *args)
     finally:
         # record() has hard-linked the inputs it needs into the kit's capture tree.
         shutil.rmtree(folder)
