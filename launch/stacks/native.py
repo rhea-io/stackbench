@@ -2418,6 +2418,10 @@ def timer_wheel(status):
     return {key: wheel[key] for key in NTCP_TIMER_WHEEL_KEYS}
 
 
+def valid_rx_missed_reason(reason):
+    return type(reason) is str and bool(reason) and reason == reason.strip()
+
+
 def port_snapshot(status, token, whose):
     """The port's PORT_BUFFER_COUNTERS in <status> as the status writer read them with the snapshot answers of
     <token> (port.since_start.snapshot, whose "token" names that request; <whose> names it in errors):
@@ -2435,7 +2439,7 @@ def port_snapshot(status, token, whose):
     require(not missing, f"{whose}: the port's read for {token!r} has no count {missing} (a port without device "
                          f"counters)")
     unmeasured = read.get(RX_MISSED_UNMEASURED)
-    require(unmeasured is None if read["rx_missed"] is not None else type(unmeasured) is str and unmeasured,
+    require(unmeasured is None if read["rx_missed"] is not None else valid_rx_missed_reason(unmeasured),
             f"{whose}: the port's read for {token!r} has rx_missed {read['rx_missed']!r} with "
             f"{RX_MISSED_UNMEASURED} {unmeasured!r}: a count has no reason, an unmeasured one needs one")
     found = {n: read[n] for n in PORT_BUFFER_COUNTERS}

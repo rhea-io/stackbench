@@ -3,16 +3,18 @@ defaults here suit a stack that lives in the application; and what several of th
 from dataclasses import dataclass
 import glob
 import json
+import os
 from pathlib import Path
 import re
 from signal import Signals
 import socket
 import subprocess
 import sys
+import tempfile
 
 import stacks
 from stacks import HUGEPAGE_MOUNTS, NICS, RDMA_MODULES, require
-from stacks.native import check_eal_devices
+from stacks.native import RX_MISSED_UNMEASURED, check_eal_devices, valid_rx_missed_reason
 
 EVALSYNC = dict(evalsync=True)
 # Where every EAL of a cell makes its runtime directory. Without it EAL takes the one that systemd names a runner which
@@ -33,17 +35,78 @@ def ring_losses(reader, *args):
     return counter("ring_losses", reader, *args)
 
 
-def counter(name, reader, *args):
+def port_counter(given, reader, *args):
+    """A ring_losses command whose source is known only at read time. Both edges of the cell must use the same
+    counter. Each successful read prints one JSON object with its count and source, including a zero. On ntcp
+    the Verbs fallback preserves the reason rx_missed was unmeasured."""
+    path = Path(given["dir"]) / "ring_losses.source"
+    path.unlink(missing_ok=True)
+    return counter("ring_losses", reader, *args, source_file=str(path))
+
+
+def pin_source(path, source):
+    """Publish only a complete pin. Concurrent readers must agree with the first to publish."""
+    def read():
+        with open(path, encoding="utf-8", newline="",
+                  opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW)) as pinned:
+            return pinned.read()
+
+    try:
+        before = read()
+    except FileNotFoundError:
+        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as first:
+                first.write(source)
+            os.link(temporary, path)
+            return
+        except FileExistsError:
+            before = read()
+        finally:
+            os.unlink(temporary)
+    require(before == source, f"ring loss source changed from {before!r} to {source!r}")
+
+
+def checked_count(count):
+    require(type(count) is int and count >= 0, f"invalid count {count!r}")
+    return count
+
+
+def counter_output(reading, source_file):
+    if source_file is None:
+        return checked_count(reading)
+    require(type(reading) is dict, f"invalid ring loss reading {reading!r}")
+    checked_count(reading.get("count"))
+    source = reading.get("source")
+    sources = ("rx_missed", "rx_out_of_buffer", "rx_missed_errors", "verbs.out_of_buffer")
+    require(type(source) is str and source in sources, f"unknown ring loss source {source!r}")
+    fields = {"count", "source"}
+    if source == "verbs.out_of_buffer":
+        # The glob must keep matching the same file. Its local path stays out of the result.
+        reading = reading.copy()
+        path = reading.pop("path", None)
+        require(type(path) is str and path == path.strip() and "\0" not in path and Path(path).is_absolute(),
+                f"invalid Verbs path {path!r}")
+        source += f" at {path}"
+        if RX_MISSED_UNMEASURED in reading:
+            reason = reading[RX_MISSED_UNMEASURED]
+            require(valid_rx_missed_reason(reason), f"invalid {RX_MISSED_UNMEASURED} {reason!r}")
+            fields.add(RX_MISSED_UNMEASURED)
+    require(reading.keys() == fields, f"unexpected ring loss fields {reading.keys() - fields!r}")
+    encoded = json.dumps(reading)
+    pin_source(Path(source_file), source)
+    return encoded
+
+
+def counter(name, reader, *args, source_file=None):
     return [sys.executable, "-IBc", f"""import signal, subprocess, sys
 signal.signal(signal.SIGALRM, lambda *_: sys.exit("{name}: no answer within 8 seconds"))
 signal.alarm(8)
 sys.path[:0] = {MODULES!r}
-from stacks import require
+from parts import counter_output
 from {reader.__module__} import {reader.__name__}
 try:
-    count = {reader.__name__}(*sys.argv[1:])
-    require(type(count) is int and count >= 0, f"invalid count {{count!r}}")
-    print(count)
+    print(counter_output({reader.__name__}(*sys.argv[1:]), {source_file!r}))
 except (OSError, ValueError, LookupError, TypeError, subprocess.CalledProcessError) as error:
     sys.exit(f"{name}: {{error}}")""", *args]
 
@@ -60,28 +123,54 @@ def verbs_counter(given):
     through Verbs (Linux 6.8 drivers/infiniband/hw/mlx5/qp.c mlx5_ib_modify_wq()) and, where DevX gives DPDK's driver no
     counter of its own, DPDK's (26.03 drivers/net/mlx5/linux/mlx5_os.c mlx5_queue_counter_id_prepare()). `ethtool -S`
     has another counter, of the kernel's own queues alone (en_main.c mlx5e_create_q_counters())."""
+    if given["nic"]["driver"] != "mlx5_core":
+        return ""
     return f"/sys/bus/pci/devices/{given['nic']['pci']}/infiniband/*/ports/1/hw_counters/out_of_buffer"
 
 
-def verbs_losses(pattern, found="the kernel has"):
+def verbs_reading(pattern):
     files = glob.glob(pattern)
-    require(len(files) == 1, f"{found} {len(files)} files {pattern}")
-    return int(Path(files[0]).read_text())
+    require(len(files) == 1, f"the kernel has {len(files)} files {pattern}")
+    text = Path(files[0]).read_text().strip()
+    require(re.fullmatch("[0-9]+", text), f"{files[0]}: invalid count {text!r}")
+    return dict(count=int(text), source="verbs.out_of_buffer", path=files[0])
 
 
-def port_losses(counters, name, pattern):
-    """<name> of <counters>, all that DPDK's driver counts, and only where it isn't among them the kernel's: beside a
-    counter of the driver's own, the kernel's stays 0 whatever is lost."""
-    if name in counters:
-        return counters[name]
-    return verbs_losses(pattern, f"DPDK's driver does not measure {name}, and the kernel has")
+def verbs_losses(pattern):
+    # Caladan DirectPath always uses Verbs. Its command has only one possible source.
+    return verbs_reading(pattern)["count"]
+
+
+def port_losses(counters, name, pattern, unmeasured=None):
+    """Prefer the driver's own counter, even at zero. Only a missing xstat or ntcp's explicit unmeasured reason
+    permits the kernel's Verbs counter, which stays 0 beside a counter of the driver's own."""
+    if unmeasured is not None:
+        require(name == "rx_missed" and name in counters and counters[name] is None
+                and valid_rx_missed_reason(unmeasured), f"invalid {RX_MISSED_UNMEASURED} {unmeasured!r} for {name}")
+    elif name in counters:
+        return dict(count=checked_count(counters[name]), source=name)
+    why = unmeasured or f"DPDK's driver does not measure {name}"
+    require(pattern and (name == "rx_out_of_buffer" or unmeasured is not None),
+            f"{why}, no Verbs counter on this NIC for {name}")
+    try:
+        reading = verbs_reading(pattern)
+    except (OSError, ValueError) as error:
+        raise stacks.StackError(f"{why}, and {error}") from None
+    if unmeasured is not None:
+        reading[RX_MISSED_UNMEASURED] = unmeasured
+    return reading
 
 
 def vpp_losses(counter, pattern, *argv):
     # "detail" includes zero xstats but retains old values on a failed device read (dpdk_priv.h).
     text = subprocess.check_output(argv, text=True)
-    listed = re.findall(r"^[ \t]+(\S+)[ \t]+(\S+)[ \t]*$", text.partition("extended stats:")[2], re.M)
+    stats = text.partition("extended stats:")[2]
+    listed = re.findall(r"^[ \t]+(\S+)[ \t]+(\S+)[ \t]*$", stats, re.M)
     require(listed, f"{argv[0]}: no extended stats in {text[:200]!r}")
+    # An incomplete or duplicate counter line is not evidence that the driver omitted the xstat.
+    mentions = re.findall(rf"^[ \t]*{re.escape(counter)}\b", stats, re.M)
+    require(len(mentions) == sum(name == counter for name, _ in listed) <= 1, f"{argv[0]}: invalid {counter} line")
+    require(all(re.fullmatch("[0-9]+", count) for _, count in listed), f"{argv[0]}: invalid extended stats")
     return port_losses({name: int(count) for name, count in listed}, counter, pattern)
 
 
@@ -98,9 +187,13 @@ def telemetry(path, pci, counter, pattern):
             return reply
 
         info = read("/ethdev/info")
-        require(info["name"] == pci and info["port_id"] == 0 and info["dev_started"] == 1,
+        require(info["name"] == pci and type(info["port_id"]) is int and info["port_id"] == 0
+                and type(info["dev_started"]) is int and info["dev_started"] == 1,
                 f"{path}: expected port 0 started on {pci}, got {info!r}")
-        return port_losses(read("/ethdev/xstats"), counter, pattern)
+        stats = read("/ethdev/xstats")
+        require(stats and all(type(value) is int and value >= 0 for value in stats.values()),
+                f"{path}: invalid extended stats")
+        return port_losses(stats, counter, pattern)
 
 
 def dpdk_losses(given, prefix="rte", cli=()):
@@ -108,8 +201,9 @@ def dpdk_losses(given, prefix="rte", cli=()):
     counter = "rx_out_of_buffer" if given["nic"]["driver"] == "mlx5_core" else "rx_missed_errors"
     pattern = verbs_counter(given)
     if cli:
-        return ring_losses(vpp_losses, counter, pattern, *cli, "show", "hardware-interfaces", "native0", "detail")
-    return ring_losses(telemetry, f"/var/run/dpdk/{prefix}/dpdk_telemetry.v2", given["nic"]["pci"], counter, pattern)
+        return port_counter(given, vpp_losses, counter, pattern, *cli, "show", "hardware-interfaces", "native0", "detail")
+    return port_counter(given, telemetry, f"/var/run/dpdk/{prefix}/dpdk_telemetry.v2", given["nic"]["pci"], counter,
+                        pattern)
 
 
 def process(name, argv, env, cpus, ready, stop):
