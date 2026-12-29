@@ -74,6 +74,31 @@ def is_elf(path):
     return head[:4] == b"\x7fELF" and struct.unpack_from("<H", head, 16)[0] in (2, 3)  # ET_EXEC, ET_DYN
 
 
+def range_list(unit, offset):
+    """Absolute intervals of a CU or a subprogram, relative to the CU's base by default."""
+    attrs = unit.get_top_DIE().attributes
+    base = attrs["DW_AT_low_pc"].value if "DW_AT_low_pc" in attrs else 0
+    # Go can describe earlier code by a negative offset encoded modulo the address size.
+    mask = (1 << (8 * unit["address_size"])) - 1
+    for entry in unit.dwarfinfo.range_lists().get_range_list_at_offset(offset, unit):
+        if isinstance(entry, BaseAddressEntry):
+            base = entry.base_address
+        else:
+            origin = 0 if entry.is_absolute else base
+            yield (origin + entry.begin_offset) & mask, (origin + entry.end_offset) & mask
+
+
+def split_fragments(units, row_starts):
+    """Ranges of split subprograms with a source row at a sibling's entry."""
+    for unit in units:
+        for die in unit.iter_DIEs():
+            if die.tag != "DW_TAG_subprogram" or "DW_AT_ranges" not in die.attributes:
+                continue
+            parts = [(a, b) for a, b in range_list(unit, die.attributes["DW_AT_ranges"].value) if 1 < a < b]
+            if len(parts) > 1 and any(a in row_starts for a, _ in parts):
+                yield from parts
+
+
 class Elf:
     def __init__(self, data):
         self.data = data
@@ -149,6 +174,10 @@ class Elf:
                                            for tag in dynamic.iter_tags("DT_FLAGS_1"))
 
     def line_programs(self):
+        for ranges, directories, program, _ in self.line_tables():
+            yield (ranges, directories), program
+
+    def line_tables(self):
         """Count each line program once, keeping every CU's ranges and base directory."""
         dwarf = self.elf.get_dwarf_info(relocate_dwarf_sections=False)
         tables = {}
@@ -158,31 +187,26 @@ class Elf:
             stmt = attrs.get("DW_AT_stmt_list")
             if not stmt:
                 continue
-            _, directories = tables.setdefault(stmt.value, (unit, set()))
+            units, directories = tables.setdefault(stmt.value, ([], set()))
+            units.append(unit)
             directories.add(attrs["DW_AT_comp_dir"].value if "DW_AT_comp_dir" in attrs else b"")
             if "DW_AT_ranges" not in attrs and "DW_AT_high_pc" not in attrs:
                 continue
             # An explicit list can be empty or contain only discarded code. Keep that
             # distinct from a line program for which no CU declares any bounds.
             ranges = declared[stmt.value]
-            base = attrs["DW_AT_low_pc"].value if "DW_AT_low_pc" in attrs else 0
-            # Go can describe earlier code by a negative offset encoded modulo the address size.
-            mask = (1 << (8 * unit["address_size"])) - 1
             if "DW_AT_ranges" in attrs:
-                for entry in dwarf.range_lists().get_range_list_at_offset(attrs["DW_AT_ranges"].value, unit):
-                    if isinstance(entry, BaseAddressEntry):
-                        base = entry.base_address
-                    else:
-                        offset = 0 if entry.is_absolute else base
-                        ranges.append(((offset + entry.begin_offset) & mask, (offset + entry.end_offset) & mask))
+                ranges.extend(range_list(unit, attrs["DW_AT_ranges"].value))
             else:
+                base = attrs["DW_AT_low_pc"].value if "DW_AT_low_pc" in attrs else 0
+                mask = (1 << (8 * unit["address_size"])) - 1
                 high = attrs["DW_AT_high_pc"]
                 absolute = high.form.startswith("DW_FORM_addr")
                 ranges.append((base, (high.value if absolute else base + high.value) & mask))
-        for stmt, (unit, directories) in tables.items():
+        for stmt, (units, directories) in tables.items():
             ranges = sorted((a, b) for a, b in declared[stmt] if 1 < a < b) if stmt in declared else None
             # Decode a copy so pyelftools' cache doesn't retain every decoded row of a large executable.
-            yield (ranges, directories), copy.copy(dwarf.line_program_for_CU(unit))
+            yield ranges, directories, copy.copy(dwarf.line_program_for_CU(units[0])), units
 
     def line_spans(self):
         """The bytes of each source row up to the next row in the same line program sequence."""
@@ -485,10 +509,12 @@ class FunctionLines:
         furthest = list(itertools.accumulate((a + size for a, size, _ in functions), max))
         code = [(s["sh_addr"], s["sh_addr"] + s["sh_size"]) for s in elf.sections.values()]
         hashes = [hashlib.sha256() for _ in functions] if fingerprint else []
-        for (ranges, directories), program in elf.line_programs():
-            sequences, names = [], {}
+        missing = []
+        for ranges, directories, program, units in elf.line_tables():
+            sequences, names, row_starts, spans = [], {}, [], []
             bounds = LineBounds(ranges, starts, furthest) if ranges is not None else None
             for low, high, index, line, column in elf.line_rows(program, sequences, self.errors, bounds):
+                row_starts.append(low)
                 if low in addresses:
                     self.entries.add(low)
                 if hashes:
@@ -499,10 +525,11 @@ class FunctionLines:
                             names[index] = line_file(program, directories, index, references)
                         hashes[i].update(struct.pack("<QQQQ", low - starts[i], min(high - starts[i], functions[i][1]),
                                                      line, column) + names[index])
-                if self.spans and low == self.spans[-1][1]:
-                    self.spans[-1][1] = high
+                if spans and low == spans[-1][1]:
+                    spans[-1][1] = high
                 else:
-                    self.spans.append([low, high])
+                    spans.append([low, high])
+            self.spans.extend(spans)
 
             # A cold fragment can start late. Its sequence must still end on an independent boundary.
             # Go splits one range into functions, GCC can span multiple ranges with a single sequence.
@@ -515,14 +542,40 @@ class FunctionLines:
                     self.errors.append(f"line sequence {low:#x}..{high:#x} ends between function boundaries")
             if bounds is None:
                 continue
-            for low, high in bounds.intervals:
-                self.expected.update(starts[bisect.bisect_left(starts, low):bisect.bisect_left(starts, high)])
             # A later, nested sequence may end earlier than the enclosing one.
             reached = list(itertools.accumulate((b for _, b in sequences), max))
+            unreached = set()
             for high in sorted(boundaries & ends):
                 i = bisect.bisect_right(sequences, (high, high)) - 1
                 if i < 0 or reached[i] < high:
                     self.errors.append(f"no line sequence reaches function end {high:#x} in its compilation unit")
+                    unreached.add(high)
+
+            # A row in a different statement list cannot satisfy this program's claims.
+            row_starts.sort()
+            bare = {a for a, b in sequences if a == b}
+            fragments = None
+            for low, high in bounds.intervals:
+                for start, size, name in functions[bisect.bisect_left(starts, low):bisect.bisect_left(starts, high)]:
+                    self.expected.add(start)
+                    end = start + size
+                    i = bisect.bisect_left(row_starts, start)
+                    if end in unreached or (i < len(row_starts) and row_starts[i] < end):
+                        continue
+                    # Go can mark only the end of a stub, with no sequence covering its bytes.
+                    if end in bare:
+                        i = bisect.bisect_left(sequences, (end,)) - 1
+                        if i < 0 or reached[i] <= start:
+                            continue
+                    # With no row starting inside, a span covering the whole fragment must
+                    # come from one earlier row. Only then walk the CU's subprogram DIEs.
+                    if name.endswith(".cold") and any(a < start and end <= b for a, b in spans):
+                        if fragments is None:
+                            fragments = set(split_fragments(units, set(row_starts)))
+                        if (start, end) in fragments:
+                            continue
+                    missing.append(f"no source line starts inside {name} at {start:#x} in its compilation unit")
+        self.errors.extend(missing)
         self.signatures = [(size, name, h.digest()) for (_, size, name), h in zip(functions, hashes)]
 
 
