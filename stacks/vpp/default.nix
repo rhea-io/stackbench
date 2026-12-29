@@ -106,6 +106,16 @@ let
           platforms = [ "x86_64-linux" ];
           mainProgram = "vpp";
         };
+      } // pkgs.lib.optionalAttrs libs.native.debugInfo {
+        # Only the original debug build installs the inputs. Layout kits stop after buildPhase.
+        outputs = [ "out" "apiSources" ];
+        postInstall = ''
+          mkdir -p "$apiSources"
+          find CMakeFiles -type f \( -name '*.api.h' -o -name '*.api_*.h' -o -name '*.api.vapi.h' \
+            -o -name '*.api.c' -o -name '*.api_test*.c' \) -exec cp --parents -t "$apiSources" {} +
+          test -s "$apiSources/CMakeFiles/vlibmemory/memclnt.api.h"
+          test -s "$apiSources/CMakeFiles/vlibmemory/vlib.api.c"
+        '';
       });
 in
 {
