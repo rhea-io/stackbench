@@ -20,9 +20,16 @@ let
           [ "buildInputs" "propagatedBuildInputs" "joined" "backendLibs" "custom_dpdk" ]));
     }));
 
-  recorder = bintools: pkgs.runCommand "recording-ld" { } ''
+  # GCC saves each LTO debug object beside its archive. Only Caladan Release exports LTO to the application.
+  recordCommand = package:
+    if (package.stackbenchBackend or null) == "caladan" && debugKit package
+      && package.stdenv.cc.isGNU && package.backendLibs.cmakeBuildType == "Release"
+    then "${pkgs.python3}/bin/python3 -I ${./record-caladan.py} ${./layouts.py} ${package.backendLibs}/lib"
+    else "${tool} record";
+
+  recorder = bintools: record: pkgs.runCommand "recording-ld" { } ''
     mkdir -p $out/bin
-    substitute ${bintools}/bin/ld $out/bin/ld --replace-fail ${bintools.bintools}/bin/ld '${tool} record ${bintools.bintools}/bin/ld'
+    substitute ${bintools}/bin/ld $out/bin/ld --replace-fail ${bintools.bintools}/bin/ld '${record} ${bintools.bintools}/bin/ld'
     # rustc has gcc take the LLD of its toolchain: the next one where gcc looks.
     echo 'for dir in ''${COMPILER_PATH//:/ }; do
       [ $dir/ld.lld -ef $0 ] || [ ! -x $dir/ld.lld ] || exec ${tool} record $dir/ld.lld "$@"
@@ -41,7 +48,7 @@ let
     outputs = [ "out" ];
     __structuredAttrs = false;
     ordinary = "${package}";
-    NIX_CFLAGS_COMPILE_BEFORE = "-B${recorder package.stdenv.cc.bintools}/bin/";
+    NIX_CFLAGS_COMPILE_BEFORE = "-B${recorder package.stdenv.cc.bintools (recordCommand package)}/bin/";
     args = [
       "-e"
       (pkgs.writeText "kit.sh" ''
@@ -71,7 +78,7 @@ let
         # Go's own linker and Demikernel's debug wrapper bring their layouts.
         if package ? shifted then package.shifted number
         else
-          # Named as the output that is used (libevent-mux's is "dev"): the paths must be of one length.
+        # Named as the output that is used (libevent-mux's is "dev"): the paths must be of one length.
           pkgs.runCommandCC (builtins.unsafeDiscardStringContext (lib.substring 33 (-1) (baseNameOf "${package}")))
             {
               nativeBuildInputs = [ pkgs.patchelf ];
