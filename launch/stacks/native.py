@@ -2150,8 +2150,9 @@ LIMITED_COUNTERS = ("handoffs_dropped", "redirects_dropped", "listen_drops", "me
                     "memory_refused_opens")
 # ntcp's loss and retransmission counters (ntcp 374013c, after Linux's MIB),
 # cumulative per owner: only recorded.
-LOSS_COUNTERS = ("retransmitted_segments", "timeout_retransmitted_segments", "timeouts", "loss_probes",
-                 "loss_probe_recoveries", "sack_recoveries", "reno_recoveries", "dsack_received")
+LOSS_COUNTERS = ("retransmitted_segments", "timeout_retransmitted_segments", "timeouts",
+                 "reno_failures", "sack_failures", "reno_recovery_failures", "sack_recovery_failures", "loss_failures",
+                 "loss_probes", "loss_probe_recoveries", "sack_recoveries", "reno_recoveries", "dsack_received")
 # ntcp's checksum counters (ntcp 7a7316f, after Linux's MIBs), cumulative per owner and each also in
 # discarded: segments discarded for a wrong TCP checksum (Tcp InCsumErrors) and arriving IPv4 packets and
 # fragments discarded for an error in their header (Ip InHdrErrors). Only recorded: in the case
