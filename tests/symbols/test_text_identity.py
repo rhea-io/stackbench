@@ -439,5 +439,119 @@ helper:
         self.check("function-relative source lines differ")
 
 
+class LineSequences(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.path = self.root / "grid.so"
+        compile_elf(self.path, Identity.GRID, *Identity.SHARED)
+        elf = load(self.path)
+        self.grid = [(pc, pc + size) for pc, size, _ in elf.functions()]
+        _, program = next(elf.line_programs())
+        self.header = elf.debug_sections()[".debug_line"][4:program.program_start_offset]
+
+    def table(self, units, sequences):
+        """One DWARF 5 statement list. Each sequence ends in the marker's PC, or None if missing."""
+        def block(data):
+            return struct.pack("<I", len(data)) + data
+
+        # Each CU has stmt_list 0, a distinct comp_dir and either ranges, low_pc
+        # plus a constant high_pc, or no address attributes.
+        abbrev = b""
+        for code, attrs in enumerate((b"\x55\x17", b"\x11\x01\x12\x07", b""), 1):
+            abbrev += bytes([code, 0x11, 0, 0x10, 0x17, 0x1b, 8]) + attrs + b"\0\0"
+        info = b""
+        ranges = struct.pack("<HBBI", 5, 8, 0, 0)
+        for i, unit in enumerate(units):
+            if isinstance(unit, list):
+                code, attrs = 1, struct.pack("<I", 4 + len(ranges))
+                ranges += b"".join(b"\x06" + struct.pack("<QQ", a, b) for a, b in unit) + b"\0"
+            elif unit is not None:
+                code, attrs = 2, struct.pack("<QQ", *unit)
+            else:
+                code, attrs = 3, b""
+            info += block(struct.pack("<HBBIBI", 5, 1, 8, 0, code, 0) + f"/cu{i}\0".encode() + attrs)
+        lines = self.header
+        for sequence in sequences:
+            for i, pc in enumerate(sequence):
+                if pc is not None:
+                    lines += b"\x00\x09\x02" + struct.pack("<Q", pc)  # DW_LNE_set_address
+                    lines += b"\x00\x01\x01" if i == len(sequence) - 1 else b"\x04\x00\x01"  # end or copy
+        args = []
+        for section, data in ((".debug_abbrev", abbrev + b"\0"), (".debug_info", info),
+                              (".debug_rnglists", block(ranges)), (".debug_line", block(lines))):
+            path = self.root / section
+            path.write_bytes(data)
+            args += ["--update-section", f"{section}={path}"]
+        objcopy(self.path, self.root / "changed", *args)
+        return load(self.root / "changed")
+
+    def test_shared_statement_list(self):
+        first, second = self.grid[::2], self.grid[1::2]
+        for units in ([first, second], [second, first], [[], self.grid], [self.grid, []], [None, self.grid]):
+            with self.subTest(units=units):
+                elf = self.table(units, self.grid)
+                ((ranges, directories), _), = elf.line_programs()
+                self.assertEqual((ranges, directories), (self.grid, {b"/cu0", b"/cu1"}))
+                self.assertEqual(identity["coverage"](elf), (1, [], []))
+                missing = self.table(units, self.grid[:-1])
+                self.assertIn("no line sequence reaches function end", "\n".join(identity["coverage"](missing)[2]))
+
+    def test_empty_discarded_and_absent_ranges(self):
+        a, b = self.grid[0]
+        maximum = (1 << 64) - 1
+        for unit in ([], [(a, a)], [(0, b)], [(1, b)], (a, 0), (maximum, 32)):
+            with self.subTest(unit=unit):
+                elf = self.table([unit], [(a, b)])
+                ((ranges, _), _), = elf.line_programs()
+                self.assertEqual(ranges, [])
+                rows = identity["FunctionLines"](elf, elf.functions(), False)
+                self.assertEqual(rows.spans, [])
+                self.assertIn("outside its compilation unit", "\n".join(rows.errors))
+        for unit in (None, (a, b - a)):
+            elf = self.table([unit], [(0, b), (1, b), (maximum,), (a, a, b, b)])
+            rows = identity["FunctionLines"](elf, elf.functions(), False)
+            self.assertEqual((rows.spans, rows.errors), ([[a, b]], []))
+
+    def test_sequence_crossing_padding_or_another_function(self):
+        (a, b), (c, d), (e, f) = self.grid[:3]
+        # GCC can use one sequence for two ranges with alignment padding in between.
+        elf = self.table([self.grid[:2]], [(a, c, d)])
+        rows = identity["FunctionLines"](elf, elf.functions(), False)
+        self.assertEqual((rows.entries, rows.errors), ({a, c}, []))
+        disjoint = [(a, b), (e, f)]
+        for ranges, sequence in ((disjoint, (b, e, f)), (disjoint, (c, e, f)), (disjoint, (a, c, e, f)),
+                                 (disjoint, (a, e)), ([(a, b - 1), (c, d)], (a, c, d))):
+            with self.subTest(sequence=sequence):
+                elf = self.table([ranges], [sequence])
+                rows = identity["FunctionLines"](elf, elf.functions(), False)
+                self.assertEqual(rows.spans, [])
+                self.assertIn("outside its compilation unit", "\n".join(rows.errors))
+
+    def test_invalid_sequence_never_credits_earlier_rows(self):
+        a, b = self.grid[-1]
+        prefix = self.grid[:-1]
+        clean = self.table([None], prefix)
+        expected = identity["FunctionLines"](clean, clean.functions(), True)
+        for tail, error in (((a, b, a), "decreasing"), ((a, b, a, b), "decreasing"), ((a, b, None), "unterminated")):
+            with self.subTest(tail=tail):
+                elf = self.table([None], [*prefix, tail])
+                rows = identity["FunctionLines"](elf, elf.functions(), True)
+                self.assertIn(error, "\n".join(rows.errors))
+                self.assertEqual(rows.spans, expected.spans)
+                self.assertEqual(rows.entries, expected.entries)
+                self.assertEqual(rows.signatures, expected.signatures)
+                self.assertEqual(identity["coverage"](elf)[0], 0.9)
+
+    def test_nested_ranges_and_sequences(self):
+        (a, b), (c, d) = self.grid[:2]
+        for inner in ((b,), (a + 1, b)):
+            with self.subTest(inner=inner):
+                elf = self.table([[(a, d), (a + 1, b)]], [(a, c, d), inner])
+                rows = identity["FunctionLines"](elf, elf.functions(), False)
+                self.assertEqual((rows.entries, rows.expected, rows.errors), ({a, c}, {a, c}, []))
+
+
 if __name__ == "__main__":
     unittest.main()
