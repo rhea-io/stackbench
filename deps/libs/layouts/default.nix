@@ -8,8 +8,8 @@ let
   key = package: builtins.unsafeDiscardStringContext package.drvPath;
 
   # The packages that move with `root`: those that native's compiler wrapper compiled, found through what each is built of
-  # and what the launcher takes beside the application, and the joins that hold them. jemalloc is nixpkgs' and stays, and
-  # nothing loads a file of a static DPDK (ntcp's): its functions are in the program.
+  # and what the launcher takes beside the application, and the joins that hold them. Both nixpkgs' jemalloc and
+  # Masstree's customized libjemalloc.so.2 stay fixed across layouts 1–60. Static DPDK functions move with the program.
   moved = root: builtins.filter
     (package: package ? shifted || package ? joined || (lib.getName package != "jemalloc" && !(lib.elem "-Ddefault_library=static" (package.mesonFlags or [ ]))
       && lib.any (lib.hasPrefix "-march=") (package.stdenv.cc.nixSupport.cc-cflags or [ ])))
