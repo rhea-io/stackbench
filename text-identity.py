@@ -40,6 +40,7 @@ Some code (startup files, some Rust libraries) legitimately has no lines.
 import bisect
 import collections
 import copy
+from functools import cached_property
 import hashlib
 import io
 import itertools
@@ -55,6 +56,7 @@ import unittest
 
 from elftools.dwarf.ranges import BaseAddressEntry
 from elftools.elf.elffile import ELFFile
+from elftools.elf.enums import ENUM_DT_FLAGS_1
 
 # Nix installs the scripts as separate store files. Local fixtures run them side by side.
 sources = os.environ.get("symbolsSources", str(Path(__file__).with_name("symbols-sources.py")))
@@ -102,18 +104,24 @@ class Elf:
                 found[section.name] = self.data[start:start + section["sh_size"]]
         return found
 
-    def functions(self, required=()):
-        """The functions of its symbol table, by address: [(address, size, name)]."""
+    @cached_property
+    def function_symbols(self):
         table = self.elf.get_section_by_name(".symtab")
-        found = {}
-        for symbol in table.iter_symbols() if table else ():
-            if symbol["st_info"]["type"] in ("STT_FUNC", "STT_GNU_IFUNC") and symbol["st_shndx"] != "SHN_UNDEF" \
-                    and symbol["st_size"]:
-                address = symbol["st_value"]
-                # A local alias in .symtab can precede the exported name we need to check.
-                if address not in found or symbol.name in required:
-                    found[address] = address, symbol["st_size"], symbol.name
-        return sorted(found.values())
+        if not table:
+            return []
+        return [(s["st_value"], s["st_size"], s.name) for s in table.iter_symbols()
+                if s["st_info"]["type"] in ("STT_FUNC", "STT_GNU_IFUNC") and s["st_shndx"] != "SHN_UNDEF"]
+
+    def functions(self, required=()):
+        """One extent per entry, with a stable name independent of symbol order."""
+        found, names = {}, {}
+        for address, size, name in self.function_symbols:
+            if size:
+                found[address] = max(found.get(address, (0, "")), (size, name))
+            # A required alias may be shorter or have no size of its own.
+            if name in required:
+                names[address] = min(names.get(address, name), name)
+        return sorted((a, size, names.get(a, name)) for a, (size, name) in found.items())
 
     def dynamic(self):
         """Its DT_NEEDED, and the directories the loader takes from it."""
@@ -126,6 +134,14 @@ class Elf:
 
     def interpreter(self):
         return next((segment.get_interp_name() for segment in self.elf.iter_segments("PT_INTERP")), None)
+
+    def executable(self):
+        if self.elf["e_type"] == "ET_EXEC" or self.interpreter():
+            return True
+        # Static PIE has no interpreter. A DSO can also have a nonzero entry point.
+        dynamic = self.elf.get_section_by_name(".dynamic")
+        return dynamic is not None and any(tag.entry.d_val & ENUM_DT_FLAGS_1["DF_1_PIE"]
+                                           for tag in dynamic.iter_tags("DT_FLAGS_1"))
 
     def line_programs(self):
         """Count each line program once, keeping every CU's ranges and base directory."""
@@ -575,7 +591,7 @@ def coverage(elf, required=(), reference=None, line_references=()):
     elif not text or not any(0 <= pc - text["sh_addr"] < text["sh_size"] for pc in rows.entries):
         differences.append("no source line starts at a .text function entry")
     for name in required:
-        addresses = {address for address, _, symbol in functions if symbol == name}
+        addresses = {address for address, _, symbol in elf.function_symbols if symbol == name}
         if not addresses or not addresses <= rows.entries:
             differences.append(f"no source line at the entry of {name}()")
     # Require a majority by both measures within DWARF. Also bound missing units across the
@@ -700,7 +716,7 @@ class Check:
             self.compared += 1
             differences, masked = compare(ours, theirs, self.known)
             required = []
-            if twin == self.programs[1][0] or theirs.interpreter() or theirs.elf["e_type"] == "ET_EXEC":
+            if twin == self.programs[1][0] or theirs.executable():
                 required.append("main")
             if os.path.basename(twin) == "libdemikernel.so":
                 required.append("demi_socket")
