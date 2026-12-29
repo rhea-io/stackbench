@@ -740,6 +740,11 @@
                       (lib.isDerivation donor && (!(twin ? unshifted) || donor != twin.unshifted.backendLibs.debugBuild)))
                       "benchmarks-symbols: missing or unshifted Demikernel debug donor";
                     orNone donor;
+                } // lib.optionalAttrs (program == tablePrograms.masstree && libs.compiler == "clang") {
+                  jemallocUnreachable = import ./jemalloc-unreachable.nix {
+                    inherit pkgs;
+                    twin = twin.unshifted or twin;
+                  };
                 } // lib.optionalAttrs (twin.backend == "demikernel" && !(twin ? unshifted)) {
                   donorInputs = builtins.toJSON (map (library: map toString (libs.layouts.moved library))
                     [ measured.backendLibs twin.backendLibs.debugBuild ]);
