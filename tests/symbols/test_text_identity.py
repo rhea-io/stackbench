@@ -100,6 +100,72 @@ class Identity(unittest.TestCase):
         self.given["measuredStack"] = self.given["twinStack"]
         self.check("no sized function symbols")
 
+    def test_function_aliases(self):
+        def build(name, reverse=False, first=1, last=2):
+            aliases = [("shorter", 1), ("whole", 2), ("other", 2), ("main", 0), ("demi_socket", 1)]
+            if reverse:
+                aliases.reverse()
+            labels = "\n".join(f".type {n},@function\n{n}:\n.size {n},{size}" for n, size in aliases)
+            asm = f''' .file 1 "aliases.c"
+ .text
+ .globl main, demi_socket
+{labels}
+ .loc 1 {first} 1
+ nop
+ .type unsized,@function
+unsized:
+ .loc 1 {last} 1
+ ret
+ .type tail,@function
+tail:
+ .loc 1 3 1
+ ret
+ .size tail, .-tail
+ .section .note.GNU-stack,"",@progbits
+'''
+            path = self.root / name
+            subprocess.run([os.environ.get("CC", "gcc"), "-gdwarf-5", "-x", "assembler", "-nostdlib", "-shared",
+                            "-o", path, "-"], input=asm, text=True, check=True)
+            return path
+
+        def order(elf):
+            return [s.name for s in elf.elf.get_section_by_name(".symtab").iter_symbols()
+                    if s["st_info"]["type"] == "STT_FUNC"]
+
+        ordinary = build("ordinary")
+        original, reordered = load(ordinary), load(build("reordered", reverse=True))
+        self.assertNotEqual(order(original), order(reordered))
+        for required in ([], ["main"], ["demi_socket"], ["main", "demi_socket"]):
+            with self.subTest(required=required):
+                functions = original.functions(required)
+                self.assertEqual([size for _, size, _ in functions], [2, 1])
+                self.assertEqual(reordered.functions(required), functions)
+                self.assertEqual(identity["coverage"](reordered, required, ordinary), (1, [], []))
+        # A zero-sized name without a sized peer cannot claim a row inside another function.
+        self.assertEqual(identity["coverage"](original, ["unsized"])[2], ["no source line at the entry of unsized()"])
+        # A line change past the shorter alias still changes the function's signature.
+        changed = load(build("changed", last=4))
+        errors = identity["coverage"](changed, reference=ordinary)[2]
+        self.assertIn("function-relative source lines differ", "\n".join(errors))
+        missing = load(build("missing", first=0))
+        share, _, errors = identity["coverage"](missing, ["main", "demi_socket"])
+        self.assertEqual(share, 2 / 3)
+        for name in ("main", "demi_socket"):
+            self.assertIn(f"no source line at the entry of {name}()", errors)
+
+    def test_daemon_main_and_shared_object_entry(self):
+        # All four have a nonzero entry point and a main without lines. Only the DSO may omit those rows.
+        source = self.GRID + '\nasm(".globl main; .type main,@function; main: ret; .size main, .-main");'
+        for mode in ("-static-pie", "-pie", "-no-pie", "-shared"):
+            with self.subTest(mode=mode):
+                path = self.build("Stack", "bin/daemon", source, "-nostdlib", "-Wl,-e,main", mode)
+                elf = load(path)
+                self.assertTrue(elf.elf["e_entry"])
+                self.assertEqual(elf.elf["e_type"], "ET_EXEC" if mode == "-no-pie" else "ET_DYN")
+                self.assertEqual(bool(elf.interpreter()), mode == "-pie")
+                self.assertEqual(identity["coverage"](elf)[2], [])
+                self.check(None if mode == "-shared" else "entry of main()")
+
     def test_only_positive_rows_in_each_sequence_count(self):
         path = self.build("Stack", "lib/stack.so", "int f(void) { return 42; }", "-shared", "-nostdlib", "-fPIC")
         elf = load(path)
