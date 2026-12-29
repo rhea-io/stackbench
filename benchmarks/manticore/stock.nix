@@ -75,11 +75,14 @@ let
   #   (src/CMakeLists.txt hardcodes Boost_USE_STATIC_LIBS ON).
   # - stock-icu-stubs.patch: compile icu.cpp, which holds the no-ICU stubs,
   #   when WITH_ICU is off (upstream compiles it only with ICU: link error).
+  # - stock-croaring.patch: install distinct CRoaring archives and use
+  #   RelWithDebInfo for Release builds of searchd.
   # - stock-version.patch: stamp the release number into sphinxversion.h.in,
   #   as upstream's release packaging does (the tag carries 0.0.0).
   patches = [
     ./patches/stock-boost-shared.patch
     ./patches/stock-icu-stubs.patch
+    ./patches/stock-croaring.patch
     ./patches/stock-version.patch
   ];
 
