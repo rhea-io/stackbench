@@ -42,6 +42,7 @@ import collections
 import copy
 import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -127,34 +128,39 @@ class Elf:
         return next((segment.get_interp_name() for segment in self.elf.iter_segments("PT_INTERP")), None)
 
     def line_programs(self):
-        """Count each line program once, keeping every CU's base for relative file names."""
+        """Count each line program once, keeping every CU's ranges and base directory."""
         dwarf = self.elf.get_dwarf_info(relocate_dwarf_sections=False)
         tables = {}
+        declared = collections.defaultdict(list)
         for unit in dwarf.iter_CUs():
             attrs = unit.get_top_DIE().attributes
             stmt = attrs.get("DW_AT_stmt_list")
-            if stmt:
-                _, directories = tables.setdefault(stmt.value, (unit, set()))
-                directories.add(attrs["DW_AT_comp_dir"].value if "DW_AT_comp_dir" in attrs else b"")
-        for unit, directories in tables.values():
-            attrs = unit.get_top_DIE().attributes
+            if not stmt:
+                continue
+            _, directories = tables.setdefault(stmt.value, (unit, set()))
+            directories.add(attrs["DW_AT_comp_dir"].value if "DW_AT_comp_dir" in attrs else b"")
+            if "DW_AT_ranges" not in attrs and "DW_AT_high_pc" not in attrs:
+                continue
+            # An explicit list can be empty or contain only discarded code. Keep that
+            # distinct from a line program for which no CU declares any bounds.
+            ranges = declared[stmt.value]
             base = attrs["DW_AT_low_pc"].value if "DW_AT_low_pc" in attrs else 0
-            ranges = []
+            # Go can describe earlier code by a negative offset encoded modulo the address size.
+            mask = (1 << (8 * unit["address_size"])) - 1
             if "DW_AT_ranges" in attrs:
-                # Go can describe earlier code by a negative offset encoded modulo the address size.
-                mask = (1 << (8 * unit["address_size"])) - 1
                 for entry in dwarf.range_lists().get_range_list_at_offset(attrs["DW_AT_ranges"].value, unit):
                     if isinstance(entry, BaseAddressEntry):
                         base = entry.base_address
                     else:
                         offset = 0 if entry.is_absolute else base
                         ranges.append(((offset + entry.begin_offset) & mask, (offset + entry.end_offset) & mask))
-            elif "DW_AT_high_pc" in attrs:
+            else:
                 high = attrs["DW_AT_high_pc"]
                 absolute = high.form.startswith("DW_FORM_addr")
-                ranges.append((base, high.value if absolute else base + high.value))
+                ranges.append((base, (high.value if absolute else base + high.value) & mask))
+        for stmt, (unit, directories) in tables.items():
+            ranges = sorted((a, b) for a, b in declared[stmt] if 1 < a < b) if stmt in declared else None
             # Decode a copy so pyelftools' cache doesn't retain every decoded row of a large executable.
-            ranges = sorted((a, b) for a, b in ranges if 1 < a < b)
             yield (ranges, directories), copy.copy(dwarf.line_program_for_CU(unit))
 
     def line_spans(self):
@@ -164,31 +170,41 @@ class Elf:
                 yield low, high
 
     @staticmethod
-    def line_rows(program, sequences):
-        """Positive source rows, and the full extent of each sequence (including line zero)."""
+    def line_rows(program, sequences, errors=None, bounds=None):
+        """Credit positive rows only once their entire sequence has been checked."""
         entries = program.get_entries()
         first = int(program["version"] < 5)
         files = program["file_entry"]
-        previous = start = None
+        tombstones = (0, 1, (1 << (8 * program.structs.address_size)) - 1)
+        if errors is None:
+            errors = []
+        pending = []
         for entry in entries:
             row = entry.state
             if not row:
                 continue
-            if start is None:
-                start = row.address
-            # A linker can tombstone an entire discarded sequence at 0 or 1.
-            if start > 1 and previous and previous.address < row.address and previous.line > 0:
-                index = previous.file - first
-                if 0 <= index < len(files):
-                    yield previous.address, row.address, previous.file, previous.line, previous.column
-            if row.end_sequence:
-                # Ignore rows spanning no bytes, just like empty CU ranges. Go can emit a bare
-                # end marker for a line-free assembly stub. Keep that boundary without a source row.
-                if start > 1 and (start < row.address or previous is None):
-                    sequences.append((start, row.address))
-                previous = start = None
-            else:
-                previous = row
+            pending.append(row)
+            if not row.end_sequence:
+                continue
+            rows, pending = pending, []
+            low, high = rows[0].address, row.address
+            if low in tombstones:
+                continue
+            if any(a.address > b.address for a, b in itertools.pairwise(rows)):
+                errors.append(f"line sequence at {low:#x} has decreasing addresses")
+                continue
+            # Ignore zero-width rows, but keep Go's bare end marker for a line-free assembly stub.
+            if low == high and len(rows) > 1:
+                continue
+            if bounds is not None and not bounds.contains(low, high):
+                errors.append(f"line sequence {low:#x}..{high:#x} outside its compilation unit")
+                continue
+            sequences.append((low, high))
+            for a, b in itertools.pairwise(rows):
+                if a.address < b.address and a.line > 0 and 0 <= a.file - first < len(files):
+                    yield a.address, b.address, a.file, a.line, a.column
+        if pending and pending[0].address not in tombstones:
+            errors.append(f"unterminated line sequence at {pending[0].address:#x}")
 
 
 def load(path):
@@ -433,6 +449,35 @@ def line_file(program, directories, index, references):
     return (ordinary_path(name, references) or name).encode() + b"\0"
 
 
+class LineBounds:
+    """Union of one line program's declared ranges, with gaps occupied by sized functions."""
+
+    def __init__(self, ranges, starts, furthest):
+        self.intervals, self.gaps = [], []
+        for low, high in ranges:
+            if self.intervals:
+                left, right = self.intervals[-1]
+                if low <= right:
+                    self.intervals[-1] = left, max(right, high)
+                    continue
+                # GCC can span alignment padding (e.g. mlx5), but not other code.
+                i = bisect.bisect_left(starts, low)
+                if i and furthest[i - 1] > right:
+                    self.gaps.append(right)
+            self.intervals.append((low, high))
+
+    def contains(self, low, high):
+        # The exclusive end (including a bare end marker) may be a right boundary.
+        last = bisect.bisect_left(self.intervals, (high,)) - 1
+        if last < 0 or high > self.intervals[last][1]:
+            return False
+        if low == high:
+            return True
+        first = bisect.bisect_left(self.intervals, (low + 1,)) - 1
+        return first >= 0 and low < self.intervals[first][1] and (
+            bisect.bisect_left(self.gaps, low) == bisect.bisect_left(self.gaps, high))
+
+
 class FunctionLines:
     """Keep coverage and optional per-function evidence without retaining all the decoded rows."""
 
@@ -441,11 +486,13 @@ class FunctionLines:
         starts = [a for a, _, _ in functions]
         addresses = set(starts)
         ends = {a + size for a, size, _ in functions}
+        furthest = list(itertools.accumulate((a + size for a, size, _ in functions), max))
         code = [(s["sh_addr"], s["sh_addr"] + s["sh_size"]) for s in elf.sections.values()]
         hashes = [hashlib.sha256() for _ in functions] if fingerprint else []
         for (ranges, directories), program in elf.line_programs():
             sequences, names = [], {}
-            for low, high, index, line, column in elf.line_rows(program, sequences):
+            bounds = LineBounds(ranges, starts, furthest) if ranges is not None else None
+            for low, high, index, line, column in elf.line_rows(program, sequences, self.errors, bounds):
                 if low in addresses:
                     self.entries.add(low)
                 if hashes:
@@ -463,20 +510,22 @@ class FunctionLines:
 
             # A cold fragment can start late. Its sequence must still end on an independent boundary.
             # Go splits one range into functions, GCC can span multiple ranges with a single sequence.
-            boundaries = {b for _, b in ranges}
+            boundaries = {b for _, b in ranges or ()}
             sequences.sort()
             for low, high in sequences:
-                i = bisect.bisect_left(ranges, (high,)) - 1
-                if ranges and (low < ranges[0][0] or i < 0 or high > ranges[i][1]):
-                    self.errors.append(f"line sequence {low:#x}..{high:#x} outside its compilation unit")
-                elif not any(a <= low and high <= b for a, b in code):
+                if not any(a <= low and high <= b for a, b in code):
                     self.errors.append(f"line sequence {low:#x}..{high:#x} outside executable sections")
                 elif high not in boundaries and high not in ends:
                     self.errors.append(f"line sequence {low:#x}..{high:#x} ends between function boundaries")
-            for low, high in ranges:
+            if bounds is None:
+                continue
+            for low, high in bounds.intervals:
                 self.expected.update(starts[bisect.bisect_left(starts, low):bisect.bisect_left(starts, high)])
+            # A later, nested sequence may end earlier than the enclosing one.
+            reached = list(itertools.accumulate((b for _, b in sequences), max))
+            for high in sorted(boundaries & ends):
                 i = bisect.bisect_right(sequences, (high, high)) - 1
-                if high in ends and (i < 0 or sequences[i][1] < high):
+                if i < 0 or reached[i] < high:
                     self.errors.append(f"no line sequence reaches function end {high:#x} in its compilation unit")
         self.signatures = [(size, name, h.digest()) for (_, size, name), h in zip(functions, hashes)]
 
