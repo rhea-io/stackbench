@@ -22,7 +22,7 @@
  * neither (1 to INT_MAX; default: the kernel's net.core.rmem_max and
  * wmem_max, read from /proc/sys/net/core at ntcp_mux_init, which fails if
  * it cannot read them); unknown keys are errors, "memory_bytes" among them
- * (the buffer memory is ntcp's, see below). "residence"
+ * (ntcp works the buffer memory out, see below). "residence"
  * (default false) is a diagnostic: every owner records how long each
  * request stays in it, from the device's RX timestamp of its last byte to
  * the drive that emits its response (the port enables RX timestamps, and
@@ -40,12 +40,19 @@
  * connections; the address admits up to owners * max_connections in all.
  * The owners share one buffer budget, as Linux's tcp_mem is one for every
  * CPU, against their charges together, each owner publishing its charge in
- * batches of 1 MiB. Its thresholds are ntcp's, which no configuration
- * changes: each owner keeps a 256 MiB cap, memory pressure beginning above
- * 2/3 of it and ending at 1/2, and the budget's are their sum over the
- * owners present. ntcp_mux_thread_init fails with -EINVAL
- * if the cap is below what every owner's max_connections need to open. Owner thread i is pinned to cpus[i] when "cpus" is given
- * (one CPU per owner thread).
+ * batches of 1 MiB. No key sets it: each owner's limit is what ntcp's
+ * NetworkConfig::memory_for gives for "max_connections" connections that all
+ * have full buffers, of "send_capacity" and "receive_capacity" octets (both
+ * or neither, as src/config.rs says), or without them of the most ntcp tunes a buffer up to or SO_SNDBUF and
+ * SO_RCVBUF can ask for, and beside that twice what the owner's handoff
+ * inbox and a batch take. Memory pressure begins above 2/3 of the limit and
+ * ends at 1/2. The budget has the sum of all owners' limits, from the first
+ * ntcp_mux_thread_init on, and the inboxes and what each owner allocates for
+ * itself come out of it. It is a limit, not memory taken: "max_connections"
+ * far above what the application opens gives one no host can hold.
+ * ntcp_mux_thread_init fails with -EINVAL if the sum overflows or the budget
+ * has no room for an owner. Owner thread i is pinned to cpus[i]
+ * when "cpus" is given (one CPU per owner thread).
  *
  * With "dpdk", ntcp_mux_init starts EAL with
  * "-a <pci>,dv_flow_en=1 --in-memory --lcores=0@<cpus[0]>" and eal_args

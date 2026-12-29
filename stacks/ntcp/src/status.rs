@@ -33,7 +33,8 @@
 //!                  "levels": 13, "coverage_ns": N},
 //!  "max_connections_per_owner": 1024,
 //!  "memory_bytes": 16777216 | null, "memory_source": "test" | "ntcp",
-//!  "buffer_memory": {"low": B, "pressure": B, "max": B, "batch_bytes": B},
+//!  "buffer_memory": null | {"low": B, "pressure": B, "max": B,
+//!                           "batch_bytes": B},
 //!  "socket_buffers": {"rmem_max": 212992, "wmem_max": 212992,
 //!                     "source": "proc" | "config", "min_rcvbuf": 2304,
 //!                     "min_sndbuf": 4608, "scaling_ratio": 128},
@@ -114,18 +115,22 @@
 //! half-open connections and backlog + 1 established ones not yet accepted.
 //! "memory_bytes" is a test's cap the owners' TCP buffers are sized from
 //! (lib.rs ntcp_mux_init_sized, "memory_source": "test"), null otherwise, as
-//! with every configuration (config.rs refuses "memory_bytes"): the owners
-//! keep ntcp's default buffer memory ("ntcp"). "buffer_memory" is each
-//! owner's thresholds (lib.rs GroupMemory): "low" and "pressure" (where
-//! memory pressure ends and begins) and "max" (the owner's cap), ntcp's
-//! defaults or what ntcp's memory_cap_for, after Linux's tcp_init_mem,
-//! gives "memory_bytes", and "batch_bytes", the charge each owner publishes
-//! to the group the owners share at a time. That group has the same
-//! thresholds when "memory_bytes" sized them, else (ntcp's default) their
-//! sum over the owners present. loopback-pair's peer is a group of its own
-//! with the same.
-//! "max_buffer_bytes" (the owner's tcp.max_buffer_bytes, "buffer_memory"'s
-//! "max"), "buffer_floor" (ntcp's buffer_budget of the owner's
+//! with every configuration (config.rs refuses "memory_bytes"): ntcp's
+//! NetworkConfig::memory_for then sizes each queue ("ntcp") for all of its
+//! max_connections with full buffers (lib.rs build). Group::share adds twice
+//! its inbox and batch. The first queue sets the allowance for every owner
+//! of the address. A queue needing more cannot join the group.
+//! "buffer_memory" gives the thresholds for that allowance, "low" and
+//! "pressure" (where memory pressure ends and begins, 1/2 and 2/3 of the
+//! limit) and "max" (the limit), or what ntcp's memory_cap_for, after Linux's
+//! tcp_init_mem, gives "memory_bytes", and "batch_bytes", the charge each
+//! owner publishes to the group the owners share at a time. The formula asks
+//! the owner's backend, so that without "memory_bytes" it is null until the
+//! first owner starts. The group has the same thresholds when "memory_bytes"
+//! sized them, else their sum over all owners. loopback-pair's peer is a
+//! group of its own, without an inbox: its limit is its "max_buffer_bytes".
+//! "max_buffer_bytes" (the allowance even if the queue needs less),
+//! "buffer_floor" (ntcp's buffer_budget of the owner's
 //! max_connections on its backend, which admits them at their open charge
 //! and leaves no room to write: "max" holds it for every owner of a sized
 //! group, its own of a summed one), "buffers"
@@ -564,6 +569,16 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 pub const SCHEMA: &str = "ntcp-mux-status-v5";
+
+/// The charge each owner publishes to the group at a time: ntcp's default,
+/// Linux's SK_MEMORY_PCPU_RESERVE, 1 MiB with 4 KiB pages.
+pub const MEMORY_BATCH: usize = ntcp::SharedBufferMemory::DEFAULT_BATCH;
+
+/// The header's "buffer_memory" of owners with the thresholds `memory`.
+pub fn buffer_memory(memory: ntcp::BufferMemory) -> Value {
+    json!({"low": memory.low, "pressure": memory.pressure, "max": memory.high,
+           "batch_bytes": MEMORY_BATCH})
+}
 
 /// How long the status writer waits for every running owner to answer a
 /// snapshot request before it writes the answers it has; each answer after
@@ -1634,16 +1649,21 @@ impl Status {
         &self,
         owner: usize,
         floor: usize,
-        max_buffer_bytes: usize,
+        memory: ntcp::BufferMemory,
         tcp_segmentation: Value,
         buffers: Value,
         rx_frame_budget: Option<usize>,
         fast_path_supported: bool,
     ) -> io::Result<()> {
         self.shared.update(|s| {
+            // loopback-pair's peer, on another address, has a limit of its own.
+            if s.members[owner].address == s.members[0].address {
+                s.header
+                    .insert("buffer_memory".into(), buffer_memory(memory));
+            }
             let member = &mut s.members[owner];
             member.state = "running";
-            member.max_buffer_bytes = max_buffer_bytes.into();
+            member.max_buffer_bytes = memory.high.into();
             member.buffer_floor = floor.into();
             member.buffers = buffers;
             member.tcp_segmentation = tcp_segmentation;
@@ -2296,6 +2316,12 @@ impl Writer {
 mod tests {
     use super::*;
 
+    const MEMORY: ntcp::BufferMemory = ntcp::BufferMemory {
+        low: 1024,
+        pressure: 2048,
+        high: 4096,
+    };
+
     #[test]
     fn rewrites_the_whole_file_on_every_change() {
         let path =
@@ -2336,7 +2362,7 @@ mod tests {
             .running(
                 1,
                 1024,
-                4096,
+                MEMORY,
                 tcp_segmentation(Some(tso)),
                 json!({"window_scale": 1}),
                 Some(11_775),
@@ -2344,6 +2370,12 @@ mod tests {
             )
             .unwrap();
         let after_one = read();
+        // An owner's limit is known once its Network is.
+        assert_eq!(first.get("buffer_memory"), None);
+        assert_eq!(
+            after_one["buffer_memory"],
+            json!({"low": 1024, "pressure": 2048, "max": 4096, "batch_bytes": 1 << 20})
+        );
         assert_eq!(
             after_one["fast_path"],
             json!({"supported": true, "active": false})
@@ -2353,7 +2385,7 @@ mod tests {
             .running(
                 0,
                 2048,
-                4096,
+                MEMORY,
                 tcp_segmentation(None),
                 json!({"window_scale": 2}),
                 None,
@@ -2917,7 +2949,7 @@ mod tests {
     /// Owner `owner` of `status` running, as its thread_init tells it.
     fn run(status: &Status, owner: usize) {
         status
-            .running(owner, 0, 0, Value::Null, Value::Null, None, false)
+            .running(owner, 0, MEMORY, Value::Null, Value::Null, None, false)
             .unwrap();
     }
 

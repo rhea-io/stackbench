@@ -754,20 +754,28 @@ fn a_malformed_configuration_is_einval() {
 #[test]
 fn an_owner_whose_memory_share_is_below_its_floor_does_not_start() {
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    // tcp_init_mem's least cap, 192 pages (786,432 B), against ntcp's
-    // buffer_budget of n connections (ntcp-native config.rs): n open
-    // charges of 160 B, the ledgers' first entries (since ntcp 8cca3caa no
-    // MSS scratch segment, Connection::open_bytes), n + 1 output
-    // reservations of 1,536 B, a header and 16 chunk references with no
-    // packet bytes (EndpointConfig::output_reservations_charge), and 64
-    // ICMP slots of 160 B: 1,696 n + 11,776. The cap opens 256 connections
-    // (445,952 B) and not 1024 (1,748,480 B).
-    let start = |connections: usize| {
+    // The original minimum cap is below the floor now. Use ntcp's own
+    // charges, including its fixed stores, to bracket the 256-connection
+    // floor. The same cap must still refuse 1,024 connections.
+    let floor = |connections| {
+        let mut config = ntcp_native::NetworkConfig::new(A.into(), 1500, 0);
+        config.tcp.max_connections = connections;
+        config.buffer_budget(connections, &Link).unwrap()
+    };
+    let cap = |memory| ntcp_native::NetworkConfig::memory_cap_for(memory).2;
+    let needed = floor(256);
+    assert!(cap(1) < needed);
+    let mut memory = 1usize;
+    while cap(memory) < needed {
+        memory = memory.checked_mul(2).unwrap();
+    }
+    assert!(cap(memory) < floor(1024));
+    let start = |connections: usize, memory| {
         let text = LOOPBACK.replace(
             "\"max_connections\": 8",
             &format!("\"max_connections\": {connections}"),
         );
-        assert_eq!(init_sized("memory-floor", &text, 1), 0);
+        assert_eq!(init_sized("memory-floor", &text, memory), 0);
         let _stack = Stack;
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -781,20 +789,26 @@ fn an_owner_whose_memory_share_is_below_its_floor_does_not_start() {
             .unwrap()
         })
     };
-    assert_eq!(start(256), 0);
-    assert_eq!(start(1024), -libc::EINVAL);
+    assert_eq!(start(256, 1), -libc::EINVAL);
+    assert_eq!(start(256, memory / 2), -libc::EINVAL);
+    assert_eq!(start(256, memory), 0);
+    assert_eq!(start(1024, memory), -libc::EINVAL);
+
+    // The network can start with room for one connection, but the shim
+    // must admit all 256 configured connections before starting the owner.
+    let mut config = ntcp_native::NetworkConfig::new(A.into(), 1500, 0);
+    config.tcp.max_connections = 256;
+    assert!(config.buffer_budget(1, &Link).unwrap() <= cap(24 << 20));
+    assert!(cap(24 << 20) < config.buffer_budget(256, &Link).unwrap());
+    assert_eq!(start(256, 24 << 20), -libc::EINVAL);
 }
 
 /// Over a stack whose owner has `MEMORY` bytes (a cap of 1.5 MiB), owner 0
 /// writes `TOTAL` bytes on each of `CONNECTIONS` connections to the peer as
 /// fast as epoll lets it, and closes each once it is written; the peer
-/// reads them all. Each connection is charged about 1.6 KB at open (no
-/// receive ring since ntcp 239fc292: received data is charged while it is
-/// held) and its send ring, 128 KiB, whole at its first write; with
-/// per-segment ledgers that is what a full 64 KiB send buffer holds.
-/// Sixteen rings pass the cap, which holds about eleven, so some are refused
-/// (memory_refused_growths: a send growth refused at write) until other
-/// connections close and return theirs.
+/// reads them all. The open connections and the network's own buffers
+/// fit the cap. Their queued data and send ledgers together exceed it,
+/// so writes wait for memory until earlier data is acknowledged.
 #[test]
 fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
     const MEMORY: usize = 16 << 20;
@@ -950,10 +964,11 @@ fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
     );
 }
 
-/// Owners 0 and 1 share one buffer memory, memory_cap_for of 96 MiB (low
-/// 4,718,592 B, pressure 6,291,456 B, high 9,437,184 B), each publishing its
-/// charge in batches of 1 MiB, so that each sees the group's charge with the
-/// other's unpublished reserve, in (-batch, batch), missing
+/// Owners 0 and 1 share one buffer memory, memory_cap_for of 160 MiB (low
+/// 7,864,320 B, pressure 10,485,760 B, high 15,728,640 B), which their
+/// charges, their inboxes, INBOXES, and what is set aside for the first
+/// segments of open connections, at most RESERVES, never pass. Each takes up
+/// to a batch of at most 1 MiB in advance, which the other can't use
 /// (SharedBufferMemory). The peer reads nothing until the end, and its
 /// listener's SO_RCVBUF locks each connection's receive window at WINDOW
 /// bytes (Network::set_listener_receive_buffer, size_from_memory): the right
@@ -976,37 +991,39 @@ fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
 /// UNIT, 8 send entries of 56 B, the ledgers' 128 RACK entries of 64 B and
 /// 68 scoreboard ranges of 8 B, and an arena page of 64 slots of 56 B with
 /// its tables, at most 3,920 B up to 8 pages: TxPool::growth_bytes,
-/// ChunkArena::growth_bytes), does not fit what the cap leaves of the charge
-/// its owner sees. Each owner's charge with its connections open is at most
-/// its floor (buffer_budget: 445,952 B for 256 connections). So:
+/// ChunkArena::growth_bytes), does not fit what the cap leaves. Each
+/// owner's charge with its connections open is at most its floor,
+/// buffer_budget for MAX_CONNECTIONS, including the network's own stores.
 /// 1. owner 1 writes ONE + SPARE connections, each whole, as both floors,
-///    a batch and (ONE + SPARE) GROWTH fit high, and aborts the SPARE ones,
-///    which return at least SPARE UNIT, 2 batches: its reserve is then in
-///    (-batch, 0], and owner 0 sees at least both charges;
+///    the inboxes, a batch and (ONE + SPARE) GROWTH fit high, and aborts the
+///    SPARE ones, which return at least SPARE UNIT, 2 batches;
 /// 2. owner 0 writes its connections in turn until the cap refuses one,
 ///    connection X: once owner 1's ONE units and X - 1 of its own pass high
-///    less a UNIT, at connection high / UNIT - ONE + 1 (121) at the latest.
-///    Every write the cap took left both charges within high, and the one
-///    it refused found them past high less a batch and a GROWTH;
+///    less a UNIT, at connection high / UNIT - ONE + 1 (217) at the latest.
+///    Every write the cap took left both charges and the inboxes within
+///    high, and the one it refused found them and the reserves past high
+///    less a batch, owner 1's, and a GROWTH;
 /// 3. owner 1 finishes (ntcp_mux_thread_fini): its Network leaves the group
-///    with its charge (Budget::leave_group). Owner 0's, above high less
-///    owner 1's (at most its floor and ONE GROWTH), a batch and a GROWTH,
-///    stays above low by more than its own reserve, so the group's
+///    with its charge (Budget::leave_group). Owner 0's and the inboxes, above
+///    high less owner 1's (at most its floor and ONE GROWTH), the reserves, a
+///    batch and a GROWTH, stay above low by more than a batch, so the group's
 ///    pressure, which X's refused growth entered, holds (tcp_mem hysteresis:
 ///    entered above tcp_mem[1], left only at or below tcp_mem[0],
 ///    __sk_mem_raise_allocated / __sk_mem_reduce_allocated);
 /// 4. owner 0 writes the rest in turn until the cap refuses one again, now
-///    with its own charge alone, within a GROWTH of high: owner 0 grew by
+///    with its own charge alone, within a GROWTH and the reserves of what
+///    the inboxes leave of high: owner 0 grew by
 ///    more than owner 1's charge less a GROWTH. It takes at most (owner 1's
-///    charge, a batch and a GROWTH) / 3 units more writes (70) and the one
+///    charge, a batch and a GROWTH) / 3 units more writes and the one
 ///    refused, within ROOM with those of step 2;
 /// 5. the peer reads the last connection owner 0 wrote whole, its bytes
 ///    intact.
-/// Owner 1 is the one that goes: the loopback peer sends every frame to
-/// owner 0, which hands owner 1 its own.
+///
+/// Owner 1 goes because the loopback peer sends every frame to owner 0,
+/// which hands owner 1 its own.
 #[test]
 fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
-    const MEMORY: usize = 96 << 20;
+    const MEMORY: usize = 160 << 20;
     const MAX_CONNECTIONS: usize = 256;
     const CHUNK: usize = 64 * 1024;
     const SEND: isize = 45 * 1448;
@@ -1024,6 +1041,11 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
     // Owner 0's connections, the rest of the peer's table: its
     // max_connections and backlog are MAX_CONNECTIONS.
     const ROOM: usize = MAX_CONNECTIONS - ONE - SPARE;
+    // Each owner's of 1,024 packets and the one being read (SharedFlows::new).
+    const INBOXES: u64 = 2 * 1025 * 1500;
+    // 3,943 B for each of the connections that stay open, and 7,840 B for
+    // each owner (Budget::reserve_for).
+    const RESERVES: u64 = (ROOM + ONE) as u64 * 3943 + 2 * 7840;
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let path = status_path("leave");
     let text = shared(2, MAX_CONNECTIONS, &path);
@@ -1036,12 +1058,8 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
     let (low, high, batch) = (threshold("low"), threshold("max"), threshold("batch_bytes"));
     assert_eq!(
         (low, threshold("pressure"), high, batch),
-        (4_718_592, 6_291_456, 9_437_184, 1 << 20)
+        (7_864_320, 10_485_760, 15_728_640, 1 << 20)
     );
-    let members = header["owners"].as_u64().unwrap();
-    // What a member's view of the group's charge may miss: the others'
-    // unpublished reserves, each below a batch.
-    let lag = (members - 1) * batch;
     let (one_listening_tx, one_listening_rx) = channel::<()>();
     let (zero_listening_tx, zero_listening_rx) = channel::<()>();
     let (left_tx, left_rx) = channel::<u64>();
@@ -1204,18 +1222,21 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
                     std::thread::sleep(Duration::from_micros(100));
                 }
             };
-            // Step 1: both floors, a batch and owner 1's writes fit high.
+            // Step 1: both floors, the inboxes, a batch and owner 1's writes
+            // fit high.
             // A member's floor is in the status file from its
             // ntcp_mux_thread_init (Status::running): owner 1's, which the
             // peer's listening does not wait for, once owner 1 wrote.
-            assert!(floor(0) + floor(1) + batch + (ONE + SPARE) as u64 * GROWTH <= high);
+            let writes = (ONE + SPARE) as u64 * GROWTH;
+            assert!(floor(0) + floor(1) + INBOXES + batch + writes <= high);
             let own = |token: String| own_counters(file, 0, &token);
             let fds: Vec<i32> = (0..ROOM).map(|_| dial()).collect();
             let opened = own("zero-opened".into());
             assert_eq!(counter(&opened, "memory_throttled_writes"), 0);
             assert_eq!(counter(&opened, "memory_refused_opens"), 0);
             assert!(counter(&opened, "buffer_bytes") <= floor(0));
-            let throttled = |counters: &serde_json::Value| counter(counters, "memory_throttled_writes");
+            let throttled =
+                |counters: &serde_json::Value| counter(counters, "memory_throttled_writes");
             // 2. Beside owner 1, until refused. Both owners' charges after
             // the last write the cap took.
             let mut last = None;
@@ -1228,7 +1249,10 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
                 let whole = write_once(fds[written]);
                 written += 1;
                 let [zero, one] = both_counters(file, &format!("zero-{written}"));
-                let (c0, c1) = (counter(&zero, "buffer_bytes"), counter(&one, "buffer_bytes"));
+                let (c0, c1) = (
+                    counter(&zero, "buffer_bytes"),
+                    counter(&one, "buffer_bytes"),
+                );
                 // Owner 1 writes nothing more: its charge only falls.
                 assert!(c1 <= left, "owner 1's charge rose to {c1} from {left}");
                 if !whole {
@@ -1236,28 +1260,25 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
                     break;
                 }
                 assert_eq!(throttled(&zero), 0, "connection {written} took all");
-                // As owner 0 saw the group, missing at most `lag`.
                 assert!(
-                    c0 + c1 <= high + lag,
-                    "connection {written}: owners' charges {c0} + {c1} past high {high} + lag {lag}"
+                    c0 + c1 + INBOXES <= high,
+                    "connection {written}: owners' charges {c0} + {c1} past high {high}"
                 );
                 last = Some((written, c0, c1));
             }
             let (last_fill, charged, other) = last.expect("the first connection was refused");
-            // Owner 0 saw at least both charges, and at most a batch more
-            // (owner 1's reserve in (-batch, 0]): the cap took connection
-            // `last_fill` within high, and refused the next one, its growth
-            // at most GROWTH, past it.
+            // The cap took connection `last_fill` within high, and refused
+            // the next one, its growth at most GROWTH, past what the
+            // reserves and the batch that owner 1 may hold in advance leave.
             assert!(
-                charged + other <= high,
-                "connection {last_fill} written with owners' charges {charged} + {other} past high {high}"
+                charged + other + INBOXES + RESERVES + batch + GROWTH > high,
+                "connection {written} after {last_fill} refused with owners' charges {charged} + \
+                 {other} more than {RESERVES}, a batch and {GROWTH} below high {high}"
             );
             assert!(
-                charged + other + batch + GROWTH > high,
-                "connection {written} refused with owners' charges {charged} + {other} \
-                 more than a batch and {GROWTH} below high {high}"
+                written <= (high / UNIT) as usize - ONE + 1,
+                "refused at {written}"
             );
-            assert!(written <= (high / UNIT) as usize - ONE + 1, "refused at {written}");
             // 3. Owner 1 goes; the group's pressure holds.
             gone_tx.send(()).unwrap();
             let start = Instant::now();
@@ -1268,8 +1289,12 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
             }
             let alone = own("zero-alone".into());
             let mut before = counter(&alone, "buffer_bytes");
-            assert!(before > low + batch, "owner 0 alone: {alone}");
-            assert_eq!(alone["memory_pressure"].as_bool(), Some(true), "owner 0 alone: {alone}");
+            assert!(before + INBOXES > low + batch, "owner 0 alone: {alone}");
+            assert_eq!(
+                alone["memory_pressure"].as_bool(),
+                Some(true),
+                "owner 0 alone: {alone}"
+            );
             // 4. Alone, until refused again: within a GROWTH of high. Its
             // first write fits, as owner 1's charge is more than two
             // GROWTH.
@@ -1289,12 +1314,16 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
                 }
                 assert_eq!(throttled(&now), 1, "connection {written} took all");
                 before = counter(&now, "buffer_bytes");
-                assert!(before <= high, "connection {written}: owner 0's charge {before} past high {high}");
+                assert!(
+                    before + INBOXES <= high,
+                    "connection {written}: owner 0's charge {before} past high {high}"
+                );
                 kept = Some(fd);
             }
             assert!(
-                before + GROWTH > high,
-                "owner 0 alone refused with its charge {before} more than {GROWTH} below high {high}"
+                before + INBOXES + RESERVES + GROWTH > high,
+                "owner 0 alone refused with its charge {before} more than {RESERVES} and {GROWTH} \
+                 below high {high}"
             );
             assert!(
                 before - charged + GROWTH > other,
@@ -3583,6 +3612,22 @@ fn shared(owners: usize, max_connections: usize, status: &std::path::Path) -> St
     )
 }
 
+/// What ntcp's formula asks of the loopback link: raw IP packets, copied, as
+/// ntcp_io::PacketIo's defaults have it.
+struct Link;
+
+impl ntcp_io::PacketIo for Link {
+    fn layer(&self) -> ntcp_io::PacketLayer {
+        ntcp_io::PacketLayer::Ip
+    }
+    fn receive(&mut self, _: &mut [u8]) -> std::io::Result<Option<usize>> {
+        unreachable!()
+    }
+    fn transmit(&mut self, _: &[u8]) -> std::io::Result<ntcp_io::TxOutcome> {
+        unreachable!()
+    }
+}
+
 fn status_path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
         "ntcp-mux-{}-{name}-status.json",
@@ -3845,21 +3890,23 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     assert_eq!(end["timer_wheel"]["coverage_ns"], 63u64 << 46);
     let members = end["members"].as_array().unwrap();
     assert_eq!(members.len(), OWNERS + 1);
-    // No test's cap: each owner keeps ntcp's default thresholds, the group
-    // summing them.
+    // No test's cap: each owner's limit is ntcp's for its connections
+    // with the 4 MiB to send and 32 MiB received that ntcp tunes up to, and
+    // twice its inbox and batch (lib.rs Group::share); pressure ends at 1/2
+    // of it and begins at 2/3.
     assert_eq!(
         (&end["memory_bytes"], &end["memory_source"]),
         (&serde_json::Value::Null, &serde_json::json!("ntcp"))
     );
-    let max: u64 = 256 << 20;
+    let limit = ntcp_native::NetworkConfig::memory_for(1500, CONNECTIONS, 4 << 20, 32 << 20, &Link);
+    let own = |inbox: u64| limit.unwrap() as u64 + 2 * (inbox + (1 << 20));
+    let max = own(1025 * 1500);
     assert_eq!(
         end["buffer_memory"],
-        serde_json::json!({"low": 134_217_728, "pressure": 178_956_970, "max": max,
+        serde_json::json!({"low": max / 2, "pressure": max / 3 * 2 + max % 3 * 2 / 3, "max": max,
                            "batch_bytes": 1 << 20})
     );
-    // The loopback link segments nothing: every owner's budget is the same.
-    let budget = members[0]["max_buffer_bytes"].as_u64().unwrap();
-    assert!(budget > 0);
+    assert!(max > 0);
     let counter = |m: &serde_json::Value, name: &str| m["counters"][name].as_u64().unwrap();
     for (owner, member) in members.iter().enumerate() {
         assert_eq!(member["state"], "finished", "{owner}");
@@ -3875,10 +3922,10 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
             assert_eq!(member["counters"].get(name), None, "{owner} {name}");
         }
         assert_eq!(counter(member, "tx_nombuf"), 0, "{owner}");
+        // Each owner, the peer too, has the limit of its own connections;
+        // the peer, the one member of its group, has no inbox.
+        let budget = if owner == OWNERS { own(0) } else { max };
         assert_eq!(member["max_buffer_bytes"].as_u64(), Some(budget), "{owner}");
-        // Each owner, the peer too, has ntcp's cap, which admits its own
-        // connections.
-        assert_eq!(budget, max, "{owner}");
         let floor = member["buffer_floor"].as_u64().unwrap();
         assert!(0 < floor && floor <= budget, "{owner}");
         assert_eq!(

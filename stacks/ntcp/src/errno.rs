@@ -87,6 +87,9 @@ pub fn of(error: &Error) -> i32 {
         // an open or a setter. A write refused memory takes a prefix or
         // would block instead.
         Error::NoMemory => libc::ENOMEM,
+        // The limit for buffer memory has no room for the network's own
+        // buffers: the configuration's fault, before anything is allocated.
+        Error::LimitTooSmall { .. } => libc::EINVAL,
         Error::TimeWentBackwards => libc::EINVAL,
         Error::WouldBlock(_) => libc::EAGAIN,
         Error::Unsupported(_) => libc::EOPNOTSUPP,
@@ -112,6 +115,12 @@ mod tests {
         let core = Error::from(EndpointError::Connection(TcpError::NoMemory));
         assert!(matches!(core, Error::NoMemory));
         assert_eq!(of(&core), libc::ENOMEM);
+        // A limit too small for the network's own buffers is no shortage.
+        let small = Error::LimitTooSmall {
+            limit: 1,
+            needed: 2,
+        };
+        assert_eq!(of(&small), libc::EINVAL);
     }
 
     #[test]

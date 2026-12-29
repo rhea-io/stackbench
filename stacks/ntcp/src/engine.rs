@@ -982,10 +982,11 @@ mod tests {
     /// device's, once.
     #[test]
     fn stack_counters_keep_the_queues_tx_nombuf_and_leave_the_ports_shortages() {
-        let config = ntcp_native::NetworkConfig::new("198.18.0.1".parse().unwrap(), 1500);
+        let mut config = ntcp_native::NetworkConfig::new("198.18.0.1".parse().unwrap(), 1500, 0);
         let short = Short {
             device_reads: Default::default(),
         };
+        config.tcp.max_buffer_bytes = config.buffer_budget(1, &short).unwrap();
         let net = Network::new(config, short, [7; 32], 0).unwrap();
         let stack = Engine::stack_counters(&net);
         assert_eq!((stack.rx_nombuf, stack.tx_nombuf), (0, 9));

@@ -42,7 +42,9 @@
 //! "" for none, as a PMD other than mlx5 (i40e, ixgbe) takes. No entry of
 //! "eal_args" may pick devices (-a, -b, --vdev, ...): EAL probes the "pci"
 //! device alone.
-//! The owners keep ntcp's default buffer memory (lib.rs GroupMemory): a
+//! No key sizes the owners' buffer memory: ntcp works each owner's limit
+//! out from "mtu", "max_connections", the largest buffers a connection can
+//! have (lib.rs largest_buffers) and the backend (lib.rs build). A
 //! configuration naming "memory_bytes" is refused as an unknown key (a
 //! test's small cap is ntcp_mux_init_sized's, never the configuration's).
 //! "rmem_max" and "wmem_max", both or neither, are the net.core.rmem_max
@@ -530,8 +532,8 @@ mod tests {
 
     #[test]
     fn memory_bytes_is_refused_as_an_unknown_key() {
-        // No configuration sizes the owners' buffer memory: ntcp's default
-        // holds (lib.rs GroupMemory), never a host's memory passed in.
+        // No configuration sizes the owners' buffer memory: ntcp's formula
+        // does (lib.rs build), never a host's memory passed in.
         for text in [
             DPDK.replace("\"status\"", "\"memory_bytes\": 25769803776, \"status\""),
             r#"{"io": "loopback-pair", "address": "10.0.0.1", "owners": 1, "peer": "10.0.0.2",
