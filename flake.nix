@@ -8,7 +8,7 @@
     flake-utils.url = "github:numtide/flake-utils";
 
     # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
-    ntcp.url = "github:minhuw/ntcp/d5a97365a307e5d03e21428b082b8f71a274906b";
+    ntcp.url = "github:minhuw/ntcp/ddde46b6beedf006496df4935247bc5a44f3d9cd";
     # Python packaging
     pyproject-nix = {
       url = "github:pyproject-nix/pyproject.nix";
