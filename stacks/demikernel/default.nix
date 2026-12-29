@@ -23,7 +23,7 @@ let
         profile = if build_type == "Debug" then "debug" else "release";
         features = "catnip-libos,mlx5,direct-mapping" + pkgs.lib.optionalString fixed ",fixed";
       in
-      stdenv.mkDerivation {
+      stdenv.mkDerivation ({
         pname = "demikernel";
         version = "1.5.13";
         src = libs.sourceOf ./.;
@@ -91,7 +91,21 @@ let
           license = pkgs.lib.licenses.mit;
           platforms = [ "x86_64-linux" ];
         };
-      };
+      } // pkgs.lib.optionalAttrs libs.native.debugInfo {
+        # Only the donor installs sources. Its layout kit stops after buildPhase.
+        outputs = [ "out" "dpdkBindings" ];
+        postInstall = ''
+          (
+            shopt -s nullglob
+            set -- target/${profile}/build/demikernel-dpdk-bindings-*/out/bindings.rs
+            [[ $# == 1 && -f $1 && $(realpath -e "$1") == "$NIX_BUILD_TOP/source/$1" ]] || {
+              echo "Demikernel: expected one generated DPDK bindings.rs under source/target/${profile}/build" >&2
+              exit 1
+            }
+            install -Dm644 "$1" "$dpdkBindings/source/$1"
+          )
+        '';
+      });
 in
 {
   inherit makeDemikernel;

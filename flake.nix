@@ -521,6 +521,10 @@
                   '';
                 }
               ]
+              ++ lib.optional (stack == "demikernel") {
+                name = "demikernel-dpdk-bindings";
+                tree = twin.backendLibs.debugBuild.dpdkBindings;
+              }
               # nixpkgs' Boost headers begin with #line 1 "include/boost/...", which names them below the
               # directory of the compile, and counts from the line after.
               ++ lib.optional (stack == "seastar") {
