@@ -87,6 +87,27 @@ class Dependencies(unittest.TestCase):
         fixed = f"{self.measured}/lib/{self.name}"
         self.assertIn("expected dependency pair", check.dependency_error(fixed, fixed))
 
+    def test_numbered_provider_sources(self):
+        # Nix pairs the providers before adding the fixed runtime inputs. Each layout and the
+        # line references can list them in a different order, including a provider behind a join.
+        app, debug_app, old_app, ordinary_app = [f"/nix/store/{digit * 32}-app" for digit in "1234"]
+        lib, debug_lib, old_lib, ordinary_lib = [f"/nix/store/{digit * 32}-evalsync" for digit in "5678"]
+        layouts = [dict(runtime=[app, lib, self.measured], ordinary=[old_app, old_lib, self.measured],
+                        replaced=[old_app, old_lib]),
+                   dict(runtime=[debug_lib, self.twin, debug_app], ordinary=[ordinary_lib, self.twin, ordinary_app],
+                        replaced=[ordinary_app, ordinary_lib, ordinary_lib + "-dev"])]
+        self.given.update(dependencyPairs=json.dumps([[app, debug_app], [lib, debug_lib]]),
+                          layoutPaths=json.dumps(layouts),
+                          lineReferences=json.dumps([[debug_app, ordinary_app], [debug_lib, ordinary_lib]]))
+        references = identity["Check"](self.given).line_references
+        for root, original in ((debug_app, ordinary_app), (debug_lib, ordinary_lib), (self.twin, self.twin)):
+            with self.subTest(root=root):
+                entry = SimpleNamespace(name=b"api.h", dir_index=0)
+                program = dict(version=5, file_entry=[entry], include_directory=[f"{root}/include".encode()])
+                self.assertEqual(identity["line_file"](program, {b"/build"}, 0, references),
+                                 f"{original}/include/api.h\0".encode())
+        self.assertIsNone(identity["ordinary_path"](self.twin + "/lib/" + self.name, references))
+
     def test_conflicting_dependency_pairs(self):
         self.given["dependencyPairs"] = json.dumps([[self.measured, self.shared]])
         with self.assertRaisesRegex(ValueError, "ambiguous dependency pair"):
@@ -548,9 +569,12 @@ asm(".pushsection .text.main, \"ax\"; .globl main; .type main,@function; main: r
         pairs = [[self.given["twinApp"], str(app)], *references]
         runtime, ordinary = zip(*pairs)
         self.given["lineReferences"] = json.dumps(pairs)
-        old = str(self.root / "old")
+        measured = {self.given["twin" + key]: self.given["measured" + key] for key in ("App", "Stack", "Dpdk")}
+        providers = [measured.get(root, str(self.root / f"provider-{i}")) for i, root in enumerate(runtime)]
+        self.given["dependencyPairs"] = json.dumps(list(zip(providers, runtime)))
+        old = [str(self.root / f"old-{i}") for i in range(len(providers))]
         self.given["layoutPaths"] = json.dumps([
-            dict(runtime=[self.given["measuredApp"]], ordinary=[old], replaced=[old]),
+            dict(runtime=providers, ordinary=old, replaced=old),
             dict(runtime=[*runtime, *fixed], ordinary=[*ordinary, *fixed], replaced=ordinary)])
 
     def test_numbered_library_references(self):
@@ -655,7 +679,11 @@ helper:
                 original = self.same_basename(ordinary, before)
                 objcopy(original, Path(self.given["measuredApp"], "bin/app"), "--strip-debug")
                 self.same_basename(self.given["twinApp"], after)
-                self.check(None if matches else "function-relative source lines differ")
+                if after == old:
+                    with self.assertRaisesRegex(ValueError, "unshifted DWARF source"):
+                        self.check()
+                else:
+                    self.check(None if matches else "function-relative source lines differ")
         for pairs in ([(shifted, old), (shifted, other)], [(shifted, old), (other, old)]):
             self.numbered(ordinary, *pairs)
             with self.assertRaisesRegex(ValueError, "ambiguous roots"):
