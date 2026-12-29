@@ -58,6 +58,9 @@ def pin_source(path, source):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as first:
                 first.write(source)
+                first.flush()
+                # The counter runs as root, but the unprivileged Worker collects the pin after the run.
+                os.fchmod(first.fileno(), 0o644)
             os.link(temporary, path)
             return
         except FileExistsError:
