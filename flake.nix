@@ -655,11 +655,23 @@
                 layoutPaths = package:
                   let
                     moved = libs.layouts.moved package.unshifted;
-                    donor = package.unshifted.backendLibs.debugBuild or null;
+                    # ntcp's static DPDK and Masstree's own jemalloc stay put across layout numbers,
+                    # but each has distinct builds on the two sides.
+                    unmoved = lib.optional (package.backend == "ntcp") package.unshifted.custom_dpdk
+                      ++ lib.optionals (program == tablePrograms.masstree)
+                        (lib.filter (input: lib.getName input == "jemalloc") package.unshifted.buildInputs);
+                    stack = package.unshifted.backendLibs;
+                    donor = stack.debugBuild or null;
                   in {
-                    runtime = map (input: "${package.shift input}") moved;
+                    runtime = map (input: "${package.shift input}") (moved ++ unmoved);
                     replaced = lib.concatMap (input: map (output: "${input.${output}}") input.outputs)
                       (moved ++ lib.optional (donor != null) donor);
+                  } // lib.optionalAttrs (package.backend == "demikernel") {
+                    # The donor and the graft have the same name. Compare the two library links using
+                    # only their own paths and dependencies, with the donor in place of the graft.
+                    donorRuntime = map
+                      (input: if input == donor then "${package.backendLibs.debugBuild}" else "${package.shift input}")
+                      (libs.layouts.moved (stack.debugBuild or stack));
                   };
               in
               pkgs.runCommand "${twin.name}-text-identity"
@@ -684,6 +696,7 @@
                       "benchmarks-symbols: missing or unshifted Demikernel debug donor";
                     orNone donor;
                 } ''
+                set -o pipefail
                 python3 -I ${./text-identity.py} test
                 python3 -I ${./text-identity.py} | tee $out
               '';

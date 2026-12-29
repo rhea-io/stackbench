@@ -17,9 +17,12 @@ What this cannot see is a failure too, not a match: an executable segment withou
 section headers), a wrapper it cannot read, a DPDK that is loaded but is not the one whose drivers are compared.
 
 Two differences in the bytes of an executable section are masked, and each is reported (`masked`), nothing else:
-  - a piece of a store path (at least four hash bytes) in instructions, where the twin has the corresponding piece
-    at the same place in an unambiguous pair of paths. A numbered layout takes only the relink's paths and rejects
-    even identical code containing eight consecutive bytes unique to replaced hashes.
+  - a store path fragment in instructions at the same offset in an unambiguous pair of measured and twin paths.
+    Each fragment must include at least four hash bytes.
+    Numbered layouts pair the paths that move with the relink and the inputs intentionally fixed across layouts
+    (ntcp's static DPDK and Masstree's jemalloc). The Demikernel donor check pairs only the measured and donor
+    libraries and their own dependencies. Both checks reject even identical code containing eight consecutive
+    hash bytes from a replaced path that occur in no current hash.
   - only between the measured library and the debug build of `debugBuild` (flake.nix demikernelWithDebugInfo), whose
     .debug_* sections alone are the twin's: the displacement of an operand in a data section that the debug build has at
     another address, off by exactly that section's move.
@@ -211,6 +214,11 @@ class StorePaths:
         for path in runtime:
             for piece in pieces(path):
                 self.stale.pop(piece, None)
+
+    @classmethod
+    def layout(cls, layouts, group):
+        # The application and the debug donor have separate links, but neither may name any replaced output.
+        return cls([layout[group] for layout in layouts], [path for layout in layouts for path in layout["replaced"]])
 
     def pairs(self, measured, twin):
         def unique(paths):
@@ -434,11 +442,16 @@ class Check:
         self.archives = [layers(given[f"{side}Inputs"].split()) for side in ("measured", "twin")]
         if given["layoutPaths"]:
             layouts = json.loads(given["layoutPaths"])
-            self.known = StorePaths([layout["runtime"] for layout in layouts],
-                                    [path for layout in layouts for path in layout["replaced"]])
+            self.known = StorePaths.layout(layouts, "runtime")
+            self.donor_paths = None
+            if given.get("debugBuild"):
+                self.donor_paths = StorePaths.layout(layouts, "donorRuntime")
+                assert (given["measuredStack"] in layouts[0]["donorRuntime"] and given["twinStack"] in layouts[1]["runtime"]
+                        and given["debugBuild"] in layouts[1]["donorRuntime"]), "wrong layout paths for debugBuild"
         else:
             self.known = StorePaths([[given[f"{side}App"], *inputs]
                                      for side, inputs in zip(("measured", "twin"), self.archives)])
+            self.donor_paths = self.known
 
     def fail(self, label, measured, twin, reasons):
         self.failures.append("\n  ".join([f"{label}: {len(reasons)} difference(s)", f"measured {measured}",
@@ -511,7 +524,7 @@ class Check:
                 self.failures.append(f"debugBuild {path}: expected a separate donor for {name}")
                 continue
             donor = load(path)
-            differences, masked = compare(load(library), donor, self.known, debug_build=True)
+            differences, masked = compare(load(library), donor, self.donor_paths, debug_build=True)
             want, got = donor.debug_sections(), load(graft).debug_sections()
             if not want.get(".debug_line"):
                 differences.append("the donor has no line table")
@@ -679,6 +692,48 @@ class Tests(unittest.TestCase):
         (self.root / "one/drivers").symlink_to(self.root / "two")
         with self.assertRaisesRegex(AssertionError, "another package"):
             elves(one)
+
+    def test_unmoved_layout_paths(self):
+        dpdk, debug_dpdk = [f"/nix/store/{digit * 32}-dpdk-26.03" for digit in "12"]
+        jemalloc, debug_jemalloc = [f"/nix/store/{digit * 32}-jemalloc-5.3.0" for digit in "34"]
+        old, debug = [f"/nix/store/{digit * 32}-socket-mux-ntcp" for digit in "56"]
+        paths = StorePaths.layout([dict(runtime=[dpdk, jemalloc], replaced=[old]),
+                                   dict(runtime=[debug_jemalloc, debug_dpdk], replaced=[debug])], "runtime")
+        # Neither the order of the lists nor extra paths in the files can supply a correspondence.
+        self.assertCountEqual(paths.pairs(self.immediate(old), self.immediate(debug)), [
+            (dpdk.encode(), debug_dpdk.encode()), (jemalloc.encode(), debug_jemalloc.encode())])
+        for left, right in ((dpdk, debug_dpdk), (jemalloc, debug_jemalloc)):
+            self.assertFalse(compare(self.immediate(left), self.immediate(right), paths)[0])
+        for left, right in ((debug_dpdk, dpdk), (debug_jemalloc, jemalloc), (dpdk, debug_jemalloc), (old, debug)):
+            with self.subTest(left=left, right=right):
+                differences, masked = compare(self.immediate(left), self.immediate(right), paths)
+                self.assertTrue(differences)
+                self.assertFalse(masked)
+
+    def test_donor_layout_paths(self):
+        self.package("")
+        measured, graft, donor, old, debug = [f"/nix/store/{digit * 32}-demikernel-1.5.13" for digit in "12345"]
+        dpdk, debug_dpdk, replaced = [f"/nix/store/{digit * 32}-dpdk" for digit in "678"]
+        layouts = [dict(runtime=[measured, dpdk], donorRuntime=[measured, dpdk], replaced=[old, replaced]),
+                   dict(runtime=[graft, debug_dpdk], donorRuntime=[donor, debug_dpdk], replaced=[debug])]
+        given = dict(program="app", measuredApp=self.root, twinApp=self.root, measuredInputs="", twinInputs="",
+                     measuredStack=measured, twinStack=graft, debugBuild=donor, layoutPaths=json.dumps(layouts))
+        check = Check(given)
+        for paths, right, wrong in ((check.known, graft, donor), (check.donor_paths, donor, graft)):
+            with self.subTest(right=right):
+                self.assertCountEqual(paths.pairs(self.immediate(measured), self.immediate(wrong)), [
+                    (measured.encode(), right.encode()), (dpdk.encode(), debug_dpdk.encode())])
+                self.assertFalse(compare(self.immediate(measured), self.immediate(right), paths)[0])
+                differences, masked = compare(self.immediate(measured), self.immediate(wrong), paths)
+                self.assertTrue(differences)
+                self.assertFalse(masked)
+                for stale in (debug, replaced):
+                    self.assertIn("unshifted " + stale, next(paths.leaks(self.immediate(stale), "twin")))
+        with self.assertRaisesRegex(AssertionError, "wrong layout paths"):
+            Check(dict(given, twinStack=donor, debugBuild=graft))
+        layouts[1]["donorRuntime"].append(debug)
+        with self.assertRaisesRegex(AssertionError, "unshifted layout paths"):
+            Check(dict(given, layoutPaths=json.dumps(layouts)))
 
     def test_other_dpdk(self):
         loaded = ["/nix/store/a-dpdk/lib/librte_eal.so.25.2", "/nix/store/b/lib/libc.so.6"]
