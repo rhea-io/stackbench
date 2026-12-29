@@ -757,6 +757,7 @@ class Check:
         self.archives = [layers(paths) for paths in inputs]
         providers = json.loads(given.get("dependencyPairs", "[]"))
         self.replaced = set()
+        self.dpdk_inputs = {}
         self.line_references = ()
         self.donor_paths = None
         if given["layoutPaths"]:
@@ -804,6 +805,19 @@ class Check:
                     if self.dependencies.setdefault(root, (measured, twin)) != (measured, twin):
                         raise ValueError(f"ambiguous dependency pair for {root}")
 
+        if given["layoutPaths"] and any(layout.get("fixedDpdkInputs") for layout in layouts):
+            self.fixed_dpdk = given["measuredDpdk"], given["twinDpdk"]
+            shifts = [dict(zip(layout["ordinary"], layout["runtime"], strict=True)) for layout in layouts]
+            if any(shift.get(root) != root for shift, root in zip(shifts, self.fixed_dpdk)):
+                raise ValueError("fixed DPDK does not match layoutPaths")
+            # Both versions identify the same input. Only DPDK's own links require the ordinary pair.
+            for ordinary in zip(*(layout["fixedDpdkInputs"] for layout in layouts), strict=True):
+                numbered = tuple(shift[root] for shift, root in zip(shifts, ordinary))
+                if self.dependencies.get(numbered[0]) != numbered:
+                    raise ValueError(f"unpaired fixed DPDK inputs: {ordinary}")
+                for root in (*ordinary, *numbered):
+                    self.dpdk_inputs[root] = ordinary
+
     def fail(self, label, measured, twin, reasons):
         self.failures.append("\n  ".join([f"{label}: {len(reasons)} difference(s)", f"measured {measured}",
                                           f"twin {twin}", *reasons]))
@@ -812,23 +826,28 @@ class Check:
         for reason, count in masked.items():
             print(f"masked {count} {reason}")
 
-    def dependency_error(self, measured, twin):
+    def dependency_error(self, measured, twin, requester=None):
         """A dependency from either side of a paired input must resolve to the corresponding file on both."""
+        fixed = self.dpdk_inputs and requester and all(
+            path.startswith(root + "/") for path, root in zip(requester, self.fixed_dpdk, strict=True))
         for path in (measured, twin):
             for root in (path, *map(str, Path(path).parents)):
-                if root in self.replaced:
+                if fixed and root in self.dpdk_inputs:
+                    pair = self.dpdk_inputs[root]
+                elif root in self.replaced:
                     return f"dependency resolves to an unshifted package: {root}"
-                pair = self.dependencies.get(root)
+                else:
+                    pair = self.dependencies.get(root)
                 if pair:
                     expected = tuple(package + path[len(root):] for package in pair)
                     if (measured, twin) != expected:
                         return f"expected dependency pair {expected[0]} and {expected[1]}"
         return None
 
-    def pair(self, label, measured, twin, direct=False):
-        """Compares one pair, and returns what both need: [(name, measured, twin)]."""
+    def pair(self, label, measured, twin, requester=None, *, direct=False):
+        """Compare one pair and return its DT_NEEDED entries with the requesting files."""
         # Both DT_NEEDED and LD_PRELOAD arrive here as real paths, including ones already seen directly.
-        if not direct and (error := self.dependency_error(measured, twin)):
+        if not direct and (error := self.dependency_error(measured, twin, requester)):
             self.fail(label, measured, twin, [error])
             return []
         if (measured, twin) in self.seen:
@@ -861,7 +880,8 @@ class Check:
                 print(f"same {label} {measured} {twin} .text={text} lines={100 * share:.1f}%")
                 if without:
                     print(f"  {len(without)} functions without lines, the largest: {' '.join(without[:8])}")
-        return self.needed(label, both, (measured, twin))
+        paths = measured, twin
+        return [(*edge, paths) for edge in self.needed(label, both, paths)]
 
     def needed(self, label, both, paths):
         """What the two Elfs <both>, the files <paths>, need: [(name, measured, twin)]."""

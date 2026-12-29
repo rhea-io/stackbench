@@ -701,6 +701,11 @@
                     ordinary = map (input: "${input}") runtimeInputs;
                     replaced = lib.concatMap (input: map (output: "${input.${output}}") input.outputs)
                       (moved ++ lib.optional (donor != null) donor);
+                  } // lib.optionalAttrs (package.backend == "ntcp") {
+                    # Static DPDK's own drivers still link the ordinary inputs that move with the application.
+                    fixedDpdkInputs = map toString (lib.filter
+                      (input: lib.elem input (inputsOf package.unshifted.custom_dpdk))
+                      moved);
                   } // lib.optionalAttrs (package.backend == "demikernel") {
                     # The donor and the graft have the same name. Compare the two library links using
                     # only their own paths and dependencies, with the donor in place of the graft.
