@@ -523,6 +523,8 @@
                     mkdir -p $gen/include/seastar/http $gen/src/proto
                     ln -s ${package}/include/seastar/http/{chunk_parsers,request_parser,response_parser}.hh $gen/include/seastar/http/
                     ${pkgs.protobuf}/bin/protoc --cpp_out=$gen/src/proto -I$proto $proto/metrics2.proto
+                  '' + lib.optionalString (lib.getName package == "vpp") ''
+                    ln -sT ${package.apiSources} $out/source/src/build
                   '' + lib.optionalString (lib.getName package == "h2o-${stack}") ''
                     # CMakeLists.txt generates this header in the binary directory.
                     quicly=$out/source/deps/quicly
