@@ -55,6 +55,10 @@ let
         '';
         postConfigure = ''
           patchShebangs ../tools/ ../vpp-api/
+        '' + pkgs.lib.optionalString libs.native.debugInfo ''
+          # VPP maps even DW_AT_comp_dir to ../build. Keep the sandbox paths for
+          # both the checked-in sources and the API files below the build directory.
+          substituteInPlace build.ninja --replace-fail "-fdebug-prefix-map=$NIX_BUILD_TOP/source/src=../" ""
         '';
         # Names that only link-time optimization leaves: .lto_priv from GCC, .llvm. from Clang.
         postBuild = pkgs.lib.optionalString (build_type == "Release") ''
