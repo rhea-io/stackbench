@@ -422,6 +422,11 @@
                 inherit (pkgs) lib;
                 build = twin.unshifted or twin;
                 components = sourceTrees stack build;
+                roots = app: [ app ] ++ lib.filter lib.isDerivation [ app.backendLibs app.custom_dpdk ];
+                runtime = pkgs.closureInfo { rootPaths = roots twin; };
+                moved = lib.optionals (twin ? unshifted) (libs.layouts.moved build);
+                headers = pkgs.closureInfo { rootPaths = roots build ++ moved; };
+                moves = pkgs.writeText "header-moves" (lib.concatMapStrings (package: "${package} ${twin.shift package}\n") moved);
                 sources = pkgs.runCommand "${twin.name}-sources" { } (''
                   mkdir -p $out/share/rhea/sources
                   cd $out/share/rhea/sources
@@ -443,28 +448,27 @@
                 complete = pkgs.symlinkJoin {
                   inherit (twin) name;
                   paths = [ twin sources ];
-                  # The packages with headers in the closure of the twin and its DPDK.
+                  # The relink rewrites DWARF but drops include/. Install each link once, under the
+                  # name in this layout, after symlinkJoin has assembled the component directories.
                   postBuild = ''
                     cd $out/share/rhea/sources
-                    for package in $(cat ${pkgs.closureInfo { rootPaths = [ build ] ++ lib.filter lib.isDerivation [ build.custom_dpdk ]; }}/store-paths); do
-                      [ -d $package/include ] || continue
-                      name=$(stripHash $package | sed -E 's/-dev$//; s/-[0-9].*//; s/-${stack}$//')
-                      mkdir -p $name/nix/store
-                      ln -s $package $name/nix/store/
-                    done
-                  '' + lib.optionalString (twin ? unshifted) (lib.concatMapStrings (package: ''
-                    # The relink rewrites paths in DWARF too, but drops include/.
-                    for headers in */nix/store/${baseNameOf "${package}"}; do
-                      [ -L "$headers" ] || continue
-                      ln -s ${package} "$(dirname "$headers")/${baseNameOf "${twin.shift package}"}"
-                    done
-                  '') (libs.layouts.moved build));
+                    declare -A shifted=()
+                    while read -r old new; do shifted[$old]=$new; done < ${moves}
+                    while read -r package; do
+                      [ -d "$package/include" ] || [ -d "$package/resource-root/include" ] || [ -f "$package/useful_cpu.h" ] || continue
+                      name=$(stripHash "$package" | sed -E 's/-dev$//; s/-[0-9].*//; s/-${stack}$//')
+                      target=''${shifted[$package]-$package}
+                      mkdir -p "$name/nix/store"
+                      ln -sT "$package" "$name/nix/store/''${target##*/}"
+                    done < ${headers}/store-paths
+                  '';
                   passthru = twin.passthru // {
                     inherit twin sources;
                     tests = twin.tests // {
                       sources = pkgs.runCommand "${twin.name}-sources-found"
                         { nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyelftools ])) ]; } ''
-                        python3 -I ${./symbols-sources.py} ${complete} ${twin.tests.text-identity} | tee $out
+                        set -o pipefail
+                        python3 -I ${./symbols-sources.py} ${complete} ${twin.tests.text-identity} ${runtime}/store-paths ${moves} | tee $out
                       '';
                     };
                   };
@@ -479,7 +483,7 @@
                   startSet = [{ key = twin.drvPath; package = twin; }];
                   operator = item: map (package: { key = package.drvPath; inherit package; })
                     (builtins.filter lib.isDerivation (lib.concatMap (name: lib.toList (item.package.${name} or [ ]))
-                      [ "buildInputs" "propagatedBuildInputs" "joined" "debugBuild" "custom_dpdk" ]));
+                      [ "buildInputs" "propagatedBuildInputs" "joined" "debugBuild" "backendLibs" "custom_dpdk" ]));
                 });
                 built = builtins.filter (package: lib.any (lib.hasPrefix "-g") (package.stdenv.cc.nixSupport.cc-cflags or [ ])) packages;
                 nameOf = package:
@@ -493,7 +497,18 @@
                   package.drvAttrs // {
                   name = "${nameOf package}-sources";
                   phases = [ "unpackPhase" "patchPhase" "installPhase" ];
-                  installPhase = "mkdir $out; cp -r $NIX_BUILD_TOP/*/ $out";
+                  installPhase = ''
+                    mkdir $out
+                    cp -r $NIX_BUILD_TOP/*/ $out
+                  '' + lib.optionalString (lib.getName package == "evalsync-cpp") ''
+                    # protobuf_generate_cpp in cpp/CMakeLists.txt uses the basename of the proto.
+                    mkdir -p $out/source/cpp/build
+                    ${pkgs.protobuf}/bin/protoc -I $out/source/proto --cpp_out=$out/source/cpp/build $out/source/proto/sync.proto
+                  '' + lib.optionalString (lib.getName package == "intel-ipsec-mb") ''
+                    # Link only the assembly and include files that NASM's line tables name.
+                    ${pkgs.python3.withPackages (ps: [ ps.pyelftools ])}/bin/python3 -I ${./symbols-sources.py} \
+                      nasm ${package}/lib/libIPSec_MB.so $out/source/lib
+                  '';
                 });
                 named = name: lib.findFirst (package: nameOf package == name) null packages;
               in
