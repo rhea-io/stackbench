@@ -567,8 +567,18 @@
                 # (socket-mux's backendLibs is "" and libevent-mux's null on linux)
                 orNone = package: if pkgs.lib.isDerivation package then package else "";
                 inputsOf = package: package.buildInputs ++ package.propagatedBuildInputs;
-                # The shifted paths identify what runs. Only the link inputs still have .a and nix-support/.
-                identityInputs = package: inputsOf package ++ lib.optionals (package ? unshifted) (inputsOf package.unshifted);
+                # Keep the inputs with .a and nix-support/ for the archive check. For numbered code use the
+                # relink's transitive path map, including the dependencies whose nix-support/ it dropped.
+                archiveInputs = package: inputsOf package ++ lib.optionals (package ? unshifted) (inputsOf package.unshifted);
+                layoutPaths = package:
+                  let
+                    moved = libs.layouts.moved package.unshifted;
+                    donor = package.unshifted.backendLibs.debugBuild or null;
+                  in {
+                    runtime = map (input: "${package.shift input}") moved;
+                    replaced = lib.concatMap (input: map (output: "${input.${output}}") input.outputs)
+                      (moved ++ lib.optional (donor != null) donor);
+                  };
               in
               pkgs.runCommand "${twin.name}-text-identity"
                 {
@@ -580,8 +590,10 @@
                   twinStack = orNone twin.backendLibs;
                   measuredDpdk = orNone measured.custom_dpdk;
                   twinDpdk = orNone twin.custom_dpdk;
-                  measuredInputs = identityInputs measured;
-                  twinInputs = identityInputs twin;
+                  measuredInputs = archiveInputs measured;
+                  twinInputs = archiveInputs twin;
+                  layoutPaths = lib.optionalString (measured ? unshifted || twin ? unshifted)
+                    (builtins.toJSON (map layoutPaths [ measured twin ]));
                   debugBuild = twin.backendLibs.debugBuild or "";
                 } ''
                 python3 -I ${./text-identity.py} test

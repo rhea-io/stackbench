@@ -17,8 +17,9 @@ What this cannot see is a failure too, not a match: an executable segment withou
 section headers), a wrapper it cannot read, a DPDK that is loaded but is not the one whose drivers are compared.
 
 Two differences in the bytes of an executable section are masked, and each is reported (`masked`), nothing else:
-  - a piece (4 bytes or more) of a store path that the compiler put into instructions as an immediate, where the twin
-    has the same piece, at the same place in the path, of the path of the same name;
+  - a piece of a store path (at least four hash bytes) in instructions, where the twin has the corresponding piece
+    at the same place in an unambiguous pair of paths. A numbered layout takes only the relink's paths and rejects
+    even identical code containing eight consecutive bytes unique to replaced hashes.
   - only between the measured library and the debug build of `debugBuild` (flake.nix demikernelWithDebugInfo), whose
     .debug_* sections alone are the twin's: the displacement of an operand in a data section that the debug build has at
     another address, off by exactly that section's move.
@@ -33,6 +34,7 @@ import bisect
 import collections
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -46,7 +48,8 @@ from elftools.elf.elffile import ELFFile
 
 EXECINSTR, ALLOC, PF_X = 0x4, 0x2, 0x1
 STORE_PATH = re.compile(rb"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._?=-]+")
-NAME = len("/nix/store/") + 32
+HASH = len("/nix/store/")
+NAME = HASH + 32
 # Objects without a line table in a static library: their source's language has none (an ELF's file symbol names it), or
 # they came with the Rust toolchain, whose compiler_builtins also has compiler-rt's C functions, this one among them.
 NO_LINES = re.compile(r"\.(asm|s)$|^compiler_builtins-")
@@ -181,6 +184,55 @@ def first_difference(ours, theirs, start):
     return None
 
 
+class StorePaths:
+    def __init__(self, sides=((), ()), replaced=None):
+        self.sides = [set(map(os.fsencode, paths)) for paths in sides]
+        self.numbered = replaced is not None
+        self.stale = {}
+        if not self.numbered:
+            return
+        replaced = set(map(os.fsencode, replaced))
+        assert len(self.sides) == 2 and all(self.sides) and replaced, "incomplete layout paths"
+        runtime = set.union(*self.sides)
+        assert not runtime & replaced, f"unshifted layout paths: {sorted(runtime & replaced)}"
+
+        # One 4-byte immediate could be unrelated. Eight consecutive hash characters carry 40 bits.
+        # Shorter fragments in identical code, or ones shared with a current path, are inconclusive.
+        def pieces(path):
+            return (path[i:i + 8] for i in range(HASH, NAME - 7))
+
+        self.stale = {piece: path for path in sorted(replaced) for piece in pieces(path)}
+        for path in runtime:
+            for piece in pieces(path):
+                self.stale.pop(piece, None)
+
+    def pairs(self, measured, twin):
+        def unique(paths):
+            found = {}
+            for path in paths:
+                name = path[NAME:]
+                found[name] = None if name in found else path
+            return found
+
+        # A string elsewhere in the ELF (including DWARF) cannot authorise a layout path.
+        ours, theirs = (unique(paths if self.numbered else paths.union(STORE_PATH.findall(elf.data)))
+                        for paths, elf in zip(self.sides, (measured, twin), strict=True))
+        return [(path, theirs[name]) for name, path in sorted(ours.items())
+                if path and theirs.get(name) and path != theirs[name]]
+
+    def leaks(self, elf, side):
+        if not self.stale:
+            return
+        for name, section in elf.sections.items():
+            data = section.data()
+            for run in re.finditer(rb"[0-9a-z]{8,}", data):
+                for at in range(run.start(), run.end() - 7):
+                    path = self.stale.get(data[at:at + 8])
+                    if path:
+                        yield f"{name}: {side} contains part of unshifted {path.decode()} at {section['sh_addr'] + at:#x}"
+                        return
+
+
 def store_path_piece(ours, theirs, at, paths):
     """The end of the piece of a store path in instructions that covers the difference at <at>, and what it is."""
     for length in (32, 16, 8, 4):
@@ -188,7 +240,9 @@ def store_path_piece(ours, theirs, at, paths):
             piece, other = ours[start:start + length], theirs[start:start + length]
             for measured, twin in paths:
                 place = measured.find(piece) if len(piece) == length else -1
-                if place >= 0 and twin[place:place + length] == other:
+                if place < 0 or min(place + length, NAME) - max(place, HASH) < 4:
+                    continue
+                if twin[place:place + length] == other:
                     return start + length, (f"pieces of {measured.decode()} in instructions, of {twin.decode()} in the "
                                             "twin's")
     return None
@@ -219,7 +273,7 @@ def moved_sections(measured, debug):
     return found
 
 
-def compare(measured, twin, known=((), ()), debug_build=False):
+def compare(measured, twin, known=StorePaths(), debug_build=False):
     """What differs between the executable sections of two Elfs, a line each, and what was masked ({reason: count}).
     <known>: store paths the code of either may name although no string in the file does, as the compiler put all of it
     into instructions."""
@@ -227,6 +281,7 @@ def compare(measured, twin, known=((), ()), debug_build=False):
     for elf, side in ((measured, "measured build"), (twin, "twin")):
         differences += [f"the {side}'s executable segment at {address:#x} has no section of code"
                         for address in elf.unseen()]
+        differences.extend(known.leaks(elf, side))
     for name in measured.sections.keys() ^ twin.sections.keys():
         differences.append(f"{name}: only in the {'measured build' if name in measured.sections else 'twin'}")
     if list(measured.sections) != list(twin.sections) and not differences:
@@ -243,10 +298,7 @@ def compare(measured, twin, known=((), ()), debug_build=False):
         address, ours, theirs = ours["sh_addr"], ours.data(), theirs.data()
         at = first_difference(ours, theirs, 0)
         if at is not None and paths is None:
-            ours_named, theirs_named = ({*STORE_PATH.findall(elf.data), *map(os.fsencode, more)}
-                                        for elf, more in zip((measured, twin), known))
-            paths = [(path, other) for path in sorted(ours_named) for other in sorted(theirs_named)
-                     if path != other and path[NAME:] == other[NAME:]]
+            paths = known.pairs(measured, twin)
             moves = moved_sections(measured, twin) if debug_build else []
         while at is not None:
             found = store_path_piece(ours, theirs, at, paths) or moved_operand(ours, theirs, at, address, moves)
@@ -343,7 +395,14 @@ class Check:
         for path, first, _ in self.programs:
             elf = load(path)
             self.fallback.append((first, [*elf.dynamic()[1], os.path.dirname(elf.interpreter())]))
-        self.known = [[given[f"{side}App"], *layers(given[f"{side}Inputs"].split())] for side in ("measured", "twin")]
+        self.archives = [layers(given[f"{side}Inputs"].split()) for side in ("measured", "twin")]
+        if given["layoutPaths"]:
+            layouts = json.loads(given["layoutPaths"])
+            self.known = StorePaths([layout["runtime"] for layout in layouts],
+                                    [path for layout in layouts for path in layout["replaced"]])
+        else:
+            self.known = StorePaths([[given[f"{side}App"], *inputs]
+                                     for side, inputs in zip(("measured", "twin"), self.archives)])
 
     def fail(self, label, measured, twin, reasons):
         self.failures.append("\n  ".join([f"{label}: {len(reasons)} difference(s)", f"measured {measured}",
@@ -360,6 +419,7 @@ class Check:
         self.seen.add((measured, twin))
         both = ours, theirs = load(measured), load(twin)
         if measured == twin:
+            self.failures.extend(self.known.leaks(ours, measured))
             self.shared += 1
             print(f"shared {label} {measured}")
         else:
@@ -432,7 +492,7 @@ class Check:
 
         if not coverage(load(twin))[2]:
             self.failures.append(f"{twin}: no line table covers main()")
-        built = static_libraries(self.known[1][1:]) - static_libraries(self.known[0][1:])
+        built = static_libraries(self.archives[1]) - static_libraries(self.archives[0])
         for path in sorted(built):
             missing, excused = objects_without_lines(path)
             if missing:
@@ -478,6 +538,63 @@ class Tests(unittest.TestCase):
     def test_code_without_section_headers(self):
         differences, _ = compare(*self.changed(headers=False))
         self.assertEqual(["no section of code" in line for line in differences], [True, True])
+
+    def immediate(self, path, size=8, offset=0):
+        """Two pieces of a path in .text, with the whole path elsewhere in the file as a decoy."""
+        data = bytearray(self.OWN.read_bytes())
+        text = Elf(bytes(data)).sections[".text"]
+        start = text["sh_offset"]
+        path = os.fsencode(path)
+        pieces = b"".join(b"\x48\xb8" + path[i:i + size] for i in (HASH + offset, HASH + offset + size))
+        self.assertLessEqual(len(pieces), text["sh_size"])
+        data[start:start + len(pieces)] = pieces
+        return Elf(bytes(data) + b"\0" + path + b"\0")
+
+    def test_layout_path_pieces(self):
+        self.package("")
+        measured, twin, old, debug, wrong = [f"/nix/store/{digit * 16}-plugin" for digit in ("12", "34", "56", "78", "90")]
+        # A propagated archive input is absent from the relink's nix-support/. Its shifted counterpart
+        # is known only from the layout map. The ELF also names the path that supplied the immediate.
+        support = self.root / "nix-support"
+        support.mkdir()
+        (support / "propagated-build-inputs").write_text(debug)
+        check = Check(dict(program="app", measuredApp=self.root, twinApp=self.root,
+                           measuredInputs=old, twinInputs=str(self.root), layoutPaths=json.dumps([
+                               dict(runtime=[measured], replaced=[old]), dict(runtime=[twin], replaced=[debug])
+                           ])))
+        self.assertIn(debug, check.archives[1])
+        for size in (4, 8, 16):
+            code = {path: self.immediate(path, size) for path in (measured, twin, old, debug, wrong)}
+            differences, masked = compare(code[measured], code[twin], check.known)
+            self.assertEqual(differences, [])
+            self.assertEqual(sum(masked.values()), 2)
+            for left, right in ((old, debug), (old, twin), (measured, debug), (twin, measured),
+                                (measured, wrong), (wrong, twin)):
+                with self.subTest(size=size, left=left, right=right):
+                    differences, masked = compare(code[left], code[right], check.known)
+                    self.assertTrue(differences)
+                    self.assertFalse(masked)
+        self.assertTrue(compare(self.immediate(measured), self.immediate(twin, offset=1), check.known)[0])
+
+    def test_identical_unshifted_pieces(self):
+        measured, twin, old = [f"/nix/store/{digit * 32}-plugin" for digit in "123"]
+        known = StorePaths(([measured], [twin]), [old])
+        stale = self.immediate(old)
+        self.assertIn("unshifted " + old, compare(stale, stale, known)[0][0])
+        short = self.immediate(old, 4)
+        self.assertEqual(compare(short, short, known), ([], {}))
+        with self.assertRaisesRegex(AssertionError, "unshifted layout paths"):
+            StorePaths(([measured], [old]), [old])
+
+    def test_ambiguous_path_pairs(self):
+        measured, twin, other, old = [f"/nix/store/{digit * 32}-plugin" for digit in "1234"]
+        ours, theirs = self.immediate(measured), self.immediate(twin)
+        self.assertFalse(compare(ours, theirs)[0])  # ordinary, one path of this name per ELF
+        for sides in (([measured, other], [twin]), ([measured], [twin, other])):
+            for replaced in (None, [old]):
+                differences, masked = compare(ours, theirs, StorePaths(sides, replaced))
+                self.assertTrue(differences)
+                self.assertFalse(masked)
 
     def test_wrapper(self):
         _, libraries, preloads = self.package("LD_PRELOAD=$LD_PRELOAD'/nix/store/a/lib/p.so'\n"
