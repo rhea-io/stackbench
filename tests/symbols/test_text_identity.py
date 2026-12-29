@@ -30,7 +30,7 @@ class Identity(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
-        self.given = {"program": "app", "debugBuild": ""}
+        self.given = {"program": "app", "debugBuild": "", "layoutPaths": ""}
         for side in ("measured", "twin"):
             for key in ("App", "Stack"):
                 self.given[side + key] = str(self.root / (side + key))
