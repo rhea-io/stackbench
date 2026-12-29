@@ -334,20 +334,47 @@
             # same bytes: tests.text-identity (textIdentity) compares them. -march=native: both
             # sides must be built on the same host.
             symbolsTree = tree (symbols build_type) build_type;
-            benchmarks-symbols = builtins.mapAttrs
-              (app: program: pkgs.lib.genAttrs tableStacks (stack: withSources (lib.removeSuffix "-fixed" stack) (symbolsTree.lib.measuredPrograms.${app}.${stack}.overrideAttrs (final: old: {
-                postFixup = (old.postFixup or "") + ''
-                  elf=$out/bin/.${program}-wrapped
-                  [ -e $elf ] || elf=$out/bin/${program}
-                  [[ $($READELF -S -W $elf) == *" .debug_line "* ]] || { echo "$elf has no line tables" >&2; exit 1; }
-                '';
-                passthru = old.passthru // {
-                  tests = (old.passthru.tests or { }) // {
-                    text-identity = textIdentity program measuredPrograms.${app}.${stack} final.finalPackage;
+            benchmarks-symbols = lib.mapAttrs (app: program: lib.genAttrs tableStacks (stack:
+              let
+                backend = lib.removeSuffix "-fixed" stack;
+                measured = measuredPrograms.${app}.${stack};
+                debug = symbolsTree.lib.measuredPrograms.${app}.${stack}.overrideAttrs (final: old: {
+                  postFixup = (old.postFixup or "") + ''
+                    elf=$out/bin/.${program}-wrapped
+                    [ -e $elf ] || elf=$out/bin/${program}
+                    [[ $($READELF -S -W $elf) == *" .debug_line "* ]] || { echo "$elf has no line tables" >&2; exit 1; }
+                  '';
+                  passthru = old.passthru // {
+                    tests = (old.passthru.tests or { }) // {
+                      text-identity = textIdentity program measured final.finalPackage;
+                    };
                   };
-                };
-              }))))
-              tablePrograms;
+                });
+                numbered = key: _:
+                  let
+                    number = lib.toInt key;
+                    launched = shiftedProgram (layout app stack number) measured;
+                    twin = shiftedProgram (libs.layouts.layout number program debug) debug;
+                  in
+                  withSources backend (twin // { tests.text-identity = textIdentity program launched twin; });
+              in
+              # Demikernel's donor pins .init to the ordinary library. Never pair it with a shifted library.
+              withSources backend debug // lib.optionalAttrs (launch.${app} ? ${stack} && backend != "demikernel") {
+                layouts = lib.mapAttrs numbered launch.${app}.${stack}.layouts;
+              })) tablePrograms;
+            # A layout is a relink. Keep the build that supplied its objects for sourceTrees and static archives.
+            shiftedProgram = shift: package:
+              let
+                move = input: if lib.isDerivation input then shift input else input;
+                # backendLibs and custom_dpdk, and the SPDK library where present.
+                passthru = lib.mapAttrs (_: move) (removeAttrs package.passthru [ "tests" ]);
+              in
+              shift package // passthru // {
+                inherit shift passthru;
+                unshifted = package;
+                buildInputs = map move package.buildInputs;
+                propagatedBuildInputs = map move package.propagatedBuildInputs;
+              };
             # The twin with the sources its line tables name, in a directory for each component: each
             # package (application, framework, stack, library) that the set's compiler (-g...) built.
             #   /build/<X>/a.c is share/rhea/sources/<component>/<X>/a.c
@@ -360,7 +387,8 @@
             withSources = stack: twin:
               let
                 inherit (pkgs) lib;
-                components = sourceTrees stack twin;
+                build = twin.unshifted or twin;
+                components = sourceTrees stack build;
                 sources = pkgs.runCommand "${twin.name}-sources" { } (''
                   mkdir -p $out/share/rhea/sources
                   cd $out/share/rhea/sources
@@ -385,13 +413,19 @@
                   # The packages with headers in the closure of the twin and its DPDK.
                   postBuild = ''
                     cd $out/share/rhea/sources
-                    for package in $(cat ${pkgs.closureInfo { rootPaths = [ twin ] ++ lib.filter lib.isDerivation [ twin.custom_dpdk ]; }}/store-paths); do
+                    for package in $(cat ${pkgs.closureInfo { rootPaths = [ build ] ++ lib.filter lib.isDerivation [ build.custom_dpdk ]; }}/store-paths); do
                       [ -d $package/include ] || continue
                       name=$(stripHash $package | sed -E 's/-dev$//; s/-[0-9].*//; s/-${stack}$//')
                       mkdir -p $name/nix/store
                       ln -s $package $name/nix/store/
                     done
-                  '';
+                  '' + lib.optionalString (twin ? unshifted) (lib.concatMapStrings (package: ''
+                    # The relink rewrites paths in DWARF too, but drops include/.
+                    for headers in */nix/store/${baseNameOf "${package}"}; do
+                      [ -L "$headers" ] || continue
+                      ln -s ${package} "$(dirname "$headers")/${baseNameOf "${twin.shift package}"}"
+                    done
+                  '') (libs.layouts.moved build));
                   passthru = twin.passthru // {
                     inherit twin sources;
                     tests = twin.tests // {
@@ -499,6 +533,9 @@
               let
                 # (socket-mux's backendLibs is "" and libevent-mux's null on linux)
                 orNone = package: if pkgs.lib.isDerivation package then package else "";
+                inputsOf = package: package.buildInputs ++ package.propagatedBuildInputs;
+                # The shifted paths identify what runs. Only the link inputs still have .a and nix-support/.
+                identityInputs = package: inputsOf package ++ lib.optionals (package ? unshifted) (inputsOf package.unshifted);
               in
               pkgs.runCommand "${twin.name}-text-identity"
                 {
@@ -510,8 +547,8 @@
                   twinStack = orNone twin.backendLibs;
                   measuredDpdk = orNone measured.custom_dpdk;
                   twinDpdk = orNone twin.custom_dpdk;
-                  measuredInputs = measured.buildInputs ++ measured.propagatedBuildInputs;
-                  twinInputs = twin.buildInputs ++ twin.propagatedBuildInputs;
+                  measuredInputs = identityInputs measured;
+                  twinInputs = identityInputs twin;
                   debugBuild = twin.backendLibs.debugBuild or "";
                 } ''
                 python3 -I ${./text-identity.py} test
