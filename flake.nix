@@ -161,8 +161,12 @@
           makeDemikernel = options:
             let
               m = measured.makeDemikernel options;
+              # Clang RelWithDebInfo already has Rust debug info. Use the twin's own
+              # library and DPDK, keeping Cargo's measured flags as for ntcp.
+              profileDebug = m.stdenv.cc.isClang && m.CARGO_PROFILE_RELEASE_DEBUG == "2";
               d = (debug.makeDemikernel options).overrideAttrs (_: {
                 inherit (m) RUSTFLAGS;
+              } // pkgs.lib.optionalAttrs (!profileDebug) {
                 RUSTC_WRAPPER = pkgs.writeShellScript "demikernel-rustc" ''
                   set -e
                   if [[ $CARGO_CRATE_NAME == demikernel ]]; then
@@ -188,6 +192,8 @@
               chmod -R u+w $out
               substituteInPlace $out/lib/pkgconfig/demikernel.pc --replace-fail ${d} $out
               lib=$out/lib/libdemikernel.so
+              ${if profileDebug then ''
+                [[ $(readelf -d "$lib") == *"${d.dpdk}/lib"* ]] || { echo "the twin does not name its DPDK" >&2; exit 1; }'' else ''
               cp --no-preserve=mode ${m}/lib/libdemikernel.so $lib
               python3 -I - "$lib" ${m.dpdk} ${d.dpdk} <<'PY'
               import sys
@@ -202,7 +208,7 @@
                 args+=(--add-section "$section=$section.bin")
               done
               [ ''${#args[@]} -gt 0 ] || { echo "the debug build has no debug sections" >&2; exit 1; }
-              objcopy "''${args[@]}" $lib
+              objcopy "''${args[@]}" $lib''}
               [[ $(readelf -SW $lib) == *" .debug_line "* ]] || { echo "no line tables in $lib" >&2; exit 1; }
               socket=$(nm -D --defined-only $lib | awk '$3 == "demi_socket" { print $1 }')
               [[ $(addr2line -e $lib "0x''${socket:?}") == */src/*.rs:[1-9]* ]] || { echo "no Rust line for demi_socket in $lib" >&2; exit 1; }
@@ -210,12 +216,17 @@
         };
 
         # The libs (shared utilities: DPDK, stdenv selection, etc.) and network stacks of
-        # one CPU (`machine`, deps/libs; null: the build host's). `debugInfo` (deps/libs):
-        # every compile adds debug info and nothing is stripped; `symbols` is the set's
-        # debugInfo twin (null in the twin itself). `compiler` (deps/libs): the set's.
-        stacksFor = machine: debugInfo: compiler:
+        # one CPU (`machine`, deps/libs; null: the build host's) and compiler. `symbols`
+        # takes the measured build type and returns its unstripped twin. `symbolType` is
+        # that type in the twin and null in the measured set.
+        stacksFor = machine: compiler: symbolType:
           let
-            libsOf = import ./deps/libs { inherit machine debugInfo compiler; pkgs = if debugInfo then clangLineTables else pkgs; };
+            debugInfo = symbolType != null;
+            libsFor = pkgs: import ./deps/libs { inherit pkgs machine debugInfo compiler; };
+            # Preserve RelWithDebInfo's -g: overriding it with -gline-tables-only changes
+            # Clang's code in Masstree and DPDK. evalsync always builds as Release.
+            evalsyncLibs = libsFor (if debugInfo then clangLineTables else pkgs);
+            libsOf = if compiler == "clang" && symbolType == "RelWithDebInfo" then libsFor pkgs else evalsyncLibs;
             libs = if debugInfo then ipsecMbLineTables libsOf else libsOf;
             ntcpOf = import ./stacks/ntcp { inherit pkgs libs ntcp; };
           in
@@ -227,7 +238,7 @@
               # Even line tables change Clang 19's code in sync.pb.cc. Match the twin's switch
               # in the measured library too, then let the usual fixup strip it.
               stdenv =
-                let env = libs.selectStdenv { }; in
+                let env = evalsyncLibs.selectStdenv { }; in
                 if compiler == "clang" && !debugInfo then
                   pkgs.stdenvAdapters.addAttrsToDerivation { NIX_CFLAGS_COMPILE = "-gline-tables-only"; } env
                 else env;
@@ -246,16 +257,16 @@
             };
             demikernel =
               if debugInfo then
-                demikernelWithDebugInfo (stacksFor machine false compiler).demikernel
+                demikernelWithDebugInfo (stacksFor machine compiler null).demikernel
                   (demikernelOf libs)
               else demikernelOf libs;
             ntcpStack =
-              if debugInfo then ntcpLineTables (stacksFor machine false compiler).libs.native.rustflags ntcpOf
+              if debugInfo then ntcpLineTables (stacksFor machine compiler null).libs.native.rustflags ntcpOf
               else ntcpOf;
             rdma = import ./stacks/rdma { inherit pkgs libs ntcp xylem-rdma; };
-            symbols = if debugInfo then null else stacksFor machine true compiler;
+            symbols = if debugInfo then null else stacksFor machine compiler;
           };
-        native = stacksFor null false "gcc";
+        native = stacksFor null "gcc" null;
         inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack rdma;
 
         tableBackends = [ "linux" "gvisor" "ntcp" "caladan" "seastar" "fstack" "mtcp" "iip" "demikernel" "ix" "tas" "vpp" ];
@@ -322,7 +333,7 @@
             # PCs of a record on the measured build resolve through it only if the code is the
             # same bytes: tests.text-identity (textIdentity) compares them. -march=native: both
             # sides must be built on the same host.
-            symbolsTree = tree symbols build_type;
+            symbolsTree = tree (symbols build_type) build_type;
             benchmarks-symbols = builtins.mapAttrs
               (app: program: pkgs.lib.genAttrs tableStacks (stack: withSources (lib.removeSuffix "-fixed" stack) (symbolsTree.lib.measuredPrograms.${app}.${stack}.overrideAttrs (final: old: {
                 postFixup = (old.postFixup or "") + ''
@@ -692,11 +703,11 @@
         # Machines other than the build host (a bare-metal site's, tests/harness/bare.py):
         # machines.<cpu>.<build type>, every DPDK built for that CPU; machines.<cpu>.clang as clang.
         machines = builtins.listToAttrs (map
-          (cpu: { name = cpu; value = builtins.mapAttrs (_: tree (stacksFor cpu false "gcc")) libs.buildType.switch // { clang = clangOf cpu; }; })
+          (cpu: { name = cpu; value = builtins.mapAttrs (_: tree (stacksFor cpu "gcc" null)) libs.buildType.switch // { clang = clangOf cpu; }; })
           [ "skylake-avx512" "broadwell" ]);
         # clang.<build type> selects Clang throughout the five table programs. The other applications
         # retain their own toolchain APIs and core pins. Live tests belong to the default tree.
-        clangStacks = machine: stacksFor machine false "clang";
+        clangStacks = machine: stacksFor machine "clang" null;
         clangTrees = machine: builtins.mapAttrs (_: tree (clangStacks machine)) libs.buildType.switch;
         clangOf = machine: builtins.mapAttrs
           (_: set: {
