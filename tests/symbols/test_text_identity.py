@@ -138,6 +138,30 @@ class Dependencies(unittest.TestCase):
                 self.assertEqual(len(check.failures), 1)
                 check.failures.clear()
 
+    def test_jemalloc_proof_names_one_debug_dependency(self):
+        library = f"{self.twin}/lib/{self.name}"
+        check = identity["Check"](self.given)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "proof.json")
+            given = dict(self.given, program="mtd", jemallocUnreachable=str(path))
+
+            def read(target, functions):
+                path.write_text(f'{{"library": "{target}", "functions": {functions}}}')
+                return identity["jemalloc_unreachable"](given, check.dependencies)
+
+            good = '{"je_prof_try_log": 4}'
+            self.assertEqual(read(library, good), {library: {"je_prof_try_log": 4}})
+            for target in (f"{self.measured}/lib/{self.name}", f"{self.shared}/lib/{self.name}",
+                           f"{self.twin}/lib/./{self.name}", self.name):
+                with self.subTest(target=target), self.assertRaisesRegex(ValueError, "debug dependency"):
+                    read(target, good)
+            for bad in ('{"f": 4, "f": 4}', '{"f": true}', '{"f": 0}', '{"f": 4.0}', '{"": 4}', '[]', '{}'):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "jemallocUnreachable"):
+                    read(library, bad)
+            given["program"] = "other"
+            with self.assertRaisesRegex(ValueError, "Masstree"):
+                read(library, good)
+
     def test_conflicting_dependency_pairs(self):
         self.given["dependencyPairs"] = json.dumps([[self.measured, self.shared]])
         with self.assertRaisesRegex(ValueError, "ambiguous dependency pair"):
@@ -815,6 +839,61 @@ class FunctionClaims(unittest.TestCase):
         late = self.unit((40, 50, 60), (10, 20, 39, 40))
         self.assertEqual(self.coverage(late), (1, [], []))
         self.assertEqual(self.coverage(late, required=["middle"])[2], ["no source line at the entry of middle()"])
+
+    def clang_unit(self, *sequences, **kwargs):
+        unit = self.unit(*sequences, **kwargs)
+        attrs = unit.get_top_DIE().attributes
+        attrs["DW_AT_language"] = SimpleNamespace(value=identity["ENUM_DW_LANG"]["DW_LANG_C11"])
+        attrs["DW_AT_producer"] = SimpleNamespace(value=b"clang version 19.1.7")
+        return unit
+
+    def test_unreachable_functions_remain_uncovered(self):
+        proof = {"middle": 10, "last": 10}
+        # Middle inherits the preceding row or is in a gap. No sequence reaches the last end.
+        for sequences in ([(10, 20, 40, 50)], [(10, 20, 30), (40, 50)]):
+            with self.subTest(sequences=sequences):
+                elf = self.Elf([self.clang_unit(*sequences)])
+                self.assertEqual(identity["coverage"](elf)[2], [
+                    "no line sequence reaches function end 0x3c in its compilation unit",
+                    "no source line starts inside middle at 0x1e in its compilation unit"])
+                self.assertEqual(identity["coverage"](elf, unreachable=proof), (0.6, ["middle", "last"], []))
+                required = identity["coverage"](elf, ["middle"], unreachable=proof)
+                self.assertEqual(required[2], ["no source line at the entry of middle()"])
+                self.assertIn("inside middle", identity["coverage"](elf, unreachable={"last": 10})[2][0])
+                self.assertIn("function end 0x3c", identity["coverage"](elf, unreachable={"middle": 10})[2][0])
+        elf = self.Elf([self.clang_unit((10, 20, 50))])
+        share, missing, errors = identity["coverage"](elf, unreachable={**proof, "parse": 10})
+        self.assertEqual((share, missing), (0.4, ["parse", "middle", "last"]))
+        self.assertEqual(errors, ["insufficient source lines: 2/5 function entries, 20/50 function bytes "
+                                  "(5 functions, 50 bytes in units)"])
+
+    def test_unreachable_does_not_excuse_other_claims_or_invalid_sequences(self):
+        unit = self.clang_unit((10, 20, 30, 40, 50), (50, 48, 60))
+        other = self.unit(low=55, stmt=1)
+        errors = identity["coverage"](self.Elf([unit, other]), unreachable={"last": 10})[2]
+        self.assertEqual(errors, ["line sequence at 0x32 has decreasing addresses",
+                                  "no line sequence reaches function end 0x3c in its compilation unit"])
+
+    def test_unreachable_requires_unique_line_free_c_function(self):
+        unit = self.clang_unit((10, 20, 40, 50, 60))
+        elf = self.Elf([unit])
+        for name, size in (("unknown", 10), ("middle", 9), ("first", 10)):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "jemallocUnreachable"):
+                identity["coverage"](elf, unreachable={name: size})
+        for extra in ((30, 10, "middle"), (60, 10, "middle"), (30, 0, "alias"), (29, 2, "overlap")):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "jemallocUnreachable"):
+                list(identity["unreachable_ranges"]([*elf.function_symbols, extra], {"middle": 10}))
+        other = self.clang_unit(stmt=1, low=30, high=40)
+        with self.assertRaisesRegex(ValueError, "ambiguous compilation unit"):
+            identity["coverage"](self.Elf([unit, other]), unreachable={"middle": 10})
+        with self.assertRaisesRegex(ValueError, "no compilation unit"):
+            identity["coverage"](self.Elf([other]), unreachable={"last": 10})
+        for field, value in (("DW_AT_language", identity["ENUM_DW_LANG"]["DW_LANG_C_plus_plus"]),
+                             ("DW_AT_producer", b"GNU C")):
+            unit = self.clang_unit((10, 20, 40, 50, 60))
+            unit.get_top_DIE().attributes[field].value = value
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "expected Clang C"):
+                identity["coverage"](self.Elf([unit]), unreachable={"middle": 10})
 
     def test_each_statement_list_must_supply_its_own_rows(self):
         clean = self.unit((10, 20, 30, 40, 50, 60))
