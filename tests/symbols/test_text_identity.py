@@ -119,26 +119,58 @@ class Identity(unittest.TestCase):
         else:
             self.assertIn(error, "\n".join(failures))
 
+    def donor_inputs(self):
+        self.given["debugBuild"] = str(self.root / "donor")
+        inputs = []
+        for side, library in (("measured", "measuredStack"), ("twin", "debugBuild")):
+            dpdk = self.root / (side + "Dpdk")
+            ipsec = self.root / (side + "Ipsec")
+            (dpdk / "nix-support").mkdir(parents=True)
+            (dpdk / "nix-support/propagated-build-inputs").write_text(f"{ipsec} {self.root}/shared")
+            self.given[side + "Dpdk"] = str(dpdk)
+            inputs.append([self.given[library], str(dpdk), str(ipsec)])
+        self.given["donorInputs"] = json.dumps(inputs)
+
+    def test_ordinary_donor_inputs(self):
+        self.donor_inputs()
+        self.given.update(measuredInputs=self.given["measuredStack"], twinInputs=self.given["twinStack"])
+        measured, donor = json.loads(self.given["donorInputs"])
+        check = identity["Check"](self.given)
+        self.assertIsNot(check.donor_paths, check.known)
+        for wrong in (
+            [donor, measured],
+            [measured, [self.given["twinStack"], *donor[1:]]],
+            [measured, [*donor, self.given["twinApp"]]],
+            [measured[:-1], donor],
+            [measured, [donor[0], measured[1], donor[2]]],
+            [measured, [*donor[:2], measured[2]]],
+        ):
+            with self.subTest(inputs=wrong), self.assertRaisesRegex(ValueError, "ordinary inputs for debugBuild"):
+                identity["Check"](dict(self.given, donorInputs=json.dumps(wrong)))
+
     def donor(self):
         name = "lib/libdemikernel.so"
         graft = self.build("Stack", name, "int demi_socket(void) { return 1; }", "-shared", "-fPIC")
         donor = self.root / "donor" / name
-        self.given["debugBuild"] = str(self.root / "donor")
+        self.donor_inputs()
         donor.parent.mkdir(parents=True)
         shutil.copyfile(graft, donor)
         return donor, graft
 
     def test_donor_association(self):
-        donor, _ = self.donor()
+        donor, graft = self.donor()
         self.check()
         donor.rename(donor.with_name("unrelated.so"))
         self.check("expected matching nonempty ELF sets")
         donor.with_name("unrelated.so").unlink()
         self.check("expected matching nonempty ELF sets")
+        donor.symlink_to(graft)
+        self.check("expected a separate donor")
         self.given["debugBuild"] = ""
         self.check("expected matching nonempty ELF sets")
         self.given["debugBuild"] = self.given["twinStack"]
-        self.check("expected a separate donor")
+        with self.assertRaisesRegex(ValueError, "ordinary inputs for debugBuild"):
+            self.check()
 
     def test_donor_code_and_suffixed_sections(self):
         donor, graft = self.donor()
@@ -422,7 +454,7 @@ int dispatch(void) __attribute__((ifunc("resolve")));'''
                 source = self.GRID + f"\nint {symbol}(void) {{ return 42; }}"
                 path = self.build(package, name, source, *(self.SHARED if library else ["-ffunction-sections"]))
                 if library:
-                    self.given["debugBuild"] = str(self.root / "donor")
+                    self.donor_inputs()
                     donor = self.root / "donor" / name
                     shutil.copytree(self.given["twinStack"], self.given["debugBuild"])
                 self.check()
