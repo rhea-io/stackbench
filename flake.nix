@@ -535,8 +535,7 @@
                   done
                 '';
               };
-            # The standard library of a Rust stack's rustc (the release's rust-src), and its hash table, a
-            # crate, where the release's build had it.
+            # The stack's Rust standard library and its dependencies at the paths in rustc's line tables.
             rustSources = release: hash: crates: pkgs.runCommand "rust-sources" { } ''
               tar -xf ${pkgs.fetchurl { url = "https://static.rust-lang.org/dist/${release}.tar.xz"; inherit hash; }} --strip-components=1
               mkdir -p $out/rustc
@@ -549,13 +548,30 @@
                 mkdir $out/rust
                 ln -s $out/rustc/*/library/vendor $out/rust/deps
               '';
-              demikernel = rustSources "2025-02-17/rust-src-nightly" "sha256-Juuacu9ZdYKIWCxohEV4gLLjlT/Vo4Nfk/ckZg1Ai4I=" ''
-                mkdir -p $out/rust/deps
-                tar -C $out/rust/deps -xf ${pkgs.fetchurl {
-                  url = "https://static.crates.io/crates/hashbrown/hashbrown-0.15.2.crate";
-                  sha256 = "bf151400ff0baff5465007dd2f3e717f3fe502074ca563069ce3a6629d07b289";
-                }}
-              '';
+              demikernel =
+                let
+                  # This nightly's rust-src has no vendor directory. These pins come from its library/Cargo.lock.
+                  crate = name: version: sha256: pkgs.fetchurl {
+                    url = "https://static.crates.io/crates/${name}/${name}-${version}.crate";
+                    inherit sha256;
+                  };
+                  crates = [
+                    (crate "addr2line" "0.24.2" "dfbe277e56a376000877090da837660b4427aad530e3028d44e0bffe4f89a1c1")
+                    (crate "compiler_builtins" "0.1.146" "a97117b1434b79833f39a5fabdf82f890bd98c1988334dea1cb67f7e627fa311")
+                    (crate "gimli" "0.31.1" "07e28edb80900c19c28f1072f2e8aeca7fa06b23cd4169cefe1af5aa3260783f")
+                    (crate "hashbrown" "0.15.2" "bf151400ff0baff5465007dd2f3e717f3fe502074ca563069ce3a6629d07b289")
+                    (crate "libc" "0.2.169" "b5aba8db14291edd000dfcc4d620c7ebfb122c613afb886ca8803fa4e128a20a")
+                    (crate "memchr" "2.7.4" "78ca9ab1a0babb1e7d5695e3530886289c18cf2f87ec19a575a0abdce112e3a3")
+                    (crate "miniz_oxide" "0.8.3" "b8402cab7aefae129c6977bb0ff1b8fd9a04eb5b51efc50a70bea51cda0c7924")
+                    (crate "object" "0.36.7" "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87")
+                  ];
+                in
+                rustSources "2025-02-17/rust-src-nightly" "sha256-Juuacu9ZdYKIWCxohEV4gLLjlT/Vo4Nfk/ckZg1Ai4I=" ''
+                  mkdir -p $out/rust/deps
+                  for archive in ${lib.escapeShellArgs crates}; do
+                    tar -C $out/rust/deps -xf "$archive"
+                  done
+                '';
             };
             # The executable sections of the measured program and the twin's, of every ELF of the
             # stack's package (daemons, plugins) and of its DPDK (dlopen'd PMDs), and of every shared
