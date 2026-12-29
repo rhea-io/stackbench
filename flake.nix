@@ -704,7 +704,7 @@
         # machines.<cpu>.<build type>, every DPDK built for that CPU; machines.<cpu>.clang as clang.
         machines = builtins.listToAttrs (map
           (cpu: { name = cpu; value = builtins.mapAttrs (_: tree (stacksFor cpu "gcc" null)) libs.buildType.switch // { clang = clangOf cpu; }; })
-          [ "skylake-avx512" "broadwell" ]);
+          [ "skylake-avx512" "broadwell" "znver2" ]);
         # clang.<build type> selects Clang throughout the five table programs. The other applications
         # retain their own toolchain APIs and core pins. Live tests belong to the default tree.
         clangStacks = machine: stacksFor machine "clang" null;
