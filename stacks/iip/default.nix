@@ -19,9 +19,10 @@ let
         "iip: sanitizer builds are not supported";
       let
         stdenv = libs.selectStdenv { inherit build_type compiler profiling sanitizer; };
+        # Keep latency_trace in socket-mux. The shared DPDK trace patch requires 25.07.
         dpdk = libs.makeDPDK {
           version = "26.03";
-          inherit build_type compiler profiling sanitizer latency_trace;
+          inherit build_type compiler profiling sanitizer;
         };
         # Vendored from github.com/yasukata/iip (iip/) and iip-dpdk (./) at the revs of upstream.json.
         revs = builtins.listToAttrs (map (s: { name = s.dir; value = s.rev; }) (pkgs.lib.importJSON ./upstream.json).sources);
