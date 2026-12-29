@@ -153,6 +153,39 @@ tail:
         for name in ("main", "demi_socket"):
             self.assertIn(f"no source line at the entry of {name}()", errors)
 
+    def test_gnu_ifunc(self):
+        source = '''static int impl(void) { return 1; }
+static int (*resolve(void))(void) { return impl; }
+int dispatch(void) __attribute__((ifunc("resolve")));'''
+        path = self.build("Stack", "lib/stack.so", source, *self.SHARED)
+        elf = load(path)
+        self.assertEqual(len(elf.functions()), 2)
+        self.assertEqual(identity["coverage"](elf, ["resolve", "dispatch"]), (1, [], []))
+        # The IFUNC alone still supplies the resolver's extent.
+        objcopy(path, self.root / "stripped", "--strip-symbol", "resolve")
+        stripped = load(self.root / "stripped")
+        self.assertEqual(stripped.functions(), elf.functions(["dispatch"]))
+        self.assertEqual(identity["coverage"](stripped, ["dispatch"]), (1, [], []))
+        # Type 10 is OS-specific. Linux can also use the default System V ABI.
+        for abi, present in ((0, True), (6, False)):  # System V, Solaris
+            data = bytearray(stripped.data)
+            data[7] = abi  # EI_OSABI
+            names = {name for _, _, name in identity["Elf"](data).functions()}
+            self.assertEqual("dispatch" in names, present)
+
+    def test_static_main_program(self):
+        for mode in ("-static", "-static-pie"):
+            with self.subTest(mode=mode):
+                path = self.build("App", "bin/app", "int main(void) { return 0; }", "-nostdlib", "-Wl,-e,main", mode)
+                elf = load(path)
+                self.assertIsNone(elf.interpreter())
+                self.assertEqual(elf.elf["e_type"], "ET_EXEC" if mode == "-static" else "ET_DYN")
+                self.assertEqual(identity["Check"](self.given).fallback, [([], elf.dynamic()[1])] * 2)
+                self.check()
+                objcopy(path, self.root / "changed", "--redefine-sym", "main=other")
+                (self.root / "changed").replace(path)
+                self.check("entry of main()")
+
     def test_daemon_main_and_shared_object_entry(self):
         # All four have a nonzero entry point and a main without lines. Only the DSO may omit those rows.
         source = self.GRID + '\nasm(".globl main; .type main,@function; main: ret; .size main, .-main");'
