@@ -788,7 +788,7 @@ class CaseRunner:
         owners' checksum counters (stacks.native.checksum_offload()), the owners' discards by reason
         (stacks.native.drop_counts()) and what their counter "discarded" counts
         (stacks.native.DISCARDED_DEFINITION, as "discarded_definition"), how the owners' shared buffer
-        memory was sized (stacks.native.buffer_memory()) and what they counted of it at the
+        memory was sized (stacks.native.buffer_memory(), against the connections of its configuration) and what they counted of it at the
         counter snapshot (stacks.native.memory_counters()), the buffer sizes each owner ran with and
         where they differ from the guest kernel's (stacks.native.tcp_buffers(), buffer_differences()),
         how the shim took SO_RCVBUF and SO_SNDBUF against the guest kernel's rmem_max and wmem_max
@@ -806,7 +806,8 @@ class CaseRunner:
         self.record["server_status"] = dict(path=path, written=written, status=status)
         self.record["shim_build"] = status["build"] if written else None
         self.record["tso"] = stack_native.tso(status) if written else None
-        self.record["buffer_memory"] = stack_native.buffer_memory(status) if written else None
+        self.record["buffer_memory"] = stack_native.buffer_memory(status, json.loads(Path(
+            self.ctx.native["env"]["NTCP_MUX_CONFIG"]).read_text())["max_connections"]) if written else None
         if written:
             owners = stack_native.tcp_buffers(status)
             self.record["tcp_buffers"] = dict(owners=owners, differences=stack_native.buffer_differences(

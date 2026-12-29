@@ -398,11 +398,11 @@ if residence:
 # Keys sorted, as the shim's serde_json writes them.
 refusals = dict(eaddrnotavail=0, emfile=0, enomem=0)
 # The memory the shim sizes its owners' buffers from, a test's cap (FAKE_MEMORY's; no configuration names one), and
-# tcp_init_mem's thresholds of it (in 4 KiB pages: limit / 16, low 3/4 of it, max twice low); without one, ntcp's
-# defaults.
+# tcp_init_mem's thresholds of it (in 4 KiB pages: limit / 16, low 3/4 of it, max twice low); without one, about what
+# ntcp gives 1024 connections of 36 MiB: four times that, with its thresholds at 1/2 and 2/3.
 memory_bytes = int(os.environ.get("FAKE_MEMORY") or 0) or None
 if memory_bytes is None:
-    group = dict(low=134_217_728, pressure=178_956_970, max=268_435_456, batch_bytes=1 << 20)
+    group = dict(low=72 << 30, pressure=96 << 30, max=144 << 30, batch_bytes=1 << 20)
 else:
     limit = memory_bytes // 4096 // 16
     group = dict(low=limit // 4 * 3 * 4096, pressure=limit * 4096, max=limit // 4 * 6 * 4096, batch_bytes=1 << 20)
@@ -590,13 +590,13 @@ class NtcpStatusTest(CaseTestBase):
             port=dict(rx_nombuf=5, rx_missed=6),
             owners={str(o): dict(tx_nombuf=1) for o in range(4)}, tx_nombuf=4))
         self.assertEqual(record["deviations"], [])
-        # the owners keep ntcp's default buffer memory: the configuration names none
+        # ntcp works the owners' buffer memory out: the configuration names none
         self.assertNotIn("memory", record["native"])
         config = json.loads(Path(record["native"]["env"]["NTCP_MUX_CONFIG"]).read_text())
         self.assertNotIn("memory_bytes", config)
         memory = record["buffer_memory"]
         self.assertEqual((memory["memory_bytes"], memory["memory_source"]), (None, "ntcp"))
-        self.assertEqual((memory["max"], memory["batch_bytes"]), (268_435_456, 1 << 20))
+        self.assertEqual((memory["max"], memory["batch_bytes"]), (144 << 30, 1 << 20))
         self.assertEqual(memory["floors"], {str(o): 1 << 20 for o in range(4)})
         # the guest kernel's TCP buffer sizes, read at case start, and each owner's beside them
         self.assertEqual(record["kernel_buffers"], GUEST_KERNEL_BUFFERS)
@@ -802,8 +802,8 @@ class NtcpStatusTest(CaseTestBase):
     def test_a_shim_that_sized_its_memory_from_memory_bytes_fails_the_case(self):
         record = self.run_ntcp(self.Probing(), late=0, memory=1 << 30)
         self.assertFalse(record["passed"])
-        self.assertIn(f"ntcp's status names memory_bytes {1 << 30}, the configuration none (ntcp's default buffer "
-                      "memory)", record["problems"])
+        self.assertIn(f"ntcp's status names memory_bytes {1 << 30}, the configuration none (ntcp works its buffer "
+                      "memory out)", record["problems"])
 
     def test_listen_overflows_alone_are_recorded_and_pass(self):
         # a handshake's last ACK a full accept queue held back (ntcp e5f309e) is an overflow; listen_drops,

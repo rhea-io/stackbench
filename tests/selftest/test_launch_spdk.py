@@ -65,6 +65,8 @@ class SpdkTest(test_launch.Host):
                      cpus=[1], ready=dict(log=r"bench ready\."), stop="SIGINT")]))
         config = json.loads((self.dir / "ntcp.json").read_text())
         self.assertEqual((config["mtu"], config["lcores"], config["cpus"]), (1500, "owners", [1]))
+        # 16 I/O queue pairs, an admin queue pair beside each: ntcp's buffer limit is for this many with full buffers
+        self.assertEqual(config["max_connections"], 32)
         self.assertFalse({"send_capacity", "receive_capacity"} & config.keys())
         # doubled, 64 MiB to receive, half of it window, and 32 MiB to send
         self.assertEqual((config["rmem_max"], config["wmem_max"]), (33554432, 16777216))
@@ -120,6 +122,9 @@ class SpdkTest(test_launch.Host):
         self.refused(r"app: in_capsule_data_size 262144 is not 0 to max_io_size, 131072",
                      app=dict(in_capsule_data_size=262144))
         self.refused(r"513 connections, more than 512 \(Linux: listen\(\) backlog 512", connections=513)
+        # the table it configures ntcp with, not the small applications'
+        self.refused(r"600 connections, more than 513 \(ntcp: 1200 connections per owner, backlog 512", "ntcp", cpus=[1, 2],
+                     connections=600)
         self.dir = self.dir / ("d" * 100)
         self.dir.mkdir()
         self.refused(r"dir is too long: .*/rpc\.sock is over the 107 bytes of a Unix socket's path")
