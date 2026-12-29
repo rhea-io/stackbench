@@ -18,6 +18,40 @@ let
     case $tool in */link) exec ${shiftLink go}/bin/link -shiftlayout=${toString layout}:libgvisor_netstack.so "$@";; esac
     exec "$tool" "$@"
   '';
+  # Go maps every cgo object directory to /tmp/go-build. Give the twin's C units distinct
+  # DWARF directories and save the exact input of each compile before Go removes it.
+  cgoCC = pkgs.writeShellScript "gvisor-cgo-cc" ''
+    set -eC
+    file=''${!#}
+    case $file in
+      _cgo_export.c|*.cgo2.c)
+        package=$(sed -n 's/^package //p' _cgo_gotypes.go)
+        root=$TMPDIR/gvisor-cgo
+        dir=cgo/$package
+        case $package/$file in
+          main/_cgo_export.c|net/_cgo_export.c)
+            mkdir -p "$root/$dir"
+            cat "$file" > "$root/$dir/$file"
+            if [ "$package" = main ]; then cat _cgo_gotypes.go > "$root/_cgo_gotypes.go"; fi
+            ;;
+          main/abi.cgo2.c|net/cgo_resnew.cgo2.c|net/cgo_unix_cgo.cgo2.c|net/cgo_unix_cgo_res.cgo2.c)
+            dir+=/''${file%.cgo2.c}
+            mkdir -p "$root/$dir"
+            # The logical file starts after the last #line, including the generated wrappers.
+            sed '1,/^#line 1 "cgo-gcc-prolog"$/d' "$file" > "$root/$dir/cgo-gcc-prolog"
+            test -s "$root/$dir/cgo-gcc-prolog"
+            if grep -q '^#line ' "$root/$dir/cgo-gcc-prolog"; then
+              echo "unexpected #line after cgo-gcc-prolog in $file" >&2
+              exit 1
+            fi
+            ;;
+          *) exec "$gvisorCC" "$@" ;;
+        esac
+        set -- "$@" "-fdebug-prefix-map=$PWD=/build/$dir"
+        ;;
+    esac
+    exec "$gvisorCC" "$@"
+  '';
   makeGvisor =
     args@{ profiling ? false
     , sanitizer ? ""
@@ -38,6 +72,7 @@ let
         buildGoModule = pkgs.buildGo127Module.override { inherit stdenv; };
         # The library keeps its debug info (dontStrip) only for these.
         debug = profiling || libs.buildType.debug build_type;
+        capture = pkgs.lib.optionalString libs.native.debugInfo "gvisorCC=$CC CC=${cgoCC} ";
         # Go's build cache after the ordinary build: a layout only links.
         compiled = (makeGvisor (args // { layout = 0; })).overrideAttrs {
           name = "gvisor-netstack-compiled";
@@ -77,7 +112,7 @@ let
           + pkgs.lib.optionalString profiling " -fno-omit-frame-pointer -fno-optimize-sibling-calls";
         buildPhase = ''
           runHook preBuild
-          go build -mod=vendor ${pkgs.lib.optionalString fixed "-tags fixed"} -buildmode=c-shared -ldflags="-buildid=" \
+          ${capture}go build -mod=vendor ${pkgs.lib.optionalString fixed "-tags fixed"} -buildmode=c-shared -ldflags="-buildid=" \
             ${pkgs.lib.optionalString (build_type == "Debug") "-gcflags='all=-N -l'"} \
             ${pkgs.lib.optionalString (layout != 0) "-toolexec=${shiftExec finalAttrs.passthru.go layout} "}-o libgvisor_netstack.so ./bridge
           runHook postBuild
@@ -153,6 +188,8 @@ let
           Cflags: -I\''${includedir}
           PC
           runHook postInstall
+        '' + pkgs.lib.optionalString (libs.native.debugInfo && layout == 0) ''
+          mv "$TMPDIR/gvisor-cgo" "$out/share/gvisor-cgo"
         '';
         hardeningDisable = pkgs.lib.optional (build_type == "Debug") "fortify";
         # The -g of the C bridge stays in the library of the debug-info types.
