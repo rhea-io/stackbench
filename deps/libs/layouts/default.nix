@@ -86,6 +86,22 @@ let
     in
     package: twins.${key package} or package;
 
+  # Read the actual link commands against the launcher's key. Both sides could have selected the same wrong number.
+  # Go links through -toolexec. Demikernel's debug wrapper takes its line tables from the donor's link.
+  hasLayout = expected: app:
+    let
+      correct = package:
+        let shifted = app.shift package; in
+        shifted.outPath != package.outPath &&
+        (if package ? shifted && !(package ? debugBuild) then
+          lib.hasInfix "-go-shift-layout-${expected} -o libgvisor_netstack.so " (shifted.buildPhase or "")
+        else
+          lib.hasPrefix "${tool} link ${expected} ${package.debugBuild or package} "
+            ((shifted.debugBuild or shifted).buildCommand or ""));
+    in
+    app.outPath != app.unshifted.outPath && app.outPath == (app.shift app.unshifted).outPath
+    && lib.all correct (moved app.unshifted);
+
   # The donor's ordinary link pins .init, then the layout puts .text before it. Pin both in the replay:
   # moving .eh_frame past .bss also changes where LLD would start .text. Share the recorded objects across numbers.
   demikernelDonor = number: measured: donor:
@@ -139,4 +155,4 @@ let
     in
     layout number "''" (donor // { inherit layoutKit; });
 in
-{ inherit layout kit moved demikernelDonor; }
+{ inherit layout kit moved hasLayout demikernelDonor; }

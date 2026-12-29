@@ -374,7 +374,13 @@
                     number = lib.toInt key;
                     launched = shiftedProgram (layout app stack number) measured;
                     twin = shiftedProgram (libs.layouts.layout number program debug) debug;
-                    identity = textIdentity program launched twin;
+                    identity = (textIdentity program launched twin).overrideAttrs (old: {
+                      # Check the unstripped program. text-identity checks its executable sections against the launcher's.
+                      buildCommand = ''
+                        python3 -I ${./deps/libs/layouts/check-number.py} ${./deps/libs/layouts/layouts.py} ${key} "$program" \
+                          ${libs.layouts.kit program debug} ${debug} "$twinApp"
+                      '' + old.buildCommand;
+                    });
                   in
                   assert lib.assertMsg (cell.app == app && cell.stack == backend && cell.fixed == (stack != backend)
                     && cell.variant == "${identity.measuredApp}" && cell.variant != "${measured}"
@@ -382,6 +388,8 @@
                       backendLibs = "${identity.measuredStack}";
                       custom_dpdk = "${identity.measuredDpdk}";
                     }) "benchmarks-symbols: ${app}.${stack} layout ${key} does not match its launch cell";
+                  assert lib.assertMsg (libs.layouts.hasLayout key identity.measuredApp && libs.layouts.hasLayout key identity.twinApp)
+                    "benchmarks-symbols: ${app}.${stack} layout ${key} has the wrong link number";
                   withSources backend (twin // { tests.text-identity = identity; });
               in
               withSources backend debug // lib.optionalAttrs (launch.${app} ? ${stack}) {
