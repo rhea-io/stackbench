@@ -431,7 +431,13 @@
                 # The adapters include these headers directly. Their paths in a static
                 # archive need not be store references of the application that links it.
                 headers = pkgs.closureInfo {
-                  rootPaths = roots build ++ moved ++ lib.optional (builtins.elem stack [ "tas" "vpp" ]) ./deps/useful-cpu;
+                  rootPaths = roots build ++ moved
+                    ++ lib.optional (builtins.elem stack [ "tas" "caladan" "vpp" ]) ./deps/useful-cpu
+                    # stacks/vpp/default.nix also includes useful_cpu.h alone under a distinct store path.
+                    ++ lib.optional (stack == "vpp") (lib.fileset.toSource {
+                      root = ./deps/useful-cpu;
+                      fileset = ./deps/useful-cpu/useful_cpu.h;
+                    });
                 };
                 moves = pkgs.writeText "header-moves" (lib.concatMapStrings (package: "${package} ${twin.shift package}\n") moved);
                 sources = pkgs.runCommand "${twin.name}-sources" { } (''
