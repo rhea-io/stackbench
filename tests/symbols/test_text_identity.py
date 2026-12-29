@@ -198,6 +198,64 @@ class Identity(unittest.TestCase):
         self.given["measuredStack"] = self.given["twinStack"]
         self.check("no sized function symbols")
 
+    def test_pair_checks_every_function_name(self):
+        paths = [Path(self.given[side + "Stack"], "lib/stack.so") for side in ("measured", "twin")]
+        source = 'int target(void) { return 1; }\nint %s(void) __attribute__((alias("target")));'
+        for path, alias in zip(paths, ("before", "after")):
+            compile_elf(path, source % alias, *self.SHARED)
+        ours, theirs = map(load, paths)
+        self.assertEqual(identity["compare"](ours, theirs)[0], [])
+        self.assertEqual(ours.functions(), theirs.functions())
+        self.assertEqual(identity["coverage"](theirs)[2], [])
+        check = identity["Check"](self.given)
+        check.pair("stack/lib/stack.so", *map(str, paths), direct=True)
+        failure, = check.failures
+        self.assertIn(f"stack/lib/stack.so: 2 difference(s)\n  measured {paths[0]}\n  twin {paths[1]}", failure)
+        for alias in ("before", "after"):
+            self.assertIn(f".symtab: function {alias} at ", failure)
+
+    def test_function_sizes(self):
+        short, long = self.root / "short", self.root / "long"
+        compile_elf(short, "int f(void) { return 1; }", *self.SHARED)
+        compile_elf(long, "int f(void) { volatile int n = 1; return n; }", *self.SHARED)
+        ours, theirs = load(short), load(long)
+        (a, size, name), = ours.function_symbols
+        (b, other, alias), = theirs.function_symbols
+        self.assertEqual((a, name), (b, alias))
+        self.assertLess(size, other)
+        errors = identity["function_differences"](ours, theirs)
+        self.assertIn(f"size {size:#x}", errors[0])
+        self.assertIn(f"size {other:#x}", errors[1])
+
+    IFUNC = '''static int impl(void) { return 1; }
+static int (*resolve(void))(void) { return impl; }
+int dispatch(void) __attribute__((ifunc("resolve")));'''
+
+    def test_stripped_function_exports(self):
+        def library(name, *flags):
+            path = self.root / name
+            compile_elf(path, self.IFUNC, *self.SHARED, *flags)
+            return load(path)
+
+        differences = identity["function_differences"]
+        measured, twin = library("measured", "-s"), library("twin")
+        self.assertEqual([name for _, _, name in measured.function_symbols_in(".dynsym")], ["dispatch"])
+        self.assertEqual(differences(measured, twin, allow_stripped=True), [])
+        self.assertIn("measured build has no function symbols", differences(measured, twin)[0])
+        self.assertIn("twin has no function symbols", differences(twin, measured, allow_stripped=True)[0])
+        hidden = library("hidden", "-s", "-fvisibility=hidden")
+        self.assertIn("no sized function exports", differences(hidden, twin, allow_stripped=True)[0])
+        other = library("other", "-Ddispatch=another")
+        self.assertIn(".dynsym: function dispatch", differences(measured, other, allow_stripped=True)[0])
+        unaccounted = SimpleNamespace(function_symbols=other.function_symbols,
+                                      function_symbols_in=twin.function_symbols_in)
+        errors = differences(measured, unaccounted, allow_stripped=True)
+        self.assertIn(".symtab lacks exported function dispatch", errors[0])
+        # A matching SONAME label on an unrelated pair cannot authorize a stripped build.
+        check = identity["Check"](self.given)
+        check.pair("libIPSec_MB.so.1", str(self.root / "measured"), str(self.root / "twin"))
+        self.assertIn("measured build has no function symbols", check.failures[0])
+
     def test_function_aliases(self):
         def build(name, reverse=False, first=1, last=2):
             aliases = [("shorter", 1), ("whole", 2), ("other", 2), ("main", 0), ("demi_socket", 1)]
@@ -233,6 +291,10 @@ tail:
         ordinary = build("ordinary")
         original, reordered = load(ordinary), load(build("reordered", reverse=True))
         self.assertNotEqual(order(original), order(reordered))
+        self.assertEqual(identity["function_differences"](original, reordered), [])
+        for name in ("shorter", "main", "unsized"):
+            subset = SimpleNamespace(function_symbols=[s for s in original.function_symbols if s[2] != name])
+            self.assertIn(f"function {name} at ", identity["function_differences"](original, subset)[0])
         for required in ([], ["main"], ["demi_socket"], ["main", "demi_socket"]):
             with self.subTest(required=required):
                 functions = original.functions(required)
@@ -252,10 +314,7 @@ tail:
             self.assertIn(f"no source line at the entry of {name}()", errors)
 
     def test_gnu_ifunc(self):
-        source = '''static int impl(void) { return 1; }
-static int (*resolve(void))(void) { return impl; }
-int dispatch(void) __attribute__((ifunc("resolve")));'''
-        path = self.build("Stack", "lib/stack.so", source, *self.SHARED)
+        path = self.build("Stack", "lib/stack.so", self.IFUNC, *self.SHARED)
         elf = load(path)
         self.assertEqual(len(elf.functions()), 2)
         self.assertEqual(identity["coverage"](elf, ["resolve", "dispatch"]), (1, [], []))
