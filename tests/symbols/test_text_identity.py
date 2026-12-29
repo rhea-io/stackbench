@@ -1,5 +1,6 @@
 """Focused ELF fixtures for text-identity.py. Run with pyelftools, a C compiler and GNU objcopy."""
 import contextlib
+import copy
 import io
 import json
 import os
@@ -1001,7 +1002,7 @@ class FunctionClaims(unittest.TestCase):
             with self.subTest(parts=parts):
                 self.assert_cold_gap(self.cleanup_unit(*sequences, parts=parts))
         unit = self.cleanup_unit(*sequences)
-        self.assert_cold_gap(unit, self.cleanup_unit(*sequences))  # Two split DIEs for one pair.
+        self.assert_cold_gap(unit, self.unit(low=50, parts=[(50, 60)]))  # Two CUs share the statement list.
         first, cold, middle, hot, last = self.Elf([unit]).function_symbols
         for pair in (((20, 10, "ordinary"), hot), (cold, (40, 10, "other")), (cold, (40, 0, "parse")),
                      (cold, cold, hot), (cold, hot, hot)):
@@ -1013,6 +1014,79 @@ class FunctionClaims(unittest.TestCase):
         self.assert_cold_gap(other, late)
         self.assert_cold_gap(self.cleanup_unit((10, (29, 0), 30, 40, 50, 60)))  # Partial inherited coverage.
         self.assertEqual(self.coverage(self.cleanup_unit((10, 30, 40, 50, 60))), (1, [], []))
+
+    def test_gcc_cleanup_rejects_two_split_owners_in_one_unit(self):
+        unit = self.cleanup_unit((10, 20), (30, 40, 50, 60))
+        spec, origin, split, site = unit.iter_DIEs()
+        # Both DIEs claim the same ranges and each has its own terminal call.
+        second, call = copy.copy(split), copy.copy(site)
+        second.offset, call.offset = 80, 96
+        second.iter_children = lambda: [call]
+        unit.iter_DIEs = lambda: [spec, origin, split, site, second, call]
+        self.assert_cold_gap(unit)
+
+    def test_gcc_cleanup_uses_the_positive_width_row_at_the_hot_entry(self):
+        # GCC emits two rows at the thread pool manager's entry, both for std_function.h:267.
+        for line in (267, 0):
+            with self.subTest(line=line):
+                unit = self.cleanup_unit((10, 20), (30, 40), ((40, 267), (40, line), 41, 50, 60))
+                rows = self.Elf.line_rows(unit.program, [])
+                self.assertEqual([(a, b, n) for a, b, _, n, _ in rows if a == 40], [(40, 41, 267)] if line else [])
+                if line:
+                    self.assertEqual(self.coverage(unit, required=["parse"]), (0.8, ["parse.cold"], []))
+                else:
+                    self.assert_cold_gap(unit)
+                    self.assertIn("no source line at the entry of parse()", self.coverage(unit, required=["parse"])[2])
+
+    def test_gcc_cleanup_rejects_other_claims_and_sequences_in_either_order(self):
+        owner = self.cleanup_unit((10, 20), (30, 40, 50, 60))
+
+        def check(other):
+            for units in ((owner, other), (other, owner)):
+                self.assertEqual(self.coverage(*units, required=["parse.cold"]), (0.8, ["parse.cold"], [
+                    "conflicting sequence or CU for GCC exception cleanup at 0x14",
+                    "no source line at the entry of parse.cold()"]))
+
+        # A range alone conflicts with either half of the split, even without a row or a function entry.
+        for pc in (21, 41):
+            with self.subTest(claim=pc):
+                check(self.unit(stmt=1, low=pc, high=pc + 1))
+        # No CU ranges here. Include a bare marker, an empty sequence and a final zero-width row.
+        for sequence in ((20, 30), ((20, 0), 30), (20,), (30, 30), (10, 20, 20)):
+            with self.subTest(sequence=sequence):
+                other = self.unit(sequence, stmt=1)
+                del other.get_top_DIE().attributes["DW_AT_high_pc"]
+                check(other)
+
+    def test_gcc_cleanup_signature_and_ordinary_errors(self):
+        def fixture(*extra, proved=True):
+            unit = self.cleanup_unit((10, 20), (30, 40, 50, 60), *extra)
+            unit.program.update(file_entry=[SimpleNamespace(name=b"parse.cc", dir_index=0)],
+                                include_directory=[b"/build"])
+            if not proved:
+                del unit.iter_DIEs()[-1].attributes["DW_AT_call_origin"]
+            return self.Elf([unit])
+
+        def compare(ordinary):
+            coverage = identity["coverage"]
+            with patch.dict(coverage.__globals__, load=lambda path: ordinary):
+                return coverage(twin, reference="ordinary")
+
+        twin = fixture()
+        ordinary = fixture(*[(pc, pc - 1) for pc in range(11, 17)])
+        errors = [f"ordinary: line sequence at {pc:#x} has decreasing addresses" for pc in range(11, 16)]
+        self.assertEqual(compare(ordinary), (0.8, ["parse.cold"], errors))
+
+        # Identical line rows and hashes. Only the ordinary cleanup proof is missing.
+        ordinary = fixture(proved=False)
+        valid = identity["FunctionLines"](twin, twin.functions(), True).signatures
+        invalid = identity["FunctionLines"](ordinary, ordinary.functions(), True).signatures
+        self.assertEqual([s[:3] for s in valid], [s[:3] for s in invalid])
+        self.assertEqual([s[3] for s in valid], [False, True, False, False, False])
+        self.assertEqual([s[3] for s in invalid], [False] * 5)
+        self.assertEqual(compare(ordinary), (0.8, ["parse.cold"], [
+            "ordinary: no source line starts inside parse.cold at 0x14 in its compilation unit",
+            "function-relative source lines differ from ordinary at parse.cold"]))
 
     def test_gcc_cleanup_does_not_excuse_required_entries_or_missing_functions(self):
         unit = self.cleanup_unit((10, 20), (40, 50))
