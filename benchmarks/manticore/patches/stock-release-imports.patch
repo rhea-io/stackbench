@@ -1,0 +1,22 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,3 +1,4 @@
++# Modified for StackBench on 2026-12-29.
+ cmake_minimum_required ( VERSION 3.17 )
+ 
+ FOREACH (policy CMP0012 CMP0013 CMP0014 CMP0048 CMP0074 CMP0077 CMP0091 CMP0110)
+@@ -397,6 +398,14 @@
+ include ( GetCCTZ )
+ target_link_libraries ( lextra INTERFACE cctz::cctz )
+ 
++# Without a Release archive, prefer RelWithDebInfo over the first imported configuration (Debug).
++foreach (_dep cctz::cctz uni-algo::uni-algo)
++	get_target_property ( _configs ${_dep} IMPORTED_CONFIGURATIONS )
++	if ( "RELWITHDEBINFO" IN_LIST _configs AND NOT "RELEASE" IN_LIST _configs )
++		set_property ( TARGET ${_dep} PROPERTY MAP_IMPORTED_CONFIG_RELEASE RelWithDebInfo )
++	endif ()
++endforeach ()
++
+ include ( GetxxHash )
+ target_link_libraries ( lextra INTERFACE xxHash::xxhash )
+ 
