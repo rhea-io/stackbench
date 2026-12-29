@@ -509,7 +509,22 @@
                     quicly=$out/source/deps/quicly
                     mkdir -p $out/source/build
                     $quicly/misc/probe2trace.pl -a tracer < $quicly/quicly-probes.d > $out/source/build/quicly-tracer.h
-                  '' + lib.optionalString (lib.getName package == "intel-ipsec-mb") ''
+                  '' + lib.optionalString (lib.getName package == "knot-native-core") (
+                    let flags = lib.filter (lib.hasInfix "fastparser") package.configureFlags; in
+                    assert lib.assertMsg (package.version == "3.6.2") "check Knot's FAST_PARSER selection for ${package.version}";
+                    ''
+                      # configure defaults to the fast parser outside a Git checkout.
+                      case ${lib.escapeShellArg (lib.concatStringsSep " " flags)} in
+                        "") if [ -d $out/upstream/.git ]; then variant=t0; else variant=g2; fi ;;
+                        --enable-fastparser|--enable-fastparser=yes) variant=g2 ;;
+                        --disable-fastparser|--enable-fastparser=no) variant=t0 ;;
+                        *) echo "unknown Knot fastparser flags" >&2; exit 1 ;;
+                      esac
+                      # src/libzscanner/Makefile.inc copies the pre-generated parser.
+                      scanner=$out/upstream/src/libzscanner/scanner.c
+                      cp $scanner.$variant $scanner
+                    ''
+                  ) + lib.optionalString (lib.getName package == "intel-ipsec-mb") ''
                     # Link only the assembly and include files that NASM's line tables name.
                     ${pkgs.python3.withPackages (ps: [ ps.pyelftools ])}/bin/python3 -I ${./symbols-sources.py} \
                       nasm ${package}/lib/libIPSec_MB.so $out/source/lib
