@@ -710,7 +710,7 @@
                   };
               in
               pkgs.runCommand "${twin.name}-text-identity"
-                {
+                ({
                   nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyelftools ])) ];
                   inherit program;
                   measuredApp = measured;
@@ -735,7 +735,10 @@
                       (lib.isDerivation donor && (!(twin ? unshifted) || donor != twin.unshifted.backendLibs.debugBuild)))
                       "benchmarks-symbols: missing or unshifted Demikernel debug donor";
                     orNone donor;
-                } ''
+                } // lib.optionalAttrs (twin.backend == "demikernel" && !(twin ? unshifted)) {
+                  donorInputs = builtins.toJSON (map (library: map toString (libs.layouts.moved library))
+                    [ measured.backendLibs twin.backendLibs.debugBuild ]);
+                }) ''
                 set -o pipefail
                 python3 -I ${./text-identity.py} test
                 python3 -I ${./text-identity.py} | tee $out

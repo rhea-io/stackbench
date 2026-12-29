@@ -637,6 +637,7 @@ class Check:
                         raise ValueError(f"ambiguous dependency pair for {root}")
         self.replaced = set()
         self.line_references = ()
+        self.donor_paths = None
         if given["layoutPaths"]:
             self.line_references = json.loads(given.get("lineReferences") or "[]")
             # A pair of shifted roots cannot stand for the same ordinary source tree.
@@ -650,7 +651,6 @@ class Check:
             if different:
                 raise ValueError(f"lineReferences disagree with layoutPaths: {sorted(different)}")
             self.known = StorePaths.layout(layouts, "runtime")
-            self.donor_paths = None
             if given.get("debugBuild"):
                 self.donor_paths = StorePaths.layout(layouts, "donorRuntime")
                 assert (given["measuredStack"] in layouts[0]["donorRuntime"] and given["twinStack"] in layouts[1]["runtime"]
@@ -658,7 +658,15 @@ class Check:
         else:
             self.known = StorePaths([[given[f"{side}App"], *inputs]
                                      for side, inputs in zip(("measured", "twin"), self.archives)])
-            self.donor_paths = self.known
+            if given.get("debugBuild"):
+                measured, donor = map(set, json.loads(given["donorInputs"]))
+                # DPDK propagates its separately built dependencies as well as shared system libraries.
+                ours, theirs = (set(layers([given[key]])) for key in ("measuredDpdk", "twinDpdk"))
+                if (measured != {given["measuredStack"], given["measuredDpdk"]} | (ours - theirs)
+                        or donor != {given["debugBuild"], given["twinDpdk"]} | (theirs - ours)
+                        or measured & donor or given["twinStack"] in measured | donor):
+                    raise ValueError(f"wrong ordinary inputs for debugBuild: {sorted(measured)}, {sorted(donor)}")
+                self.donor_paths = StorePaths([measured, donor])
 
     def fail(self, label, measured, twin, reasons):
         self.failures.append("\n  ".join([f"{label}: {len(reasons)} difference(s)", f"measured {measured}",
