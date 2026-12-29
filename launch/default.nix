@@ -103,6 +103,7 @@ let
       };
     in
     package // {
+      inherit cell;
       # The cell started as the launcher's output says, on loopback: `nix build
       # .#launch.masstree.linux.tests.loopback`. The kernel's stack alone serves there. None for spdk: it needs EAL,
       # which the build sandbox does not run (tests/benchmarks/spdk/default.nix).

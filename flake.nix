@@ -368,13 +368,21 @@
                     };
                   };
                 });
-                numbered = key: _:
+                numbered = key: launcher:
                   let
+                    inherit (launcher) cell;
                     number = lib.toInt key;
                     launched = shiftedProgram (layout app stack number) measured;
                     twin = shiftedProgram (libs.layouts.layout number program debug) debug;
+                    identity = textIdentity program launched twin;
                   in
-                  withSources backend (twin // { tests.text-identity = textIdentity program launched twin; });
+                  assert lib.assertMsg (cell.app == app && cell.stack == backend && cell.fixed == (stack != backend)
+                    && cell.variant == "${identity.measuredApp}" && cell.variant != "${measured}"
+                    && cell.paths == lib.optionalAttrs (backend != "linux") {
+                      backendLibs = "${identity.measuredStack}";
+                      custom_dpdk = "${identity.measuredDpdk}";
+                    }) "benchmarks-symbols: ${app}.${stack} layout ${key} does not match its launch cell";
+                  withSources backend (twin // { tests.text-identity = identity; });
               in
               withSources backend debug // lib.optionalAttrs (launch.${app} ? ${stack}) {
                 layouts = lib.mapAttrs numbered launch.${app}.${stack}.layouts;
