@@ -330,14 +330,28 @@ def moved_operand(ours, theirs, at, address, moves):
     return None
 
 
+def last_data_offset(section, other):
+    """The last offset that can name data in both sections or point just past both."""
+    if any(s["sh_flags"] & (ALLOC | EXECINSTR) != ALLOC for s in (section, other)):
+        return None
+    size, other_size = section["sh_size"], other["sh_size"]
+    if not size or not other_size:
+        return None
+    # GCC's register_tm_clones takes the address of __TMC_END__ just past .data.
+    return size if size == other_size else min(size, other_size) - 1
+
+
 def moved_sections(measured, debug):
     """The data sections of one name at another address in the debug build: [(name, low, high, move)]."""
     found = []
     for section in measured.elf.iter_sections():
         other = debug.elf.get_section_by_name(section.name) if section.name else None
-        if other and section["sh_flags"] & ALLOC and section["sh_addr"] != other["sh_addr"]:
+        if other is None or section["sh_addr"] == other["sh_addr"]:
+            continue
+        last = last_data_offset(section, other)
+        if last is not None:
             low = section["sh_addr"]
-            found.append((section.name, low, low + section["sh_size"], other["sh_addr"] - low))
+            found.append((section.name, low, low + last, other["sh_addr"] - low))
     return found
 
 
@@ -903,6 +917,15 @@ class Tests(unittest.TestCase):
                                    dict(runtime=[debug_jemalloc, debug_dpdk], replaced=[debug])], "runtime")
         self.assertEqual(paths.sides, [{dpdk.encode(), jemalloc.encode()},
                                        {debug_dpdk.encode(), debug_jemalloc.encode()}])
+
+    def test_donor_data_offsets(self):
+        data = dict(sh_flags=ALLOC, sh_size=8)
+        self.assertEqual(last_data_offset(data, data), 8)
+        for other, last in ((dict(data, sh_flags=0), None), (dict(data, sh_flags=ALLOC | EXECINSTR), None),
+                            (dict(data, sh_size=0), None), (dict(data, sh_size=1), 0), (dict(data, sh_size=4), 3)):
+            with self.subTest(other=other):
+                self.assertEqual(last_data_offset(data, other), last)
+                self.assertEqual(last_data_offset(other, data), last)
 
     def test_donor_layout_paths(self):
         self.package("")
