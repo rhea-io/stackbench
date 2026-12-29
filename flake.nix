@@ -157,7 +157,7 @@
         # the code, so move it past the data and start the code at the measured
         # .init. text-identity.py checks this donor (debugBuild) as well as the
         # measured library with its .debug_* sections and the twin's DPDK path.
-        demikernelWithDebugInfo = measured: debug: debug // {
+        demikernelWithDebugInfo = layouts: measured: debug: debug // {
           makeDemikernel = options:
             let
               m = measured.makeDemikernel options;
@@ -180,39 +180,57 @@
                   exec "$@" -C debuginfo=line-tables-only -C strip=none -Zinline-mir-preserve-debug=no
                 '';
               });
+              wrap = number:
+                let
+                  # As backendLibs in the launcher's layout, including the empty shell argument for all programs.
+                  real = if number == null then lib.id else layouts.layout number "''" m;
+                  library = real m;
+                  donor = if number == null then lib.id else layouts.demikernelDonor number library d;
+                  measuredDpdk = real m.dpdk;
+                  dpdk = donor d.dpdk;
+                  debugBuild = donor d;
+                in
+                assert lib.assertMsg (number == null || (library != m && debugBuild != d && measuredDpdk != m.dpdk && dpdk != d.dpdk))
+                  "benchmarks-symbols: expected both Demikernel libraries and DPDKs to move";
+                assert lib.assertMsg (builtins.stringLength "${measuredDpdk}" == builtins.stringLength "${dpdk}")
+                  "benchmarks-symbols: demikernel's DPDK store paths differ in length";
+                pkgs.runCommand d.name
+                  {
+                    nativeBuildInputs = [ pkgs.binutils-unwrapped pkgs.python3 ];
+                    passthru = d.passthru // { inherit dpdk debugBuild; } // lib.optionalAttrs (number == null) { shifted = wrap; };
+                  } ((if number == null then ''
+                    cp -r ${d} $out
+                    chmod -R u+w $out
+                    substituteInPlace $out/lib/pkgconfig/demikernel.pc --replace-fail ${d} $out
+                  '' else ''
+                    mkdir -p $out/lib
+                  '') + ''
+                    lib=$out/lib/libdemikernel.so
+                    ${if profileDebug then ''
+                      ${lib.optionalString (number != null) "cp ${debugBuild}/lib/libdemikernel.so $lib"}
+                      [[ $(readelf -d "$lib") == *"${dpdk}/lib"* ]] || { echo "the twin does not name its DPDK" >&2; exit 1; }'' else ''
+                    cp --no-preserve=mode ${library}/lib/libdemikernel.so $lib
+                    python3 -I - "$lib" ${measuredDpdk} ${dpdk} <<'PY'
+                    import sys
+                    path, old, new = sys.argv[1], sys.argv[2].encode(), sys.argv[3].encode()
+                    data = open(path, "rb").read()
+                    assert data.count(old) >= 1, "the measured library does not name its DPDK"
+                    open(path, "wb").write(data.replace(old, new))
+                    PY
+                    args=()
+                    for section in $(readelf -SW ${debugBuild}/lib/libdemikernel.so | sed -nE 's/^ *\[ *[0-9]+\] (\.debug_[a-z_]+) .*/\1/p'); do
+                      objcopy --dump-section "$section=$section.bin" ${debugBuild}/lib/libdemikernel.so scratch.so
+                      args+=(--add-section "$section=$section.bin")
+                    done
+                    [ ''${#args[@]} -gt 0 ] || { echo "the debug build has no debug sections" >&2; exit 1; }
+                    objcopy "''${args[@]}" $lib
+                    ''}
+                    [[ $(readelf -SW $lib) == *" .debug_line "* ]] || { echo "no line tables in $lib" >&2; exit 1; }
+                    socket=$(nm -D --defined-only $lib | awk '$3 == "demi_socket" { print $1 }')
+                    [[ $(addr2line -e $lib "0x''${socket:?}") == */src/*.rs:[1-9]* ]] || { echo "no Rust line for demi_socket in $lib" >&2; exit 1; }
+                  '');
             in
-            assert pkgs.lib.assertMsg (builtins.stringLength "${m.dpdk}" == builtins.stringLength "${d.dpdk}")
-              "benchmarks-symbols: demikernel's DPDK store paths differ in length";
-            pkgs.runCommand d.name
-              {
-                nativeBuildInputs = [ pkgs.binutils-unwrapped pkgs.python3 ];
-                passthru = d.passthru // { debugBuild = d; };
-              } ''
-              cp -r ${d} $out
-              chmod -R u+w $out
-              substituteInPlace $out/lib/pkgconfig/demikernel.pc --replace-fail ${d} $out
-              lib=$out/lib/libdemikernel.so
-              ${if profileDebug then ''
-                [[ $(readelf -d "$lib") == *"${d.dpdk}/lib"* ]] || { echo "the twin does not name its DPDK" >&2; exit 1; }'' else ''
-              cp --no-preserve=mode ${m}/lib/libdemikernel.so $lib
-              python3 -I - "$lib" ${m.dpdk} ${d.dpdk} <<'PY'
-              import sys
-              path, old, new = sys.argv[1], sys.argv[2].encode(), sys.argv[3].encode()
-              data = open(path, "rb").read()
-              assert data.count(old) >= 1, "the measured library does not name its DPDK"
-              open(path, "wb").write(data.replace(old, new))
-              PY
-              args=()
-              for section in $(readelf -SW ${d}/lib/libdemikernel.so | sed -nE 's/^ *\[ *[0-9]+\] (\.debug_[a-z_]+) .*/\1/p'); do
-                objcopy --dump-section "$section=$section.bin" ${d}/lib/libdemikernel.so scratch.so
-                args+=(--add-section "$section=$section.bin")
-              done
-              [ ''${#args[@]} -gt 0 ] || { echo "the debug build has no debug sections" >&2; exit 1; }
-              objcopy "''${args[@]}" $lib''}
-              [[ $(readelf -SW $lib) == *" .debug_line "* ]] || { echo "no line tables in $lib" >&2; exit 1; }
-              socket=$(nm -D --defined-only $lib | awk '$3 == "demi_socket" { print $1 }')
-              [[ $(addr2line -e $lib "0x''${socket:?}") == */src/*.rs:[1-9]* ]] || { echo "no Rust line for demi_socket in $lib" >&2; exit 1; }
-            '';
+            wrap null;
         };
 
         # The libs (shared utilities: DPDK, stdenv selection, etc.) and network stacks of
@@ -257,7 +275,7 @@
             };
             demikernel =
               if debugInfo then
-                demikernelWithDebugInfo (stacksFor machine compiler null).demikernel
+                demikernelWithDebugInfo libs.layouts (stacksFor machine compiler null).demikernel
                   (demikernelOf libs)
               else demikernelOf libs;
             ntcpStack =
@@ -358,8 +376,7 @@
                   in
                   withSources backend (twin // { tests.text-identity = textIdentity program launched twin; });
               in
-              # Demikernel's donor pins .init to the ordinary library. Never pair it with a shifted library.
-              withSources backend debug // lib.optionalAttrs (launch.${app} ? ${stack} && backend != "demikernel") {
+              withSources backend debug // lib.optionalAttrs (launch.${app} ? ${stack}) {
                 layouts = lib.mapAttrs numbered launch.${app}.${stack}.layouts;
               })) tablePrograms;
             # A layout is a relink. Keep the build that supplied its objects for sourceTrees and static archives.
