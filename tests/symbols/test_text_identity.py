@@ -282,11 +282,59 @@ class Identity(unittest.TestCase):
         self.build("Stack", "lib/stack.so", source.splitlines()[0], *self.SHARED, "-x", "none", extra)
         self.check("insufficient source lines")
 
-    def numbered(self, app, *references):
-        self.given["lineReferences"] = json.dumps([[self.given["twinApp"], str(app)], *references])
-        self.given["layoutPaths"] = json.dumps([dict(runtime=[f"/nix/store/{side * 32}-app"],
-                                                     replaced=[f"/nix/store/{old * 32}-app"])
-                                                for side, old in [("1", "2"), ("3", "4")]])
+    def numbered(self, app, *references, fixed=()):
+        pairs = [[self.given["twinApp"], str(app)], *references]
+        runtime, ordinary = zip(*pairs)
+        self.given["lineReferences"] = json.dumps(pairs)
+        old = str(self.root / "old")
+        self.given["layoutPaths"] = json.dumps([
+            dict(runtime=[self.given["measuredApp"]], ordinary=[old], replaced=[old]),
+            dict(runtime=[*runtime, *fixed], ordinary=[*ordinary, *fixed], replaced=ordinary)])
+
+    def test_numbered_library_references(self):
+        ordinary = self.root / "ordinary"
+        shutil.copytree(self.given["twinApp"], ordinary / "app")
+        for side in ("measured", "twin"):
+            self.given[side + "Dpdk"] = str(self.root / (side + "Dpdk"))
+        # Identical libraries at the same relative path cannot expose a swapped root by their rows.
+        moved = []
+        for package in ("Stack", "Dpdk"):
+            self.build(package, "lib/driver.so", self.GRID, *self.SHARED)
+            root = self.given["twin" + package]
+            shutil.copytree(root, ordinary / package)
+            moved.append((root, str(ordinary / package)))
+        moved.append((str(self.root / "other"), str(ordinary / "other")))
+        self.numbered(ordinary / "app", *moved)
+        pairs = json.loads(self.given["lineReferences"])
+        self.given["lineReferences"] = json.dumps(pairs[::-1])
+        self.check()
+        for root, _ in moved:
+            with self.subTest(omitted=root), self.assertRaisesRegex(ValueError, "lineReferences"):
+                self.given["lineReferences"] = json.dumps([pair for pair in pairs if pair[0] != root])
+                self.check()
+        pairs[1][1], pairs[2][1] = pairs[2][1], pairs[1][1]
+        self.given["lineReferences"] = json.dumps(pairs)
+        with self.assertRaisesRegex(ValueError, "lineReferences"):
+            self.check()
+
+    def test_numbered_fixed_inputs(self):
+        ordinary = self.root / "ordinary"
+        shutil.copytree(self.given["twinApp"], ordinary)
+        name = "libjemalloc.so.2"
+        for side in ("measured", "twin"):
+            self.given[side + "Dpdk"] = str(self.root / (side + "-static-dpdk"))
+            self.given[side + "Jemalloc"] = str(self.root / (side + "-jemalloc"))
+            stack = Path(self.given[side + "Stack"])
+            stack.mkdir()
+            (stack / name).symlink_to(Path(self.given[side + "Jemalloc"], name))
+        self.build("Jemalloc", name, self.GRID, *self.SHARED)
+        jemalloc = self.given["twinJemalloc"]
+        self.numbered(ordinary, fixed=[jemalloc, self.given["twinDpdk"]])
+        self.check()
+        pairs = json.loads(self.given["lineReferences"])
+        self.given["lineReferences"] = json.dumps([*pairs, [jemalloc, jemalloc]])
+        with self.assertRaisesRegex(ValueError, "lineReferences"):
+            self.check()
 
     def same_basename(self, package, root, *, swap=False, version=5, cwd=None):
         # Same six-byte spans, line and column. Only the file registers change.
