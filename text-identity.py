@@ -46,6 +46,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import struct
 import sys
 import tempfile
@@ -53,6 +54,10 @@ import unittest
 
 from elftools.dwarf.ranges import BaseAddressEntry
 from elftools.elf.elffile import ELFFile
+
+# Nix installs the scripts as separate store files. Local fixtures run them side by side.
+sources = os.environ.get("symbolsSources", str(Path(__file__).with_name("symbols-sources.py")))
+source_name = runpy.run_path(sources)["source_name"]
 
 EXECINSTR, ALLOC, PF_X = 0x4, 0x2, 0x1
 STORE_PATH = re.compile(rb"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._?=-]+")
@@ -122,15 +127,17 @@ class Elf:
         return next((segment.get_interp_name() for segment in self.elf.iter_segments("PT_INTERP")), None)
 
     def line_programs(self):
-        """The independent address ranges and line program of each compilation unit."""
+        """Count each line program once, keeping every CU's base for relative file names."""
         dwarf = self.elf.get_dwarf_info(relocate_dwarf_sections=False)
-        seen = set()
+        tables = {}
         for unit in dwarf.iter_CUs():
             attrs = unit.get_top_DIE().attributes
             stmt = attrs.get("DW_AT_stmt_list")
-            if not stmt or stmt.value in seen:
-                continue
-            seen.add(stmt.value)
+            if stmt:
+                _, directories = tables.setdefault(stmt.value, (unit, set()))
+                directories.add(attrs["DW_AT_comp_dir"].value if "DW_AT_comp_dir" in attrs else b"")
+        for unit, directories in tables.values():
+            attrs = unit.get_top_DIE().attributes
             base = attrs["DW_AT_low_pc"].value if "DW_AT_low_pc" in attrs else 0
             ranges = []
             if "DW_AT_ranges" in attrs:
@@ -147,7 +154,8 @@ class Elf:
                 absolute = high.form.startswith("DW_FORM_addr")
                 ranges.append((base, high.value if absolute else base + high.value))
             # Decode a copy so pyelftools' cache doesn't retain every decoded row of a large executable.
-            yield sorted((a, b) for a, b in ranges if 1 < a < b), copy.copy(dwarf.line_program_for_CU(unit))
+            ranges = sorted((a, b) for a, b in ranges if 1 < a < b)
+            yield (ranges, directories), copy.copy(dwarf.line_program_for_CU(unit))
 
     def line_spans(self):
         """The bytes of each source row up to the next row in the same line program sequence."""
@@ -172,7 +180,7 @@ class Elf:
             if start > 1 and previous and previous.address < row.address and previous.line > 0:
                 index = previous.file - first
                 if 0 <= index < len(files):
-                    yield previous.address, row.address, files[index].name, previous.line, previous.column
+                    yield previous.address, row.address, previous.file, previous.line, previous.column
             if row.end_sequence:
                 # Go can emit just the end marker for a line-free assembly stub.
                 if 1 < start <= row.address:
@@ -407,28 +415,46 @@ def compare(measured, twin, known=StorePaths(), debug_build=False):
     return differences, masked
 
 
+def ordinary_path(path, references):
+    """Undo only a configured root move, on the numbered side of a DWARF comparison."""
+    matches = [ordinary + path[len(shifted):] for shifted, ordinary in references
+               if path == shifted or path.startswith(shifted + "/")]
+    if len(matches) > 1:
+        raise ValueError(f"ambiguous line references for {path}: {matches}")
+    return matches[0] if matches else None
+
+
+def line_file(program, directories, index, references):
+    names = {source_name(program, base, index) for base in directories}
+    if len(names) != 1:
+        raise ValueError(f"ambiguous DWARF source for file {index}: {sorted(names)}")
+    name, = names
+    return (ordinary_path(name, references) or name).encode() + b"\0"
+
+
 class FunctionLines:
     """Keep coverage and optional per-function evidence without retaining all the decoded rows."""
 
-    def __init__(self, elf, functions, fingerprint):
+    def __init__(self, elf, functions, fingerprint, references=()):
         self.entries, self.expected, self.spans, self.errors = set(), set(), [], []
         starts = [a for a, _, _ in functions]
         addresses = set(starts)
         ends = {a + size for a, size, _ in functions}
         code = [(s["sh_addr"], s["sh_addr"] + s["sh_size"]) for s in elf.sections.values()]
         hashes = [hashlib.sha256() for _ in functions] if fingerprint else []
-        for ranges, program in elf.line_programs():
-            sequences = []
-            for low, high, file, line, column in elf.line_rows(program, sequences):
+        for (ranges, directories), program in elf.line_programs():
+            sequences, names = [], {}
+            for low, high, index, line, column in elf.line_rows(program, sequences):
                 if low in addresses:
                     self.entries.add(low)
                 if hashes:
                     i = bisect.bisect_right(starts, low) - 1
                     if i >= 0 and low < starts[i] + functions[i][1]:
-                        # Filler changes absolute PCs and the gap to the next function. Store paths in
-                        # source names may be rewritten, but the file name and position must agree.
+                        # Filler changes absolute PCs and the gap to the next function.
+                        if index not in names:
+                            names[index] = line_file(program, directories, index, references)
                         hashes[i].update(struct.pack("<QQQQ", low - starts[i], min(high - starts[i], functions[i][1]),
-                                                     line, column) + os.path.basename(file) + b"\0")
+                                                     line, column) + names[index])
                 if self.spans and low == self.spans[-1][1]:
                     self.spans[-1][1] = high
                 else:
@@ -454,7 +480,7 @@ class FunctionLines:
         self.signatures = [(size, name, h.digest()) for (_, size, name), h in zip(functions, hashes)]
 
 
-def coverage(elf, required=(), reference=None):
+def coverage(elf, required=(), reference=None, line_references=()):
     """The share of function bytes with a source line, functions with none, and failures of correspondence."""
     functions = elf.functions(required)
     if not functions:
@@ -463,7 +489,7 @@ def coverage(elf, required=(), reference=None):
     if not lines or not lines["sh_size"]:
         return 0, [], ["the twin has no line table"]
 
-    rows = FunctionLines(elf, functions, reference is not None)
+    rows = FunctionLines(elf, functions, reference is not None, line_references)
     merged = []
     for low, high in sorted(rows.spans):
         if merged and low <= merged[-1][1]:
@@ -579,7 +605,12 @@ class Check:
             elf = load(path)
             self.fallback.append((first, [*elf.dynamic()[1], os.path.dirname(elf.interpreter())]))
         self.archives = [layers(given[f"{side}Inputs"].split()) for side in ("measured", "twin")]
+        self.line_references = ()
         if given["layoutPaths"]:
+            self.line_references = json.loads(given.get("lineReferences") or "[]")
+            # A pair of shifted roots cannot stand for the same ordinary source tree.
+            if any(len(set(roots)) != len(roots) for roots in zip(*self.line_references)):
+                raise ValueError("ambiguous roots in lineReferences")
             layouts = json.loads(given["layoutPaths"])
             self.known = StorePaths.layout(layouts, "runtime")
             self.donor_paths = None
@@ -618,15 +649,10 @@ class Check:
                 required.append("main")
             if os.path.basename(twin) == "libdemikernel.so":
                 required.append("demi_socket")
-            reference = None
-            if self.known.numbered:
-                for shifted, ordinary in json.loads(self.given.get("lineReferences") or "[]"):
-                    if Path(twin).is_relative_to(shifted):
-                        reference = Path(ordinary) / Path(twin).relative_to(shifted)
-                        break
-                if twin == self.programs[1][0] and not reference:
-                    differences.append("no ordinary line reference for the numbered program")
-            share, without, missing = coverage(theirs, required, reference)
+            reference = ordinary_path(twin, self.line_references)
+            if self.known.numbered and twin == self.programs[1][0] and not reference:
+                differences.append("no ordinary line reference for the numbered program")
+            share, without, missing = coverage(theirs, required, reference, self.line_references)
             differences.extend(missing)
             if differences:
                 self.fail(label, measured, twin, differences)

@@ -686,6 +686,7 @@
                   twinDpdk = orNone twin.custom_dpdk;
                   measuredInputs = archiveInputs measured;
                   twinInputs = archiveInputs twin;
+                  symbolsSources = ./symbols-sources.py;
                   # Independent DWARF evidence for each relink, never used to authorise a path in code.
                   lineReferences = lib.optionalString (twin ? unshifted) (builtins.toJSON
                     (map (input: [ "${twin.shift input}" "${input}" ]) (libs.layouts.moved twin.unshifted)));
