@@ -671,22 +671,22 @@
                 # relink's transitive path map, including the dependencies whose nix-support/ it dropped.
                 archiveInputs = package: inputsOf package ++ lib.optionals (package ? unshifted) (inputsOf package.unshifted);
                 # Include providers behind joins (evalsync-cpp) and propagated libraries (intel-ipsec-mb).
-                # Pair corresponding entries of the two build graphs before applying either relink.
+                # For a numbered layout these are exactly the relinks, including the program. The
+                # fixed inputs in layoutPaths have no second link to check against the ordinary one.
+                measuredProviders = libs.layouts.moved (measured.unshifted or measured);
+                twinProviders = libs.layouts.moved (twin.unshifted or twin);
                 dependencyPairs =
                   let
-                    left = libs.layouts.moved (measured.unshifted or measured);
-                    right = libs.layouts.moved (twin.unshifted or twin);
                     pair = m: t:
                       assert lib.assertMsg (m.name == t.name && m.outputName == t.outputName)
                         "benchmarks-symbols: mismatched dependency outputs ${m} and ${t}";
                       [ "${(measured.shift or lib.id) m}" "${(twin.shift or lib.id) t}" ];
                   in
-                  assert lib.assertMsg (builtins.length left == builtins.length right)
+                  assert lib.assertMsg (builtins.length measuredProviders == builtins.length twinProviders)
                     "benchmarks-symbols: different dependency graphs for ${measured} and ${twin}";
-                  lib.zipListsWith pair left right;
-                layoutPaths = package:
+                  lib.zipListsWith pair measuredProviders twinProviders;
+                layoutPaths = package: moved:
                   let
-                    moved = libs.layouts.moved package.unshifted;
                     # ntcp's static DPDK and Masstree's own jemalloc stay put across layout numbers,
                     # but each has distinct builds on the two sides.
                     unmoved = lib.optional (package.backend == "ntcp") package.unshifted.custom_dpdk
@@ -725,9 +725,9 @@
                   symbolsSources = ./symbols-sources.py;
                   # Independent DWARF evidence for each relink, never used to authorise a path in code.
                   lineReferences = lib.optionalString (twin ? unshifted) (builtins.toJSON
-                    (map (input: [ "${twin.shift input}" "${input}" ]) (libs.layouts.moved twin.unshifted)));
+                    (map (input: [ "${twin.shift input}" "${input}" ]) twinProviders));
                   layoutPaths = lib.optionalString (measured ? unshifted || twin ? unshifted)
-                    (builtins.toJSON (map layoutPaths [ measured twin ]));
+                    (builtins.toJSON [ (layoutPaths measured measuredProviders) (layoutPaths twin twinProviders) ]);
                   debugBuild =
                     let donor = twin.backendLibs.debugBuild or null; in
                     assert lib.assertMsg

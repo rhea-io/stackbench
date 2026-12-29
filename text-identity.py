@@ -492,6 +492,10 @@ def line_file(program, directories, index, references):
     if len(names) != 1:
         raise ValueError(f"ambiguous DWARF source for file {index}: {sorted(names)}")
     name, = names
+    # Only the numbered side gets references. A moved header must already have its numbered
+    # spelling here, or leaving the ordinary name untouched would give it the same fingerprint.
+    if any(name == old or name.startswith(old + "/") for _, old in references):
+        raise ValueError(f"unshifted DWARF source in numbered layout: {name}")
     return (ordinary_path(name, references) or name).encode() + b"\0"
 
 
@@ -719,6 +723,22 @@ def objects_without_lines(path):
     return missing, excused
 
 
+def layout_moves(layout, providers):
+    """Match the relinks on one side to the package graph, excluding fixed runtime inputs."""
+    runtime, ordinary = layout["runtime"], layout["ordinary"]
+    if any(len(set(roots)) != len(roots) for roots in (runtime, ordinary, providers)):
+        raise ValueError("ambiguous roots in layoutPaths or dependencyPairs")
+    moved = {(root, old) for root, old in zip(runtime, ordinary, strict=True) if root != old}
+    different = set(providers).symmetric_difference(root for root, _ in moved)
+    if different:
+        raise ValueError(f"dependencyPairs disagree with layoutPaths: {sorted(different)}")
+    # Additional outputs and the debug donor are also replaced, but have no runtime pair.
+    unknown = {old for _, old in moved} - set(layout["replaced"])
+    if unknown:
+        raise ValueError(f"ordinary outputs not replaced on this side: {sorted(unknown)}")
+    return moved
+
+
 class Check:
     def __init__(self, given):
         self.given, self.failures, self.seen = given, [], set()
@@ -735,17 +755,7 @@ class Check:
             self.fallback.append((first, paths))
         inputs = [given[f"{side}Inputs"].split() for side in ("measured", "twin")]
         self.archives = [layers(paths) for paths in inputs]
-        # Only the explicit input lists correspond by position. Propagation and joins can change
-        # the order or omit a provider entirely, so take their pairs from the package graph.
-        pairs = [*zip(*inputs, strict=True), *json.loads(given.get("dependencyPairs", "[]"))]
-        pairs += [(given["measured" + key], given["twin" + key]) for key in ("Stack", "Dpdk")
-                  if given.get("measured" + key) and given.get("twin" + key)]
-        self.dependencies = {}
-        for measured, twin in pairs:
-            if measured != twin:
-                for root in (measured, twin):
-                    if self.dependencies.setdefault(root, (measured, twin)) != (measured, twin):
-                        raise ValueError(f"ambiguous dependency pair for {root}")
+        providers = json.loads(given.get("dependencyPairs", "[]"))
         self.replaced = set()
         self.line_references = ()
         self.donor_paths = None
@@ -756,8 +766,11 @@ class Check:
                 raise ValueError("ambiguous roots in lineReferences")
             layouts = json.loads(given["layoutPaths"])
             self.replaced = {root for layout in layouts for root in layout["replaced"]}
-            twin = layouts[1]
-            moved = {(root, old) for root, old in zip(twin["runtime"], twin["ordinary"], strict=True) if root != old}
+            if not providers:
+                raise ValueError("missing dependencyPairs for numbered layout")
+            measured_roots, twin_roots = zip(*providers, strict=True)
+            layout_moves(layouts[0], measured_roots)
+            moved = layout_moves(layouts[1], twin_roots)
             different = moved.symmetric_difference(map(tuple, self.line_references))
             if different:
                 raise ValueError(f"lineReferences disagree with layoutPaths: {sorted(different)}")
@@ -778,6 +791,18 @@ class Check:
                         or measured & donor or given["twinStack"] in measured | donor):
                     raise ValueError(f"wrong ordinary inputs for debugBuild: {sorted(measured)}, {sorted(donor)}")
                 self.donor_paths = StorePaths([measured, donor])
+
+        # Only the explicit input lists correspond by position. Propagation and joins can change
+        # the order or omit a provider entirely, so take their pairs from the package graph.
+        pairs = [*zip(*inputs, strict=True), *providers]
+        pairs += [(given["measured" + key], given["twin" + key]) for key in ("Stack", "Dpdk")
+                  if given.get("measured" + key) and given.get("twin" + key)]
+        self.dependencies = {}
+        for measured, twin in pairs:
+            if measured != twin:
+                for root in (measured, twin):
+                    if self.dependencies.setdefault(root, (measured, twin)) != (measured, twin):
+                        raise ValueError(f"ambiguous dependency pair for {root}")
 
     def fail(self, label, measured, twin, reasons):
         self.failures.append("\n  ".join([f"{label}: {len(reasons)} difference(s)", f"measured {measured}",
@@ -978,7 +1003,8 @@ class Tests(unittest.TestCase):
         support.mkdir()
         (support / "propagated-build-inputs").write_text(debug)
         check = Check(dict(program="app", measuredApp=self.root, twinApp=self.root,
-                           measuredInputs=old, twinInputs=str(self.root), lineReferences=json.dumps([[twin, debug]]),
+                           measuredInputs=old, twinInputs=str(self.root), dependencyPairs=json.dumps([[measured, twin]]),
+                           lineReferences=json.dumps([[twin, debug]]),
                            layoutPaths=json.dumps([dict(runtime=[measured], ordinary=[old], replaced=[old]),
                                                    dict(runtime=[twin], ordinary=[debug], replaced=[debug])])))
         self.assertIn(debug, check.archives[1])
@@ -1058,6 +1084,7 @@ class Tests(unittest.TestCase):
                         replaced=[debug, old_dpdk, old_donor])]
         given = dict(program="app", measuredApp=self.root, twinApp=self.root, measuredInputs="", twinInputs="",
                      measuredStack=measured, twinStack=graft, debugBuild=donor, layoutPaths=json.dumps(layouts),
+                     dependencyPairs=json.dumps([[measured, graft], [dpdk, debug_dpdk]]),
                      lineReferences=json.dumps([[graft, debug], [debug_dpdk, old_dpdk]]))
         check = Check(given)
         for paths, right in ((check.known, graft), (check.donor_paths, donor)):
