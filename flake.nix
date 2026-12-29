@@ -185,7 +185,10 @@
                   # As backendLibs in the launcher's layout, including the empty shell argument for all programs.
                   real = if number == null then lib.id else layouts.layout number "''" m;
                   library = real m;
-                  donor = if number == null then lib.id else layouts.demikernelDonor number library d;
+                  # Clang RelWithDebInfo has no wrapper-generated demikernel.ld to retarget.
+                  donor = if number == null then lib.id
+                    else if profileDebug then layouts.layout number "''" d
+                    else layouts.demikernelDonor number library d;
                   measuredDpdk = real m.dpdk;
                   dpdk = donor d.dpdk;
                   debugBuild = donor d;
