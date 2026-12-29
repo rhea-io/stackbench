@@ -25,10 +25,20 @@ let
           && sanitizer == ""
           && builtins.elem build_type [ "Release" "RelWithDebInfo" ];
       };
+      # Clang 19's line tables change SimplifyCFG's loop backedge in
+      # decode_client_hello. Match the twin for picotls.c alone and strip
+      # the line tables from the measured Release binary.
+      picotlsLines = compiler == "clang" && build_type == "Release" && !libs.native.debugInfo
+        && !profiling && sanitizer == "";
+      picotlsFlags = pkgs.writeText "h2o-picotls.cmake" ''
+        set_property(SOURCE deps/picotls/lib/picotls.c APPEND PROPERTY COMPILE_OPTIONS -gline-tables-only)
+      '';
+      picotlsSource = "/deps/picotls/lib/picotls[.]c$";
       record = libs.buildType.follows {
         checked = !profiling;
         inherit build_type profiling;
-        source = "CMAKE_BUILD_TYPE=${build_type}, benchmarks/h2o CMakeLists.txt's flags of the type";
+        source = "CMAKE_BUILD_TYPE=${build_type}, benchmarks/h2o CMakeLists.txt's flags of the type"
+          + pkgs.lib.optionalString picotlsLines ", picotls.c with -gline-tables-only, stripped";
       };
       # The DPDK the stack itself was built with, as HAProxy, Knot and Manticore
       # select it: older stacks expose it as an input rather than passthru.
@@ -44,7 +54,8 @@ let
       pname = "h2o-${backend}";
       version = "0.0.1";
       src = libs.sourceOf ./.;
-      # Debug info stays in the binary (IX's ELF layout does not survive strip).
+      # IX's ELF layout does not survive post-link strip. Discard its
+      # measured picotls line tables at link time instead.
       dontStrip = backend == "ix" || record.debug;
       stackbenchBackend = backend;
       socketMuxPkgs = socketMuxPkg;
@@ -78,10 +89,16 @@ let
         "-DWITH_MRUBY=OFF"
         "-DWITH_FUSION=OFF"
         "-DWITH_KTLS=OFF"
-      ];
+      ] ++ pkgs.lib.optional picotlsLines "-DCMAKE_PROJECT_INCLUDE=${picotlsFlags}"
+        ++ pkgs.lib.optional (picotlsLines && backend == "ix") "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--strip-debug";
 
       postBuild = pkgs.lib.optionalString (!profiling) ''
-        ${libs.buildType.check { inherit record; }}
+        ${libs.buildType.check { inherit record; exclude = pkgs.lib.optional picotlsLines picotlsSource; }}
+      '' + pkgs.lib.optionalString picotlsLines ''
+        ${libs.buildType.check {
+          record = record // { debug = true; };
+          exclude = [ "^(?!.*${picotlsSource})" ];
+        }}
       '';
 
       postInstall = pkgs.lib.optionalString local_dev ''
