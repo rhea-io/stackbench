@@ -695,6 +695,94 @@ helper:
         self.check("function-relative source lines differ")
 
 
+class FunctionClaims(unittest.TestCase):
+    class Elf(identity["Elf"]):
+        sections = {".text": {"sh_addr": 10, "sh_size": 50}}
+
+        def __init__(self, units):
+            dwarf = SimpleNamespace(iter_CUs=lambda: units, line_program_for_CU=lambda unit: unit.program)
+            self.elf = SimpleNamespace(get_dwarf_info=lambda **kwargs: dwarf,
+                                       get_section_by_name=lambda _: {"sh_size": 1})
+
+        @property
+        def function_symbols(self):
+            return [(10, 10, "first"), (20, 10, "parse.cold"), (30, 10, "middle"), (40, 10, "parse"), (50, 10, "last")]
+
+    class Record(dict):
+        pass
+
+    def unit(self, *sequences, stmt=0, low=10, high=60, parts=None):
+        """Each sequence ends in a marker. A (PC, line) pair overrides the default positive line."""
+        entries = []
+        for sequence in sequences:
+            for i, row in enumerate(sequence):
+                pc, line = row if isinstance(row, tuple) else (row, 1)
+                state = SimpleNamespace(address=pc, file=0, line=line, column=0, end_sequence=i == len(sequence) - 1)
+                entries.append(SimpleNamespace(state=state))
+        program = self.Record(version=5, file_entry=[None])
+        program.structs = SimpleNamespace(address_size=8)
+        program.get_entries = lambda: entries
+        unit = self.Record(address_size=8)
+        unit.program = program
+        attrs = dict(DW_AT_stmt_list=SimpleNamespace(value=stmt), DW_AT_low_pc=SimpleNamespace(value=low),
+                     DW_AT_high_pc=SimpleNamespace(value=high - low, form="DW_FORM_data8"))
+        unit.get_top_DIE = lambda: SimpleNamespace(attributes=attrs)
+        if parts is not None:
+            die = SimpleNamespace(tag="DW_TAG_subprogram", attributes={"DW_AT_ranges": SimpleNamespace(value=0)})
+            unit.iter_DIEs = lambda: [die]
+            ranges = [SimpleNamespace(is_absolute=False, begin_offset=a - low, end_offset=b - low) for a, b in parts]
+            lists = SimpleNamespace(get_range_list_at_offset=lambda offset, cu: ranges)
+            unit.dwarfinfo = SimpleNamespace(range_lists=lambda: lists)
+        return unit
+
+    def coverage(self, *units, required=()):
+        return identity["coverage"](self.Elf(units), required)
+
+    def test_one_missing_interior_row_despite_high_coverage(self):
+        for sequences, share in (([(10, 20, 40, 50, 60)], 1), ([(10, 20, 30), (40, 50, 60)], 0.8),
+                                 ([(10, 20, 30, (30, 0), 40, 50, 60)], 0.8)):
+            with self.subTest(sequences=sequences):
+                covered, _, failures = self.coverage(self.unit(*sequences))
+                self.assertEqual(covered, share)
+                self.assertEqual(failures, ["no source line starts inside middle at 0x1e in its compilation unit"])
+        late = self.unit((40, 50, 60), (10, 20, 39, 40))
+        self.assertEqual(self.coverage(late), (1, [], []))
+        self.assertEqual(self.coverage(late, required=["middle"])[2], ["no source line at the entry of middle()"])
+
+    def test_each_statement_list_must_supply_its_own_rows(self):
+        clean = self.unit((10, 20, 30, 40, 50, 60))
+        missing = self.unit((10, 20, 40, 50, 60), stmt=1)
+        error = "no source line starts inside middle at 0x1e in its compilation unit"
+        for units in ((clean, missing), (missing, clean)):
+            self.assertEqual(self.coverage(*units), (1, [], [error]))
+        # Two CUs sharing one statement list jointly claim the grid.
+        first = self.unit((10, 20, 40, 50, 60), high=30)
+        second = self.unit(low=30)
+        self.assertEqual(self.coverage(first, second), (1, [], [error]))
+
+    def test_carried_cold_fragment_needs_its_exact_split_and_sibling_entry(self):
+        parts = [(20, 30), (40, 50)]
+        rows = (10, 30, 40, 50, 60)
+        self.assertEqual(self.coverage(self.unit(rows, parts=parts)), (1, [], []))
+        for sequence, ranges in ((rows, []), (rows, parts[:1]), (rows, [(20, 31), (40, 50)]),
+                                 ((10, 30, 41, 50, 60), parts), ((10, (29, 0), 30, 40, 50, 60), parts)):
+            with self.subTest(sequence=sequence, ranges=ranges):
+                clean = self.unit((10, 20, 30, 40, 50, 60), stmt=1)
+                failures = self.coverage(clean, self.unit(sequence, parts=ranges))[2]
+                self.assertEqual(failures, ["no source line starts inside parse.cold at 0x14 in its compilation unit"])
+
+    def test_missing_range_end_keeps_its_boundary_diagnostic(self):
+        error = "no line sequence reaches function end 0x3c in its compilation unit"
+        self.assertEqual(self.coverage(self.unit((10, 20, 30, 40, 50))), (0.8, ["last"], [error]))
+
+    def test_only_a_bare_end_can_mark_a_line_free_stub(self):
+        before, after = (10, 20, 30), (40, 50, 60)
+        self.assertEqual(self.coverage(self.unit(before, (40,), after)), (0.8, ["middle"], []))
+        for sequences in ((before, (30,), after), (before, (40, 40), after), ((10, 20, 40), (40,), after)):
+            with self.subTest(sequences=sequences):
+                self.assertIn("inside middle", "\n".join(self.coverage(self.unit(*sequences))[2]))
+
+
 class LineSequences(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
