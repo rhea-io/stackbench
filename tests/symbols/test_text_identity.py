@@ -917,6 +917,113 @@ class FunctionClaims(unittest.TestCase):
                 failures = self.coverage(clean, self.unit(sequence, parts=ranges))[2]
                 self.assertEqual(failures, ["no source line starts inside parse.cold at 0x14 in its compilation unit"])
 
+    def cleanup_unit(self, *sequences, parts=((40, 50), (20, 30))):
+        unit = self.unit(*sequences, parts=parts)
+        attrs = unit.get_top_DIE().attributes
+        attrs["DW_AT_language"] = SimpleNamespace(value=identity["ENUM_DW_LANG"]["DW_LANG_C_plus_plus_14"])
+        attrs["DW_AT_producer"] = SimpleNamespace(value=b"GNU C++23 14.3.0 -g -O3")
+
+        def declaration(offset, name, linkage):
+            attrs = dict(DW_AT_name=SimpleNamespace(value=name), DW_AT_linkage_name=SimpleNamespace(value=linkage),
+                         DW_AT_declaration=SimpleNamespace(value=True), DW_AT_external=SimpleNamespace(value=True))
+            return SimpleNamespace(tag="DW_TAG_subprogram", offset=offset, cu=unit, attributes=attrs)
+
+        spec = declaration(16, b"parse", b"parse")
+        origin = declaration(32, b"__builtin_unwind_resume", b"_Unwind_Resume")
+        split, = unit.iter_DIEs()
+        split.cu, split.offset = unit, 48
+        split.attributes["DW_AT_call_all_calls"] = SimpleNamespace(value=True)
+        site = SimpleNamespace(tag="DW_TAG_call_site", cu=unit, offset=64, attributes={
+            "DW_AT_call_return_pc": SimpleNamespace(value=30, form="DW_FORM_addr")})
+        targets = {die.offset: die for die in (spec, origin)}
+        for die, key, target in ((split, "DW_AT_specification", spec), (site, "DW_AT_call_origin", origin)):
+            die.attributes[key] = SimpleNamespace(value=target.offset, form="DW_FORM_ref4")
+            die.get_DIE_from_attribute = lambda key, d=die: targets[d.attributes[key].value]
+        split.iter_children = lambda: [site]
+        unit.iter_DIEs = lambda: [spec, origin, split, site]
+        return unit
+
+    def test_gcc_cleanup_remains_uncovered_in_gap_and_at_range_end(self):
+        gap = self.cleanup_unit((10, 20), (30, 40, 50, 60))
+        # A local lambda's specification can have only a short name. The ELF still pairs the two symbols.
+        spec = gap.iter_DIEs()[0]
+        del spec.attributes["DW_AT_linkage_name"]
+        spec.attributes["DW_AT_name"].value = b"_M_manager"
+        # This CU claims just the split function. No sequence reaches its cold range end.
+        end = self.cleanup_unit((40, 50))
+        attrs = end.get_top_DIE().attributes
+        del attrs["DW_AT_high_pc"]
+        attrs["DW_AT_ranges"] = SimpleNamespace(value=0)
+        others = [self.unit((a, a + 10), low=a, high=a + 10, stmt=a) for a in (10, 30, 50)]
+        for location, units in (("gap", [gap]), ("end", [end, *others])):
+            with self.subTest(location=location):
+                elf = self.Elf(units)
+                self.assertEqual(identity["coverage"](elf), (0.8, ["parse.cold"], []))
+                rows = identity["FunctionLines"](elf, elf.functions(), False)
+                self.assertEqual(rows.cleanups, {20: 10})
+                self.assertEqual(rows.expected, {10, 20, 30, 40, 50})
+                self.assertEqual(rows.entries, {10, 30, 40, 50})
+        del end.iter_DIEs()[-1].attributes["DW_AT_call_origin"]
+        self.assertEqual(self.coverage(end, *others)[2], [
+            "no line sequence reaches function end 0x1e in its compilation unit"])
+
+    def assert_cold_gap(self, *units, name="parse.cold"):
+        self.assertIn(f"no source line starts inside {name} at 0x14 in its compilation unit", self.coverage(*units)[2])
+
+    def test_gcc_cleanup_requires_direct_unwind_call_at_cold_end(self):
+        unit = self.cleanup_unit((10, 20), (30, 40, 50, 60))
+        spec, origin, split, site = unit.iter_DIEs()
+        cu = unit.get_top_DIE()
+        for die, field, wrong in ((cu, "DW_AT_producer", b"clang version 19.1.7"),
+                                  (cu, "DW_AT_language", identity["ENUM_DW_LANG"]["DW_LANG_C11"]),
+                                  (site, "DW_AT_call_return_pc", 29), (site, "DW_AT_call_origin", spec.offset),
+                                  (origin, "DW_AT_linkage_name", b"__cxa_guard_abort")):
+            with self.subTest(field=field, value=wrong), patch.object(die.attributes[field], "value", wrong):
+                self.assert_cold_gap(unit)
+            with self.subTest(missing=field), patch.dict(die.attributes):
+                del die.attributes[field]
+                self.assert_cold_gap(unit)
+        with patch.object(cu.attributes["DW_AT_producer"], "value", b"GNU C11 14.3.0 -g -O3"):
+            self.assert_cold_gap(unit)
+        with patch.object(site, "tag", "DW_TAG_inlined_subroutine"):
+            self.assert_cold_gap(unit)
+        with patch.object(split, "iter_children", return_value=[]):  # The site is still in the CU.
+            self.assert_cold_gap(unit)
+        origin.attributes["DW_AT_name"].value = b"_Unwind_Resume"
+        origin.attributes["DW_AT_linkage_name"].value = b"__cxa_guard_abort"
+        self.assert_cold_gap(unit)
+        del origin.attributes["DW_AT_linkage_name"]
+        self.assert_cold_gap(unit)
+
+    def test_gcc_cleanup_requires_unique_exact_split_and_local_hot_entry(self):
+        sequences = (10, 20), (30, 40, 50, 60)
+        for parts in ([], [(20, 30)], [(40, 49), (20, 30)], [(40, 50), (21, 30)], [(30, 40), (20, 30)]):
+            with self.subTest(parts=parts):
+                self.assert_cold_gap(self.cleanup_unit(*sequences, parts=parts))
+        unit = self.cleanup_unit(*sequences)
+        self.assert_cold_gap(unit, self.cleanup_unit(*sequences))  # Two split DIEs for one pair.
+        first, cold, middle, hot, last = self.Elf([unit]).function_symbols
+        for pair in (((20, 10, "ordinary"), hot), (cold, (40, 10, "other")), (cold, (40, 0, "parse")),
+                     (cold, cold, hot), (cold, hot, hot)):
+            symbols = [first, middle, last, *pair]
+            with self.subTest(pair=pair), patch.object(self.Elf, "function_symbols", symbols):
+                self.assert_cold_gap(unit, name=pair[0][2])
+        other = self.unit((40, 50), stmt=1, low=40, high=50)
+        late = self.cleanup_unit((10, 20), (30, (40, 0), 41, 50, 60))
+        self.assert_cold_gap(other, late)
+        self.assert_cold_gap(self.cleanup_unit((10, (29, 0), 30, 40, 50, 60)))  # Partial inherited coverage.
+        self.assertEqual(self.coverage(self.cleanup_unit((10, 30, 40, 50, 60))), (1, [], []))
+
+    def test_gcc_cleanup_does_not_excuse_required_entries_or_missing_functions(self):
+        unit = self.cleanup_unit((10, 20), (40, 50))
+        share, missing, errors = self.coverage(unit, required=["parse.cold"])
+        self.assertEqual((share, missing), (0.4, ["parse.cold", "middle", "last"]))
+        self.assertIn("no source line at the entry of parse.cold()", errors)
+        self.assertIn("no source line starts inside middle at 0x1e in its compilation unit", errors)
+        self.assertIn("no line sequence reaches function end 0x3c in its compilation unit", errors)
+        self.assertIn("insufficient source lines: 2/5 function entries, 20/50 function bytes "
+                      "(5 functions, 50 bytes in units)", errors)
+
     def test_missing_range_end_keeps_its_boundary_diagnostic(self):
         error = "no line sequence reaches function end 0x3c in its compilation unit"
         self.assertEqual(self.coverage(self.unit((10, 20, 30, 40, 50))), (0.8, ["last"], [error]))
