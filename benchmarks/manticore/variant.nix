@@ -84,7 +84,14 @@ let
       cmakeFlags = core.cmakeFlags ++ [
         "-DMANTICORE_MUX_BACKEND=${backend}"
         "-DSocketMux_DIR=${mux}/lib/socketmux"
-      ] ++ lib.optional (backend == "seastar") "-DMANTICORE_THREAD_STACK_TLS_RESERVE=ON";
+      ] ++ lib.optional (backend == "seastar") "-DMANTICORE_THREAD_STACK_TLS_RESERVE=ON"
+      # Clang 18's LLVMgold cannot read Caladan's Clang 19 bitcode. Keep the
+      # stock compiler for every source, but link searchd with Caladan's driver.
+      ++ lib.optional (backend == "caladan" && libs.compiler == "clang" && build_type == "Release")
+        "-DCMAKE_CXX_LINKER_LAUNCHER=${pkgs.writeShellScript "searchd-link" ''
+          shift
+          exec ${mux.backendLibs.stdenv.cc}/bin/clang++ "$@"
+        ''}";
       inherit (core) cmakeBuildType;
       # searchd's and the owner core's compile commands follow the type.
       postBuild = core.check;
