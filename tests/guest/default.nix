@@ -58,7 +58,7 @@ let
     } ''
     lib=$out/lib/stackbench-agent
     install -Dm444 -t $lib $src/tests/guest/agent/*.py $src/tests/stacks/frames.py $src/tests/harness/{protocol,process,plugin,load,perf_report}.py
-    install -Dm444 -t $lib/stacks $src/launch/stacks/*.py
+    install -Dm444 -t $lib/stacks $src/launch/stacks/*.py $src/launch/stacks/*.json
     mkdir -p $out/bin
     for tool in agent guest; do
       printf '#!%s\nexec %s -B -E -s %s "$@"\n' ${pkgs.runtimeShell} ${pkgs.python3}/bin/python3 \

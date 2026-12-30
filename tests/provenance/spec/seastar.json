@@ -682,8 +682,11 @@
    "setting": "Guest hugepage reservation",
    "category": "H",
    "our": {
-    "file": "launch/stacks/__init__.py",
-    "regex": "HUGEPAGES = \\{stack: \\(\\{(2048: 4096)\\}"
+    "file": "launch/stacks/meta.json",
+    "regex": "\"seastar\": \\{[^}]*\"hugepages_2m\": (\\d+)",
+    "map": {
+     "4096": "2048: 4096"
+    }
    },
    "stock": {
     "none": "deployment"

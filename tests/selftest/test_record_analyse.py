@@ -136,6 +136,21 @@ with open(sys.argv[-1], "w") as f: f.write("table")
     def test_killed_analysis(self):
         self.check_analysis(0, -signal.SIGTERM, False)
 
+    def test_recreates_missing_scratch_dir(self):
+        run = self.root / "run"
+        run.mkdir()
+        raw, split, table = self.root / "missing/latency.rec", self.root / "split", run / "latency.csv"
+        split.write_text(f"#!{sys.executable} -IB\nimport sys\nopen(sys.argv[-1], 'w').write('ok')\n")
+        split.chmod(0o700)
+        server = dict(argv=[sys.executable, "-IBc",
+                            f"from pathlib import Path; Path({str(raw)!r}).write_text('rec')"])
+        analyse(server, str(split), str(run), str(raw), False)
+        self.assertFalse(raw.parent.exists())
+        done = subprocess.run(server["argv"], capture_output=True, text=True, timeout=SECONDS)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(table.read_text(), "ok")
+        self.assertFalse(raw.parent.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,13 @@
 """bin/stackbench-launch (launch): the input's schema, the CPU split, what each cell prints and writes."""
 import contextlib
+import importlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,9 +23,10 @@ for path in (support.TESTS.parent / "launch",):
 import launch  # noqa: E402
 import launcher  # noqa: E402
 import parts  # noqa: E402
+import plan  # noqa: E402
 import stack_ntcp  # noqa: E402
 import stacks  # noqa: E402
-from stacks import StackError  # noqa: E402
+from stacks import StackError, native  # noqa: E402
 
 VARIANT = support.store("masstree")
 CELL = dict(app="masstree", stack="linux", ethtool="/ethtool", variant=VARIANT, paths={},
@@ -117,19 +121,19 @@ class RecorderTest(Host):
             import linux
             import record
         self.wrappers = dict(linux=linux, ntcp=record)
+        self.scratch_root = self.tmp / "scratch"
+        self.scratch_root.mkdir()
         self.config = self.dir / "ntcp.json"
 
-    def app(self, on, **changes):
-        options = dict(dir=str(self.tmp / on), delay_ms=0, window_ms=500, max_requests=100, interruptions=True)
-        app = dict(record=options, threads=1)
-        if on == "ntcp":
-            app["arrival_stamps"] = True
-        return app | changes
+    def app(self, **changes):
+        options = dict(delay_ms=0, duration_ms=500)
+        return dict(record=options, threads=1) | changes
 
-    def wrapped(self, on, app):
+    def wrapped(self, on, app, cpus=None, default_delay_ms="10000", core_fn=None):
         """Run the native launcher on the fixture host in place of the subprocess, then check the cell as the guest."""
         module = self.wrappers[on]
-        given = self.given(cpus=[1, 2, 3, 4], app=app)
+        rec_module = self.wrappers["ntcp"]
+        given = self.given(cpus=[1, 2, 3, 4] if cpus is None else cpus, app=app)
         paths = {} if on == "linux" else dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
 
         def native(argv, *, input, **_):
@@ -143,107 +147,519 @@ class RecorderTest(Host):
 
         self.errors = io.StringIO()
         request = given if on == "linux" else json.dumps(given)
-        with contextlib.redirect_stderr(self.errors), mock.patch.object(module, "core", side_effect=lambda n: {n}), \
+        lookup = (lambda n: {n}) if core_fn is None else core_fn
+        with contextlib.redirect_stderr(self.errors), mock.patch.object(module, "core", side_effect=lookup), \
+                mock.patch.object(rec_module, "SCRATCH_ROOT", self.scratch_root), \
                 mock.patch("subprocess.run", side_effect=native):
-            result = module.launch("launcher", "loader", "split", "12345", request)
+            result = module.launch("launcher", "loader", "split", "12345", default_delay_ms, request)
         return launcher.check(result if on == "linux" else json.loads(result), given["cpus"])
 
     def test_recorder_starts_after_the_fill(self):
         for on in self.wrappers:
             with self.subTest(on=on):
-                cell = self.wrapped(on, self.app(on))
-                raw = self.tmp / on
+                before = set(self.scratch_root.iterdir())
+                cell = self.wrapped(on, self.app())
+                created = set(self.scratch_root.iterdir()) - before
+                self.assertEqual(len(created), 1)
+                raw, = created
                 self.assertEqual(list(raw.iterdir()), [])
                 self.assertIn("anon_huge_pages", self.native)
                 self.assertNotIn("anon_huge_pages", cell)
                 self.assertEqual(cell["ring_losses"], self.native["ring_losses"])
+                # Scratch dir must NEVER be placed in leftovers, or pre-start cleanup deletes it before writers open it.
+                self.assertNotIn(str(raw), cell.get("leftovers", []))
+                self.assertEqual(self.errors.getvalue(), "")
                 server, = cell["processes"]
                 self.assertEqual(server["stop_timeout_s"], 120)
                 self.assertEqual(Path(server["argv"][2]).name, "analyse.py")
                 self.assertEqual(server["argv"][3:], ["split", str(raw / "latency.rec"), str(self.dir / "latency.csv"),
                                  str(raw / "taken.rec") if on == "ntcp" else "", *self.native["processes"][0]["argv"]])
                 if on == "linux":
+                    self.assertEqual(server["env"]["SB_SERVER"], "1")
+                    self.assertEqual(server["env"]["SB_READER"], "2")
                     self.assertEqual(server["env"]["SB_AFTER"], "12345")
+                    self.assertEqual(server["env"]["SB_DELAY"], "0")
+                    self.assertEqual(server["env"]["SB_WINDOW"], "500")
                     self.assertEqual(server["env"]["SB_OUT"], str(raw / "latency.rec"))
+                else:
+                    config = json.loads(self.config.read_text())
+                    self.assertIs(config["arrival_stamps"], True)
+                    self.assertEqual(config["latency_record"], dict(
+                        after_requests=12345, file=str(raw / "latency.rec"),
+                        cpu=3, delay_ms=0, window_ms=500,
+                        max_requests=500 * self.wrappers["ntcp"].MAX_REQUESTS_PER_MS,
+                        interruptions=dict(program="loader", cpu=4)))
+
+    def test_default_delay_ms_from_warmup(self):
+        for on in self.wrappers:
+            with self.subTest(on=on):
+                cell = self.wrapped(on, self.app(record=dict(duration_ms=5000)), default_delay_ms="10000")
+                server, = cell["processes"]
+                if on == "linux":
+                    self.assertEqual(server["env"]["SB_DELAY"], "10000")
+                    self.assertEqual(server["env"]["SB_WINDOW"], "5000")
+                else:
+                    rec = json.loads(self.config.read_text())["latency_record"]
+                    self.assertEqual(rec["delay_ms"], 10000)
+                    self.assertEqual(rec["window_ms"], 5000)
+                    self.assertEqual(rec["max_requests"], 5000 * self.wrappers["ntcp"].MAX_REQUESTS_PER_MS)
+
+    def test_silent_controls_keep_the_native_cell(self):
+        for on in self.wrappers:
+            for off in (None, False):
+                with self.subTest(on=on, off=off):
+                    before = set(self.scratch_root.iterdir())
+                    cell = self.wrapped(on, self.app(record=off))
+                    self.assertEqual(cell, self.native)
+                    self.assertIn("anon_huge_pages", cell)
+                    self.assertNotIn("stop_timeout_s", cell["processes"][0])
+                    self.assertEqual(self.errors.getvalue(), "")
+                    self.assertEqual(set(self.scratch_root.iterdir()), before)
+                    if on == "ntcp":
+                        config = json.loads(self.config.read_text())
+                        self.assertIsNone(config["latency_record"])
+                        self.assertIs(config["arrival_stamps"], False)
+        # Transition compatibility: ntcp silent control with explicit legacy arrival_stamps=True.
+        cell = self.wrapped("ntcp", dict(record=None, arrival_stamps=True, threads=1))
+        self.assertEqual(cell, self.native)
+        config = json.loads(self.config.read_text())
+        self.assertIsNone(config["latency_record"])
+        self.assertIs(config["arrival_stamps"], True)
+
+    def test_legacy_interface_transition_compat(self):
+        for on in self.wrappers:
+            with self.subTest(on=on):
+                raw = self.tmp / f"legacy-{on}"
+                legacy_record = dict(dir=str(raw), delay_ms=1000, window_ms=500, max_requests=100, interruptions=True)
+                app = dict(record=legacy_record, threads=1)
+                if on == "ntcp":
+                    app["arrival_stamps"] = True
+                cell = self.wrapped(on, app)
+                self.assertTrue(raw.is_dir())
+                self.assertNotIn(str(raw), cell.get("leftovers", []))
+                server, = cell["processes"]
+                if on == "linux":
+                    self.assertEqual(server["env"]["SB_OUT"], str(raw / "latency.rec"))
+                    self.assertEqual(server["env"]["SB_READER"], "4")
                     self.assertIn("without enforcing max_requests", self.errors.getvalue())
                 else:
                     config = json.loads(self.config.read_text())
                     self.assertIs(config["arrival_stamps"], True)
-                    self.assertEqual(config["latency_record"], dict(after_requests=12345, file=str(raw / "latency.rec"),
-                                     cpu=3, delay_ms=0, window_ms=500, max_requests=100,
-                                     interruptions=dict(program="loader", cpu=4)))
-
-    def test_ntcp_without_interruptions_still_runs_analysis(self):
-        app = self.app("ntcp")
-        app["record"]["interruptions"] = False
+                    self.assertEqual(config["latency_record"], dict(
+                        after_requests=12345, file=str(raw / "latency.rec"), cpu=3,
+                        delay_ms=1000, window_ms=500, max_requests=100,
+                        interruptions=dict(program="loader", cpu=4)))
+                # Existing legacy directory is preserved and rejected on retry.
+                with self.assertRaises(FileExistsError):
+                    self.wrapped(on, app)
+        # Legacy ntcp without interruptions still runs analysis and rejects false/non-bool arrival_stamps.
+        raw = self.tmp / "legacy-ntcp-noint"
+        app = dict(record=dict(dir=str(raw), delay_ms=0, window_ms=500, max_requests=100, interruptions=False),
+                   arrival_stamps=True, threads=1)
         error = self.wrappers["ntcp"].RecordError
-        for stamps in (None, False, 1):
+        for stamps in (False, 1):
             with self.subTest(stamps=stamps), self.assertRaisesRegex(error, "arrival_stamps"):
                 self.wrapped("ntcp", dict(app, arrival_stamps=stamps))
-        cell = self.wrapped("ntcp", app)
-        self.assertNotIn("anon_huge_pages", cell)
-        server, = cell["processes"]
-        self.assertEqual(server["stop_timeout_s"], 120)
-        self.assertEqual(server["argv"][6], "")
+        cell = self.wrapped("ntcp", app, cpus=[1, 2, 3])
+        self.assertEqual(cell["processes"][0]["argv"][6], "")
         self.assertIsNone(json.loads(self.config.read_text())["latency_record"]["interruptions"])
-
-    def test_silent_controls_keep_the_native_cell(self):
-        for on, stamps in (("linux", None), ("ntcp", False), ("ntcp", True)):
-            with self.subTest(on=on, stamps=stamps):
-                app = self.app(on, record=None)
-                if on == "ntcp":
-                    app["arrival_stamps"] = stamps
-                cell = self.wrapped(on, app)
-                self.assertEqual(cell, self.native)
-                self.assertIn("anon_huge_pages", cell)
-                self.assertNotIn("stop_timeout_s", cell["processes"][0])
-                self.assertEqual(self.errors.getvalue(), "")
-                self.assertFalse((self.tmp / on).exists())
-                if on == "ntcp":
-                    config = json.loads(self.config.read_text())
-                    self.assertIsNone(config["latency_record"])
-                    self.assertIs(config["arrival_stamps"], stamps)
 
     def test_recorder_input(self):
         for on, module in self.wrappers.items():
-            options = self.app(on)["record"]
-            for app, reason in (({}, "record.*missing"), (self.app(on, threads=2), "one thread"),
-                                (self.app(on, threads=True), "one thread"),
-                                (self.app(on, record=dict(options, after_requests=12345)), "after_requests"),
-                                (self.app(on, record=dict(options, dir=str(self.dir / "record"))), "inside")):
+            options = self.app()["record"]
+            for app, reason in (({}, "record.*missing"),
+                                (self.app(threads=2), "one thread"),
+                                (self.app(threads=True), "one thread"),
+                                (self.app(record=True), "null, false, or an object"),
+                                (self.app(record={}), "missing.*duration_ms"),
+                                (self.app(record=dict(options, dir="/var/tmp/x")), "unknown fields.*dir"),
+                                (self.app(record=dict(options, window_ms=500)), "unknown fields.*window_ms"),
+                                (self.app(record=dict(options, max_requests=100)), "unknown fields.*max_requests"),
+                                (self.app(record=dict(options, interruptions=True)), "unknown fields.*interruptions"),
+                                (self.app(record=dict(options, after_requests=12345)), "unknown fields.*after_requests")):
                 with self.subTest(on=on, app=app), self.assertRaisesRegex(module.RecordError, reason):
                     self.wrapped(on, app)
-            for maximum in (None, True, 0, -1, 1.5, "100", 1 << 64):
-                with self.subTest(on=on, maximum=maximum), self.assertRaisesRegex(module.RecordError, "max_requests"):
-                    self.wrapped(on, self.app(on, record=dict(options, max_requests=maximum)))
-            del options["max_requests"]
-            with self.assertRaisesRegex(module.RecordError, "max_requests"):
-                self.wrapped(on, self.app(on, record=options))
-            self.assertFalse((self.tmp / on).exists())
+            with self.subTest(on=on, legacy_inside=True), self.assertRaisesRegex(module.RecordError, "inside"):
+                bad_legacy = dict(dir=str(self.dir / "inside"), delay_ms=0, window_ms=500, max_requests=100,
+                                  interruptions=True)
+                self.wrapped(on, dict(record=bad_legacy, threads=1) | (dict(arrival_stamps=True) if on == "ntcp" else {}))
+            for bad_duration in (None, True, 0, -1, 1.5, "500", 1 << 32):
+                with self.subTest(on=on, duration=bad_duration), \
+                        self.assertRaisesRegex(module.RecordError, "duration_ms"):
+                    self.wrapped(on, self.app(record=dict(duration_ms=bad_duration)))
+            for bad_delay in (None, True, -1, 1.5, "0", 1 << 32):
+                with self.subTest(on=on, delay=bad_delay), \
+                        self.assertRaisesRegex(module.RecordError, "delay_ms"):
+                    self.wrapped(on, self.app(record=dict(duration_ms=500, delay_ms=bad_delay)))
+            too_few = [1] if on == "linux" else [1, 2, 3]
+            with self.subTest(on=on, cpus=too_few), self.assertRaisesRegex(module.RecordError, "record needs"):
+                self.wrapped(on, self.app(), cpus=too_few)
+            with self.subTest(on=on, smt=True), self.assertRaisesRegex(module.RecordError, "on the core of"):
+                self.wrapped(on, self.app(), core_fn=lambda _: {1, 2, 3, 4})
+            self.assertEqual(list(self.scratch_root.iterdir()), [])
 
     def test_retry_after_rejection_or_setup_failure(self):
         for on, module in self.wrappers.items():
             with self.subTest(on=on):
-                raw, app = self.tmp / on, self.app(on)
+                before = set(self.scratch_root.iterdir())
+                app = self.app()
                 self.transparent("always madvise [never]")
                 with self.assertRaisesRegex(module.RecordError, "launcher ended with 1"):
                     self.wrapped(on, app)
                 self.assertIn("mtd needs huge pages", self.errors.getvalue())
-                self.assertFalse(raw.exists())
+                self.assertEqual(set(self.scratch_root.iterdir()), before)
                 self.transparent()
                 with mock.patch.object(module, "analyse", side_effect=OSError("setup failed")), \
                         self.assertRaisesRegex(OSError, "setup failed"):
                     self.wrapped(on, app)
-                self.assertFalse(raw.exists())
-                self.wrapped(on, app)
-                with self.assertRaises(FileExistsError):
-                    self.wrapped(on, app)
-                self.assertTrue(raw.is_dir())
-                saved = raw / "latency.rec"
-                saved.write_text("preserved")
-                with self.assertRaises(FileExistsError):
-                    self.wrapped(on, app)
-                self.assertEqual(saved.read_text(), "preserved")
+                self.assertEqual(set(self.scratch_root.iterdir()), before)
+                first = self.wrapped(on, app)
+                second = self.wrapped(on, app)
+                self.assertNotEqual(first["processes"][0]["argv"][4], second["processes"][0]["argv"][4])
+
+
+RHEA_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+class PlanTest(Host):
+    def request(self, **changes):
+        return dict(
+            version=1,
+            role="server",
+            options={},
+            cpus=[1, 2, 3, 4],
+            workdir=str(self.dir),
+            duration=30,
+            endpoint=dict(address="10.10.1.2", port=2117,
+                          nic=dict(interface="eno1", pci=PCI, driver="mlx5_core", prefix=24)),
+            peers=dict(client=dict(address="10.10.1.3", port=2117)),
+        ) | changes
+
+    def run_plan(self, on="linux", cell=None, delegate=None, recorder=False, tools=None, **changes):
+        paths = {} if on in ("linux", "rdma") else dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
+        target = dict(self.cell if cell is None else cell, stack=on, paths=paths, ethtool="/ethtool")
+        result = plan.plan(target, json.dumps(self.request(**changes)), self.root, delegate=delegate,
+                           recorder=recorder, tools=tools)
+        for task in result["tasks"]:
+            self.assertRegex(task["name"], RHEA_NAME)
+            self.assertNotIn("..", task["name"])
+            self.assertEqual(len(task["cpus"]), len(set(task["cpus"])))
+        for event, hooks in result["hooks"].items():
+            for hook in hooks:
+                self.assertRegex(hook["name"], RHEA_NAME)
+                self.assertNotIn("..", hook["name"])
+                self.assertIsInstance(hook["privileged"], bool)
+        return result
+
+    def helper_payload(self, item):
+        self.assertEqual(item["argv"][3], "_helper")
+        return item["argv"][4], json.loads(item["argv"][5])
+
+    def test_linux_masstree_plan(self):
+        result = self.run_plan("linux", cpus=[1])
+        self.assertEqual(result["version"], 1)
+        self.assertEqual(result["host"], dict(
+            vfio_bind=False,
+            hugepages={"1G": 0, "2M": 0},
+            sysctls={"net.ipv4.tcp_wmem": "4096 65536 65536", "net.ipv4.tcp_rmem": "4096 131072 131072"},
+        ))
+        self.assertEqual(result["tasks"], [dict(
+            name="mtd",
+            argv=[f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117", "--pin", "--cores=1"],
+            env={},
+            cpus=[1],
+            completion="daemon",
+            ready=None,
+            sync_agents=["server"],
+            stop=dict(signal="SIGINT", timeout_s=10),
+            privileged=False,
+        )])
+        self.assertEqual([(h["name"], h["privileged"]) for h in result["hooks"]["ApplicationReady"]],
+                         [("ring_losses", False)])
+        self.assertEqual(result["hooks"]["WorkloadDone"], result["hooks"]["ApplicationReady"])
+        self.assertEqual(result["hooks"]["postprocess"], [])
+
+    def test_ntcp_hooks_and_vfio_bind(self):
+        mlx5 = self.run_plan("ntcp", cpus=[1, 2])
+        self.assertEqual(mlx5["host"], dict(vfio_bind=False, hugepages={"1G": 0, "2M": 4096}, sysctls={}))
+        self.assertEqual([t["name"] for t in mlx5["tasks"]], ["setup-modules", "setup-nic", "mtd"])
+        self.assertEqual([t["completion"] for t in mlx5["tasks"]], ["oneshot", "oneshot", "daemon"])
+        self.assertTrue(all(t["privileged"] for t in mlx5["tasks"]))
+        self.assertEqual([(h["name"], h["privileged"]) for h in mlx5["hooks"]["ApplicationReady"]],
+                         [("ring_losses", True), ("retransmits", True)])
+        self.assertEqual(mlx5["hooks"]["WorkloadDone"], mlx5["hooks"]["ApplicationReady"])
+        self.assertEqual([h["name"] for h in mlx5["hooks"]["postprocess"]], ["cleanup-leftovers", "cleanup-nic"])
+
+        i40e = self.run_plan("ntcp", cpus=[1, 2], endpoint=dict(
+            address="10.10.1.2/24", port=2117, nic=dict(interface="eno1", pci=PCI, driver="i40e")))
+        self.assertIs(i40e["host"]["vfio_bind"], True)
+        self.assertEqual([t["name"] for t in i40e["tasks"]], ["setup-modules", "mtd"])
+        self.assertEqual([h["name"] for h in i40e["hooks"]["postprocess"]], ["cleanup-leftovers"])
+
+    def test_mtcp_dummy_interface_lifecycle(self):
+        result = self.run_plan("mtcp", cpus=[1])
+        self.assertEqual([t["name"] for t in result["tasks"]],
+                         ["setup-modules", "setup-nic", "setup-dummy", "setup-files", "mtd"])
+        self.assertEqual([t["completion"] for t in result["tasks"]],
+                         ["oneshot", "oneshot", "oneshot", "oneshot", "daemon"])
+        self.assertEqual([h["name"] for h in result["hooks"]["postprocess"]],
+                         ["cleanup-leftovers", "restore-files", "cleanup-dummy", "cleanup-nic"])
+        dummy_task = next(t for t in result["tasks"] if t["name"] == "setup-dummy")
+        cmd, payload = self.helper_payload(dummy_task)
+        self.assertEqual(cmd, "setup-dummy")
+        self.assertEqual((payload["dummy"], payload["interface"], payload["cidr"]), ("mtcp0", "eno1", "10.10.1.2/24"))
+        # Exercise the setup-dummy and cleanup-dummy helpers with mocked ip calls.
+        calls = []
+        with mock.patch.object(plan, "_run", side_effect=lambda argv, check=True: calls.append(argv)):
+            self.assertEqual(plan.run_helper("setup-dummy", json.dumps(payload | dict(mac=MAC))), 0)
+            cleanup_hook = next(h for h in result["hooks"]["postprocess"] if h["name"] == "cleanup-dummy")
+            c_cmd, c_payload = self.helper_payload(cleanup_hook)
+            self.assertEqual(plan.run_helper(c_cmd, json.dumps(c_payload)), 0)
+        self.assertEqual(calls, [
+            ["ip", "link", "del", "mtcp0"],
+            ["ip", "link", "add", "mtcp0", "type", "dummy"],
+            ["ip", "link", "set", "mtcp0", "address", MAC],
+            ["ip", "addr", "add", "10.10.1.2/24", "dev", "mtcp0"],
+            ["ip", "link", "set", "mtcp0", "up"],
+            ["ip", "link", "del", "mtcp0"],
+        ])
+
+    def test_caladan_ksched_lifecycle(self):
+        import stack_caladan
+        cpuidle = self.root / "sys/devices/system/cpu/cpuidle"
+        cpuidle.mkdir(parents=True)
+        (cpuidle / "current_driver").write_text("none\n")
+        (cpuidle / "current_governor_ro").write_text("menu\n")
+        extra = self.tmp / "caladan-mods/lib/modules" / os.uname().release / "extra"
+        extra.mkdir(parents=True)
+        for ko in ("fake_idle.ko", "ksched.ko"):
+            (extra / ko).touch()
+        with mock.patch.object(stack_caladan.STACK, "root", self.root):
+            result = self.run_plan("caladan", cpus=[1, 2, 3], options=dict(modules=str(self.tmp / "caladan-mods")))
+        self.assertEqual([t["name"] for t in result["tasks"]],
+                         ["setup-modules", "setup-nic", "setup-files", "ksched-device", "iokerneld", "mtd"])
+        self.assertEqual(result["host"]["sysctls"],
+                         {"vm.max_map_count": "16777216", "kernel.shm_rmid_forced": "1"})
+        self.assertEqual([h["name"] for h in result["hooks"]["postprocess"]],
+                         ["cleanup-leftovers", "restore-files", "cleanup-nic", "cleanup-modules"])
+        mod_cmd, mod_payload = self.helper_payload(result["tasks"][0])
+        self.assertEqual(mod_cmd, "setup-modules")
+        self.assertEqual(mod_payload["modules"][-2:], [
+            [str(extra / "fake_idle.ko")],
+            [str(extra / "ksched.ko"), "enable_pmu=0", "nouintr=1"],
+        ])
+        calls = []
+        with mock.patch.object(plan, "_run", side_effect=lambda argv, check=True: calls.append(argv)), \
+                mock.patch.object(Path, "is_dir", return_value=True):
+            self.assertEqual(plan.run_helper(mod_cmd, json.dumps(mod_payload)), 0)
+            c_cmd, c_payload = self.helper_payload(result["hooks"]["postprocess"][-1])
+            self.assertEqual(c_payload["modules"], ["ksched", "fake_idle"])
+            self.assertEqual(plan.run_helper(c_cmd, json.dumps(c_payload)), 0)
+        self.assertEqual(calls, [
+            ["rmmod", "ksched"], ["rmmod", "fake_idle"],
+            ["modprobe", "mlx5_ib"], ["modprobe", "ib_uverbs"], ["modprobe", "rdma_ucm"],
+            ["insmod", str(extra / "fake_idle.ko")],
+            ["insmod", str(extra / "ksched.ko"), "enable_pmu=0", "nouintr=1"],
+            ["rmmod", "ksched"], ["rmmod", "fake_idle"],
+        ])
+
+    def test_gvisor_address_flush_and_lro_lifecycle(self):
+        self.pages(0, 0)
+        result = self.run_plan("gvisor", cpus=[1])
+        self.assertEqual([t["name"] for t in result["tasks"]], ["setup-nic", "mtd"])
+        self.assertEqual([t["completion"] for t in result["tasks"]], ["oneshot", "daemon"])
+        self.assertEqual([h["name"] for h in result["hooks"]["postprocess"]], ["cleanup-nic"])
+        cmd, payload = self.helper_payload(result["tasks"][0])
+        self.assertEqual((cmd, payload["flush_ipv4"], payload["offloads"]), ("setup-nic", True, ["lro"]))
+        calls = []
+        ethtool_reads = iter(["large-receive-offload: on\n", "large-receive-offload: off\n"])
+
+        def fake_run(argv, check=True):
+            calls.append(argv)
+            if argv[:2] == ["ip", "-4"] and "show" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    "2: eno1    inet 10.10.1.2/24 brd 10.10.1.255 scope global eno1\n"
+                    "2: eno1    inet 10.10.9.9/32 scope global eno1\n",
+                    "",
+                )
+            if argv[:2] == ["ethtool", "-k"]:
+                return subprocess.CompletedProcess(argv, 0, next(ethtool_reads), "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.object(plan, "_run", side_effect=fake_run):
+            self.assertEqual(plan.run_helper(cmd, json.dumps(payload)), 0)
+            c_cmd, c_payload = self.helper_payload(result["hooks"]["postprocess"][0])
+            self.assertEqual(plan.run_helper(c_cmd, json.dumps(c_payload)), 0)
+        self.assertEqual(calls, [
+            ["ip", "-4", "-o", "addr", "show", "dev", "eno1"],
+            ["ethtool", "-k", "eno1"],
+            ["ip", "-4", "addr", "flush", "dev", "eno1"],
+            ["ip", "link", "set", "eno1", "up"],
+            ["ethtool", "-K", "eno1", "lro", "off"],
+            ["ethtool", "-k", "eno1"],
+            ["ip", "addr", "replace", "10.10.1.2/24", "brd", "10.10.1.255", "dev", "eno1"],
+            ["ip", "addr", "replace", "10.10.9.9/32", "dev", "eno1"],
+            ["ethtool", "-K", "eno1", "lro", "on"],
+        ])
+        # Verification fails loudly if LRO remains on after ethtool -K.
+        with mock.patch.object(plan, "_run", return_value=subprocess.CompletedProcess([], 0, "large-receive-offload: on\n", "")):
+            self.assertEqual(plan.run_helper(cmd, json.dumps(payload)), 1)
+
+    def test_vpp_two_socket_readiness_and_hooks(self):
+        result = self.run_plan("vpp", cpus=[1, 2, 3])
+        self.assertEqual(result["host"], dict(vfio_bind=False, hugepages={"1G": 0, "2M": 4096}, sysctls={}))
+        self.assertEqual([(t["name"], t["completion"], t["ready"], t["sync_agents"], t["stop"]) for t in result["tasks"]], [
+            ("setup-modules", "oneshot", None, [], None),
+            ("setup-nic", "oneshot", None, [], None),
+            ("setup-files", "oneshot", None, [], None),
+            ("vpp", "daemon", dict(kind="file", path="/run/vpp/app_ns_sockets/default"), [],
+             dict(signal="SIGTERM", timeout_s=10)),
+            ("vpp-ready", "oneshot", None, [], None),
+            ("vpp-cli-1", "oneshot", None, [], None),
+            ("vpp-cli-2", "oneshot", None, [], None),
+            ("mtd", "daemon", None, ["server"], dict(signal="SIGINT", timeout_s=10)),
+        ])
+        vpp_ready = next(t for t in result["tasks"] if t["name"] == "vpp-ready")
+        w_cmd, w_payload = self.helper_payload(vpp_ready)
+        self.assertEqual(w_cmd, "wait-exec")
+        self.assertIn(f"{self.dir}/cli.sock", w_payload["argv"])
+        self.assertIn("/run/vpp/app_ns_sockets/default", w_payload["argv"])
+        # Run the actual isolated python3 -IB helper against real Unix sockets: fails with one, passes with both.
+        sock1, sock2 = self.tmp / "s1.sock", self.tmp / "s2.sock"
+        check_argv = ["/bin/sh", "-c", '[ -S "$1" ] && [ -S "$2" ]', "sh", str(sock1), str(sock2)]
+        helper_cmd = [sys.executable, "-IB", str(Path(plan.__file__).resolve()), "_helper", "wait-exec",
+                      json.dumps(dict(argv=check_argv, timeout_s=0.15))]
+        s1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(s1.close)
+        s1.bind(str(sock1))
+        self.assertNotEqual(subprocess.run(helper_cmd, capture_output=True).returncode, 0)
+        s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(s2.close)
+        s2.bind(str(sock2))
+        self.assertEqual(subprocess.run(helper_cmd, capture_output=True).returncode, 0)
+        self.assertEqual([h["name"] for h in result["hooks"]["ApplicationReady"]], ["ring_losses", "retransmits"])
+
+    def test_spdk_stderr_readiness_and_hugepages(self):
+        from selftest.test_launch_daemons import SPDK
+        linux_spdk = self.run_plan("linux", cell=SPDK, cpus=[1], endpoint=dict(
+            address="10.10.1.2", port=4420, nic=dict(interface="eno1", pci=PCI, driver="mlx5_core")))
+        self.assertEqual(linux_spdk["host"]["hugepages"], {"1G": 0, "2M": 445})
+        # Rhea combines stdout+stderr on one log_fd and regex-searches it via kind="stdout".
+        self.assertEqual(linux_spdk["tasks"][-1]["ready"], dict(kind="stdout", pattern=r"bench ready\."))
+        self.assertEqual(linux_spdk["tasks"][-1]["sync_agents"], [])
+        self.assertIs(linux_spdk["tasks"][-1]["privileged"], True)
+
+        mtcp_spdk = self.run_plan("mtcp", cell=SPDK, cpus=[1], endpoint=dict(
+            address="10.10.1.2", port=4420, nic=dict(interface="eno1", pci=PCI, driver="mlx5_core")))
+        self.assertEqual(mtcp_spdk["host"]["hugepages"], {"1G": 7, "2M": 4096})
+        self.assertIn("setup-dummy", [t["name"] for t in mtcp_spdk["tasks"]])
+
+    def test_rdma_has_empty_hooks(self):
+        self.pages(0, 0)
+        result = self.run_plan("rdma", cpus=[1])
+        self.assertEqual(result["host"], dict(vfio_bind=False, hugepages={"1G": 0, "2M": 0}, sysctls={}))
+        self.assertEqual([t["name"] for t in result["tasks"]], ["setup-modules", "mtd"])
+        self.assertEqual(result["hooks"], dict(ApplicationReady=[], WorkloadDone=[], postprocess=[]))
+
+    def test_recorder_plan_strict_minimal_and_postprocess_scratch(self):
+        with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
+            import linux as rec_linux
+            import record as rec_ntcp
+        scratch_root = self.tmp / "plan-scratch"
+        scratch_root.mkdir()
+        for on, module in (("linux", rec_linux), ("ntcp", rec_ntcp)):
+            paths = {} if on == "linux" else dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
+
+            def run_delegate(legacy):
+                def native_run(argv, *, input, **_):
+                    stdout = io.StringIO()
+                    with mock.patch.object(sys, "stdin", io.StringIO(input)), contextlib.redirect_stdout(stdout):
+                        status = launch.main(dict(self.cell, stack=on, paths=paths, ethtool="/ethtool"), self.root)
+                    return subprocess.CompletedProcess(argv, status, stdout.getvalue())
+
+                req = legacy if on == "linux" else json.dumps(legacy)
+                with mock.patch.object(module, "core", side_effect=lambda n: {n}), \
+                        mock.patch.object(rec_ntcp, "SCRATCH_ROOT", scratch_root), \
+                        mock.patch("subprocess.run", side_effect=native_run):
+                    res = module.launch("launcher", "loader", "split", "12345", "10000", req)
+                return res if on == "linux" else json.loads(res)
+
+            with self.subTest(on=on, mode="silent"):
+                before = set(scratch_root.iterdir())
+                silent = self.run_plan(on, delegate=run_delegate, recorder=True, options={})
+                self.assertEqual(silent["tasks"][-1]["stop"], dict(signal="SIGINT", timeout_s=10))
+                self.assertEqual(set(scratch_root.iterdir()), before)
+            with self.subTest(on=on, mode="recording"):
+                before = set(scratch_root.iterdir())
+                active = self.run_plan(on, delegate=run_delegate, recorder=True,
+                                       options=dict(record=dict(duration_ms=5000)))
+                created = set(scratch_root.iterdir()) - before
+                self.assertEqual(len(created), 1)
+                raw, = created
+                self.assertEqual(active["tasks"][-1]["stop"], dict(signal="SIGINT", timeout_s=120))
+                self.assertEqual(Path(active["tasks"][-1]["argv"][2]).name, "analyse.py")
+                # Scratch dir is cleaned ONLY in postprocess, never pre-start.
+                cleanup = next(h for h in active["hooks"]["postprocess"] if h["name"] == "cleanup-leftovers")
+                c_cmd, c_payload = self.helper_payload(cleanup)
+                self.assertEqual(c_cmd, "cleanup-leftovers")
+                self.assertIn(str(raw), c_payload["patterns"])
+                expected_hooks = ["ring_losses"] if on == "linux" else ["ring_losses", "retransmits"]
+                self.assertEqual([h["name"] for h in active["hooks"]["ApplicationReady"]], expected_hooks)
+            # plan.py strictly rejects legacy recorder fields and arrival_stamps.
+            for bad_opts in (
+                dict(record=dict(dir="/var/tmp/x", delay_ms=0, window_ms=500, max_requests=100, interruptions=True)),
+                dict(arrival_stamps=True),
+            ):
+                with self.subTest(on=on, bad_opts=bad_opts), self.assertRaises(StackError):
+                    self.run_plan(on, delegate=run_delegate, recorder=True, options=bad_opts)
+
+    def test_version_1_ignores_unknown_fields_and_reads_nic_prefix_and_role_peers(self):
+        result = self.run_plan("mtcp", cpus=[1], extra_ignored={"k": 1},
+                               endpoint=dict(address="10.10.1.2",
+                                             nic=dict(interface="eno1", pci=PCI, driver="mlx5_core",
+                                                      mac=MAC, prefix=16)),
+                               peers=dict(client_a=dict(address="10.10.2.3", port=2117),
+                                          client_b=dict(address="10.10.3.4/16")))
+        self.assertEqual(result["version"], 1)
+        dummy_task = next(t for t in result["tasks"] if t["name"] == "setup-dummy")
+        _, payload = self.helper_payload(dummy_task)
+        self.assertEqual(payload["cidr"], "10.10.1.2/16")
+
+    def test_plan_rejects_invalid_requests(self):
+        for changes, message in (
+                (dict(version=2), "unsupported plan version"),
+                (dict(version=True), "unsupported plan version"),
+                (dict(role="client"), "unsupported role"),
+                (dict(peers=["10.10.1.3"]), "role-keyed object"),
+                (dict(peers=dict(client="10.10.1.3")), "entry must be an object"),
+                (dict(options=dict(bogus=1)), "unknown field 'bogus'"),
+                (dict(endpoint=dict(address="10.10.1.2/24",
+                                    nic=dict(interface="eno1", pci=PCI, driver="mlx5_core", prefix=16))),
+                 "conflicts with CIDR"),
+                (dict(endpoint=dict(address="10.10.1.2", prefix=24,
+                                    nic=dict(interface="eno1", pci=PCI, driver="mlx5_core", prefix=16))),
+                 "conflicts with endpoint.nic.prefix")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(StackError, message):
+                self.run_plan("linux", **changes)
+
+    def test_seastar_and_tas_mtu_constraints(self):
+        meta = json.loads((support.TESTS.parent / "launch/stacks/meta.json").read_text())
+        self.assertEqual(meta["stacks"]["seastar"]["mtu_min"], stacks.MTU)
+        self.assertEqual(meta["stacks"]["seastar"]["mtu_max"], native.SEASTAR_MTU_MAX)
+        self.assertEqual(meta["stacks"]["tas"]["mtu_min"], stacks.MTU)
+        self.assertEqual(meta["stacks"]["tas"]["mtu_max"], stacks.MTU)
+        self.assertEqual(meta["stacks"]["caladan"]["hugepages_2m"], stacks.CALADAN_PAGES)
+        for name in stacks.DPDK:
+            if name not in ("seastar", "tas"):
+                self.assertEqual((meta["stacks"][name]["mtu_min"], meta["stacks"][name]["mtu_max"]),
+                                 (stacks.MTU, native.MTU_MAX), name)
+        with self.assertRaisesRegex(StackError, f"up to {native.SEASTAR_MTU_MAX}"):
+            self.run_plan("seastar", cpus=[1], options=dict(mtu=9000))
+        with self.assertRaisesRegex(StackError, f"MTU {stacks.MTU}, not 9000"):
+            self.run_plan("tas", cpus=[1, 2, 3], options=dict(mtu=9000))
+        ok = self.run_plan("seastar", cpus=[1], options=dict(mtu=native.SEASTAR_MTU_MAX))
+        self.assertIn(str(native.SEASTAR_MTU_MAX), ok["tasks"][-1]["argv"])
 
 
 class LaunchTest(Host):
