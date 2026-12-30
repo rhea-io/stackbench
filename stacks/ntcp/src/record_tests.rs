@@ -353,9 +353,7 @@ fn a_gap_is_the_machines_only_where_the_owner_read_no_clock() {
     let window = [begin - 5000, begin + 500_000];
     let stops = |gaps: &[Gap], s: &[u64], r: &[u64], x: &[u64]| {
         let entries = |at: &[u64]| at.iter().flat_map(|t| [begin + t, 0]).collect::<Vec<_>>();
-        let (stops, made) = super::stops(gaps, [&entries(s), &entries(r), x], window, 40_000);
-        assert_eq!(stops.len() as u64, made);
-        stops
+        super::stops(gaps, [&entries(s), &entries(r), x], window, 40_000)
     };
     let whole = vec![[begin, begin + 100_000]];
     assert_eq!(stops(&gap([0, 0]), &[], &[], &[]), whole);
@@ -382,9 +380,7 @@ fn only_the_part_of_a_gap_inside_the_window_can_be_a_stop() {
     let (early, late) = (start - 200_000, end + 200_000);
     let gap = |begin, finish, rounds: &[u64]| {
         let gaps = [([begin, finish], [0, 0])];
-        let (stops, made) = stops(&gaps, [&[], rounds, &[]], [start, end], 100_000);
-        assert_eq!(stops.len() as u64, made);
-        stops
+        stops(&gaps, [&[], rounds, &[]], [start, end], 100_000)
     };
     // A stale tick before the first round, or a late one after the final drain.
     assert!(gap(early, start + 99_999, &[start, 0]).is_empty());
@@ -484,7 +480,7 @@ fn the_ticks_stop_of_both_cpus_goes_unnamed_and_the_firmwares_doesnt() {
             [0, 1 << 30],
             cycles_of(STOP_NS, 1_000_000_000),
         )
-        .1
+        .len()
     };
     assert_eq!([50_000, 99_999, 100_000, 200_000].map(named), [0, 0, 1, 1]);
 }

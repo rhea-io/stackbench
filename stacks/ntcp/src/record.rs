@@ -502,7 +502,6 @@ struct Thread {
     /// S, R, X.
     streams: [Stream; 3],
     pairs: Vec<[u64; ENTRY_WORDS[SECTION_PAIRS]]>,
-    pairs_made: u64,
     /// The first frames' stamps are of the card's clock.
     stamps_fit: bool,
     gaps: Vec<Gap>,
@@ -550,7 +549,6 @@ impl Thread {
             }
         }
         self.pairs.push(best.1);
-        self.pairs_made += 1;
         self.next_pair = self.last + cycles_of(PAIR_NS, self.hz);
         Ok(())
     }
@@ -701,7 +699,7 @@ impl Thread {
     ) -> Result<(), String> {
         check_frames(start, end)?;
         let kept = [0, 1, 2].map(|i| &self.streams[i].kept[..]);
-        let (stops, stops_made) = stops(&self.gaps, kept, [start.tsc, end.tsc], self.stop);
+        let stops = stops(&self.gaps, kept, [start.tsc, end.tsc], self.stop);
         let place = end.place - start.place;
         let f = emptied_of_f(self.f.len(), end);
         self.f.truncate(place as usize);
@@ -717,37 +715,31 @@ impl Thread {
         sections[SECTION_STOPS] = stops.as_flattened();
         let failed = |e| format!("write the file: {e}");
         let mut at = HEADER_BYTES;
-        let (mut rows, mut on_disk) = ([[0; 3]; ENTRY_WORDS.len()], [0; ENTRY_WORDS.len()]);
+        let mut rows = [[0; 3]; ENTRY_WORDS.len()];
         for (i, words) in sections.into_iter().enumerate() {
             let size = 8 * ENTRY_WORDS[i] as u64;
             let data = bytes(words);
             self.file.write_all_at(data, at).map_err(failed)?;
             let written = data.len() as u64;
-            on_disk[i] = written / size;
             rows[i] = entry(&[
                 (SECTION_OFFSET, at),
-                (SECTION_ENTRIES, 8 * words.len() as u64 / size),
+                (SECTION_ENTRIES, written / size),
                 (SECTION_ENTRY_BYTES, size),
             ]);
             at = (at + written).next_multiple_of(ALIGN);
         }
         self.file.set_len(at).map_err(failed)?;
 
-        // The streams are the sections but for the tables; the last one, what the
-        // CPU was taken for, nobody records yet.
-        let table = |i: &usize| [SECTION_CONN_START, SECTION_CONN_END].contains(i);
-        let mut streams = (0..on_disk.len()).filter(|i| !table(i));
-        let on_disk: [u64; STREAMS] = std::array::from_fn(|_| on_disk[streams.next().unwrap()]);
         let [s_at, r_at, x_at] =
             [s, r, x].map(|stream| stream.at.load(Relaxed) / stream.entry as u64);
         let [pairs, stops] = [self.pairs.len(), stops.len()].map(|n| n as u64);
-        let produced = [place, s_at, r_at, x_at, self.pairs_made, stops_made, 0];
+        let produced = [place, s_at, r_at, x_at, pairs, stops, 0];
         let [s, r, x] = [s, r, x].map(Stream::emptied);
         let emptied = [f, s, r, x, pairs, stops, 0];
-        if produced != emptied || emptied != on_disk {
+        if produced != emptied {
             return Err(format!(
                 "entries are missing (F S R X pairs stops T): \
-                 produced {produced:?}, emptied {emptied:?}, on disk {on_disk:?}"
+                 produced {produced:?}, emptied {emptied:?}"
             ));
         }
 
@@ -775,7 +767,9 @@ impl Thread {
         ]);
         header[SECTIONS_AT..][..3 * rows.len()].copy_from_slice(rows.as_flattened());
         beside(&mut header[COUNTERS_AT..], [start.counters, end.counters]);
-        beside(&mut header[COUNTS_AT..], [produced, emptied, on_disk]);
+        let [f, s, r, x, _, _, pairs, stops, t] = rows.map(|row| SECTION_ENTRIES.get(&row));
+        let written = [f, s, r, x, pairs, stops, t];
+        beside(&mut header[COUNTS_AT..], [produced, emptied, written]);
         beside(&mut header[READINGS_AT..], readings);
         self.file.write_all_at(bytes(&header), 0).map_err(failed)?;
         let name = &self.settings.file;
@@ -838,12 +832,12 @@ fn newest_stamp(mut words: &[u64]) -> Option<u32> {
 /// words kept before.
 type Gap = ([u64; 2], [usize; 2]);
 
-/// The stops of `least` cycles or more of the whole machine in the window, and
-/// their number. In a gap the recorder's CPU alone may have stood still. The
-/// owner's ran where it read a clock, so a gap's longest stretch without such
-/// a read counts. `kept`: S, R, X.
-fn stops(gaps: &[Gap], kept: [&[u64]; 3], window: [u64; 2], least: u64) -> (Vec<[u64; 2]>, u64) {
-    let (mut stops, mut made) = (Vec::new(), 0);
+/// The stops of `least` cycles or more of the whole machine in the window.
+/// In a gap the recorder's CPU alone may have stood still. The owner's ran
+/// where it read a clock, so a gap's longest stretch without such a read
+/// counts. `kept`: S, R, X.
+fn stops(gaps: &[Gap], kept: [&[u64]; 3], window: [u64; 2], least: u64) -> Vec<[u64; 2]> {
+    let mut stops = Vec::new();
     for &([begin, end], before) in gaps {
         let (begin, end) = (begin.max(window[0]), end.min(window[1]));
         if begin >= end || end - begin < least {
@@ -869,12 +863,11 @@ fn stops(gaps: &[Gap], kept: [&[u64]; 3], window: [u64; 2], least: u64) -> (Vec<
                 (STOP_BEGIN, from),
                 (STOP_END, from + longest as u64),
             ]));
-            made += 1;
         }
     }
-    let gaps = gaps.len();
-    eprintln!("ntcp_mux: latency recorder: {gaps} gaps, {made} in the window the machine's");
-    (stops, made)
+    let (gaps, count) = (gaps.len(), stops.len());
+    eprintln!("ntcp_mux: latency recorder: {gaps} gaps, {count} in the window the machine's");
+    stops
 }
 
 /// The TSC, not before what precedes it nor after what follows.
@@ -1026,7 +1019,6 @@ pub fn start(
         f: memory(requests + requests / 4 + spare),
         streams,
         pairs: Vec::new(),
-        pairs_made: 0,
         stamps_fit: false,
         gaps: Vec::new(),
         kept_before: [0; 2],
