@@ -32,6 +32,21 @@ def require(condition, message):
         raise RecordError(message)
 
 
+def options(app, stack):
+    threads = app.get("threads", 1)
+    require(type(threads) is int and threads == 1, f"app: the {stack} recorder needs one thread")
+    require("record" in app, 'app: "record" is missing; null switches the recorder off')
+    record = app.pop("record")
+    if record is not None:
+        require(type(record) is dict, "app: record must be an object or null")
+        require(set(record) == KEYS, f"app: record has {sorted(record)}, expected {sorted(KEYS)}")
+        # The common input uses the same positive u64 as ntcp's Settings::parse.
+        maximum = record["max_requests"]
+        require(type(maximum) is int and 0 < maximum < 1 << 64,
+                "app: record's max_requests must be a positive unsigned 64-bit integer")
+    return record
+
+
 def core(cpu):
     """The CPUs of <cpu>'s core, itself included."""
     path = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
@@ -44,11 +59,10 @@ def core(cpu):
 
 
 def place(name, run):
-    """The recording's file in the new directory <name>."""
+    """Check the path now, leaving mkdir until the native launcher and all setup have succeeded."""
     path = Path(name)
     require(path.is_absolute(), f"app: record's dir {name} isn't an absolute path")
     require(not path.resolve().is_relative_to(Path(run).resolve()), f"app: record's dir {name} is inside {run}")
-    path.mkdir()
     return str(path / "latency.rec")
 
 
@@ -61,8 +75,7 @@ def analyse(server, split, run, recording, interruptions=False):
 
 def launch(launcher, loader, split, fill, text):
     given = json.loads(text)
-    require("record" in given["app"], 'app: "record" is missing; null switches the recorder off')
-    record = given["app"].pop("record")
+    record = options(given["app"], "ntcp")
     stamps = given["app"].pop("arrival_stamps", None)
     require(type(stamps) is bool, 'app: "arrival_stamps" must be true or false')
     require(record is None or stamps, 'app: recording requires "arrival_stamps" to be true')
@@ -70,7 +83,6 @@ def launch(launcher, loader, split, fill, text):
     used = 2
     given["cpus"] = cpus[:2]
     if record is not None:
-        require(set(record) == KEYS, f"app: record has {sorted(record)}, not {sorted(KEYS)}")
         wanted = record["interruptions"]
         require(type(wanted) is bool, f"app: record's interruptions is {wanted!r}, not true or false")
         used = 3 + wanted
@@ -89,8 +101,11 @@ def launch(launcher, loader, split, fill, text):
     if record is None:
         return started.stdout
     cell = json.loads(started.stdout)
+    cell.pop("anon_huge_pages", None)  # The runner can only supply analyse.py's PID.
     analyse(cell["processes"][-1], split, given["dir"], record["file"], wanted)
-    return json.dumps(cell, indent=1) + "\n"
+    output = json.dumps(cell, indent=1) + "\n"
+    Path(record["file"]).parent.mkdir()
+    return output
 
 
 def main(launcher, loader, split, fill):
