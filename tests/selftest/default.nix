@@ -51,6 +51,15 @@ let
           || { echo "kernel ${name}: $module vermagic '$vermagic'"; exit 1; }
       done
     '';
+
+  # A pin change must recheck provenance without invalidating the independent test matrix.
+  selftest = core: pkgs.runCommand "stackbench-tests-selftest" {
+    inherit core provenance;
+    pluginSelftests = lib.concatStringsSep " " (lib.mapAttrsToList (_: p: toString (p.selftest or "")) plugins);
+  } ''
+    echo "selftest: core=$core provenance=$provenance"
+    touch "$out"
+  '';
 in
 assert original.hash == (workload common (builtins.fromTOML (example + "\n# comment"))).hash;
 assert original.hash == changed { client.mix.reason = "rewritten"; };
@@ -59,7 +68,7 @@ assert original.hash != changed { client.mix.value.get = original.client.mix.get
 assert original.hash != changed { fixed.flags.value = original.fixed.flags + 1; };
 assert original.hash == (workload longer app).hash;
 assert original.hash != (workload (lib.recursiveUpdate common { client.client_threads.value = 4; }) app).hash;
-pkgs.runCommand "stackbench-tests-selftest"
+selftest (pkgs.runCommand "stackbench-tests-selftest-core"
 {
   # stdenv's C compiler, which builds the trace tools' joiner (tests/trace), for
   # test_latency_trace's band driver around that joiner's source
@@ -95,8 +104,6 @@ pkgs.runCommand "stackbench-tests-selftest"
       "base/page.c"
     ]);
   };
-  pluginSelftests = lib.concatStringsSep " " (lib.mapAttrsToList (_: p: toString (p.selftest or "")) plugins);
-  inherit provenance;
 } ''
   ${lib.concatStrings (lib.mapAttrsToList kernelCheck kernelPackages)}
   cp -r ${src} work
@@ -123,4 +130,4 @@ pkgs.runCommand "stackbench-tests-selftest"
   printf '%s\0' ${pkgs.python310}/bin/python3.10 selftest ${pkgs.python3}/bin/python3 selftest | run_groups 1 || failed=1
   sort "$TMPDIR"/group.*/result; test "$failed" = 0
   touch $out
-''
+'')
