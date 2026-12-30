@@ -6,6 +6,7 @@
 { pkgs, evalsync, benchmarks, layout, workloads, fixedNames ? [ ] }:
 let
   inherit (pkgs) lib;
+  queryLib = import ./query.nix { inherit lib; };
 
   # A cell for every application on every stack: app_<app>.py by stack_<stack>.py, found by their names. A new one of
   # either brings its cells with it.
@@ -26,12 +27,12 @@ let
   source = lib.fileset.toSource {
     root = ./..;
     fileset = lib.fileset.difference
-      (lib.fileset.fileFilter (file: file.hasExt "py" && file.name != "knot_names.py") ./.)
+      (lib.fileset.fileFilter (file: (file.hasExt "py" || file.hasExt "json") && file.name != "knot_names.py") ./.)
       ./record;
   };
   library = pkgs.runCommand "stackbench-launch-library" { } ''
     install -Dm444 -t $out ${source}/launch/*.py
-    install -Dm444 -t $out/stacks ${source}/launch/stacks/*.py
+    install -Dm444 -t $out/stacks ${source}/launch/stacks/*.py ${source}/launch/stacks/*.json
   '';
 
   # The zone knot-bench serves in every cell, which its clients' pattern and number of keys must match: another one is
@@ -78,34 +79,59 @@ let
           custom_dpdk = "${shifted variant.custom_dpdk}";
         };
       } // lib.optionalAttrs (builtins.elem backend [ "linux" "gvisor" ]) { ethtool = "${pkgs.ethtool}/bin/ethtool"; };
-      package = pkgs.writeTextFile {
-        name = "stackbench-launch-${app}-${stack}" + lib.optionalString (number != null) "-layout-${toString number}";
-        destination = "/bin/stackbench-launch";
-        executable = true;
-        # -I: neither the environment nor the caller's directory adds a module; -B: nothing is written.
-        text = ''
-          #!${pkgs.python3}/bin/python3 -IB
-          import json
-          import sys
-
-          sys.path.insert(0, "${library}")
-          import launch
-
-          sys.exit(launch.main(json.loads(${builtins.toJSON (builtins.toJSON cell)}), *sys.argv[1:]))
-        '';
-        # Every program of the variant finds its libraries without a LD_LIBRARY_PATH: the runner sets none.
-        checkPhase = ''
-          for program in $(find ${cell.variant}/ -type f -perm -u+x -path '*bin/*'); do
-            if env -i ${pkgs.glibc.bin}/bin/ldd $program 2>/dev/null | grep 'not found'; then
-              echo "$program doesn't find its libraries" >&2
-              exit 1
-            fi
-          done
-        '';
+      query = queryLib.makeQuery {
+        inherit app backend;
+        fixed = backend != stack;
+        inherit (cell) workload;
       };
+      planTools = {
+        ip = "${pkgs.iproute2}/bin/ip";
+        ethtool = "${pkgs.ethtool}/bin/ethtool";
+        modprobe = "${pkgs.kmod}/bin/modprobe";
+        insmod = "${pkgs.kmod}/bin/insmod";
+        rmmod = "${pkgs.kmod}/bin/rmmod";
+      };
+      cellJson = builtins.toJSON (builtins.toJSON cell);
+      toolsJson = builtins.toJSON (builtins.toJSON planTools);
+      launchScript = ''
+        #!${pkgs.python3}/bin/python3 -IB
+        import json
+        import sys
+
+        sys.path.insert(0, "${library}")
+        import launch
+
+        sys.exit(launch.main(json.loads(${cellJson}), *sys.argv[1:]))
+      '';
+      planScript = ''
+        #!${pkgs.python3}/bin/python3 -IB
+        import json
+        import sys
+
+        sys.path.insert(0, "${library}")
+        import plan
+
+        sys.exit(plan.main(json.loads(${cellJson}), *sys.argv[1:], tools=json.loads(${toolsJson})))
+      '';
+      package = pkgs.runCommand
+        ("stackbench-launch-${app}-${stack}" + lib.optionalString (number != null) "-layout-${toString number}")
+        {
+          passAsFile = [ "launchScript" "planScript" ];
+          inherit launchScript planScript;
+        } ''
+        # Every program of the variant finds its libraries without a LD_LIBRARY_PATH: the runner sets none.
+        for program in $(find ${cell.variant}/ -type f -perm -u+x -path '*bin/*'); do
+          if env -i ${pkgs.glibc.bin}/bin/ldd $program 2>/dev/null | grep 'not found'; then
+            echo "$program doesn't find its libraries" >&2
+            exit 1
+          fi
+        done
+        install -Dm555 "$launchScriptPath" "$out/bin/stackbench-launch"
+        install -Dm555 "$planScriptPath" "$out/bin/stackbench-plan"
+      '';
     in
     package // {
-      inherit cell;
+      inherit cell library planTools query;
       # The cell started as the launcher's output says, on loopback: `nix build
       # .#launch.masstree.linux.tests.loopback`. The kernel's stack alone serves there. None for spdk: it needs EAL,
       # which the build sandbox does not run (tests/benchmarks/spdk/default.nix).

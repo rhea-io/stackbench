@@ -1,0 +1,563 @@
+# Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
+"""bin/stackbench-plan: universal Rhea workload plan interface for a StackBench cell.
+
+Reads one version-1 JSON plan request on stdin, delegates cell configuration to launch.py (or the
+recorder wrapper for launch-record packages), and prints a generic version-1 plan JSON on stdout
+with tasks, host requirements, and lifecycle hooks.
+"""
+import glob
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import launch  # noqa: E402
+from stacks import StackError, native, platform, require  # noqa: E402
+
+DEFAULT_STOP_TIMEOUT_S = 10
+DEFAULT_READY_TIMEOUT_S = 60
+DEFAULT_PREFIX = 24
+DEFAULT_MTU = 1500
+PROC_SYS_PREFIX = "/proc/sys/"
+UINT32_MAX = (1 << 32) - 1
+RECORD_KEYS = {"delay_ms", "duration_ms"}
+DEFAULT_TOOLS = dict(ip="ip", ethtool="ethtool", modprobe="modprobe", insmod="insmod", rmmod="rmmod")
+
+
+def _parse_address(endpoint, nic_raw):
+    raw = endpoint.get("address")
+    require(type(raw) is str and raw, "endpoint: address must be a non-empty string")
+    address, slash, cidr = raw.partition("/")
+    ep_prefix = endpoint.get("prefix")
+    nic_prefix = nic_raw.get("prefix")
+    if ep_prefix is not None:
+        require(type(ep_prefix) is int, f"endpoint: prefix {ep_prefix!r} is not an integer")
+    if nic_prefix is not None:
+        require(type(nic_prefix) is int, f"endpoint.nic: prefix {nic_prefix!r} is not an integer")
+    if ep_prefix is not None and nic_prefix is not None:
+        require(ep_prefix == nic_prefix,
+                f"endpoint: prefix {ep_prefix!r} conflicts with endpoint.nic.prefix {nic_prefix!r}")
+    prefix = nic_prefix if nic_prefix is not None else ep_prefix
+    if slash:
+        require(cidr.isdigit(), f"endpoint: invalid CIDR prefix in {raw!r}")
+        cidr_prefix = int(cidr)
+        if prefix is not None:
+            require(prefix == cidr_prefix,
+                    f"endpoint: prefix {prefix!r} conflicts with CIDR {raw!r}")
+        prefix = cidr_prefix
+    elif prefix is None:
+        prefix = DEFAULT_PREFIX
+    return address, prefix
+
+
+def _parse_peers(raw_peers):
+    require(type(raw_peers) is dict, "peers must be a role-keyed object")
+    peers = []
+    for role, entry in raw_peers.items():
+        require(type(role) is str and role, f"peers: invalid role {role!r}")
+        require(type(entry) is dict, f"peers.{role}: entry must be an object")
+        address = entry.get("address")
+        require(type(address) is str and address, f"peers.{role}: address must be a non-empty string")
+        peers.append(address.partition("/")[0])
+    return peers
+
+
+def _check_minimal_record(value):
+    if value is None or value is False:
+        return value
+    require(type(value) is dict, "options: record must be null, false, or an object")
+    unknown = sorted(set(value) - RECORD_KEYS)
+    require(not unknown, f"options.record has unknown fields: {', '.join(unknown)}")
+    require("duration_ms" in value, "options.record lacks duration_ms")
+    duration_ms = value["duration_ms"]
+    require(type(duration_ms) is int and 1 <= duration_ms <= UINT32_MAX,
+            f"options.record.duration_ms must be an integer in 1..{UINT32_MAX}")
+    if "delay_ms" in value:
+        delay_ms = value["delay_ms"]
+        require(type(delay_ms) is int and 0 <= delay_ms <= UINT32_MAX,
+                f"options.record.delay_ms must be an integer in 0..{UINT32_MAX}")
+    return value
+
+
+def _parse_request(cell, text, recorder=False):
+    try:
+        request = json.loads(text)
+    except ValueError as error:
+        raise StackError(f"the input is not JSON: {error}") from None
+    require(type(request) is dict, "the input must be an object")
+    version = request.get("version")
+    require(type(version) is int and version == 1, f"unsupported plan version {version!r} (expected 1)")
+    role = request.get("role")
+    require(role == "server", f"unsupported role {role!r} (expected 'server')")
+
+    workdir = request.get("workdir")
+    require(type(workdir) is str and workdir, "workdir must be a non-empty string")
+    cpus = request.get("cpus")
+    require(type(cpus) is list, "cpus must be a list")
+    endpoint = request.get("endpoint")
+    require(type(endpoint) is dict, "endpoint must be an object")
+    nic_raw = endpoint.get("nic")
+    require(type(nic_raw) is dict, "endpoint: nic must be an object")
+    address, prefix = _parse_address(endpoint, nic_raw)
+    nic = {}
+    for field in ("interface", "pci", "driver"):
+        value = nic_raw.get(field)
+        require(type(value) is str, f"endpoint.nic: {field} must be a string")
+        nic[field] = value
+    mac = nic_raw.get("mac")
+    if mac is not None:
+        require(type(mac) is str and mac, "endpoint.nic: mac must be a non-empty string")
+
+    port = endpoint.get("port")
+    if port is None:
+        port = cell["workload"]["port"]
+    else:
+        require(type(port) is int, f"endpoint: port {port!r} is not an integer")
+
+    options = request.get("options")
+    if options is None:
+        options = {}
+    require(type(options) is dict, "options must be an object")
+
+    app_obj = importlib.import_module(f"app_{cell['app']}").APP(**cell["workload"])
+    stack_obj = importlib.import_module(f"stack_{cell['stack']}").STACK
+
+    if "mtu" in options:
+        require(type(options["mtu"]) is int, f"options: mtu {options['mtu']!r} is not an integer")
+    mtu = endpoint.get("mtu")
+    if mtu is None:
+        mtu = nic_raw.get("mtu")
+    if mtu is None:
+        mtu = options.get("mtu", DEFAULT_MTU)
+    require(type(mtu) is int, f"mtu {mtu!r} is not an integer")
+
+    connections = options.get("connections", cell["workload"]["connections"])
+    require(type(connections) is int, f"connections {connections!r} is not an integer")
+
+    app_keys = set(launch.APP_SETTINGS) | set(app_obj.settings) | ({"record"} if recorder else set())
+    stack_keys = set(stack_obj.settings)
+    app_opts, stack_opts = {}, {}
+    for key, value in options.items():
+        if key in ("connections", "mtu"):
+            continue
+        if key in app_keys:
+            app_opts[key] = _check_minimal_record(value) if key == "record" else value
+        elif key in stack_keys:
+            stack_opts[key] = value
+        else:
+            raise StackError(f"options has unknown field {key!r}")
+    if recorder and "record" not in app_opts:
+        app_opts["record"] = None
+
+    legacy = dict(
+        dir=workdir,
+        address=address,
+        prefix=prefix,
+        peers=_parse_peers(request.get("peers")),
+        port=port,
+        connections=connections,
+        mtu=mtu,
+        cpus=cpus,
+        nic=nic,
+        app=app_opts,
+        stack=stack_opts,
+    )
+    return legacy, app_obj, stack_obj, mac
+
+
+def _helper_argv(cmd, payload):
+    return [sys.executable, "-IB", str(Path(__file__).resolve()), "_helper", cmd, json.dumps(payload)]
+
+
+def _oneshot(name, argv, cpus, env=None, privileged=True):
+    return dict(
+        name=name,
+        argv=argv,
+        env={} if env is None else env,
+        cpus=list(cpus),
+        completion="oneshot",
+        ready=None,
+        sync_agents=[],
+        stop=None,
+        privileged=privileged,
+    )
+
+
+def _translate_process(proc, privileged):
+    ready_spec = proc["ready"]
+    if "exit" in ready_spec:
+        return [_oneshot(proc["name"], proc["argv"], proc["cpus"], env=proc["env"], privileged=True)]
+    sync_agents = ["server"] if ready_spec.get("evalsync") else []
+    trailing = []
+    if "log" in ready_spec:
+        # Rhea's QueryBench redirects both stdout and stderr to the same log_fd and regex-searches it for
+        # kind="stdout" (PlanReady has no separate "stderr" kind), covering SPDK stderr and Caladan stdout.
+        ready = dict(kind="stdout", pattern=ready_spec["log"])
+    elif "exec" in ready_spec:
+        exec_argv = ready_spec["exec"]
+        require(native.VPP_APP_SOCKET in exec_argv,
+                f"process {proc['name']!r}: cannot translate exec readiness {exec_argv!r}")
+        ready = dict(kind="file", path=native.VPP_APP_SOCKET)
+        # Preserve the full exec readiness check (e.g. BOTH VPP sockets: cli.sock and app_ns_sockets/default)
+        # as an immediate trailing oneshot chained right after the daemon's ready check.
+        trailing.append(_oneshot(
+            f"{proc['name']}-ready",
+            _helper_argv("wait-exec", dict(argv=exec_argv, timeout_s=DEFAULT_READY_TIMEOUT_S)),
+            proc["cpus"],
+            privileged=True,
+        ))
+    else:
+        ready = None
+    daemon = dict(
+        name=proc["name"],
+        argv=proc["argv"],
+        env=proc["env"],
+        cpus=proc["cpus"],
+        completion="daemon",
+        ready=ready,
+        sync_agents=sync_agents,
+        stop=dict(signal=proc["stop"], timeout_s=proc.get("stop_timeout_s", DEFAULT_STOP_TIMEOUT_S)),
+        privileged=privileged,
+    )
+    return [daemon, *trailing]
+
+
+def _recorder_scratch(launched):
+    """If the server process is wrapped by launch/record/analyse.py, return its raw recording scratch dir."""
+    argv = launched["processes"][-1]["argv"]
+    if len(argv) >= 7 and Path(argv[2]).name == "analyse.py":
+        return str(Path(argv[4]).parent)
+    return None
+
+
+def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, recorder):
+    merged_tools = DEFAULT_TOOLS | (tools or {})
+    setup_cpus = legacy["cpus"][:1]
+    workdir = Path(legacy["dir"])
+
+    sysctls = {}
+    non_sysctl_files = {}
+    for path, value in launched.get("files", {}).items():
+        if path.startswith(PROC_SYS_PREFIX):
+            sysctls[path[len(PROC_SYS_PREFIX):].replace("/", ".")] = str(value)
+        else:
+            non_sysctl_files[path] = str(value)
+
+    setup_tasks = []
+    postprocess = []
+
+    modules = launched.get("modules", [])
+    if modules:
+        setup_tasks.append(_oneshot(
+            "setup-modules",
+            _helper_argv("setup-modules", dict(
+                modules=modules,
+                tools={k: merged_tools[k] for k in ("modprobe", "insmod", "rmmod")},
+            )),
+            setup_cpus,
+        ))
+        ko_names = [Path(entry[0]).stem for entry in reversed(modules) if entry[0].endswith(".ko")]
+        if ko_names:
+            postprocess.append(dict(
+                name="cleanup-modules",
+                argv=_helper_argv("cleanup-modules", dict(modules=ko_names, tools=dict(rmmod=merged_tools["rmmod"]))),
+                privileged=True,
+            ))
+
+    offloads = launched.get("offloads", [])
+    flush_ipv4 = launched["nic"] == "shared"
+    if flush_ipv4 or offloads:
+        nic_state = str(workdir / ".stackbench-nic-state.json")
+        setup_tasks.append(_oneshot(
+            "setup-nic",
+            _helper_argv("setup-nic", dict(
+                interface=legacy["nic"]["interface"],
+                flush_ipv4=flush_ipv4,
+                offloads=offloads,
+                state=nic_state,
+                tools={k: merged_tools[k] for k in ("ip", "ethtool")},
+            )),
+            setup_cpus,
+        ))
+        postprocess.append(dict(
+            name="cleanup-nic",
+            argv=_helper_argv("cleanup-nic", dict(
+                interface=legacy["nic"]["interface"],
+                state=nic_state,
+                tools={k: merged_tools[k] for k in ("ip", "ethtool")},
+            )),
+            privileged=True,
+        ))
+
+    if "dummy" in launched:
+        dummy = launched["dummy"]
+        setup_tasks.append(_oneshot(
+            "setup-dummy",
+            _helper_argv("setup-dummy", dict(
+                dummy=dummy,
+                interface=legacy["nic"]["interface"],
+                mac=mac,
+                cidr=f"{legacy['address']}/{legacy['prefix']}",
+                tools=dict(ip=merged_tools["ip"]),
+            )),
+            setup_cpus,
+        ))
+        postprocess.append(dict(
+            name="cleanup-dummy",
+            argv=_helper_argv("cleanup-dummy", dict(dummy=dummy, tools=dict(ip=merged_tools["ip"]))),
+            privileged=True,
+        ))
+
+    if non_sysctl_files:
+        files_state = str(workdir / ".stackbench-files-state.json")
+        setup_tasks.append(_oneshot(
+            "setup-files",
+            _helper_argv("setup-files", dict(files=non_sysctl_files, state=files_state)),
+            setup_cpus,
+        ))
+        postprocess.append(dict(
+            name="restore-files",
+            argv=_helper_argv("restore-files", dict(files=non_sysctl_files, state=files_state)),
+            privileged=True,
+        ))
+
+    leftovers = list(launched.get("leftovers", ()))
+    scratch = _recorder_scratch(launched) if recorder else None
+    if scratch and scratch not in leftovers:
+        leftovers.append(scratch)
+    if leftovers:
+        postprocess.append(dict(
+            name="cleanup-leftovers",
+            argv=_helper_argv("cleanup-leftovers", dict(patterns=leftovers)),
+            privileged=True,
+        ))
+    # Teardown runs in reverse order of setup (leftovers -> files -> dummy -> nic -> modules).
+    postprocess.reverse()
+
+    privileged_daemon = cell["stack"] != "linux" or cell["app"] == "spdk" or recorder
+    process_tasks = []
+    for proc in launched["processes"]:
+        process_tasks.extend(_translate_process(proc, privileged=privileged_daemon))
+
+    pages = launch.required_hugepages(cell, legacy, app=app_obj, stack=stack_obj)
+    hook_privileged = cell["stack"] != "linux"
+    pre_post = [
+        dict(name=key, argv=launched[key], privileged=hook_privileged)
+        for key in ("ring_losses", "retransmits")
+        if key in launched
+    ]
+    return dict(
+        version=1,
+        tasks=[*setup_tasks, *process_tasks],
+        host=dict(
+            vfio_bind=launched["nic"] == "vfio-pci",
+            hugepages={"1G": pages.get(1048576, 0), "2M": pages.get(2048, 0)},
+            sysctls=sysctls,
+        ),
+        hooks=dict(
+            ApplicationReady=list(pre_post),
+            WorkloadDone=list(pre_post),
+            postprocess=postprocess,
+        ),
+    )
+
+
+def plan(cell, text, root=Path("/"), delegate=None, recorder=False, tools=None):
+    """Run cell configuration for a version-1 plan request and return the generic version-1 plan."""
+    legacy, app_obj, stack_obj, mac = _parse_request(cell, text, recorder=recorder)
+    if delegate is None:
+        launched = launch.launch(cell, json.dumps(legacy), root)
+    elif callable(delegate):
+        launched = delegate(legacy)
+    else:
+        started = subprocess.run([delegate], input=json.dumps(legacy), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True)
+        require(started.returncode == 0,
+                started.stderr.strip() or f"{delegate} ended with {started.returncode}")
+        launched = json.loads(started.stdout)
+    return _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, recorder)
+
+
+# -- Generic setup / readiness / teardown helpers invoked by plan tasks & hooks --
+
+def _run(argv, check=True):
+    return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=check)
+
+
+def _helper_setup_modules(payload):
+    tools, modules = payload["tools"], payload["modules"]
+    for entry in reversed(modules):
+        if entry[0].endswith(".ko"):
+            stem = Path(entry[0]).stem
+            if Path(f"/sys/module/{stem}").is_dir():
+                _run([tools["rmmod"], stem], check=False)
+    for mod, *params in modules:
+        cmd = tools["insmod"] if mod.endswith(".ko") else tools["modprobe"]
+        _run([cmd, mod, *params])
+
+
+def _helper_cleanup_modules(payload):
+    rmmod = payload["tools"]["rmmod"]
+    for name in payload["modules"]:
+        if Path(f"/sys/module/{name}").is_dir():
+            _run([rmmod, name], check=False)
+
+
+def _helper_setup_nic(payload):
+    iface, tools = payload["interface"], payload["tools"]
+    saved = dict(ipv4=[], offloads={})
+    if payload["flush_ipv4"]:
+        out = _run([tools["ip"], "-4", "-o", "addr", "show", "dev", iface]).stdout
+        entries = []
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 4 or parts[2] != "inet":
+                continue
+            entry = dict(cidr=parts[3])
+            if len(parts) >= 6 and parts[4] == "brd":
+                entry["brd"] = parts[5]
+            entries.append(entry)
+        saved["ipv4"] = entries
+    if payload["offloads"]:
+        features = _run([tools["ethtool"], "-k", iface]).stdout
+        for offload in payload["offloads"]:
+            feature = platform.OFFLOAD_FEATURES[offload]
+            match = re.search(rf"^{re.escape(feature)}:\s*(\S+)", features, re.M)
+            if match and match.group(1) == "on":
+                saved["offloads"][offload] = "on"
+    Path(payload["state"]).write_text(json.dumps(saved))
+    if payload["flush_ipv4"]:
+        _run([tools["ip"], "-4", "addr", "flush", "dev", iface])
+        _run([tools["ip"], "link", "set", iface, "up"])
+    if payload["offloads"]:
+        args = [word for offload in payload["offloads"] for word in (offload, "off")]
+        _run([tools["ethtool"], "-K", iface, *args])
+        features = _run([tools["ethtool"], "-k", iface]).stdout
+        for offload in payload["offloads"]:
+            feature = platform.OFFLOAD_FEATURES[offload]
+            require(re.search(rf"^{re.escape(feature)}: off(?: \[fixed\])?$", features, re.M),
+                    f"{iface}: {feature} is not off")
+
+
+def _helper_cleanup_nic(payload):
+    state_path = Path(payload["state"])
+    if not state_path.is_file():
+        return
+    saved = json.loads(state_path.read_text())
+    iface, tools = payload["interface"], payload["tools"]
+    for entry in saved.get("ipv4", []):
+        argv = [tools["ip"], "addr", "replace", entry["cidr"]]
+        if "brd" in entry:
+            argv += ["brd", entry["brd"]]
+        argv += ["dev", iface]
+        _run(argv, check=False)
+    for offload, value in saved.get("offloads", {}).items():
+        _run([tools["ethtool"], "-K", iface, offload, value], check=False)
+    state_path.unlink(missing_ok=True)
+
+
+def _helper_setup_dummy(payload):
+    ip = payload["tools"]["ip"]
+    dummy, iface, cidr = payload["dummy"], payload["interface"], payload["cidr"]
+    mac = payload.get("mac") or Path(f"/sys/class/net/{iface}/address").read_text().strip()
+    _run([ip, "link", "del", dummy], check=False)
+    _run([ip, "link", "add", dummy, "type", "dummy"])
+    _run([ip, "link", "set", dummy, "address", mac])
+    _run([ip, "addr", "add", cidr, "dev", dummy])
+    _run([ip, "link", "set", dummy, "up"])
+
+
+def _helper_cleanup_dummy(payload):
+    _run([payload["tools"]["ip"], "link", "del", payload["dummy"]], check=False)
+
+
+def _helper_setup_files(payload):
+    saved = {}
+    for path_str, value in payload["files"].items():
+        path = Path(path_str)
+        if path.is_file():
+            saved[path_str] = path.read_text().strip()
+        path.write_text(f"{value}\n")
+    Path(payload["state"]).write_text(json.dumps(saved))
+
+
+def _helper_restore_files(payload):
+    state_path = Path(payload["state"])
+    saved = json.loads(state_path.read_text()) if state_path.is_file() else {}
+    for path_str, fallback in payload["files"].items():
+        path = Path(path_str)
+        if path.exists():
+            path.write_text(f"{saved.get(path_str, fallback)}\n")
+    state_path.unlink(missing_ok=True)
+
+
+def _helper_wait_exec(payload):
+    argv, deadline = payload["argv"], time.monotonic() + float(payload["timeout_s"])
+    while True:
+        if subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            return
+        if time.monotonic() >= deadline:
+            raise StackError(f"readiness check timed out after {payload['timeout_s']}s: {argv!r}")
+        time.sleep(0.05)
+
+
+def _helper_cleanup_leftovers(payload):
+    for pattern in payload["patterns"]:
+        for match in glob.glob(pattern):
+            path = Path(match)
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+
+
+_HELPERS = {
+    "setup-modules": _helper_setup_modules,
+    "cleanup-modules": _helper_cleanup_modules,
+    "setup-nic": _helper_setup_nic,
+    "cleanup-nic": _helper_cleanup_nic,
+    "setup-dummy": _helper_setup_dummy,
+    "cleanup-dummy": _helper_cleanup_dummy,
+    "setup-files": _helper_setup_files,
+    "restore-files": _helper_restore_files,
+    "wait-exec": _helper_wait_exec,
+    "cleanup-leftovers": _helper_cleanup_leftovers,
+}
+
+
+def run_helper(cmd, payload_json):
+    try:
+        require(cmd in _HELPERS, f"unknown helper {cmd!r}")
+        _HELPERS[cmd](json.loads(payload_json))
+    except (StackError, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        print(f"stackbench-plan helper {cmd}: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(cell, root="/", *, delegate=None, recorder=False, tools=None):
+    try:
+        print(json.dumps(plan(cell, sys.stdin.read(), Path(root), delegate=delegate, recorder=recorder, tools=tools),
+                         indent=1))
+    except (StackError, OSError, ValueError, KeyError, TypeError) as error:
+        print(f"stackbench-plan {cell['app']}.{cell['stack']}: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "_helper":
+        sys.exit(run_helper(sys.argv[2], sys.argv[3]))
+    sys.exit("usage: plan.py _helper <cmd> <json>")

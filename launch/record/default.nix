@@ -2,15 +2,24 @@
 { pkgs, evalsync, masstree, workloads, layoutFor, shiftedProgram }:
 let
   inherit (pkgs) lib;
+  queryLib = import ../query.nix { inherit lib; };
   source = pkgs.lib.fileset.toSource {
     root = ../..;
-    fileset = pkgs.lib.fileset.unions [ ./linux_record.bpf.c ./linux_record.c ./linux_record.h
-      ./test_sequence.c ./test_softirqs.c ./stackbench_latency_split.rs ../../deps/latency-record/latency_record.rs ];
+    fileset = pkgs.lib.fileset.unions [
+      ./linux_record.bpf.c
+      ./linux_record.c
+      ./linux_record.h
+      ./test_sequence.c
+      ./test_softirqs.c
+      ./stackbench_latency_split.rs
+      ../../deps/latency-record/latency_record.rs
+    ];
   };
-  recordTools = pkgs.runCommandCC "stackbench-latency-record" {
-    nativeBuildInputs = [ pkgs.bpftools pkgs.rustc ];
-    buildInputs = [ pkgs.libbpf pkgs.elfutils pkgs.zlib ];
-  } ''
+  recordTools = pkgs.runCommandCC "stackbench-latency-record"
+    {
+      nativeBuildInputs = [ pkgs.bpftools pkgs.rustc ];
+      buildInputs = [ pkgs.libbpf pkgs.elfutils pkgs.zlib ];
+    } ''
     dir=${source}/launch/record
     mkdir -p $out/bin
     rustc --edition 2024 -C opt-level=3 -C codegen-units=1 -C overflow-checks=on -D warnings \
@@ -27,6 +36,7 @@ let
     ./test-sequence
   '';
   fill = toString workloads.masstree.client.keys;
+  defaultDelayMs = workloads.masstree.run.warmup_s * 1000;
   scripts = { linux = "linux.py"; ntcp = "record.py"; };
   benchmarks.masstree = lib.mapAttrs (backend: _: masstree.makeMasstree { inherit backend; latency_record = true; }) scripts;
   layout = layoutFor benchmarks;
@@ -40,24 +50,55 @@ let
           inherit (launcher) cell;
           variant = if key == null then ordinary else shiftedProgram (layout "masstree" backend (lib.toInt key)) ordinary;
           name = "stackbench-launch-record-masstree-${backend}" + lib.optionalString (key != null) "-layout-${key}";
+          query = queryLib.makeQuery {
+            app = "masstree";
+            inherit backend defaultDelayMs;
+            inherit (cell) workload;
+            recorder = backend;
+          };
+          launchScript = ''
+            #!/bin/sh
+            exec ${pkgs.python3}/bin/python3 -IB ${./.}/${script} ${launcher}/bin/stackbench-launch \
+              ${recordTools}/bin/stackbench-linux-record ${recordTools}/bin/stackbench-latency-split \
+              ${fill} ${toString defaultDelayMs} ${../stacks/meta.json}
+          '';
+          toolsJson = builtins.toJSON (builtins.toJSON launcher.planTools);
+          planScript = ''
+            #!${pkgs.python3}/bin/python3 -IB
+            import json
+            from pathlib import Path
+            import sys
+
+            sys.path.insert(0, "${launcher.library}")
+            import plan
+
+            sys.exit(plan.main(json.loads(${builtins.toJSON (builtins.toJSON cell)}), *sys.argv[1:],
+                               delegate=str(Path(__file__).with_name("stackbench-launch")), recorder=True,
+                               tools=json.loads(${toolsJson})))
+          '';
         in
-        assert lib.assertMsg (cell.app == "masstree" && cell.stack == backend && !cell.fixed
-          && cell.variant == "${variant}" && (key == null || cell.variant != "${ordinary}")
-          && cell.paths == lib.optionalAttrs (backend == "ntcp") {
+        assert lib.assertMsg (builtins.attrNames scripts == builtins.attrNames queryLib.meta.record)
+          "launch/record: scripts and launch/stacks/meta.json record stacks differ";
+        assert lib.assertMsg
+          (lib.all (info: builtins.isInt info.recorder_cpus && info.recorder_cpus >= 1)
+            (builtins.attrValues queryLib.meta.record))
+          "launch/record: recorder_cpus in launch/stacks/meta.json must be positive integers";
+        assert lib.assertMsg
+          (cell.app == "masstree" && cell.stack == backend && !cell.fixed
+            && cell.variant == "${variant}" && (key == null || cell.variant != "${ordinary}")
+            && cell.paths == lib.optionalAttrs (backend == "ntcp") {
             backendLibs = "${variant.backendLibs}";
             custom_dpdk = "${variant.custom_dpdk}";
           }) "${name} does not match its launch cell";
-        pkgs.writeTextFile {
-          inherit name;
-          destination = "/bin/stackbench-launch";
-          executable = true;
-          text = ''
-            #!/bin/sh
-            exec ${pkgs.python3}/bin/python3 -IB ${./.}/${script} ${launcher}/bin/stackbench-launch \
-              ${recordTools}/bin/stackbench-linux-record ${recordTools}/bin/stackbench-latency-split ${fill}
-          '';
-          passthru = { inherit cell variant; inherit (launcher) tests; };
-        };
+        pkgs.runCommand name
+          {
+            passAsFile = [ "launchScript" "planScript" ];
+            inherit launchScript planScript;
+            passthru = { inherit cell variant query; inherit (launcher) tests; };
+          } ''
+          install -Dm555 "$launchScriptPath" "$out/bin/stackbench-launch"
+          install -Dm555 "$planScriptPath" "$out/bin/stackbench-plan"
+        '';
     in
     wrap null launch // {
       layouts = lib.genAttrs (map toString (lib.range 1 5)) (key: wrap key launch.layouts.${key});

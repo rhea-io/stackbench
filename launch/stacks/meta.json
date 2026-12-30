@@ -1,0 +1,155 @@
+{
+  "stacks": {
+    "linux": {
+      "owners": [1, 2, 4],
+      "daemon_base": 0,
+      "daemon_per_owner": 0,
+      "housekeeping": 0,
+      "device_driver": "kernel",
+      "hugepages_2m": 0,
+      "hugepages_1g": 0,
+      "mtu_min": 68,
+      "mtu_max": null
+    },
+    "gvisor": {
+      "owners": [1, 2],
+      "daemon_base": 0,
+      "daemon_per_owner": 0,
+      "housekeeping": 0,
+      "device_driver": "kernel",
+      "hugepages_2m": 0,
+      "hugepages_1g": 0,
+      "mtu_min": 68,
+      "mtu_max": null
+    },
+    "ix": {
+      "owners": [1, 2, 4],
+      "daemon_base": 0,
+      "daemon_per_owner": 0,
+      "housekeeping": 0,
+      "device_driver": "dpdk",
+      "hugepages_2m": 4096,
+      "hugepages_1g": 2,
+      "mtu_min": 1500,
+      "mtu_max": 9000
+    },
+    "mtcp": {
+      "owners": [1, 2],
+      "daemon_base": 0,
+      "daemon_per_owner": 0,
+      "housekeeping": 0,
+      "device_driver": "dpdk",
+      "hugepages_2m": 4096,
+      "hugepages_1g": 2,
+      "mtu_min": 1500,
+      "mtu_max": 9000
+    },
+    "tas": {
+      "owners": [1, 2],
+      "daemon_base": 1,
+      "daemon_per_owner": 1,
+      "housekeeping": 0,
+      "device_driver": "dpdk",
+      "hugepages_2m": 4096,
+      "hugepages_1g": 0,
+      "mtu_min": 1500,
+      "mtu_max": 1500
+    },
+    "caladan": {
+      "owners": [1, 2],
+      "daemon_base": 2,
+      "daemon_per_owner": 0,
+      "housekeeping": 0,
+      "device_driver": "dpdk",
+      "hugepages_2m": 1927,
+      "hugepages_1g": 0,
+      "mtu_min": 1500,
+      "mtu_max": 9000
+    },
+    "seastar": {
+      "owners": [1, 2],
+      "daemon_base": 0,
+      "daemon_per_owner": 0,
+      "housekeeping": 0,
+      "device_driver": "dpdk",
+      "hugepages_2m": 4096,
+      "hugepages_1g": 0,
+      "mtu_min": 1500,
+      "mtu_max": 2026
+    },
+    "vpp": {
+      "owners": [1, 2],
+      "daemon_base": 1,
+      "daemon_per_owner": 1,
+      "housekeeping": 0,
+      "device_driver": "dpdk",
+      "hugepages_2m": 4096,
+      "hugepages_1g": 0,
+      "mtu_min": 1500,
+      "mtu_max": 9000
+    },
+    "iip": {
+      "owners": [1, 2],
+      "daemon_base": 0,
+      "daemon_per_owner": 0,
+      "housekeeping": 0,
+      "device_driver": "dpdk",
+      "hugepages_2m": 4096,
+      "hugepages_1g": 0,
+      "mtu_min": 1500,
+      "mtu_max": 9000
+    },
+    "fstack": {
+      "owners": [1],
+      "daemon_base": 0,
+      "daemon_per_owner": 0,
+      "housekeeping": 0,
+      "device_driver": "dpdk",
+      "hugepages_2m": 4096,
+      "hugepages_1g": 0,
+      "mtu_min": 1500,
+      "mtu_max": 9000
+    },
+    "demikernel": {
+      "owners": [1],
+      "daemon_base": 0,
+      "daemon_per_owner": 0,
+      "housekeeping": 0,
+      "device_driver": "dpdk",
+      "hugepages_2m": 4096,
+      "hugepages_1g": 0,
+      "mtu_min": 1500,
+      "mtu_max": 9000
+    },
+    "ntcp": {
+      "owners": [1, 2, 4],
+      "daemon_base": 0,
+      "daemon_per_owner": 0,
+      "housekeeping": 1,
+      "device_driver": "dpdk",
+      "hugepages_2m": 4096,
+      "hugepages_1g": 0,
+      "mtu_min": 1500,
+      "mtu_max": 9000
+    },
+    "rdma": {
+      "owners": [1],
+      "daemon_base": 0,
+      "daemon_per_owner": 0,
+      "housekeeping": 0,
+      "device_driver": "rdma",
+      "hugepages_2m": 0,
+      "hugepages_1g": 0,
+      "mtu_min": 68,
+      "mtu_max": null
+    }
+  },
+  "record": {
+    "linux": {
+      "recorder_cpus": 1
+    },
+    "ntcp": {
+      "recorder_cpus": 2
+    }
+  }
+}

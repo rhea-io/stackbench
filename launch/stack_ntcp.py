@@ -19,7 +19,7 @@ import os
 import sys
 import uuid
 
-from stacks import NICS, StackError, cpu_list, require
+from stacks import NICS, StackError, cpu_list, housekeeping_count, require
 from stacks.native import (RX_MISSED_UNMEASURED, answered, check_eal_devices, eal_argv, port_snapshot, server_status,
                            snapshot, unserved)
 
@@ -76,7 +76,7 @@ def main(path):
 
 
 class Ntcp(Stack):
-    housekeeping = 1
+    housekeeping = housekeeping_count("ntcp")
 
     def host(self, given, native):
         nic = given["nic"]

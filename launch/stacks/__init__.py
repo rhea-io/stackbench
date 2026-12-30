@@ -13,6 +13,12 @@ Standard library only: imported by the host harness and, inside the agent
 derivation, by the guest's case phase.
 """
 
+import json
+from pathlib import Path
+
+_META = json.loads((Path(__file__).with_name("meta.json")).read_text())
+_STACK_META = _META["stacks"]
+
 STACKS = ("linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel",
           "ntcp")
 # Stacks only the launcher (launch) starts: no case of the live tests and no row of the table is of them, so no
@@ -28,8 +34,7 @@ LAUNCHED = ("rdma",)
 # rte_eth_dev_configure, dp/core/init.c init_network_cpu) and the RSS flow
 # groups j % owners of 512 (init.c init_fgs): it also serves with four. Every
 # other stack serves with one or two.
-OWNERS = {stack: (1,) if stack in ("fstack", "demikernel") else (1, 2, 4) if stack in ("linux", "ntcp", "ix")
-          else (1, 2) for stack in STACKS} | {"rdma": (1,)}
+OWNERS = {stack: tuple(_STACK_META[stack]["owners"]) for stack in STACKS + LAUNCHED}
 # Owner counts a stack must refuse when asked: the server itself must fail to
 # start with them (a refusal case). A requestable count a stack neither serves
 # nor must refuse has no case: a run naming the stack (--backend) with it is
@@ -136,7 +141,7 @@ PINNED_OWNERS = {
 # serves through its own userspace stack and holds none.
 KERNEL_SOCKETS = ("linux",)
 # Stacks driving the VF through DPDK's mlx5 PMD (verbs, hugepages).
-DPDK = tuple(stack for stack in STACKS if stack not in ("linux", "gvisor"))
+DPDK = tuple(stack for stack in STACKS if _STACK_META[stack]["device_driver"] == "dpdk")
 
 # The guest topology every stack's native configuration names.
 GUEST_CPUS = 17
@@ -239,8 +244,20 @@ CALADAN_PAGES = max(sum(caladan_hugepage_bytes(kthreads).values()) // CALADAN_PA
 # Guest hugepages per stack, reserved at boot by kernel parameters (every case
 # is a fresh VM): {page size in KiB: count}. Of TAS's, its shared memory, state
 # and EAL take 2,576; the rest is for SPDK, which allocates from that EAL.
-HUGEPAGES = {stack: ({2048: 4096} | ({1048576: 2} if stack in ("ix", "mtcp") else {}))
-             if stack in DPDK else {} for stack in STACKS} | {"caladan": {2048: CALADAN_PAGES}, "rdma": {}}
+def _meta_hugepages(stack):
+    info = _STACK_META[stack]
+    pages = {}
+    if info["hugepages_2m"]:
+        pages[2048] = info["hugepages_2m"]
+    if info["hugepages_1g"]:
+        pages[1048576] = info["hugepages_1g"]
+    return pages
+
+
+HUGEPAGES = {stack: _meta_hugepages(stack) for stack in STACKS + LAUNCHED}
+assert HUGEPAGES["caladan"][2048] == CALADAN_PAGES, (
+    f"meta.json caladan hugepages_2m ({HUGEPAGES['caladan'][2048]}) != CALADAN_PAGES ({CALADAN_PAGES})"
+)
 HUGEPAGE_MOUNTS = {2048: "/dev/hugepages", 1048576: "/dev/hugepages1G"}
 # In-tree RDMA modules the mlx5 PMD needs, loaded in this order.
 RDMA_MODULES = ("mlx5_ib", "ib_uverbs", "rdma_ucm")
@@ -374,7 +391,18 @@ OBSERVER = roles("linux", 1)["observer"][0]
 def helper_count(stack, owners):
     """How many CPUs of its own the stack's daemon needs beside <owners> owners: iokerneld's two, and a main
     CPU and one per owner for tas-dp's fast path and VPP's workers. 0 for a stack without a daemon."""
-    return {"caladan": 2, "tas": 1 + owners, "vpp": 1 + owners}.get(known(stack), 0)
+    info = _STACK_META[known(stack)]
+    return info["daemon_base"] + info["daemon_per_owner"] * owners
+
+
+def housekeeping_count(stack):
+    """How many auxiliary CPUs of its own the stack needs beside owners and daemon (e.g. ntcp's status writer)."""
+    return _STACK_META[known(stack)]["housekeeping"]
+
+
+def device_driver(stack):
+    """Generic NIC driver class for <stack>: 'kernel', 'dpdk', or 'rdma'."""
+    return _STACK_META[known(stack)]["device_driver"]
 
 
 def daemon_cpus(stack, owners, cpu=None):

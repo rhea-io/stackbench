@@ -136,6 +136,41 @@ def check_mount(app, size, root=Path("/")):
             f"{' and '.join(f'{kind} ({options})' for kind, options in found) or 'nothing'} mounted there")
 
 
+def cell_buffers(name, buffers):
+    # The other stacks take the small applications' buffer size with their ports.
+    # Caladan stays out: they keep the authors' constant window there, TCP_DEFAULT_WIN, 0x1FFFF.
+    if buffers == 64 << 10 and name not in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack", "vpp", "demikernel", "iip"):
+        return None
+    return buffers
+
+
+def prepare_sizing(cell, given, app=None, stack=None):
+    """Validate app/stack settings and compute buffer sizing plus application and stack hugepage additions."""
+    name = cell["stack"]
+    if app is None:
+        app = importlib.import_module(f"app_{cell['app']}").APP(**cell["workload"])
+    if stack is None:
+        stack = importlib.import_module(f"stack_{name}").STACK
+    app.port, app.connections = given["port"], given["connections"]
+    app_opts = {k: v for k, v in given["app"].items() if k != "record"}
+    checked_app = settings(app_opts, APP_SETTINGS | app.settings, "app")
+    checked_stack = settings(given["stack"], stack.settings, "stack")
+    buffers = cell_buffers(name, app.buffers)
+    sized = dict(given, app=checked_app, stack=checked_stack, buffers=buffers, fixed=cell.get("fixed", False))
+    own = app.hugepages(name, sized, checked_app["threads"])
+    more = stack.hugepages(sized)
+    return app, stack, sized, own, more
+
+
+def required_hugepages(cell, given, app=None, stack=None):
+    """Total hugepages required by <cell> for <given>: {size in KiB: count}."""
+    _, _, _, own, more = prepare_sizing(cell, given, app=app, stack=stack)
+    pages = stacks.hugepages(cell["stack"], own)
+    for size, count in more.items():
+        pages[size] = pages.get(size, 0) + count
+    return pages
+
+
 def launch(cell, text, root=Path("/")):
     """The output for the input <text> of the cell <cell> (dict(app=, stack=, variant=, paths=), the store paths of
     the variant and of what the stack needs beside it, and data= where the application reads files of the store) on the
@@ -147,11 +182,7 @@ def launch(cell, text, root=Path("/")):
     app.port, app.connections = given["port"], given["connections"]
     given["app"] = settings(given["app"], APP_SETTINGS | app.settings, "app")
     given["stack"] = settings(given["stack"], stack.settings, "stack")
-    # The other stacks take the small applications' buffer size with their ports.
-    # Caladan stays out: they keep the authors' constant window there, TCP_DEFAULT_WIN, 0x1FFFF.
-    buffers = app.buffers
-    if buffers == 64 << 10 and name not in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack", "vpp", "demikernel", "iip"):
-        buffers = None
+    buffers = cell_buffers(name, app.buffers)
     given["buffers"], given["data"], given["root"] = buffers, cell.get("data"), root
     given["fixed"] = cell.get("fixed", False)
     roles = split(name, given["cpus"], given["app"]["threads"], stack.housekeeping)

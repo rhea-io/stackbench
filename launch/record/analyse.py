@@ -6,6 +6,8 @@ import subprocess
 import sys
 
 _, split, recording, table, taken, *argv = sys.argv
+scratch = os.path.dirname(recording)
+os.makedirs(scratch, exist_ok=True)
 mtd = subprocess.Popen(argv, close_fds=False)
 # The runner signals the whole group. Only ignore SIGINT once mtd has started.
 signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -15,4 +17,4 @@ try:
     sys.exit(subprocess.call([split, *(["--taken", taken] if taken else []), recording, table]))
 finally:
     # Also after a refusal: nobody reads raw files on a server, and the next start needs the directory's name.
-    shutil.rmtree(os.path.dirname(recording))
+    shutil.rmtree(scratch, ignore_errors=True)
