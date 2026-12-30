@@ -703,7 +703,8 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
                admission: str = '', gro: bool = True,
                reschedule_traced: bool = False, reschedule: tuple[int, int] | None = None, res_count: int = 1,
                threshold: int | None = 200_000, gaps: tuple[tuple[int, int], ...] = (), clipped: bool = False,
-               full_time: bool = False, freeing: tuple[int, int] | None = None, receive: str = '') -> bytes:
+               full_time: bool = False, freeing: tuple[int, int] | None = None, receive: str = '',
+               syn_words: int | None = None) -> bytes:
     # One unit = 10 us, 20,000 TSC cycles, 10,002 card ticks. The low words wrap during the file.
     def tsc(t: int) -> int:
         return (8 << 40) + 20000 * t
@@ -852,10 +853,24 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     else:
         raise ValueError(admission)
     poll(56)
+    if syn_words is not None:
+        # The first NET_RX lasts 4,000 cycles, inside H's turn or just after its retry.
+        # Only T.last varies: fd 6's assignment is here or with its first data below.
+        slots[6] = client[6] = 0xab83
+        addresses[6], first[6], seq[6], served[6] = addresses[3], 9090, 0, 0
+        begin = mono(55 if admission == 'short' else 53) + 2500
+        pieces.append((begin, begin + 2000, 1 | rx, len(f) + syn_words))
+        syn(6)
+        frame(6, 59)
     if reschedule is not None:
         pieces.append((mono(57), mono(59), *reschedule))  # source, last, nested in idle and written on exit
     piece(60, 62, 1 | rx)
     piece(56, 62, 5)
+    if syn_words is not None:
+        opened(6, 63)
+        turn(6, 64)
+        sent(6, 67)
+        poll(68)
     for i in range(fillers):
         length = 9 if i == 1 else 8  # no tie at the lower edge of the p99 band
         single(3, 100 + i * 50, length if i < fillers - slow else [32, 34, 35, 36, 38, 39][i % 6])
@@ -875,8 +890,9 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
         if not blocked:
             r.pop()  # M.end is in the last turn, before its send
 
-    # The card also took one pure ACK. GRO makes G and H one skb.
-    packets, skbs = len(s) + 1, len(s) + 1 - gro
+    # The card also took one pure ACK and optionally fd 6's SYN. GRO makes G and H one skb.
+    packets = len(s) + 1 + (syn_words is not None)
+    skbs = packets - gro
     def snapshots(tag: str, n: int) -> bytes:
         irq = sum(p[2] & 255 == 1 for p in pieces) + irq_off
         net = sum(bool(p[2] & rx) for p in pieces) + 9
@@ -910,7 +926,7 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
         gaps += ((stop[0] * 20000, stop[1] * 20000),)
     for begin, end in gaps:
         raw += words('W', tsc(0) + begin, tsc(0) + end)
-    raw += words('M', mono(-100001), mono(50006), len(s)-3-reuse, *counts, *counts, len(pairs), len(pairs), missed, len(gaps),
+    raw += words('M', mono(-100001), mono(50006), len(s)-len(seq)-reuse, *counts, *counts, len(pairs), len(pairs), missed, len(gaps),
                  *([] if threshold is None else [threshold]))
     c = [0] * 8243
     c[:4] = [4321 | 7 << 32, 2117 | 80 << 32, mono(-100100), mono(50010)]
@@ -1304,6 +1320,26 @@ class TruthTest(Program):
         parts = [float(row[k]) for k in (*PARTS, 'queueing.interrupt')]
         self.assertEqual(parts, expected)
         self.assertEqual(sum(parts), int(row['handed_over']) - int(row['arrival']))
+
+    def test_linux_syn_only_receive(self) -> None:
+        for admission, held in [('full', False), ('short', True)]:
+            with self.subTest(admission=admission):
+                def capture(words: int) -> bytes:
+                    return linux_file(admission=admission, cork=1 + held, gro=False, syn_words=words)
+                # Both a pure ACK and a SYN-only NET_RX count as system work. The 4,000
+                # cycles either interrupt H's own turn or release H after a short send.
+                control, expected = self.rows(capture(0), 0)
+                table, rows = self.rows(capture(3), 0)
+                h = rows[5]
+                self.check_linux_parts(h, [40000, 60000 if held else 36000, 400000, 0, 5000 if held else 0,
+                                           0, 0, 44000, 40000, 0, 0, 140000, 0, 0])
+                self.assertEqual(int(h['handed_over']) - int(h['admitted']), 9000 if held else 0)
+                self.assertEqual((rows[6]['fd'], rows[6]['end']), ('6', '27'))
+                self.assertEqual(rows, expected)
+                self.assertEqual(int(table['check.rounds']), int(control['check.rounds']) + 1)
+                # A receive cannot split a three-word slot assignment.
+                done, _, _ = run_program(self.program, capture(2), 0, self.path)
+                self.assertEqual(done.returncode, INVALID, done.stderr)
 
     def test_linux_receive_across_send(self) -> None:
         # C's held write cuts G,H's receive after 40,000 cycles. Its final 200 cycles release C.
