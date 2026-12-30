@@ -13,9 +13,7 @@ LOADER writes taken.rec into record's "dir". Once the window has closed, mtd wri
 is missing, mtd exits with 1 and leaves no latency.rec. The directory must not exist yet and must lie outside the input's
 own "dir", all of which the runner collects: it is made here, and analyse.py removes it when the server has ended.
 
-A cell is recorded at its ordinary load times its closed-loop peak with the recorder over that without. Both peaks are of
-the workload's "connections" with "in_flight" requests each. This takes the recorder to cost the same share at every
-load. In the table, "around p50" and "around p99" are requests by their time inside the server, not by the client's.
+In the table, "around p50" and "around p99" are requests by their time inside the server, not by the client's.
 """
 import json
 from pathlib import Path
