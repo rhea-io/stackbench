@@ -106,17 +106,17 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1798604359,
-        "narHash": "sha256-OhT38y/BF62G9PwBKsqwcELii8GElKvQe4hBWsl+2Eg=",
+        "lastModified": 1798617645,
+        "narHash": "sha256-0x/loqT1r3w2GcW8272+xQViunTNDqo/xuojBZUxbBI=",
         "owner": "minhuw",
         "repo": "ntcp",
-        "rev": "ec3d2195843dc163f70fcb39a1be1afd59bacf57",
+        "rev": "34a381e16c1c4dc8b7e9326d0d7ede19ac9232e7",
         "type": "github"
       },
       "original": {
         "owner": "minhuw",
         "repo": "ntcp",
-        "rev": "ec3d2195843dc163f70fcb39a1be1afd59bacf57",
+        "rev": "34a381e16c1c4dc8b7e9326d0d7ede19ac9232e7",
         "type": "github"
       }
     },
