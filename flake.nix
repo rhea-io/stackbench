@@ -396,9 +396,9 @@
                     }) "benchmarks-symbols: ${app}.${stack} layout ${key} does not match its launch cell";
                   assert lib.assertMsg (libs.layouts.hasLayout key identity.measuredApp && libs.layouts.hasLayout key identity.twinApp)
                     "benchmarks-symbols: ${app}.${stack} layout ${key} has the wrong link number";
-                  withSources backend (twin // { tests.text-identity = identity; });
+                  withSources app backend (twin // { tests.text-identity = identity; });
               in
-              withSources backend debug // lib.optionalAttrs (launch.${app} ? ${stack}) {
+              withSources app backend debug // lib.optionalAttrs (launch.${app} ? ${stack}) {
                 layouts = lib.mapAttrs numbered launch.${app}.${stack}.layouts;
               })) tablePrograms;
             # A layout is a relink. Keep the build that supplied its objects for sourceTrees and static archives.
@@ -423,7 +423,7 @@
             # The trees are the derivations' own, unpacked and patched; what a build generates is
             # missing. No path has different texts in two components of a twin. tests.sources
             # (symbols-sources.py) looks up every name.
-            withSources = stack: twin:
+            withSources = app: stack: twin:
               let
                 inherit (pkgs) lib;
                 build = twin.unshifted or twin;
@@ -431,6 +431,20 @@
                 roots = app: [ app ] ++ lib.filter lib.isDerivation [ app.backendLibs app.custom_dpdk ];
                 runtime = pkgs.closureInfo { rootPaths = roots twin; };
                 moved = lib.optionals (twin ? unshifted) (libs.layouts.moved build);
+                # Resolve the ELF providers before shifting: evalsync-cpp moves behind the join,
+                # while Masstree's own jemalloc stays fixed across layouts.
+                masstreeLibs =
+                  let
+                    input = name: lib.findSingle (pkg: lib.getName pkg == name)
+                      (throw "benchmarks-symbols: missing Masstree ${name} input")
+                      (throw "benchmarks-symbols: multiple Masstree ${name} inputs");
+                    jemalloc = input "jemalloc" build.buildInputs;
+                    cpp = input "evalsync-cpp" (input "evalsync-combined" build.buildInputs).joined;
+                    shift = twin.shift or lib.id;
+                  in [
+                    "${shift jemalloc}/lib/libjemalloc.so.2"
+                    "${shift cpp}/lib/libevalsync.so"
+                  ];
                 # The adapters include these headers directly. Their paths in a static
                 # archive need not be store references of the application that links it.
                 headers = pkgs.closureInfo {
@@ -477,6 +491,12 @@
                       mkdir -p "$name/nix/store"
                       ln -sT "$package" "$name/nix/store/''${target##*/}"
                     done < ${headers}/store-paths
+                  '' + lib.optionalString (app == "masstree") ''
+                    mkdir -p "$out/lib"
+                    for library in ${lib.escapeShellArgs masstreeLibs}; do
+                      [ -f "$library" ] || { echo "missing $library" >&2; exit 1; }
+                      ln -sT "$library" "$out/lib/''${library##*/}"
+                    done
                   '';
                   passthru = twin.passthru // {
                     inherit twin sources;
