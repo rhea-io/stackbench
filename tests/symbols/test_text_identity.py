@@ -787,6 +787,122 @@ helper:
         self.check("function-relative source lines differ")
 
 
+class GccResolvers(unittest.TestCase):
+    # As in SPDK's math.c, both dispatchers get the last closing brace as their only row.
+    SOURCE = '''#define CLONES __attribute__((target_clones("bmi", "arch=core2", "arch=atom", "default")))
+CLONES unsigned log32(unsigned x)
+{
+    if (!x) return 0;
+    return 31u - __builtin_clz(x);
+}
+CLONES unsigned long log64(unsigned long x)
+{
+    if (!x) return 0;
+    return 63u - __builtin_clzll(x);
+}
+'''
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        # Resolve GCC's CPU references locally without pulling in libgcc's uninstrumented code.
+        cpu = self.root / "cpu.o"
+        compile_elf(cpu, "unsigned __cpu_model[4]; int __cpu_indicator_init(void) { return 0; }",
+                    "-c", "-fvisibility=hidden")
+        self.flags = ("-O3", "-std=gnu99", "-march=broadwell", "-fPIC", "-g", "-no-pie", "-nostdlib",
+                      "-Wl,-e,__cpu_indicator_init", "-x", "none", cpu)
+        self.path = self.root / "ordinary"
+        compile_elf(self.path, self.SOURCE, *self.flags)
+        self.elf = load(self.path)
+        self.start, = [pc for pc, _, name in self.elf.function_symbols if name == "log64.resolver"]
+
+    def test_generated_bytes_remain_uncovered(self):
+        functions = self.elf.functions()
+        missing = ["log64.resolver", "log32.resolver"]
+        generated = {pc: size for pc, size, name in functions if name in missing}
+        self.assertEqual(list(generated.values()), [73, 73])
+        covered = sum(size for _, size, name in functions if name not in missing)
+        self.assertEqual(identity["coverage"](self.elf), (covered / (covered + 146), missing, []))
+        rows = identity["FunctionLines"](self.elf, functions, False)
+        self.assertEqual(rows.resolvers, generated)
+        self.assertEqual(rows.entries, {pc for pc, _, name in functions if name not in missing})
+        for start, size in generated.items():
+            self.assertFalse(any(low < start + size and start < high for low, high in rows.spans))
+        for name in ("log64", "log64.resolver"):
+            self.assertEqual(identity["coverage"](self.elf, [name])[2], [f"no source line at the entry of {name}()"])
+
+    def test_numbered_resolver_proof(self):
+        path = self.root / "numbered"
+        compile_elf(path, self.SOURCE, "-Wl,-Ttext=0x501000", *self.flags)
+        moved, proof = load(path), {}
+        self.assertEqual(identity["coverage"](moved, reference=self.path, resolvers=proof)[2], [])
+        self.assertEqual(proof, {pc: 73 for pc, _, name in moved.functions() if name.endswith(".resolver")})
+        self.assertNotIn(self.start, proof)
+        # All function names, sizes and line rows still agree. Only the ordinary proof is lost.
+        bad = self.root / "weakened"
+        objcopy(self.path, bad, "--weaken-symbol=log64")
+        errors = identity["coverage"](moved, reference=bad)[2]
+        self.assertIn(f"function-relative source lines differ from {bad} at log64.resolver", errors)
+
+    def assert_rejected(self, elf):
+        rows = identity["FunctionLines"](elf, elf.functions(), False)
+        self.assertIn(f"{self.start:#x}", "\n".join(rows.errors))
+        self.assertNotIn(self.start, rows.resolvers)
+        self.assertNotIn(self.start, rows.entries)
+
+    def test_exact_aliases_and_owned_clones(self):
+        table = self.elf.elf.get_section_by_name(".symtab")
+        offsets = {s.name: table["sh_offset"] + i * table["sh_entsize"] for i, s in enumerate(table.iter_symbols())}
+        info, size = 4, 16  # Elf64_Sym.st_info and st_size
+        for name, field, value in (("log64", info, 0x12),  # GLOBAL FUNC in place of IFUNC
+                                   ("log64.resolver", info, 0x12),  # GLOBAL in place of WEAK
+                                   ("log64", size, 72)):
+            with self.subTest(name=name, field=field):
+                data = bytearray(self.elf.data)
+                data[offsets[name] + field] = value
+                self.assert_rejected(identity["Elf"](data))
+        strings = self.elf.elf.get_section_by_name(".debug_str")
+        data = bytearray(self.elf.data)
+        data[strings["sh_offset"] + strings.data().index(b"log64\0")] = ord("x")  # Wrong abstract origin.
+        self.assert_rejected(identity["Elf"](data))
+        text = self.elf.sections[".text"]
+        data = bytearray(self.elf.data)
+        data[text["sh_offset"] + self.start - text["sh_addr"] + 0x19] ^= 1  # LEA misses the BMI clone by one.
+        self.assert_rejected(identity["Elf"](data))
+
+    def test_conflicting_cu(self):
+        # Make the CPU object's address table claim just one byte inside the resolver.
+        ranges = self.elf.elf.get_section_by_name(".debug_aranges")
+        cpu, = [pc for pc, _, name in self.elf.functions() if name == "__cpu_indicator_init"]
+        offset = ranges["sh_offset"] + ranges.data().index(struct.pack("<Q", cpu))
+        data = bytearray(self.elf.data)
+        struct.pack_into("<QQ", data, offset, self.start + 1, 1)
+        self.assert_rejected(identity["Elf"](data))
+
+    def test_exact_single_trailing_row(self):
+        tables = list(self.elf.line_tables())
+        _, _, program, _ = tables[0]
+        entries = [e for e in program.get_entries() if e.state]
+        row, end = entries[-4].state, entries[-3].state
+        self.assertEqual((row.address, end.address), (self.start, self.start + 73))
+        self.assertEqual(row.line, len(self.SOURCE.splitlines()))
+        # A real clone row with the same file and column, at the earlier closing brace.
+        line = next(n for a, _, file, n, col in self.elf.line_rows(program, [])
+                    if a < self.start and (file, col) == (row.file, row.column) and n != row.line)
+        with patch.object(self.elf, "line_tables", return_value=tables):
+            with patch.object(end, "address", end.address + 1):  # One byte of alignment padding.
+                self.assert_rejected(self.elf)
+            with patch.object(row, "line", line), patch.object(end, "line", line):
+                self.assert_rejected(self.elf)
+            extra = copy.deepcopy(entries[-4])
+            extra.state.address += 1
+            with patch.object(program, "get_entries", return_value=entries[:-3] + [extra] + entries[-3:]):
+                self.assert_rejected(self.elf)
+            with patch.object(program, "get_entries", return_value=entries + entries[-4:-2]):  # Duplicate sequence.
+                self.assert_rejected(self.elf)
+
+
 class FunctionClaims(unittest.TestCase):
     class Elf(identity["Elf"]):
         sections = {".text": {"sh_addr": 10, "sh_size": 50}}
