@@ -701,7 +701,9 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
                reverse: bool = False, reuse: bool = False, first4: int = 900000000, reordered: bool = False,
                blocked: bool = False, drop: str = '', early_ack: bool = False, stop: tuple[int, int] | None = None,
                admission: str = '', gro: bool = True,
-               reschedule_traced: bool = False, reschedule: tuple[int, int] | None = None, res_count: int = 1) -> bytes:
+               reschedule_traced: bool = False, reschedule: tuple[int, int] | None = None, res_count: int = 1,
+               threshold: int | None = 200_000, gaps: tuple[tuple[int, int], ...] = (), clipped: bool = False,
+               full_time: bool = False, freeing: tuple[int, int] | None = None, receive: str = '') -> bytes:
     # One unit = 10 us, 20,000 TSC cycles, 10,002 card ticks. The low words wrap during the file.
     def tsc(t: int) -> int:
         return (8 << 40) + 20000 * t
@@ -760,6 +762,11 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
         sent(fd, at + length)
         poll(at + length + 1)
 
+    if clipped:
+        # K's inner edge is five cycles after its midpoint. Both ends are still before it.
+        pieces.append((mono(-100100) + 1, mono(-100100) + 2, 5, 0))
+    if full_time:
+        x.extend([1, tsc(-100090), 0, 0, 0, 0, 0, 0])  # the first poll is more than a wrap after K[0]
     poll(-100090)
     for fd in seq:
         syn(fd)
@@ -779,6 +786,8 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     piece(4, 10, 1 | rx)
     piece(-15, 10, 5)
     turn(3, 12)
+    if freeing:
+        x.extend([3, tsc(freeing[0]), 0, len(s), len(r), tsc(freeing[1]), 0, 0])
     if reordered:
         # C jumps over B, then B fills the gap. Both long entries give the same highest end.
         b = first[4] + seq[4]
@@ -786,21 +795,33 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
             f.extend([card(at) & 0xffffffff | 65535 << 32 | 24 << 48, start | slots[4] << 32, b + 48])
     else:
         frame(4, -1)  # B arrived before A, processed in a later interrupt
-        frame(4, 16)  # C
+        frame(4, {'tail': 29, 'middle': 27}.get(receive, 16))  # C
     keep_h = admission in ('growth', 'close')
-    if gro:
-        frame(5, 19, True)  # G, H: H's arrival is only bounded
-    else:
-        frame(5, 18)
-        frame(5, 19, octets=25 if keep_h else 24)  # one byte past H keeps its reply
+    if not receive:  # otherwise G and H come in a separate interrupt below
+        if gro:
+            frame(5, 19, True)  # G, H: H's arrival is only bounded
+        else:
+            frame(5, 18)
+            frame(5, 19, octets=25 if keep_h else 24)  # one byte past H keeps its reply
     piece(23, 25, 1)  # an interrupt nested in the receive, already seeing the new F position
-    piece(20, 30, 1 | rx | timer | 97 << 18 | 16 << 25)  # ten NET_RX and eight TIMER rounds, still one receive
+    begin = {'tail': 12, 'middle': 16}.get(receive, 20)
+    piece(begin, 30, 1 | rx | timer | 97 << 18 | 16 << 25)  # ten NET_RX and eight TIMER rounds, still one receive
     piece(30, 31, 1 | timer)
     piece(33, 34, 3 | rx)
     piece(32, 36, 2)
     piece(36, 37, 3 | 1 << 17 | 4 << 25)  # five RCU rounds
     sent(3, 38)
-    piece(38, 39, 1)  # after A's write, before the next turn
+    if receive in ('tail', 'middle'):
+        frame(5, 28 if receive == 'tail' else 26)  # G arrives during the stop, just before C
+        frame(5, 30)
+        piece(38, 39, 1 | rx)
+    else:
+        piece(38, 39, 1)  # after A's write, before the next turn
+    if receive in ('held', 'immediate'):
+        frame(5, 15)  # G arrived before C and H after it
+        frame(5, 19)
+        write = 47 if receive == 'held' else 43
+        pieces.append((mono(write - 2), mono(write) + 100, 1 | rx, len(f)))  # IRQ exit 100 ns past the send
     turn(4, 40)
     sent(4, 43)
     turn(4, 44)
@@ -872,6 +893,11 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
         return b''.join(block(tag, (path + '\0' + text).encode()) for path, text in paths.items())
 
     pairs = [-101000, -51000, -1000, 49000, 51000]
+    if full_time:
+        pairs[:0] = range(-351000, -101000, 50000)
+    if clipped:
+        pairs[0], pairs[-1] = -100100, 50010
+        pieces.append((mono(50010) - 2, mono(50010) - 1, 5, 0))
     raw = snapshots('A', 0)
     for t in pairs:
         raw += words('K', tsc(t) - 5, mono(t), tsc(t) + 5)
@@ -879,9 +905,13 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     raw += words('F', *f[:2]) + words('X', *x) + words('S', *s) + words('R', *r) + words('F', *f[2:])
     raw += block('T', b''.join(struct.pack('<QQII', *p) for p in pieces)) + snapshots('B', 1)
     counts = [len(s), len(r), len(x)//8]
+    # Unlike `stop` in 10 us units, `gaps` gives exact cycle offsets, including calibration differences.
     if stop:
-        raw += words('W', tsc(stop[0]), tsc(stop[1]))
-    raw += words('M', mono(-100001), mono(50006), len(s)-3-reuse, *counts, *counts, len(pairs), len(pairs), missed, bool(stop))
+        gaps += ((stop[0] * 20000, stop[1] * 20000),)
+    for begin, end in gaps:
+        raw += words('W', tsc(0) + begin, tsc(0) + end)
+    raw += words('M', mono(-100001), mono(50006), len(s)-3-reuse, *counts, *counts, len(pairs), len(pairs), missed, len(gaps),
+                 *([] if threshold is None else [threshold]))
     c = [0] * 8243
     c[:4] = [4321 | 7 << 32, 2117 | 80 << 32, mono(-100100), mono(50010)]
     c[4] = c[35] = len(pieces)
@@ -1113,6 +1143,83 @@ class TruthTest(Program):
                 self.assertEqual([(int(r['fd']), int(r['end']), int(r['arrival']) - (8 << 40)) for r in data[:4]],
                                  [(3, 27 if reuse else 51, -800000), (3, 51 if reuse else 75, 0), (4, 51, -20000), (4, 75, 320000)])
 
+    def test_linux_clipped_cuts(self) -> None:
+        # Both T pieces and the outer W gaps are entirely outside the inner K edges. At either edge,
+        # a further gap of exactly 100 us loses five cycles when clipped and no longer qualifies.
+        spans = [(-100110, -100100), (-100100, -100090), (50000, 50010), (50010, 50020)]
+        gaps = tuple((a * 20000, b * 20000) for a, b in spans)
+        expected = self.rows(linux_file(), 0)
+        self.assertEqual(self.rows(linux_file(clipped=True, gaps=gaps), 0), expected)
+
+    def test_linux_reader_stalls(self) -> None:
+        # The gaps cover the first poll after a full wrap, X opens, S, the end of a freeing (its
+        # start alone wouldn't suffice), and a send return. No stretch reaches 100 us.
+        spans = [(-100095, -100085), (-100085, -100071), (4, 14), (14, 26), (30, 40)]
+        gaps = tuple((a * 20000, b * 20000) for a, b in spans)
+        for admission, threshold in [('', None), ('full', 200_000)]:
+            with self.subTest(admission=admission):
+                def record(w: tuple[tuple[int, int], ...]) -> bytes:
+                    return linux_file(admission=admission, threshold=threshold, full_time=True, freeing=(14, 18), gaps=w)
+                self.assertEqual(self.rows(record(gaps), 0), self.rows(record(()), 0))
+
+    def test_linux_filtered_stops(self) -> None:
+        # The first W crosses a low-half wrap. Only 28..38 of the third survives the send at 38.
+        # S at 12 and several S/R reads in the last W rule the other two out.
+        spans = [(-4, 6), (7, 17), (28, 42), (42, 56)]
+        gaps = tuple((a * 20000, b * 20000) for a, b in spans)
+        table, rows = self.rows(linux_file(admission='full', gaps=gaps), 0)
+        self.assertEqual(table['check.machine_stops'], '2')
+        self.assertEqual([float(r['preemption.machine_stopped']) for r in rows[1:5]], [t * 20000 for t in (16, 17, 10, 10)])
+        for row in rows:
+            self.assertEqual(sum(float(row[k]) for k in (*PARTS, 'queueing.interrupt')),
+                             int(row['handed_over']) - int(row['arrival']))
+        # The observation at 12 cuts a 20-unit gap exactly in half. Keep only the later stretch.
+        self.assertEqual(self.rows(linux_file(stop=(2, 22)), 0), self.rows(linux_file(stop=(12, 22)), 0))
+
+    def test_linux_stop_calibration(self) -> None:
+        # An independent attach-time estimate can put the reader's threshold on either side of 200000.
+        for threshold in (None, 199999, 200001):
+            with self.subTest(threshold=threshold):
+                duration = threshold or 199999
+                gaps = ((26 * 20000, 26 * 20000 + duration),)
+                table, rows = self.rows(linux_file(threshold=threshold, gaps=gaps), 0)
+                self.assertEqual(table['check.machine_stops'], '1')
+                self.assertEqual(float(table['check.machine_stop_threshold_ns']), duration / 2)
+                self.assertEqual(float(rows[1]['preemption.machine_stopped']), duration)
+
+    def test_linux_stop_refusals(self) -> None:
+        raw = linux_file(full_time=True, stop=(4, 14))
+        m = raw.index(struct.pack('<II', ord('M'), 14 * 8))
+        def marks(size: int) -> bytes:
+            return raw[:m+4] + struct.pack('<I', size) + raw[m+8:m+120][:size].ljust(size, b'\0') + raw[m+120:]
+        x = raw.index(struct.pack('<II', ord('X'), 4 * 64)) + 8
+        t = (8 << 40) - 100090 * 20000
+        s = raw.index(struct.pack('<Q', 12 * 20000 | 3 << 32 | 75 << 48))
+        r = raw.index(struct.pack('<Q', 38 * 20000 | 1 << 62))
+        def replace_word(at: int, value: int) -> bytes:
+            return raw[:at] + struct.pack('<Q', value) + raw[at+8:]
+        for reason, data in [*(('M block', marks(n)) for n in (0, 96, 105, 111, 120)),
+                             ('M block', raw[:m+120] + raw[m:]), ('request count in M', replace_word(m + 24, (1 << 64) - 1)),
+                             *(('threshold', linux_file(threshold=n)) for n in (0, 1, 400000, (1 << 64) - 1)),
+                             ('threshold', linux_file(stop=(4, 14), threshold=200001)),
+                             ('threshold', linux_file(gaps=((0, 199999),))),
+                             ('threshold', linux_file(gaps=((0, 10),), threshold=None)),
+                             ('overlaps', linux_file(gaps=((200000, 200000),))),
+                             ('overlaps', linux_file(gaps=((200000, 100000),))),
+                             ('overlaps', linux_file(gaps=((80000, 280000), (260000, 460000)))),
+                             ('overlaps', linux_file(gaps=((600000, 800000), (80000, 280000)))),
+                             ('full time', replace_word(x + 8, t - 1)), ('full time', replace_word(x + 8, t + 1)),
+                             ('order', replace_word(x + 3 * 8, 1)), ('order', replace_word(x + 3 * 64 + 3 * 8, 1)),
+                             ('order', replace_word(s, (-37 * 20000 & 0xffffffff) | 3 << 32 | 75 << 48)),
+                             ('order', replace_word(r, (-21 * 20000 & 0xffffffff) | 1 << 62)),
+                             ('freeing', linux_file(freeing=(14, 39), stop=(4, 14))),
+                             ('freeing', linux_file(freeing=(14, 13), stop=(4, 14)))]:
+            with self.subTest(reason=reason):
+                done, table, rows = run_program(self.program, data, 0, self.path)
+                self.assertEqual(done.returncode, INVALID, done.stderr)
+                self.assertIn(reason, done.stderr)
+                self.assertFalse(table.exists() or rows.exists())
+
     def test_linux_stop_in_turn(self) -> None:
         # 26..36 in A's turn hides 4 of the receive, TIMER, 1 of A and the other thread including NET_RX.
         # Four units remain to share. A sees 1 earlier and 3 by interrupt. Only IRQ 23..25 and RCU preempt it.
@@ -1146,7 +1253,7 @@ class TruthTest(Program):
         self.assertEqual(int(last['handed_over']), (8 << 40) + 50005 * 20000)
 
     def test_linux_refusals(self) -> None:
-        raw = linux_file()
+        raw = linux_file(threshold=None)  # legacy M layout
         m = raw.index(b'M\0\0\0\x68\0\0\0')
         c = m + 112 + 8
         ring = c + (51 + 7*32)*8
@@ -1192,6 +1299,60 @@ class TruthTest(Program):
                 self.assertEqual(done.returncode, INVALID, done.stderr)
                 self.assertIn(reason, done.stderr)
                 self.assertFalse(table.exists() or rows.exists())
+
+    def check_linux_parts(self, row: dict[str, str], expected: list[int]) -> None:
+        parts = [float(row[k]) for k in (*PARTS, 'queueing.interrupt')]
+        self.assertEqual(parts, expected)
+        self.assertEqual(sum(parts), int(row['handed_over']) - int(row['arrival']))
+
+    def test_linux_receive_across_send(self) -> None:
+        # C's held write cuts G,H's receive after 40,000 cycles. Its final 200 cycles release C.
+        # Both sides count exactly once, half for G (earlier) and half for H (interrupt).
+        table, rows = self.rows(linux_file(admission='full', gro=False, receive='held'), 0)
+        self.assertEqual(table['check.answers_held'], '1')
+        c = rows[3]
+        self.assertEqual(int(c['handed_over']) - int(c['admitted']), 200)
+        self.check_linux_parts(c, [80000, 20000, 320100, 0, 0, 0, 0, 40000, 0, 0, 0, 140000, 0, 20100])
+        # At B's immediate send only the prefix is in its life. Both G and H came after B.
+        table, rows = self.rows(linux_file(admission='full', gro=False, receive='immediate', cork=0), 0)
+        self.assertEqual(table['check.answers_held'], '0')
+        b = rows[2]
+        self.assertEqual(b['handed_over'], b['admitted'])
+        self.check_linux_parts(b, [20000*t for t in [4, 1, 0, 15, 0, 0, 0, 4, 5, 0, 0, 7, 0, 8]])
+
+    def test_linux_receive_across_stop(self) -> None:
+        # G arrives just before C inside the stop. B,C's receive either ended at 27 or resumes
+        # at 28 for two units. Only that second fragment can delay G, all for C by interrupt.
+        for receive, stop, g, c in [
+                ('tail', (27, 37), [0.5, 2, 6, 6.5, 0, 0, 0, 0, 2, 0, 0, 0, 9, 0],
+                 [0, 3, 6.5, 0, 7, 0, 0, 2, 0, 0, 6, 0, 8, 0.5]),
+                ('middle', (18, 28), [0.5, 2, 7, 6.5, 0, 0, 0, 2, 2, 0, 0, 4, 2, 2],
+                 [2, 3, 7.5, 0, 7, 0, 0, 4, 0, 0, 6, 4, 1, 0.5])]:
+            with self.subTest(receive=receive):
+                # A's S at 12 splits the reader gap at 7..17. The second gap lies entirely
+                # between that S and the send at 38, so all 100 us must survive as a stop.
+                table, rows = self.rows(linux_file(admission='full', gro=False, receive=receive, stop=stop), 0)
+                mixed = linux_file(admission='full', gro=False, receive=receive, stop=stop, gaps=((7*20000, 17*20000),))
+                self.assertEqual(self.rows(mixed, 0), (table, rows))
+                self.assertEqual(table['requests'], '1000')
+                self.assertEqual(table['check.machine_stops'], '1')
+                self.assertEqual(table['check.machine_stop_threshold_ns'], '100000')
+                self.assertEqual(float(rows[1]['preemption.machine_stopped']), 200000)
+                self.assertEqual(table['check.requests_that_arrived_during_a_round'], '2' if receive == 'middle' else '0')
+                self.check_linux_parts(rows[4], [int(20000*t) for t in g])
+                self.check_linux_parts(rows[3], [int(20000*t) for t in c])
+
+    def test_ntcp_receive_across_stop_with_ack(self) -> None:
+        # Ten units per frame. Before the second arrival, the first frame and ACK share the
+        # ten units already spent. The second turn waits for five more of each, then runs.
+        r = by_hand([60000, 130000], [160000, 170000], [(0, 0, 0), (100000, 2, 0), (180000, 0, 1)], [(110000, 140000)])
+        r.r[1][2] = r.counters[3][1] = 3  # one more frame, without an F entry
+        _, rows = self.rows(r, 0)
+        for row, expected in zip(rows, [[10, 10, 0, 10, 10, 10, 0, 0, 40, 0, 0, 0, 30],
+                                        [10, 10, 15, 0, 0, 5, 0, 0, 0, 0, 0, 0, 10]], strict=True):
+            parts = [float(row[k]) for k in PARTS]
+            self.assertEqual(parts, [1000*t for t in expected])
+            self.assertEqual(sum(parts), int(row['handed_over']) - int(row['arrival']))
 
     def test_a_stop_until_the_end_of_a_round(self) -> None:
         """What the round did was before the arrivals, so it is in nobody's life. If it goes on for 1 ns behind the stop, that
@@ -1436,7 +1597,8 @@ class DefinitionTest(unittest.TestCase):
     def test_the_loaders_header_says_the_same(self) -> None:
         """The program's numbers of stackbench-linux-record's file, as the compiler lays out linux_record.h."""
         fields = {"L_TAG": "lr_block, tag", "L_BYTES": "lr_block, bytes", "L_BEGIN": "lr_taken, begin", "L_END": "lr_taken, end",
-                  "PAIR_BEFORE": "lr_clock, tsc_before", "PAIR_CARD": "lr_clock, monotonic_ns", "PAIR_AFTER": "lr_clock, tsc_after"}
+                  "PAIR_BEFORE": "lr_clock, tsc_before", "PAIR_CARD": "lr_clock, monotonic_ns", "PAIR_AFTER": "lr_clock, tsc_after",
+                  "L_STOP_THRESHOLD": "lr_marks, stop_threshold"}
         fields |= {f"L_{name}": f"lr_counters, {member}" for name, member in (
             ("TID", "tid"), ("CPU", "server_cpu"), ("PORT", "port"), ("FROM", "begin"), ("TO", "end"), ("WRITTEN", "cpu.head"),
             ("LOST", "cpu.lost"), ("RUNNING", "cpu.running"), ("UNMATCHED", "cpu.unmatched"), ("TOO_DEEP", "cpu.too_deep"),

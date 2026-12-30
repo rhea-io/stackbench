@@ -18,6 +18,7 @@ for path in (support.TESTS.parent / "launch",):
         sys.path.append(str(path))
 
 import launch  # noqa: E402
+import launcher  # noqa: E402
 import parts  # noqa: E402
 import stack_ntcp  # noqa: E402
 import stacks  # noqa: E402
@@ -109,31 +110,143 @@ class Host(unittest.TestCase):
         self.assertEqual(list(self.dir.iterdir()), [])
 
 
-class LaunchTest(Host):
-    def test_recorder_starts_after_the_fill(self):
+class RecorderTest(Host):
+    def setUp(self):
+        super().setUp()
         with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
             import linux
             import record
-        config = self.dir / "ntcp.json"
-        config.write_text("{}")
-        cell = dict(processes=[dict(argv=["mtd"], env={})])
-        for module in (linux, record):
-            options = dict(dir=str(self.tmp / module.__name__), delay_ms=0, window_ms=500, max_requests=100,
-                           interruptions=True)
-            app = dict(record=options) if module is linux else dict(record=options, arrival_stamps=True)
-            given = self.given(cpus=[1, 2, 3, 4], app=app)
-            args = ("launcher", "loader", "split", "12345")
-            with self.subTest(module=module), mock.patch.object(module, "core", side_effect=lambda cpu: {cpu}), \
-                    mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=json.dumps(cell))):
-                with self.assertRaisesRegex(record.RecordError, "after_requests"):
-                    bad = dict(given, app=dict(given["app"], record=dict(options, after_requests=12345)))
-                    module.launch(*args, bad if module is linux else json.dumps(bad))
-                if module is linux:
-                    self.assertEqual(linux.launch(*args, given)["processes"][0]["env"]["SB_AFTER"], "12345")
-                else:
-                    record.launch(*args, json.dumps(given))
-                    self.assertEqual(json.loads(config.read_text())["latency_record"]["after_requests"], 12345)
+        self.wrappers = dict(linux=linux, ntcp=record)
+        self.config = self.dir / "ntcp.json"
 
+    def app(self, on, **changes):
+        options = dict(dir=str(self.tmp / on), delay_ms=0, window_ms=500, max_requests=100, interruptions=True)
+        app = dict(record=options, threads=1)
+        if on == "ntcp":
+            app["arrival_stamps"] = True
+        return app | changes
+
+    def wrapped(self, on, app):
+        """Run the native launcher on the fixture host in place of the subprocess, then check the cell as the guest."""
+        module = self.wrappers[on]
+        given = self.given(cpus=[1, 2, 3, 4], app=app)
+        paths = {} if on == "linux" else dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
+
+        def native(argv, *, input, **_):
+            self.assertEqual(argv, ["launcher"])
+            stdout = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO(input)), contextlib.redirect_stdout(stdout):
+                status = launch.main(dict(self.cell, stack=on, paths=paths), self.root)
+            if not status:
+                self.native = json.loads(stdout.getvalue())
+            return subprocess.CompletedProcess(argv, status, stdout.getvalue())
+
+        self.errors = io.StringIO()
+        request = given if on == "linux" else json.dumps(given)
+        with contextlib.redirect_stderr(self.errors), mock.patch.object(module, "core", side_effect=lambda n: {n}), \
+                mock.patch("subprocess.run", side_effect=native):
+            result = module.launch("launcher", "loader", "split", "12345", request)
+        return launcher.check(result if on == "linux" else json.loads(result), given["cpus"])
+
+    def test_recorder_starts_after_the_fill(self):
+        for on in self.wrappers:
+            with self.subTest(on=on):
+                cell = self.wrapped(on, self.app(on))
+                raw = self.tmp / on
+                self.assertEqual(list(raw.iterdir()), [])
+                self.assertIn("anon_huge_pages", self.native)
+                self.assertNotIn("anon_huge_pages", cell)
+                self.assertEqual(cell["ring_losses"], self.native["ring_losses"])
+                server, = cell["processes"]
+                self.assertEqual(server["stop_timeout_s"], 120)
+                self.assertEqual(Path(server["argv"][2]).name, "analyse.py")
+                self.assertEqual(server["argv"][3:], ["split", str(raw / "latency.rec"), str(self.dir / "latency.csv"),
+                                 str(raw / "taken.rec") if on == "ntcp" else "", *self.native["processes"][0]["argv"]])
+                if on == "linux":
+                    self.assertEqual(server["env"]["SB_AFTER"], "12345")
+                    self.assertEqual(server["env"]["SB_OUT"], str(raw / "latency.rec"))
+                    self.assertIn("without enforcing max_requests", self.errors.getvalue())
+                else:
+                    config = json.loads(self.config.read_text())
+                    self.assertIs(config["arrival_stamps"], True)
+                    self.assertEqual(config["latency_record"], dict(after_requests=12345, file=str(raw / "latency.rec"),
+                                     cpu=3, delay_ms=0, window_ms=500, max_requests=100,
+                                     interruptions=dict(program="loader", cpu=4)))
+
+    def test_ntcp_without_interruptions_still_runs_analysis(self):
+        app = self.app("ntcp")
+        app["record"]["interruptions"] = False
+        error = self.wrappers["ntcp"].RecordError
+        for stamps in (None, False, 1):
+            with self.subTest(stamps=stamps), self.assertRaisesRegex(error, "arrival_stamps"):
+                self.wrapped("ntcp", dict(app, arrival_stamps=stamps))
+        cell = self.wrapped("ntcp", app)
+        self.assertNotIn("anon_huge_pages", cell)
+        server, = cell["processes"]
+        self.assertEqual(server["stop_timeout_s"], 120)
+        self.assertEqual(server["argv"][6], "")
+        self.assertIsNone(json.loads(self.config.read_text())["latency_record"]["interruptions"])
+
+    def test_silent_controls_keep_the_native_cell(self):
+        for on, stamps in (("linux", None), ("ntcp", False), ("ntcp", True)):
+            with self.subTest(on=on, stamps=stamps):
+                app = self.app(on, record=None)
+                if on == "ntcp":
+                    app["arrival_stamps"] = stamps
+                cell = self.wrapped(on, app)
+                self.assertEqual(cell, self.native)
+                self.assertIn("anon_huge_pages", cell)
+                self.assertNotIn("stop_timeout_s", cell["processes"][0])
+                self.assertEqual(self.errors.getvalue(), "")
+                self.assertFalse((self.tmp / on).exists())
+                if on == "ntcp":
+                    config = json.loads(self.config.read_text())
+                    self.assertIsNone(config["latency_record"])
+                    self.assertIs(config["arrival_stamps"], stamps)
+
+    def test_recorder_input(self):
+        for on, module in self.wrappers.items():
+            options = self.app(on)["record"]
+            for app, reason in (({}, "record.*missing"), (self.app(on, threads=2), "one thread"),
+                                (self.app(on, threads=True), "one thread"),
+                                (self.app(on, record=dict(options, after_requests=12345)), "after_requests"),
+                                (self.app(on, record=dict(options, dir=str(self.dir / "record"))), "inside")):
+                with self.subTest(on=on, app=app), self.assertRaisesRegex(module.RecordError, reason):
+                    self.wrapped(on, app)
+            for maximum in (None, True, 0, -1, 1.5, "100", 1 << 64):
+                with self.subTest(on=on, maximum=maximum), self.assertRaisesRegex(module.RecordError, "max_requests"):
+                    self.wrapped(on, self.app(on, record=dict(options, max_requests=maximum)))
+            del options["max_requests"]
+            with self.assertRaisesRegex(module.RecordError, "max_requests"):
+                self.wrapped(on, self.app(on, record=options))
+            self.assertFalse((self.tmp / on).exists())
+
+    def test_retry_after_rejection_or_setup_failure(self):
+        for on, module in self.wrappers.items():
+            with self.subTest(on=on):
+                raw, app = self.tmp / on, self.app(on)
+                self.transparent("always madvise [never]")
+                with self.assertRaisesRegex(module.RecordError, "launcher ended with 1"):
+                    self.wrapped(on, app)
+                self.assertIn("mtd needs huge pages", self.errors.getvalue())
+                self.assertFalse(raw.exists())
+                self.transparent()
+                with mock.patch.object(module, "analyse", side_effect=OSError("setup failed")), \
+                        self.assertRaisesRegex(OSError, "setup failed"):
+                    self.wrapped(on, app)
+                self.assertFalse(raw.exists())
+                self.wrapped(on, app)
+                with self.assertRaises(FileExistsError):
+                    self.wrapped(on, app)
+                self.assertTrue(raw.is_dir())
+                saved = raw / "latency.rec"
+                saved.write_text("preserved")
+                with self.assertRaises(FileExistsError):
+                    self.wrapped(on, app)
+                self.assertEqual(saved.read_text(), "preserved")
+
+
+class LaunchTest(Host):
     def test_masstree_on_linux(self):
         self.assertEqual(self.launch(), dict(nic="kernel", files=self.TCP_LIMITS, processes=[
             dict(name="mtd", argv=[f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117", "--pin", "--cores=1"],
