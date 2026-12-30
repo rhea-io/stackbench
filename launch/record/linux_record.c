@@ -1,6 +1,5 @@
 /* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
-#include <elf.h>
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -8,7 +7,6 @@
 #include <limits.h>
 #include <linux/membarrier.h>
 #include <linux/net_tstamp.h>
-#include <linux/ptp_clock.h>
 #include <linux/sockios.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
@@ -24,6 +22,7 @@
 #include <unistd.h>
 #include <x86intrin.h>
 #include <bpf/bpf.h>
+#include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include "linux_record.h"
 #include "linux_record.skel.h"
@@ -35,7 +34,8 @@ static struct linux_record *skel;
 static struct lr_taken *taken;
 static __u64 *frames;
 static int out;
-static int ptp, control = -1;
+static clockid_t phc;
+static int control = -1;
 static struct ifreq nic;
 static struct hwtstamp_config saved;
 static char *pending;
@@ -55,35 +55,45 @@ static unsigned number(const char *s, unsigned min, unsigned max)
 	return n;
 }
 
-/* Ubuntu 6.8.0-149-generic: handle_softirqs includes the calls from ksoftirqd. */
+static const struct btf_type *resolved(const struct btf *btf, __u32 id)
+{
+	return btf__type_by_id(btf, btf__resolve_type(btf, id));
+}
+
+/* CO-RE relocates the start of softirqs, but Clang unrolls the reads at a fixed stride. */
+static bool softirqs_match(const struct btf *btf)
+{
+	int id = btf__find_by_name_kind(btf, "kstat", BTF_KIND_VAR);
+	if (id < 0)
+		return false;
+	const struct btf_type *stat = resolved(btf, btf__type_by_id(btf, id)->type);
+	if (!stat || !btf_is_struct(stat))
+		return false;
+	for (unsigned i = 0; i < btf_vlen(stat); i++) {
+		const struct btf_member *m = &btf_members(stat)[i];
+		if (strcmp(btf__name_by_offset(btf, m->name_off), "softirqs"))
+			continue;
+		const struct btf_type *a = resolved(btf, m->type);
+		if (!a || !btf_is_array(a) || btf_array(a)->nelems != LR_SOFTIRQS)
+			return false;
+		const struct btf_type *t = resolved(btf, btf_array(a)->type);
+		return t && btf_is_int(t) && t->size == 4 && btf_int_bits(t) == 32 && !btf_int_encoding(t);
+	}
+	return false;
+}
+
 static void check_kernel(void)
 {
-	FILE *f = fopen("/sys/kernel/notes", "r");
-	Elf64_Nhdr h;
-	char hex[41] = "missing";
-	if (!f)
-		err(1, "kernel notes");
-	while (fread(&h, sizeof(h), 1, f)) {
-		if (h.n_type == NT_GNU_BUILD_ID && h.n_namesz == 4 && h.n_descsz == 20) {
-			unsigned char note[24];
-			if (!fread(note, sizeof(note), 1, f))
-				break;
-			if (memcmp(note, "GNU", 4))
-				continue;
-			for (int i = 0; i < 20; i++)
-				sprintf(hex + 2 * i, "%02x", note[4 + i]);
-			break;
-		}
-		if (fseek(f, ((h.n_namesz + 3) & ~3U) + ((h.n_descsz + 3) & ~3U), SEEK_CUR))
-			err(1, "skip kernel note");
-	}
-	fclose(f);
-	if (strcmp(hex, "ad6268088487555e3370af5898f6857cd19f93e0"))
-		errx(1, "unknown kernel build ID %s", hex);
-	f = fopen("/proc/sys/kernel/bpf_stats_enabled", "r");
+	FILE *f = fopen("/proc/sys/kernel/bpf_stats_enabled", "r");
 	if (!f || fgetc(f) != '0')
 		errx(1, "kernel.bpf_stats_enabled must be 0");
 	fclose(f);
+	struct btf *btf = btf__load_vmlinux_btf();
+	if (!btf)
+		err(1, "load vmlinux BTF");
+	if (!softirqs_match(btf))
+		errx(1, "vmlinux BTF: expected kstat.softirqs to be %d unsigned 32-bit counters", LR_SOFTIRQS);
+	btf__free(btf);
 }
 
 static void attach(void)
@@ -162,8 +172,9 @@ static void stamps(const char *name)
 		errx(1, "no clock at %s", path);
 	snprintf(path, sizeof(path), "/dev%s", strrchr(g.gl_pathv[0], '/'));
 	globfree(&g);
-	ptp = open(path, O_RDWR);
+	int ptp = open(path, O_RDONLY);
 	if (ptp < 0) err(1, "%s", path);
+	phc = (clockid_t)((~(unsigned)ptp << 3) | 3U); /* Linux FD_TO_CLOCKID */
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 	nic.ifr_data = (void *)&saved;
 	if (ioctl(fd, SIOCGHWTSTAMP, &nic))
@@ -198,48 +209,21 @@ static void snapshot(unsigned tag)
 	}
 }
 
-static unsigned long long now(void)
+static unsigned long long now(clockid_t id)
 {
 	struct timespec t;
-	if (clock_gettime(CLOCK_MONOTONIC, &t))
-		err(1, "CLOCK_MONOTONIC");
+	if (clock_gettime(id, &t))
+		err(1, "clock_gettime(%s)", id == CLOCK_MONOTONIC ? "CLOCK_MONOTONIC" : "PHC");
 	return t.tv_sec * 1000000000ULL + t.tv_nsec;
 }
 
-static void pair(void)
-{
-	struct ptp_sys_offset_extended p = { .n_samples = 4 };
-	struct timespec t;
-	__u64 best[6];
-	if (ioctl(ptp, PTP_SYS_OFFSET_EXTENDED, &p)) err(1, "PTP_SYS_OFFSET_EXTENDED");
-	for (unsigned i = 0; i < 4; i++) {
-		__u64 before = __rdtsc();
-		_mm_lfence();
-		if (clock_gettime(CLOCK_REALTIME, &t)) err(1, "CLOCK_REALTIME");
-		_mm_lfence();
-		__u64 after = __rdtsc();
-		if (!i || after - before < best[5] - best[3]) {
-			best[3] = before;
-			best[4] = t.tv_sec * 1000000000ULL + t.tv_nsec;
-			best[5] = after;
-		}
-		__u64 ns[3];
-		for (unsigned j = 0; j < 3; j++)
-			ns[j] = p.ts[i][j].sec * 1000000000ULL + p.ts[i][j].nsec;
-		if (!i || ns[2] - ns[0] < best[2] - best[0])
-			memcpy(best, ns, sizeof(ns));
-	}
-	window.pairs++;
-	block('P', best, sizeof(best));
-}
-
-static struct lr_clock tightest(void)
+static struct lr_clock tightest(clockid_t id)
 {
 	struct lr_clock best = {}, c;
 	for (int i = 0; i < 4; i++) {
 		c.tsc_before = __rdtsc();
 		_mm_lfence();
-		c.monotonic_ns = now();
+		c.ns = now(id);
 		_mm_lfence();
 		c.tsc_after = __rdtsc();
 		if (!i || c.tsc_after - c.tsc_before < best.tsc_after - best.tsc_before)
@@ -250,11 +234,15 @@ static struct lr_clock tightest(void)
 
 static unsigned long long sample(void)
 {
-	struct lr_clock c = tightest();
+	struct lr_clock c = tightest(CLOCK_MONOTONIC);
 	window.clocks++;
 	block('K', &c, sizeof(c));
-	if (marks) pair();
-	return c.monotonic_ns;
+	if (marks) {
+		struct lr_clock p = tightest(phc);
+		window.pairs++;
+		block('P', &p, sizeof(p));
+	}
+	return c.ns;
 }
 
 static int drain(unsigned tag, void *ring, unsigned size, unsigned count,
@@ -313,7 +301,7 @@ static int close_marks(__u64 t)
 			errx(1, "marks owner did not stop within one second");
 		return 0;
 	}
-	window.end = now();
+	window.end = now(CLOCK_MONOTONIC);
 	if (load(&marks[INVALID_ADMISSION]))
 		errx(1, "invalid send admission");
 	window.requests = load(&marks[REQUESTS]);
@@ -346,17 +334,17 @@ static void finish(void)
 {
 	struct bpf_program *p;
 	struct lr_cpu *c = &record.cpu;
-	__u64 deadline = now() + 1000000000;
+	__u64 deadline = now(CLOCK_MONOTONIC) + 1000000000;
 	__atomic_store_n(&skel->bss->active, LR_LAST, __ATOMIC_RELEASE);
 	while (load(&skel->bss->active)) {
 		if (marks && stop)
 			errx(1, "interrupted at window end");
-		if (now() >= deadline)
+		if (now(CLOCK_MONOTONIC) >= deadline)
 			errx(1, "no end of last piece within one second, reschedule begin %llu",
 			     load(&skel->bss->reschedule_begin));
 		pass();
 	}
-	record.end = now();
+	record.end = now(CLOCK_MONOTONIC);
 	if (marks)
 		snapshot('B');
 	/* Wait for every program that saw active != 0 to leave its RCU read section. */
@@ -434,13 +422,13 @@ int main(int argc, char **argv)
 		err(1, "%s", path);
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
-	struct lr_clock a = tightest();
+	struct lr_clock a = tightest(CLOCK_MONOTONIC);
 	attach();
-	struct lr_clock b = tightest();
-	if (b.monotonic_ns <= a.monotonic_ns || b.tsc_before <= a.tsc_before ||
+	struct lr_clock b = tightest(CLOCK_MONOTONIC);
+	if (b.ns <= a.ns || b.tsc_before <= a.tsc_before ||
 	    b.tsc_before - a.tsc_before > ULLONG_MAX / 100000)
 		errx(1, "invalid TSC calibration");
-	__u64 gap = (b.tsc_before - a.tsc_before) * 100000 / (b.monotonic_ns - a.monotonic_ns);
+	__u64 gap = (b.tsc_before - a.tsc_before) * 100000 / (b.ns - a.ns);
 	if (!gap)
 		errx(1, "zero stop threshold");
 	window.stop_threshold = gap;
@@ -453,14 +441,14 @@ int main(int argc, char **argv)
 		snapshot('A');
 	}
 	unsigned long long last = sample();
-	skel->bss->cpu.since = record.begin = now();
+	skel->bss->cpu.since = record.begin = now(CLOCK_MONOTONIC);
 	/* Until the first switch the server is taken to run: one that polls may see none at all. */
 	skel->bss->cpu.running = record.tid;
 	skel->bss->active = 1;
 	if (puts("ready") < 0 || fflush(stdout))
 		err(1, "ready");
 	while (!stop) {
-		__u64 t = now();
+		__u64 t = now(CLOCK_MONOTONIC);
 		if (marks && !window.begin && load(&marks[REQUESTS]) >= after)
 			window.begin = t + delay;
 		if (window.begin && t >= window.begin + length && close_marks(t)) {

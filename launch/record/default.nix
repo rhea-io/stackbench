@@ -4,8 +4,8 @@ let
   inherit (pkgs) lib;
   source = pkgs.lib.fileset.toSource {
     root = ../..;
-    fileset = pkgs.lib.fileset.unions [ ./linux_record.bpf.c ./linux_record.c ./linux_record.h ./test_sequence.c
-      ./stackbench_latency_split.rs ../../deps/latency-record/latency_record.rs ];
+    fileset = pkgs.lib.fileset.unions [ ./linux_record.bpf.c ./linux_record.c ./linux_record.h
+      ./test_sequence.c ./test_softirqs.c ./stackbench_latency_split.rs ../../deps/latency-record/latency_record.rs ];
   };
   recordTools = pkgs.runCommandCC "stackbench-latency-record" {
     nativeBuildInputs = [ pkgs.bpftools pkgs.rustc ];
@@ -20,11 +20,8 @@ let
       -c $dir/linux_record.bpf.c -o linux_record.bpf.o
     bpftool gen skeleton linux_record.bpf.o name linux_record > linux_record.skel.h
     $CC -O2 -Wall -Wextra -Werror -I. $dir/linux_record.c -o $out/bin/stackbench-linux-record -lbpf -lelf -lz
-    printf '\004\0\0\0\024\0\0\0\003\0\0\0GNU\0%020d' 0 > notes
-    sed 's|/sys/kernel/notes|notes|' $dir/linux_record.c > test-linux-record.c
-    $CC -O2 -Wall -Wextra -Werror -I. -I$dir test-linux-record.c -o test-linux-record -lbpf -lelf -lz
-    if ./test-linux-record 1 0 1 unused 2>error; then exit 1; fi
-    grep -F 'unknown kernel build ID 3030303030303030303030303030303030303030' error
+    $CC -O2 -Wall -Wextra -Werror -I. $dir/test_softirqs.c -o test-softirqs -lbpf -lelf -lz
+    ./test-softirqs
 
     $CC -O2 -Wall -Wextra -Werror $dir/test_sequence.c -o test-sequence
     ./test-sequence

@@ -185,7 +185,7 @@ impl<'a> Record<'a> {
                 continue;
             }
             let Some(i) = b"FSRXTKPWMC".iter().position(|&k| k == tag) else { refuse!("unknown block {tag}") };
-            let width = [1, 1, 1, 8, L_PIECE_WORDS, 3, 6, 2, L_MARKS_WORDS, L_COUNTERS_WORDS][i] * 8;
+            let width = [1, 1, 1, 8, L_PIECE_WORDS, 3, 3, 2, L_MARKS_WORDS, L_COUNTERS_WORDS][i] * 8;
             refuse_if!(size % width != 0 || i >= 5 && size != width || tag == b'M' && !bytes.starts_with(b"C\0\0\0") ||
                 tag == b'C' && !bytes.is_empty(), "incomplete or misplaced {} block", tag as char);
             streams[i].extend(data.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())));
@@ -194,7 +194,7 @@ impl<'a> Record<'a> {
         refuse_if!(c.len() != L_COUNTERS_WORDS || m.is_empty() || k.len() < 9 || s.is_empty() || r.is_empty(),
             "incomplete Linux recording");
         let counts = [s.len() as u64, r.len() as u64, (x.len() / 8) as u64];
-        refuse_if!(m[3..6] != counts || m[6..9] != counts || m[9] != (k.len() / 3) as u64 || m[10] != (p.len() / 6) as u64,
+        refuse_if!(m[3..6] != counts || m[6..9] != counts || m[9] != (k.len() / 3) as u64 || m[10] != (p.len() / 3) as u64,
             "incomplete S/R/X/K/P streams");
         refuse_if!(m[12] != (w.len() / 2) as u64, "incomplete W stream");
         refuse_if!(m[11] != 0, "{} recursion misses", m[11]);
@@ -230,20 +230,13 @@ impl<'a> Record<'a> {
         h[COUNTERS_AT + 2 * COUNTER_DATA_FRAMES + 1] = ring[6];
         h[COUNTERS_AT + 2 * COUNTER_RECEIVED + 1] = kernel["rx_packets"];
         let length = (end - start) as i64;
-        let mut record = Record { header: h, f, s, r, x, stops: stop_pairs(w), start, length, window: 0..length, linux: true, kernel,
-            ..Default::default() };
+        let mut record = Record { header: h, f, s, r, x, pairs: p.chunks_exact(3).collect(), stops: stop_pairs(w),
+            start, length, window: 0..length, linux: true, kernel, ..Default::default() };
         let mono = Clocks::new(&record, "CLOCK_MONOTONIC", &pairs, 1_000_000_000);
         refuse_if!(m[0] < c[2] || m[1] > c[3] || m[1] <= m[0].saturating_add(1_000_000_000), "incomplete Linux window");
         record.reading_ns = L_TO.get(c) - L_FROM.get(c);
         record.window = mono.tsc_at(m[0], &mut 0)..mono.tsc_at(m[1], &mut 0);
         record.count_from = mono.tsc_at(m[0] + 1_000_000_000, &mut 0);
-        // Transfer the card read's REALTIME bracket to the TSC bracket of the same sample.
-        for sample in p.chunks_exact_mut(6) {
-            let shift = |ns: u64| (ns.wrapping_sub(sample[4]) as i64 as f64 * hz as f64 / 1e9).round() as i64;
-            let (lo, hi) = (sample[3].wrapping_add_signed(shift(sample[0])), sample[5].wrapping_add_signed(shift(sample[2])));
-            (sample[0], sample[2]) = (lo, hi);
-            record.pairs.push(&sample[..3]);
-        }
         let taken = Taken::decode(&record, c, t.chunks_exact(3).collect(), mono);
         (record, taken)
     }
