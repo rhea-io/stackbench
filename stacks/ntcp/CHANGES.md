@@ -1,6 +1,6 @@
 # Our changes to ntcp
 
-Cargo and the flake pin upstream ntcp at [ddde46b](https://github.com/minhuw/ntcp/commit/ddde46b6beedf006496df4935247bc5a44f3d9cd). Selecting Clang leaves the Rust sources unchanged.
+Cargo and the flake pin upstream ntcp at [95c973d](https://github.com/minhuw/ntcp/commit/95c973de8e744ea10dda6ea19bdc12884b1be489). Selecting Clang leaves the Rust sources unchanged.
 
 | | Change | In `ntcp` | Commit |
 |---|---|:-:|---|
