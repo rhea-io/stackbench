@@ -134,7 +134,7 @@ int BPF_PROG(on_frames, struct list_head *first)
 	for (i = 0, skb = bpf_core_cast(first, struct sk_buff)->next; i < LR_MAX_SKBS && skb != (void *)first;
 	     i++, skb = skb->next) {
 		struct skb_shared_info *shared;
-		__u32 *highest, seq, octets;
+		__u32 seq, octets;
 		__u64 tcp, stamp;
 		__u16 flags, segs;
 		_Bool in_order;
@@ -150,7 +150,7 @@ int BPF_PROG(on_frames, struct list_head *first)
 		__u64 addresses = *(__u64 *)(ip + 12);
 		__u32 slot = (__u16)tcp;
 		struct lr_connection *c = &reached[slot];
-		in_order = seq && seq == c->highest && c->addresses == addresses && c->ports == (__u32)tcp && !(flags & 0x200);
+		in_order = lr_in_order(c, seq) && c->addresses == addresses && c->ports == (__u32)tcp && !(flags & 0x200);
 		if (in_order) {
 			r->ipv4++;
 		} else {
@@ -171,7 +171,7 @@ int BPF_PROG(on_frames, struct list_head *first)
 				slot = (__u16)(tcp + j);
 				c = &reached[slot];
 				if (!c->ports) {
-					*c = (struct lr_connection){ addresses, tcp, seq, 0 };
+					*c = (struct lr_connection){ .addresses = addresses, .ports = tcp, .syn = seq };
 					if (head + 3 - tail > (__u64)ring_mask + 1) {
 						r->lost += 3;
 						break;
@@ -184,11 +184,11 @@ int BPF_PROG(on_frames, struct list_head *first)
 				if (c->ports != (__u32)tcp || c->addresses != addresses) continue;
 				if (!(flags & 0x200) || c->syn == seq) break;
 				c->ports = 1; /* retired: destination port zero */
+				c->has_highest = 0;
 			}
 			if (j == 4) { full = 1; continue; }
-			in_order = seq && seq == c->highest;
+			in_order = lr_in_order(c, seq);
 		}
-		highest = &c->highest;
 		if ((__s32)octets <= 0)
 			continue;
 
@@ -204,26 +204,23 @@ int BPF_PROG(on_frames, struct list_head *first)
 
 		tcp = slot;
 		if (in_order && segs <= 1 && tcp != LR_LONG) {
-			if (head + 1 - tail > (__u64)ring_mask + 1) {
+			if (!lr_frame_fits(c, head + 1 - tail, ring_mask)) {
 				r->lost++;
-				*highest = 0;
 				continue;
 			}
-			*highest = seq += octets;
+			c->highest = seq += octets;
 			e[head++ & ring_mask] = (__u32)stamp | tcp << 32 | (__u64)seq << 48;
 			continue;
 		}
-		if (!*highest || (__s32)(seq + octets - *highest) > 0)
-			*highest = seq + octets;
 		r->long_entries++;
-		if (head + 3 - tail > (__u64)ring_mask + 1) {
+		if (!lr_frame_fits(c, head + 3 - tail, ring_mask)) {
 			r->lost += 3;
-			*highest = 0;
 			continue;
 		}
+		lr_advance(c, seq + octets);
 		e[head++ & ring_mask] = (__u32)stamp | (__u64)LR_LONG << 32 | (__u64)octets << 48;
 		e[head++ & ring_mask] = seq | tcp << 32 | (in_order ? LR_IN_ORDER : 0) | (segs > 1 ? LR_MERGED : 0);
-		e[head++ & ring_mask] = *highest | (segs > 1 ? (__u64)shared->gso_size << 32 | (__u64)segs << 48 : 0);
+		e[head++ & ring_mask] = c->highest | (segs > 1 ? (__u64)shared->gso_size << 32 | (__u64)segs << 48 : 0);
 	}
 	r->skbs += i;
 	if (skb != (void *)first)

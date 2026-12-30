@@ -314,7 +314,8 @@ static int drain(unsigned tag, void *ring, unsigned size, unsigned count,
 	return 1;
 }
 
-/* s_at, r_at, x_at in the server's ntcp_mux_record, followed by requests. */
+/* Word offsets in Masstree's Marks. Only wanted is written by the reader. */
+enum { ON = 0, REQUESTS = 9, WANTED = 16, INVALID_ADMISSION = 32 };
 static const unsigned index_word[] = { 4, 7, 8 }, size[] = { 8, 8, 64 };
 static const unsigned offset[] = { 4096, 528384, 1052672 };
 
@@ -324,14 +325,40 @@ static int drain_marks(void)
 	for (int i = 0; i < 3; i++) {
 		__u64 start = window.emptied[i], *head = &marks[index_word[i]];
 		unsigned count = i == 2 ? 4096 : 65536;
-		if (!window.end)
-			window.made[i] = load(head);
+		window.made[i] = load(head);
 		if (window.made[i] - start < count)
 			any |= drain("SRX"[i], (char *)marks + offset[i], size[i], count, &window.emptied[i], &window.made[i]);
 		if (load(head) - start >= count)
 			errx(1, "%c overrun", "SRX"[i]);
 	}
 	return any;
+}
+
+/* The owner checks wanted between rounds, even when idle (1 ms epoll timeout).
+ * Keep sampling and draining every stream until its final release of on. */
+static int close_marks(__u64 t)
+{
+	static __u64 deadline;
+	if (!deadline) {
+		if (load(&marks[ON]) != 1 || load(&marks[WANTED]) != 1)
+			errx(1, "marks not running at window end");
+		__atomic_store_n(&marks[WANTED], 0, __ATOMIC_RELEASE);
+		deadline = t + 1000000000;
+	}
+	__u64 on = load(&marks[ON]);
+	if (on > 1 || load(&marks[WANTED]))
+		errx(1, "invalid marks state at window end");
+	if (on) {
+		if (t >= deadline)
+			errx(1, "marks owner did not stop within one second");
+		return 0;
+	}
+	window.end = now();
+	if (load(&marks[INVALID_ADMISSION]))
+		errx(1, "invalid send admission");
+	window.requests = load(&marks[REQUESTS]);
+	drain_marks();
+	return 1;
 }
 
 static int pass(void)
@@ -363,15 +390,17 @@ static void finish(void)
 	struct lr_cpu *c = &record.cpu;
 	__u64 deadline = now() + 1000000000;
 	__atomic_store_n(&skel->bss->active, LR_LAST, __ATOMIC_RELEASE);
-	while (load(&skel->bss->active))
+	while (load(&skel->bss->active)) {
+		if (marks && stop)
+			errx(1, "interrupted at window end");
 		if (now() >= deadline)
 			errx(1, "no end of last piece within one second, reschedule begin %llu",
 			     load(&skel->bss->reschedule_begin));
-	record.end = now();
-	if (marks) {
-		snapshot('B');
-		drain_marks();
+		pass();
 	}
+	record.end = now();
+	if (marks)
+		snapshot('B');
 	/* Wait for every program that saw active != 0 to leave its RCU read section. */
 	if (syscall(SYS_membarrier, MEMBARRIER_CMD_GLOBAL, 0, 0))
 		err(1, "global membarrier");
@@ -428,7 +457,7 @@ int main(int argc, char **argv)
 	if (argc >= 6)
 		record.port = number(argv[5], 1, 65535);
 	if (argc == 11) {
-		marks = mmap(NULL, 1314816, PROT_READ, MAP_SHARED, number(argv[6], 0, INT_MAX), 0);
+		marks = mmap(NULL, 1314816, PROT_READ | PROT_WRITE, MAP_SHARED, number(argv[6], 0, INT_MAX), 0);
 		if (marks == MAP_FAILED || atexit(cleanup))
 			err(1, "map marks");
 		after = number(argv[8], 1, UINT_MAX);
@@ -450,7 +479,13 @@ int main(int argc, char **argv)
 	struct lr_clock a = tightest();
 	attach();
 	struct lr_clock b = tightest();
+	if (b.monotonic_ns <= a.monotonic_ns || b.tsc_before <= a.tsc_before ||
+	    b.tsc_before - a.tsc_before > ULLONG_MAX / 100000)
+		errx(1, "invalid TSC calibration");
 	__u64 gap = (b.tsc_before - a.tsc_before) * 100000 / (b.monotonic_ns - a.monotonic_ns);
+	if (!gap)
+		errx(1, "zero stop threshold");
+	window.stop_threshold = gap;
 	out = open(argv[4], O_CREAT | O_EXCL | O_WRONLY, 0644);
 	if (out < 0)
 		err(1, "%s", argv[4]);
@@ -468,13 +503,11 @@ int main(int argc, char **argv)
 		err(1, "ready");
 	while (!stop) {
 		__u64 t = now();
-		if (marks && !window.begin && load(&marks[9]) >= after)
+		if (marks && !window.begin && load(&marks[REQUESTS]) >= after)
 			window.begin = t + delay;
-		if (window.begin && t >= window.begin + length && !stop) {
-			window.end = t;
-			window.requests = load(&marks[9]);
-			for (int i = 0; i < 3; i++)
-				window.made[i] = load(&marks[index_word[i]]);
+		if (window.begin && t >= window.begin + length && close_marks(t)) {
+			if (faccessat(thread, "stat", F_OK, 0))
+				err(1, "%s/stat at window end", path);
 			break;
 		}
 		if (t - last >= 50000000) {
@@ -498,14 +531,16 @@ int main(int argc, char **argv)
 			prev = next;
 		}
 	}
-	if (marks && !window.end)
+	if (marks && (stop || !window.end))
 		errx(1, "stopped before the end");
 	finish();
-	pending = NULL;
 	if (close(out)) {
 		int error = errno;
-		unlink(argv[4]);
+		if (!pending) unlink(argv[4]);
 		errx(1, "close: %s", strerror(error));
 	}
+	if (marks && stop)
+		errx(1, "interrupted at window end");
+	pending = NULL;
 	return 0;
 }

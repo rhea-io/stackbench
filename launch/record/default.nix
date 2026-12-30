@@ -4,7 +4,7 @@ let
   inherit (pkgs) lib;
   source = pkgs.lib.fileset.toSource {
     root = ../..;
-    fileset = pkgs.lib.fileset.unions [ ./linux_record.bpf.c ./linux_record.c ./linux_record.h ./test_kstat.c
+    fileset = pkgs.lib.fileset.unions [ ./linux_record.bpf.c ./linux_record.c ./linux_record.h ./test_kstat.c ./test_sequence.c
       ./stackbench_latency_split.rs ../../deps/latency-record/latency_record.rs ];
   };
   recordTools = pkgs.runCommandCC "stackbench-latency-record" {
@@ -25,6 +25,9 @@ let
     $CC -O2 -Wall -Wextra -Werror -I. -I$dir test-linux-record.c -o test-linux-record -lbpf -lelf -lz
     if ./test-linux-record 1 0 1 unused 2>error; then exit 1; fi
     grep -F 'unknown kernel build ID 3030303030303030303030303030303030303030' error
+
+    $CC -O2 -Wall -Wextra -Werror $dir/test_sequence.c -o test-sequence
+    ./test-sequence
 
     $CC -O2 -Wall -Wextra -Werror -I. $dir/test_kstat.c -o test-kstat -lbpf -lelf -lz
     ./test-kstat qualified

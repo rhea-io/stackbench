@@ -33,7 +33,30 @@
 struct lr_connection {
 	unsigned long long addresses;
 	unsigned int ports, syn, highest;
+	unsigned char has_highest;	/* zero is a valid next sequence number */
 } __attribute__((aligned(32)));
+
+static inline int lr_in_order(const struct lr_connection *c, unsigned int seq)
+{
+	return c->has_highest && seq == c->highest;
+}
+
+static inline void lr_advance(struct lr_connection *c, unsigned int end)
+{
+	if (!c->has_highest || (int)(end - c->highest) > 0) {
+		c->highest = end;
+		c->has_highest = 1;
+	}
+}
+
+/* After a lost frame the next entry must give the full sequence number. */
+static inline int lr_frame_fits(struct lr_connection *c, unsigned long long words, unsigned int mask)
+{
+	if (words <= (unsigned long long)mask + 1)
+		return 1;
+	c->has_highest = 0;
+	return 0;
+}
 
 /* One CPU's ring of F. head and tail count words and never wrap (64 bits). */
 struct lr_ring {
@@ -119,10 +142,11 @@ struct lr_clock {
  * W (two words per block): begin TSC, end TSC of a gap of at least 100 us in the reader spin.
  * A before ready, B after end: one block per file, absolute path, NUL, then raw text to the block end.
  * M (one lr_marks before C): begin, end (CLOCK_MONOTONIC ns, score from begin + 1 s), requests since startup
- * excluding handshakes, made S/R/X, emptied S/R/X, K count, P count, total recursion misses, W count. */
+ * excluding handshakes, made S/R/X, emptied S/R/X, K count, P count, total recursion misses, W count,
+ * W threshold in TSC cycles. */
 struct lr_marks {
 	unsigned long long begin, end, requests, made[3], emptied[3];
-	unsigned long long clocks, pairs, recursion_misses, stops;
+	unsigned long long clocks, pairs, recursion_misses, stops, stop_threshold;
 };
 
 struct lr_counters {

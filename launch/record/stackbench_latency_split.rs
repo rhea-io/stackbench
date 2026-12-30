@@ -93,7 +93,7 @@ struct Record<'a> {
     conn_start: Vec<&'a [u64]>,
     conn_end: Vec<&'a [u64]>,
     pairs: Vec<&'a [u64]>,
-    stops: Vec<&'a [u64]>,
+    stops: Vec<[u64; 2]>,
     start: u64, // the recording's full TSC, origin of every other time
     length: i64,
     count_from: i64,
@@ -152,7 +152,7 @@ impl<'a> Record<'a> {
             conn_start: rows(SECTION_CONN_START),
             conn_end: rows(SECTION_CONN_END),
             pairs: rows(SECTION_PAIRS),
-            stops: rows(SECTION_STOPS),
+            stops: at[SECTION_STOPS].as_chunks::<2>().0.to_vec(),
             start,
             length: H_WINDOW_END.get(header).wrapping_sub(start) as i64,
             count_from: H_COUNT_FROM.get(header).wrapping_sub(start) as i64,
@@ -180,12 +180,17 @@ impl<'a> Record<'a> {
             }
             let Some(i) = b"FSRXTKPWMC".iter().position(|&k| k == tag) else { refuse!("unknown block {tag}") };
             let width = [1, 1, 1, 8, L_PIECE_WORDS, 3, 6, 2, L_MARKS_WORDS, L_COUNTERS_WORDS][i] * 8;
-            refuse_if!(size % width != 0 || i >= 5 && size != width || tag == b'C' && !bytes.is_empty(),
-                "incomplete or misplaced {} block", tag as char);
+            if tag == b'M' {
+                // The original M ended with the W count. Both formats have exactly one M just before C.
+                refuse_if!(size != width && size != 13 * 8 || !bytes.starts_with(b"C\0\0\0"), "incomplete or misplaced M block");
+            } else {
+                refuse_if!(size % width != 0 || i >= 5 && size != width || tag == b'C' && !bytes.is_empty(),
+                    "incomplete or misplaced {} block", tag as char);
+            }
             streams[i].extend(data.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())));
         }
         let [f, s, r, x, t, k, p, w, m, c, h] = streams;
-        refuse_if!(c.len() != L_COUNTERS_WORDS || m.len() != L_MARKS_WORDS || k.len() < 9 || s.is_empty() || r.is_empty(),
+        refuse_if!(c.len() != L_COUNTERS_WORDS || m.is_empty() || k.len() < 9 || s.is_empty() || r.is_empty(),
             "incomplete Linux recording");
         let counts = [s.len() as u64, r.len() as u64, (x.len() / 8) as u64];
         refuse_if!(m[3..6] != counts || m[6..9] != counts || m[9] != (k.len() / 3) as u64 || m[10] != (p.len() / 6) as u64,
@@ -206,7 +211,16 @@ impl<'a> Record<'a> {
         h.resize(HEADER_BYTES as usize / 8, 0);
         h[H_SERVER_CPU.0] = H_SERVER_CPU.put(cpu) | H_SERVER_THREAD.put(tid);
         h[H_TSC_HZ.0] = hz;
-        h[H_STOP_THRESHOLD.0] = hz / 10_000; // 100 us
+        // The reader calibrated 100 us separately across attach(). In old files its threshold is unknown,
+        // but it cannot have exceeded the shortest gap it wrote. Allow the usual 0.1 % between calibrations.
+        let nominal = hz / 10_000;
+        let stops = w.as_chunks::<2>().0;
+        let threshold = if m.len() == L_MARKS_WORDS { L_STOP_THRESHOLD.get(m) } else {
+            stops.iter().filter_map(|[a, b]| b.checked_sub(*a)).fold(nominal, u64::min)
+        };
+        refuse_if!(threshold == 0 || too_far(threshold, nominal, nominal),
+            "invalid Linux stop threshold {threshold} cycles for a TSC of {hz} Hz");
+        h[H_STOP_THRESHOLD.0] = threshold;
         h[H_CARD_HZ.0] = 1_000_000_000;
         h[H_WINDOW_END.0] = end;
         h[H_PLACE_END.0] = f.len() as u64;
@@ -215,12 +229,12 @@ impl<'a> Record<'a> {
         kernel.insert("skbs", ring[3]);
         let x: Vec<_> = x.chunks_exact(8).collect();
         let opened = x.iter().filter(|e| X_KIND.get(e) == KIND_OPENED).count() as u64;
-        h[COUNTERS_AT + 2 * COUNTER_REQUESTS + 1] = m[2] + opened;
+        h[COUNTERS_AT + 2 * COUNTER_REQUESTS + 1] = m[2].checked_add(opened)
+            .unwrap_or_else(|| refuse!("request count in M overflows with the handshakes"));
         h[COUNTERS_AT + 2 * COUNTER_DATA_FRAMES + 1] = ring[6];
         h[COUNTERS_AT + 2 * COUNTER_RECEIVED + 1] = kernel["rx_packets"];
         let length = (end - start) as i64;
-        let stops = w.chunks_exact(2).collect();
-        let mut record = Record { header: h, f, s, r, x, stops, start, length, window: 0..length, linux: true, kernel,
+        let mut record = Record { header: h, f, s, r, x, stops: stops.to_vec(), start, length, window: 0..length, linux: true, kernel,
             ..Default::default() };
         let mono = Clocks::new(&record, "CLOCK_MONOTONIC", &pairs, 1_000_000_000);
         refuse_if!(m[0] < c[2] || m[1] > c[3] || m[1] <= m[0].saturating_add(1_000_000_000), "incomplete Linux window");
@@ -311,6 +325,78 @@ impl<'a> Record<'a> {
         let share = self.on_cpu_share();
         refuse_if!(share < ON_CPU_LEAST, "by the kernel's count the server's thread ran for {:.1} % of the window: the wrong \
             thread, or the kernel doesn't count", share * 100.0);
+    }
+
+    fn streams(&self) -> [Stream<'a>; 2] {
+        let mut streams = [
+            Stream { words: self.s, raw: self.raw[0], name: "S", tsc: S_TSC, before: X_SERVED, next: 0, x: 0, time: 0 },
+            Stream { words: self.r, raw: self.raw[1], name: "R", tsc: R_TSC, before: X_ROUNDS, next: 0, x: 0, time: 0 },
+        ];
+        for stream in &mut streams { stream.unwrap(self) }
+        streams
+    }
+
+    /// Merge the server's clock reads in TSC order, with the same full-time anchors as lay_out().
+    fn linux_reads(&self) -> impl Iterator<Item = u64> + '_ {
+        let [mut s, mut r] = self.streams();
+        let mut rare = self.x.iter().enumerate().peekable();
+        let mut freeing_end = None;
+        std::iter::from_fn(move || {
+            if let Some(t) = freeing_end.take() { return Some(t) }
+            let next = s.time.min(r.time);
+            if let Some((i, &x)) = rare.next_if(|(_, x)| self.since_start(X_TSC.get(x)) <= next) {
+                refuse_if!(X_SERVED.get(x) != s.next as u64 || X_ROUNDS.get(x) != r.next as u64,
+                    "rare entry {i} disagrees with the order of requests and sends");
+                let t = X_TSC.get(x);
+                refuse_if!(X_KIND.get(x) == KIND_TIME && self.since_start(t) != next,
+                    "full time at rare entry {i} doesn't match the next S or R");
+                if X_KIND.get(x) == KIND_FREEING {
+                    let end = X_A.get(x);
+                    refuse_if!(self.since_start(end) > next || rare.peek().is_some_and(|(_, x)| X_TSC.get(x) < end),
+                        "freeing at rare entry {i} overlaps the next entry");
+                    freeing_end = Some(end);
+                }
+                return Some(t);
+            }
+            if next == NEVER { return None }
+            refuse_if!(next > self.length, "an entry {} cycles after the window's end", next - self.length);
+            let stream = if s.time < r.time { &mut s } else { &mut r };
+            stream.next += 1;
+            stream.unwrap(self);
+            Some(self.start + next as u64)
+        })
+    }
+
+    fn check_stops(&mut self) {
+        let least = H_STOP_THRESHOLD.get(self.header);
+        for (i, &[begin, end]) in self.stops.iter().enumerate() {
+            refuse_if!(end <= begin || i > 0 && begin < self.stops[i - 1][1],
+                "stop {i} of the machine ends before it begins or overlaps the one before it");
+            refuse_if!(end - begin < least, "stop {i} is shorter than the watcher's threshold");
+        }
+        if !self.linux || self.stops.is_empty() { return }
+
+        // W measures the reader alone. As in ntcp, keep only the longest stretch without a server
+        // clock read in each gap (later on ties). Both streams advance once, regardless of gap count.
+        let mut gaps = std::mem::take(&mut self.stops);
+        let mut reads = self.linux_reads().peekable();
+        gaps.retain_mut(|gap| {
+            let mut from = gap[0].max(self.start);
+            let end = gap[1].min(H_WINDOW_END.get(self.header));
+            if from >= end || end - from < least { return false }
+            let mut longest = (0, 0);
+            while let Some(t) = reads.next_if(|&t| t < end) {
+                if t > from {
+                    longest = longest.max((t - from, from));
+                    from = t;
+                }
+            }
+            let (length, start) = longest.max((end - from, from));
+            *gap = [start, start + length];
+            length >= least
+        });
+        reads.for_each(drop); // check the stream order even after the last gap
+        self.stops = gaps;
     }
 
     fn check_rare_entries(&self) {
@@ -662,6 +748,7 @@ struct Split<'a> {
     piece_what: Vec<u32>,  // kind, PIECE_LAST, owner
     round_frame: Vec<u32>, // rounds: first frame (and one more: all frames), first piece, time without stops
     round_piece: Vec<u32>,
+    round_end: Vec<u32>, // Linux: one past the last piece actually emitted, even when a stop covers the tail
     round_net: Vec<u32>,
     last_round: u32,
     frame_arrival: Vec<i64>, // frames with data: arrival, round
@@ -688,8 +775,8 @@ struct Split<'a> {
     held: Vec<u32>,
     held_open: u32,
 
-    // Places in the order of arrival: each frame, then the requests whose arrival is the frame's. From 1; requests
-    // that came before the window are first.
+    // Places in arrival order, from 1. Linux keeps frames and requests in separate ranges of the same tree
+    // so it can distinguish later work by interrupt from later turns. ntcp interleaves them.
     frame_order: Vec<u32>,
     request_order: Vec<u32>,
     tree: Vec<u64>, // work done so far, by the place of the frame or request it was for
@@ -739,7 +826,8 @@ const L_SOFTIRQ: u64 = 3; // in a thread's time
 const L_RESCHED: u64 = 4; // reschedule IPI, outside the generic IRQ count
 const L_IDLE: u64 = 5;
 const L_COUNTERS_WORDS: usize = 8243;
-const L_MARKS_WORDS: usize = 13;
+const L_MARKS_WORDS: usize = 14;
+const L_STOP_THRESHOLD: Field = Field(13, 0, 64);
 const L_RING_WORDS: usize = 32;
 const L_TID: Field = Field(0, 0, 32);
 const L_CPU: Field = Field(0, 32, 32);
@@ -878,17 +966,13 @@ impl Taken {
 fn lay_out_cuts(record: &Record, taken: &[Cut]) -> Vec<Cut> {
     let mut edges = Vec::new();
     let mut claim = |begin: i64, end: i64, kind: usize| {
-        edges.extend([(begin.clamp(0, record.length), kind, 1), (end.clamp(0, record.length), kind, -1)]);
+        let (a, b) = (begin.clamp(0, record.length), end.clamp(0, record.length));
+        if a < b { edges.extend([(a, kind, 1), (b, kind, -1)]) }
     };
-    for (i, &stop) in record.stops.iter().enumerate() {
-        let (begin, end) = (STOP_BEGIN.get(stop), STOP_END.get(stop));
-        refuse_if!(end <= begin || i > 0 && begin < STOP_END.get(record.stops[i - 1]),
-            "stop {i} of the machine ends before it begins or overlaps the one before it");
-        refuse_if!(end - begin < H_STOP_THRESHOLD.get(record.header), "stop {i} is shorter than the watcher's threshold");
-        claim(record.since_start(begin), record.since_start(end), STOPPED);
+    for stop in &record.stops {
+        claim(record.since_start(STOP_BEGIN.get(stop)), record.since_start(STOP_END.get(stop)), STOPPED);
     }
     for (i, piece) in taken.iter().enumerate() {
-        if record.linux && piece.begin >= piece.end { continue }
         claim(piece.begin, piece.end, if record.linux { i + 1 } else { piece.kind });
     }
     edges.sort_unstable();
@@ -1033,7 +1117,8 @@ enum Doing {
 impl<'a> Split<'a> {
     fn new(record: Record<'a>, clocks: Clocks, taken: Option<Taken>, with_details: bool) -> Self {
         let (nf, ns, nr) = (record.f.len(), record.s.len(), record.r.len());
-        let nr = if record.linux { taken.as_ref().unwrap().rounds.len() } else { nr };
+        let linux = record.linux;
+        let nr = if linux { taken.as_ref().unwrap().rounds.len() } else { nr };
         let cuts = lay_out_cuts(&record, taken.as_ref().map_or(&[], |taken| &taken.pieces));
         let pieces = ns + nr + 3 * record.x.len() + 3 * cuts.len() + 16;
         let open = || Open { map: vec![NONE; 1 << 16], x: 0, next: record.conn_start.len() as u32 };
@@ -1076,6 +1161,7 @@ impl<'a> Split<'a> {
             piece_what: Vec::with_capacity(pieces),
             round_frame: vec![0; nr + 1],
             round_piece: vec![0; nr],
+            round_end: vec![0; if linux { nr } else { 0 }],
             round_net: vec![0; nr],
             last_round: NONE,
             frame_arrival: Vec::with_capacity(nf),
@@ -1137,10 +1223,7 @@ impl<'a> Split<'a> {
                     what = (ROUND as u32) << KIND_SHIFT | round as u32;
                     if self.round_net[round] == 0 { self.round_piece[round] = self.pieces() as u32 }
                     self.round_net[round] += cycles(to - begin);
-                    // A stop can cover the end of the round. Mark the last piece that actually ran.
-                    let finish = self.taken.as_ref().unwrap().rounds[round].1;
-                    if to == cut.end && self.cuts[self.cut_at + 1..].iter().take_while(|c| c.begin < finish)
-                        .all(|c| c.kind != cut.kind) { what |= PIECE_LAST }
+                    self.round_end[round] = self.pieces() as u32 + 1;
                 }
                 Some(cut) if cut.begin <= begin => (what, to) = ((cut.kind as u32) << KIND_SHIFT, cut.end.min(end)),
                 Some(cut) => to = cut.begin.min(end),
@@ -1458,9 +1541,7 @@ impl<'a> Split<'a> {
 
     fn lay_out(&mut self) {
         let (s, r, length) = (self.record.s, self.record.r, self.record.length);
-        let [s_raw, r_raw] = self.record.raw;
-        let mut requests = Stream { words: s, raw: s_raw, name: "S", tsc: S_TSC, before: X_SERVED, next: 0, x: 0, time: 0 };
-        let mut rounds = Stream { words: r, raw: r_raw, name: "R", tsc: R_TSC, before: X_ROUNDS, next: 0, x: 0, time: 0 };
+        let [mut requests, mut rounds] = self.record.streams();
         let (mut x_timed, mut x_end, mut at_word, mut round_words) = (0, 0, 0, 0);
         let mut doing = Doing::Start;
         let mut turn: Option<usize> = None; // the connection of a request's turn, or whose kept answers an empty one writes
@@ -1468,8 +1549,6 @@ impl<'a> Split<'a> {
         let (mut owner, mut since, mut began) = (0, 0, 0);
         let mut net = 0; // of the turn or round under way
 
-        requests.unwrap(&self.record);
-        rounds.unwrap(&self.record);
         let linux = self.record.linux;
         if linux {
             for round in 0..self.round_net.len() {
@@ -1696,9 +1775,15 @@ impl<'a> Split<'a> {
 
     fn check_positions(&mut self) {
         if self.record.linux {
-            // A stop may cover the entire receive, leaving no piece to mark its position.
-            for (r, &(_, end)) in self.taken.as_ref().unwrap().rounds.iter().enumerate() {
-                if self.round_net[r] == 0 { self.round_piece[r] = self.piece_start.partition_point(|&t| t < end) as u32 }
+            // Only a receive covered entirely by a stop has no emitted piece to mark its position.
+            let rounds = std::mem::take(&mut self.taken.as_mut().unwrap().rounds);
+            for (r, (_, end)) in rounds.into_iter().enumerate() {
+                if self.round_net[r] == 0 {
+                    self.round_piece[r] = self.piece_start.partition_point(|&t| t < end) as u32;
+                    self.round_end[r] = self.round_piece[r];
+                } else {
+                    self.piece_what[self.round_end[r] as usize - 1] |= PIECE_LAST;
+                }
             }
             let rx = &self.taken.as_ref().unwrap().net_rx;
             for (&p, hand) in self.written_piece.iter().zip(&mut self.handed_piece) {
@@ -1791,7 +1876,8 @@ impl Split<'_> {
         assert!(sorted.is_sorted_by_key(by_arrival), "arrivals aren't in order");
 
         let requests = self.record.s.len();
-        let (mut frame_order, mut request_order, mut seen, mut place) = (vec![0; n], vec![0; requests], vec![0; n], 0);
+        let mut place = if self.record.linux { n as u32 } else { 0 };
+        let (mut frame_order, mut request_order, mut seen) = (vec![0; n], vec![0; requests], vec![0; n]);
         for request in 0..requests {
             if let Some(frame) = self.arrival_frame(request) {
                 seen[frame] += 1;
@@ -1806,7 +1892,7 @@ impl Split<'_> {
         let window = from..from + (bins * hz).div_ceil(100_000) as i64;
         let eligible = |f: usize| window.contains(&arrival[f]) && (!self.record.linux || !self.bounded_frame[f]);
         let (mut last, mut count, mut total, mut squares, mut frames) = (0, 0u128, 0u128, 0u128, 0usize);
-        for frame in sorted {
+        for &frame in &sorted {
             if eligible(frame as usize) {
                 let (b, hits) = (bin(arrival[frame as usize]), seen[frame as usize] as u128);
                 if b != last { squares += count * count; count = 0; last = b; }
@@ -1814,7 +1900,7 @@ impl Split<'_> {
                 total += hits;
                 frames += 1;
             }
-            place += 1;
+            if !self.record.linux { place += 1 }
             frame_order[frame as usize] = place;
             place += std::mem::take(&mut seen[frame as usize]);
         }
@@ -1825,6 +1911,10 @@ impl Split<'_> {
             }
         }
         squares += count * count;
+        if self.record.linux {
+            for (i, &frame) in sorted.iter().enumerate() { frame_order[frame as usize] = i as u32 + 1 }
+        }
+        drop(sorted);
         self.arrival_variance_over_mean = (total > 0).then(|| (bins * squares - total * total) as f64 / (bins * total) as f64);
         for s in &self.specials { seen[s.frame as usize] -= 1 }
         for &f in &self.own_frames { seen[f as usize] += 1 }
@@ -1985,19 +2075,30 @@ impl Split<'_> {
         (self.kind(q) == ROUND && self.round_piece[self.owner(q)] as usize <= p).then(|| self.owner(q))
     }
 
-    /// Work for later requests that was done from `from` until `to` (in piece `last`).
-    fn later_work_between(&self, order: u32, from: i64, to: i64, last: usize) -> i64 {
-        let mut sum = 0;
+    /// Linux may have only a prefix of this receive before the answer leaves.
+    fn round_before(&self, r: usize, end: usize) -> i64 {
+        if !self.record.linux || self.round_end[r] as usize <= end { return self.round_net[r] as i64 }
+        let start = self.round_piece[r] as usize;
+        if start >= end { return 0 }
+        self.sums_at(end, self.piece_start[end]).by[ROUND] - self.sums_at(start, self.piece_start[start]).by[ROUND]
+    }
+
+    fn later_frames(&self, round: usize, order: u32) -> i64 {
+        self.data_frames_of(round).filter(|&f| self.frame_order[f] > order).count() as i64
+    }
+
+    /// Later turns and receives from `from` until `to` (in piece `last`), as entered in the tree.
+    fn later_work_between(&self, order: u32, frame_order: u32, from: i64, to: i64, last: usize) -> (i64, i64) {
+        let (mut turns, mut frames) = (0, 0);
         for p in self.find_piece(from, last)..=last.min(self.pieces() - 1) {
             if self.kind(p) == TURN && self.request_order[self.owner(p)] > order {
-                sum += (self.piece_start[p + 1].min(to) - self.piece_start[p].max(from)).max(0) << FRACTION;
+                turns += (self.piece_start[p + 1].min(to) - self.piece_start[p].max(from)).max(0) << FRACTION;
             }
             if let Some(round) = self.ended_round(p).filter(|_| self.piece_start[p + 1] <= to) {
-                let later = self.data_frames_of(round).filter(|&f| self.frame_order[f] > order).count();
-                sum += later as i64 * self.share_of(round);
+                frames += self.later_frames(round, frame_order) * self.share_of(round);
             }
         }
-        sum
+        (turns, frames)
     }
 
     /// The parts of `request`, whose answer was written where the pieces summed up in `now` end, before piece `written`,
@@ -2021,43 +2122,82 @@ impl Split<'_> {
         let then = self.sums_at(p, from);
         let mut by: [i64; KINDS] = std::array::from_fn(|kind| now.by[kind] - then.by[kind]);
 
+        let linux = self.record.linux;
+        let end = self.piece_start[handed];
+        let left = if handed == written { *now } else { self.sums_at(handed, end) };
+        let through = |piece: usize| self.round_end.partition_point(|&last| last as usize <= piece);
+        let first = through(p);
+        let under_way = if linux {
+            (first < self.round_piece.len() && self.round_piece[first] as usize <= p).then_some(first)
+        } else {
+            // A stop until the end of the round that took the frame can leave no piece to tell.
+            (round_piece <= p).then_some(round).or_else(|| self.round_at(p))
+        };
+        let rounds = own.iter().map(|&f| self.frame_round[f as usize] as usize);
+        let own_round = |r: usize| rounds.clone().any(|round| round == r);
+        let coming = |r: &usize| under_way == Some(*r) || self.round_piece[*r] as usize > p;
+        let share = |r| {
+            let frames = self.frames_of(r) as i64;
+            if frames == 0 { 0 } else { (self.round_before(r, handed) << FRACTION) / frames }
+        };
+        let mut receive = 0;
         let mut later = self.work_behind(order) as i64;
+        let mut interrupt = 0;
+        let frame_order = if linux { self.frame_order[frame as usize] } else { order };
+        if linux {
+            // All turns follow the frame range in the tree. Only PIECE_LAST enters a receive there.
+            interrupt = self.work_behind(frame_order) as i64 - (now.by[TURN] << FRACTION);
+            // A stop can leave the last completed receive with frames stamped after this arrival.
+            // Its shares are already in the tree but none of its work is in this request's life.
+            let before = if arrival == from { first } else { through(self.find_piece(arrival, p)) };
+            if let Some(r) = before.checked_sub(1) {
+                interrupt -= self.later_frames(r, frame_order) * self.share_of(r);
+            }
+            // The prefix through the write is already in by[ROUND]. Add only the running suffix.
+            // Hand-off is immediate or at the next NET_RX, so at most one receive still needs its shares.
+            by[ROUND] += left.by[ROUND] - now.by[ROUND];
+            let r = through(written);
+            if r < self.round_piece.len() && (self.round_piece[r] as usize) < handed {
+                interrupt += self.later_frames(r, frame_order) * share(r);
+            }
+        }
         if from > arrival {
-            later -= self.later_work_between(order, arrival, from, p);
+            let (turns, frames) = self.later_work_between(order, frame_order, arrival, from, p);
+            later -= turns;
+            if linux { interrupt -= frames } else { later -= frames }
+        }
+        let mut previous = None;
+        for r in rounds.clone().filter(coming) {
+            let part = share(r);
+            receive += part;
+            // In a receive that also brought our own octets, later frames count as batching.
+            if linux && previous != Some(r) {
+                let behind = self.later_frames(r, frame_order) * part;
+                interrupt -= behind;
+                later += behind;
+                previous = Some(r);
+            }
         }
         let mut no_data = now.no_data - then.no_data;
-        // A frame arrives before the end of the round that takes it, so that one is under way, if it had begun; a stop until
-        // its end leaves none of its pieces behind the arrival to tell.
-        let under_way = (round_piece <= p).then_some(round).or_else(|| self.round_at(p));
-        let rounds = own.iter().map(|&f| self.frame_round[f as usize] as usize);
-        let coming = |round: &usize| under_way == Some(*round) || self.round_piece[*round] as usize > p;
-        let mut receive: i64 = rounds.filter(coming).map(|round| self.share_of(round)).sum();
         let own_turn = (self.request_net[request] as i64) << FRACTION;
-        let mut earlier = ((by[TURN] + by[ROUND]) << FRACTION) - own_turn - receive - no_data - later;
-
-        let own_round = |r: usize| own.iter().any(|&f| self.frame_round[f as usize] as usize == r);
-        let mut interrupt = 0;
+        let mut earlier = ((by[TURN] + by[ROUND]) << FRACTION) - own_turn - receive - no_data - later - interrupt;
         if let Some(round) = under_way {
             // It came while this round ran, and what the round had done by then isn't in its life. That was work for the
             // frames that were there already, those without data among them; only if the division by K makes these too
             // small for it, for the others as well.
-            let mut gone = from - self.piece_start[p];
-            if self.kind(p) != ROUND {
-                gone = 0;
-            }
-            let done = (self.round_piece[round] as usize..p).filter(|&q| self.kind(q) == ROUND);
-            gone += done.map(|q| self.length(q)).sum::<i64>();
-            gone <<= FRACTION;
-            let (share, frames) = (self.share_of(round), self.frames_of(round) as i64);
+            let first = self.round_piece[round] as usize;
+            let gone = (then.by[ROUND] - self.sums_at(first, self.piece_start[first]).by[ROUND]) << FRACTION;
+            let (work, frames) = (self.round_before(round, handed) << FRACTION, self.frames_of(round) as i64);
+            let share = share(round);
             let (mut there, mut coming) = ([0; 4], [0; 4]); // for earlier, later, no data, own: as in `taken_off`
             for f in self.data_frames_of(round) {
-                let whose = if own.contains(&(f as u32)) { 3 } else { (self.frame_order[f] > order) as usize };
+                let whose = if own.contains(&(f as u32)) { 3 } else { (self.frame_order[f] > frame_order) as usize };
                 let part = if self.frame_arrival[f] < from { &mut there } else { &mut coming };
                 part[whose] += share;
             }
             there[2] = share * (frames - self.data_frames_of(round).len() as i64);
             // What the division by K leaves over is counted with the earlier ones.
-            there[0] += ((self.round_net[round] as i64) << FRACTION) - share * frames;
+            there[0] += work - share * frames;
             let mut taken_off = [0; 4];
             let rest = take_off(gone, there, &mut taken_off);
             assert!(take_off(rest, coming, &mut taken_off) == 0, "round {round} did more than it did");
@@ -2068,18 +2208,6 @@ impl Split<'_> {
             receive -= taken_off[3];
         }
 
-        if self.record.linux {
-            // The tree counts all later work. Only later frames in other receives move out of batching.
-            let ends = &self.taken.as_ref().unwrap().rounds;
-            let through = |t| ends.partition_point(|&(_, end)| end <= t);
-            for r in through(from)..through(self.piece_start[handed]) {
-                if own_round(r) { continue }
-                let behind = self.data_frames_of(r).filter(|&f| self.frame_order[f] > order).count() as i64 * self.share_of(r);
-                interrupt += behind;
-                if ends[r].1 <= self.piece_start[written] { later -= behind }
-                else { earlier += ((self.round_net[r] as i64) << FRACTION) - behind; }
-            }
-        }
         // Before the round that took it, an empty round saw nothing.
         let mut missed = 0;
         if by[EMPTY] != 0 && round_piece > p {
@@ -2088,10 +2216,8 @@ impl Split<'_> {
         let poll = by[IDLE] + by[ASLEEP] + missed;
         let mut system = by[SYSTEM] + by[EMPTY] + by[IRQ_SYSTEM] - missed;
         // While the answer waits for a batch, Linux interrupts still count for the work they do.
-        let end = self.piece_start[handed];
         let (mut batch, mut idle) = (0, 0);
         if handed != written {
-            let left = self.sums_at(handed, end);
             for kind in 0..KINDS {
                 let to = match kind {
                     IRQ_SYSTEM => &mut system,
@@ -2294,7 +2420,7 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: Opti
         ("flush_remainder", record.flush_remainder as f64),
         ("partial_bursts", H_PARTIAL_BURSTS.get(record.header) as f64),
         ("machine_stops", record.stops.len() as f64),
-        ("machine_stop_threshold_ns", if record.linux { 100_000.0 } else { H_STOP_THRESHOLD.get(record.header) as f64 * ns }),
+        ("machine_stop_threshold_ns", H_STOP_THRESHOLD.get(record.header) as f64 * ns),
         ("clock_pairs", record.pairs.len() as f64),
         ("clock_pair_half_width_max_ns", clocks.tolerance * ns),
         ("clock_pair_off_its_neighbours_max_ns", clocks.residual * ns),
@@ -2416,7 +2542,7 @@ fn main() {
     let read = |path: &str| fs::read(path).unwrap_or_else(|error| fail!("{path}: {error}"));
     let bytes = read(record_path);
     let (words, mut streams, mut unpacked);
-    let (record, taken) = if bytes.get(..4).is_some_and(|tag| matches!(tag, b"A\0\0\0" | b"K\0\0\0")) {
+    let (mut record, taken) = if bytes.get(..4).is_some_and(|tag| matches!(tag, b"A\0\0\0" | b"K\0\0\0")) {
         streams = Default::default();
         let (record, taken) = Record::linux(&bytes, &mut streams);
         drop(bytes);
@@ -2434,6 +2560,7 @@ fn main() {
         (record, taken)
     };
     record.check_rare_entries();
+    record.check_stops();
     let clocks = Clocks::new(&record, "the card's clock", &record.pairs, H_CARD_HZ.get(record.header));
     let columns = &PARTS[..PARTS.len() - !record.linux as usize];
     let mut split = Split::new(record, clocks, taken, requests_path.is_some());
