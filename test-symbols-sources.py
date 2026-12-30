@@ -26,18 +26,42 @@ class Tests(unittest.TestCase):
         self.elf = self.root / "runtime/bin/app"
         self.elf.parent.mkdir(parents=True)
         (self.twin / "bin").mkdir()
-        (self.twin / "bin/app").symlink_to(self.elf)
+        (self.twin / "lib").mkdir()
         self.runtime = self.root / "runtime-paths"
         self.runtime.write_text(f"{self.elf.parent.parent}\n")
         self.identity = self.root / "identity"
-        self.row = f"same bin/app /measured/bin/app {self.elf} .text=abc lines=100.0%\n"
+        self.program = self.program_row("app")
+        self.measured, self.sync, self.librow = self.library("libevalsync.so")
+        self.link = self.twin / "lib" / self.sync.name
+        self.link.symlink_to(self.sync)
+        self.row = self.program + self.librow
         self.identity.write_text(self.row)
         self.moves = self.root / "moves"
         self.moves.touch()
 
-    def compile(self, *flags, output=None):
+    def compile(self, *flags, output=None, source=None):
         subprocess.run(["cc", *flags, "-fdebug-prefix-map=" + str(self.c.parent) + "=/build/source",
-                        self.c, "-o", output or self.elf], check=True)
+                        source or self.c, "-o", output or self.elf], check=True)
+
+    def program_row(self, name):
+        elf = self.elf.with_name(name)
+        (self.twin / "bin" / name).symlink_to(elf)
+        return f"same bin/{name} /measured/bin/{name} {elf} .text=abc lines=100.0%\n"
+
+    def library(self, name):
+        source = self.c.with_name("lib.c")
+        source.write_text("int f(void) { return 0; }\n")
+        debug = self.root / "runtime/shifted/lib" / name
+        measured = self.root / "measured/lib" / name
+        for path in (debug, measured):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        self.compile("-g", "-shared", "-fPIC", f"-Wl,-soname,{name}", source=source, output=debug)
+        measured.write_bytes(debug.read_bytes())
+        return measured, debug, f"same {name} {measured} {debug} .text=abc lines=100.0%\n"
+
+    def compared(self, report):
+        self.identity.write_text(report)
+        return sources["compared"](self.twin, self.identity, self.runtime)
 
     def check(self, error=None):
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
@@ -195,6 +219,77 @@ class Tests(unittest.TestCase):
         self.compile("-g")
         self.check("no source lines")
 
+    def test_library_link(self):
+        self.compile("-g")
+        self.assertEqual(self.compared(self.row), [self.elf, self.sync])
+        ordinary = self.root / "runtime/ordinary/lib" / self.sync.name
+        ordinary.parent.mkdir(parents=True)
+        ordinary.write_bytes(self.sync.read_bytes())
+        with self.subTest("two providers"), self.assertRaises(ValueError):
+            self.compared(self.row + self.librow.replace(str(self.sync), str(ordinary)))
+        self.link.unlink()
+        with self.subTest("missing"), self.assertRaises((ValueError, OSError)):
+            self.compared(self.row)
+        self.link.symlink_to(self.root / "missing")
+        with self.subTest("dangling"), self.assertRaises((ValueError, OSError)):
+            self.compared(self.row)
+        self.link.unlink()
+        self.link.write_bytes(self.sync.read_bytes())
+        with self.subTest("regular file"), self.assertRaises(ValueError):
+            self.compared(self.row)
+        for target in (ordinary, self.measured):
+            self.link.unlink()
+            self.link.symlink_to(target)
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                self.compared(self.row)
+
+    def test_library_provider(self):
+        self.compile("-g")
+        self.sync.write_text("not an ELF")
+        with self.subTest("text"), self.assertRaises(ValueError):
+            self.compared(self.row)
+        self.sync.unlink()
+        self.sync.mkdir()
+        with self.subTest("directory"), self.assertRaises(ValueError):
+            self.compared(self.row)
+
+    def test_library_record(self):
+        self.compile("-g")
+        for record in ("", f"shared {self.sync.name} {self.sync}\n", self.librow * 2,
+                       self.librow.replace("same libevalsync.so ", "same other.so ")):
+            with self.subTest(record=record), self.assertRaises(ValueError):
+                self.compared(self.program + record)
+        self.measured.unlink()
+        self.measured.symlink_to(self.sync)
+        with self.assertRaisesRegex(ValueError, "measured library"):
+            self.compared(self.row)
+
+    def test_program_libraries(self):
+        _, jemalloc, row = self.library("libjemalloc.so.2")
+        shared = f"shared {jemalloc.name} {jemalloc}\n"
+        link = self.twin / "lib" / jemalloc.name
+        for name in ("h2o", ".memcached-wrapped", "mtd", ".mtd-wrapped"):
+            elf = self.elf.with_name(name)
+            self.compile("-g", output=elf)
+            report = self.program_row(name) + self.librow
+            if name in ("mtd", ".mtd-wrapped"):
+                for label in (f"bin/{name}", f"bin/./{name}"):
+                    with self.subTest(label=label, missing=jemalloc.name), self.assertRaises((ValueError, OSError)):
+                        self.compared(report.replace(f"same bin/{name} ", f"same {label} ") + row)
+                link.symlink_to(jemalloc)
+                with self.subTest(name=name, shared=jemalloc.name), self.assertRaises(ValueError):
+                    self.compared(report + shared)
+                report += row
+                self.assertEqual(self.compared(report), [elf, self.sync, jemalloc])
+            else:
+                report += shared
+                self.assertEqual(self.compared(report), [elf, self.sync])
+            self.link.unlink()
+            with self.subTest(name=name, missing=self.sync.name), self.assertRaises((ValueError, OSError)):
+                self.compared(report)
+            self.link.symlink_to(self.sync)
+            link.unlink(missing_ok=True)
+
     def test_direct_comparisons(self):
         self.compile("-g")
         runtime = self.elf.parent.parent
@@ -214,8 +309,11 @@ class Tests(unittest.TestCase):
                 given[side + "Dpdk"] = str(runtime / "dpdk")
                 given[side + "Inputs"] = ""
             with self.identity.open("w") as report, redirect_stdout(report):
-                self.assertEqual(check(given).run(), [])
-            self.assertEqual(sources["compared"](self.twin, self.identity, self.runtime), [self.elf, daemon, driver])
+                comparison = check(given)
+                comparison.pair(self.sync.name, str(self.measured), str(self.sync))
+                self.assertEqual(comparison.run(), [])
+            self.assertEqual(sources["compared"](self.twin, self.identity, self.runtime),
+                             [self.sync, self.elf, daemon, driver])
             self.check()
 
     def test_wrong_report(self):
@@ -223,7 +321,8 @@ class Tests(unittest.TestCase):
         self.identity.write_text(self.row + f"same lib.so {self.elf} {self.elf} .text=abc\n")
         with self.assertRaisesRegex(ValueError, "not a compared ELF"):
             self.check()
-        for report in ("", "shared bin/app /unrelated\n", "same bin/app malformed\n"):
+        for report in ("", self.librow, "shared bin/app /unrelated\n" + self.librow,
+                       self.row + "same bin/app malformed\n"):
             self.identity.write_text(report)
             with self.assertRaises(ValueError):
                 self.check()

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sys
 
+from elftools.common.exceptions import ELFError
 from elftools.dwarf.enums import ENUM_DW_LANG
 from elftools.elf.elffile import ELFFile
 
@@ -121,10 +122,29 @@ def look_up(root, name):
     return {path.name: path / key for path in root.iterdir() if (path / key).is_file()}
 
 
+def check_library(twin, providers, name):
+    link = Path(twin, "lib", name)
+    if len(providers[name]) != 1:
+        raise ValueError(f"{link}: expected one compared provider, got {len(providers[name])}")
+    measured, elf = providers[name][0]
+    if not link.is_symlink() or not link.is_file():
+        raise ValueError(f"{link}: expected a symlink to a regular file")
+    if link.resolve(strict=True) != elf:
+        raise ValueError(f"{link}: expected a symlink to {elf}")
+    if measured.exists() and measured.resolve(strict=True) == elf:
+        raise ValueError(f"{link}: points to the measured library {measured}")
+    with elf.open("rb") as file:
+        try:
+            ELFFile(file)
+        except ELFError as error:
+            raise ValueError(f"{link}: {elf} is not an ELF: {error}") from error
+
+
 def compared(twin, identity, runtime):
     """The executable in this symlinkJoin and its stack, DPDK and loaded libraries."""
     packages = {Path(line) for line in Path(runtime).read_text().splitlines()}
     elves, programs = [], []
+    providers = collections.defaultdict(list)
     for line in Path(identity).read_text().splitlines():
         if not line.startswith("same ") or line.startswith("same debug build of "):
             continue
@@ -136,14 +156,19 @@ def compared(twin, identity, runtime):
         # Check.pair compares direct inputs even when both paths resolve to the same ELF.
         direct = label.startswith(("bin/", "stack/", "dpdk/lib/"))
         if (path == measured and not direct) or not packages.intersection(elf.parents):
-            raise ValueError(f"{path} is not a compared ELF of {twin}")
+            raise ValueError(f"{label}: {path} is not a compared ELF of {twin}")
         if label.startswith("bin/"):
             if Path(label).parent != Path("bin") or (Path(twin) / label).resolve(strict=True) != elf:
                 raise ValueError(f"{path} is not {twin}/{label}")
-            programs.append(elf)
+            programs.append(Path(label).name)
+        elif not direct:
+            providers[label].append((Path(measured), elf))
         elves.append(elf)
     if len(programs) != 1:
         raise ValueError(f"expected one compared program of {twin}, got {len(programs)}")
+    check_library(twin, providers, "libevalsync.so")
+    if programs[0] in ("mtd", ".mtd-wrapped"):
+        check_library(twin, providers, "libjemalloc.so.2")
     return elves
 
 
