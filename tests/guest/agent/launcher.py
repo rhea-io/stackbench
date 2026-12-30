@@ -8,7 +8,8 @@ In place of the plugin's server() and launch/stacks' configuration, daemon and s
      the hugepages are the case's own platform (case.py network(), stacks.platform.hugepages());
   3. starts its processes in order, each with its environment on its CPUs and ready within READY_SECONDS, the last
      one the case's server, which the plugin's client phase then runs against;
-  4. stops them in reverse order, each with its signal: exit status 0 or death by that signal within STOP_SECONDS;
+  4. stops them in reverse order, each with its signal: exit status 0 or death by that signal within its
+     stop_timeout_s (default STOP_SECONDS);
      where the output's "retransmits" says how, the stack's retransmitted segments are counted before and once ready,
      and where its "anon_huge_pages" does, the application's memory in huge pages once, before the stop;
   5. checks that no file is left outside "dir" but the output's "leftovers".
@@ -39,11 +40,12 @@ PROGRAM_SECONDS = 120
 READY_SECONDS, STOP_SECONDS = 60, 10
 MANAGER_SECONDS, KILL_SECONDS, COUNT_SECONDS = 20, 10, 10
 POLL = 0.2
-# The output's fields and a process's, with their types; the output needs REQUIRED, a process every one.
+# The output's fields and a process's, with their types and required fields.
 OUTPUT = dict(nic=str, processes=list, modules=list, files=dict, offloads=list, dummy=str, leftovers=list,
               retransmits=list, ring_losses=list, anon_huge_pages=list, settings=dict)
 REQUIRED = ("nic", "processes")
-PROCESS = dict(name=str, argv=list, env=dict, cpus=list, ready=dict, stop=str)
+PROCESS_REQUIRED = dict(name=str, argv=list, env=dict, cpus=list, ready=dict, stop=str)
+PROCESS = PROCESS_REQUIRED | dict(stop_timeout_s=int)
 READY = dict(evalsync=bool, log=str, exec=list, exit=int)
 NAME = re.compile(r"[A-Za-z0-9_.-]+")
 # Where the output's "files" may be: kernel settings.
@@ -88,7 +90,8 @@ def check(output, cpus):
     for process in output["processes"]:
         name = process.get("name") if type(process) is dict else None
         what = f"process {name!r}"
-        fields(process, PROCESS, what, PROCESS)
+        fields(process, PROCESS, what, PROCESS_REQUIRED)
+        require(process.get("stop_timeout_s", STOP_SECONDS) > 0, f"{what}: stop_timeout_s must be positive")
         require(NAME.fullmatch(name), f"{what}: a name of {NAME.pattern}")
         require(process["argv"], f"{what} has no argv")
         strings(process["argv"], f"{what}: argv")
@@ -338,13 +341,14 @@ class Launched:
                 record["exit_status"] = proc.returncode
                 problems.append(f"{name} exited with status {proc.returncode} before it was stopped: {self.tail(log)}")
                 continue
+            seconds = process.get("stop_timeout_s", STOP_SECONDS)
             signal, begun = Signals[process["stop"]], time.monotonic()
             self.system.signal(proc, signal)
             try:
-                code = self.system.wait(proc, STOP_SECONDS)
+                code = self.system.wait(proc, seconds)
             except Failure as error:
                 running = proc.poll() is None
-                problems.append(f"{name} did not exit within {STOP_SECONDS} s of {signal.name}" if running
+                problems.append(f"{name} did not exit within {seconds} s of {signal.name}" if running
                                 else f"{name} on {signal.name}: {error}")
                 if running:
                     self.system.signal(proc, SIGKILL)

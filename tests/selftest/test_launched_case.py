@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import sys
 import textwrap
+import unittest
 from unittest import mock
 
 from selftest.support import SERVER_MAC, case_spec, guest_root
@@ -33,6 +34,41 @@ time.sleep(600)
 def process(name="app", code=LISTENER, ready=None, stop="SIGTERM", **changes):
     return dict(name=name, argv=[sys.executable, "-c", code], env={}, cpus=[0], ready=ready or dict(log="^ready$"),
                 stop=stop) | changes
+
+
+class StopTimeoutTest(unittest.TestCase):
+    def test_optional_positive_integer(self):
+        server = process()
+        cell = dict(nic="kernel", processes=[server])
+        launcher.check(cell, [0])
+        for value in (1, 120, 3600):
+            server["stop_timeout_s"] = value
+            launcher.check(cell, [0])
+        for value in (None, False, True, 0, -1, 1.5, "120", []):
+            server["stop_timeout_s"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(launcher.Failure, "stop_timeout_s"):
+                launcher.check(cell, [0])
+        server["stop_timeout_s"] = 120
+        del server["stop"]
+        with self.assertRaisesRegex(launcher.Failure, "lacks stop"):
+            launcher.check(cell, [0])
+
+    def test_stop_uses_each_process_timeout(self):
+        runner = mock.Mock(work=Path("/work"), record={})
+        launched = launcher.Launched(runner)
+        launched.strays = mock.Mock(return_value=[])
+        processes = [process("daemon"), process(stop="SIGINT", stop_timeout_s=120)]
+        launched.output = launcher.check(dict(nic="kernel", processes=processes), [0])
+        daemon, app = mock.Mock(), mock.Mock()
+        for spec, proc in zip(processes, (daemon, app)):
+            proc.poll.return_value = None
+            launched.started[spec["name"]] = spec, proc, None
+            launched.record["processes"].append(dict(name=spec["name"]))
+        runner.system.wait.side_effect = [launcher.Failure("timeout"), 0]
+        self.assertEqual(launched.stop(), ["app did not exit within 120 s of SIGINT"])
+        self.assertEqual(runner.system.wait.call_args_list, [mock.call(app, 120), mock.call(daemon, 10)])
+        runner.system.signal.assert_any_call(app, launcher.SIGKILL)
+        app.wait.assert_called_once_with(launcher.KILL_SECONDS)
 
 
 class LaunchedPlugin(FakePlugin):
