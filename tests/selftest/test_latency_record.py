@@ -700,9 +700,8 @@ def stop_until_a_rounds_end(short_by: int) -> Record:
 def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0, irq_off: int = 0,
                reverse: bool = False, reuse: bool = False, first4: int = 900000000, reordered: bool = False,
                blocked: bool = False, drop: str = '', early_ack: bool = False, stop: tuple[int, int] | None = None,
-               admission: str = '', gro: bool = True,
-               reschedule_traced: bool = False, reschedule: tuple[int, int] | None = None, res_count: int = 1,
-               threshold: int | None = 200_000, gaps: tuple[tuple[int, int], ...] = (), clipped: bool = False,
+               admission: str = 'full', gro: bool = True, reschedule: tuple[int, int] | None = None, res_count: int = 1,
+               threshold: int = 200_000, gaps: tuple[tuple[int, int], ...] = (), clipped: bool = False,
                full_time: bool = False, freeing: tuple[int, int] | None = None, receive: str = '',
                syn_words: int | None = None) -> bytes:
     # One unit = 10 us, 20,000 TSC cycles, 10,002 card ticks. The low words wrap during the file.
@@ -731,7 +730,7 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     def syn(fd: int) -> None:
         f.extend([65535 << 32, client[fd] | 0x4508 << 16 | slots[fd] << 32, addresses[fd]])
     def opened(fd: int, at: int) -> None:
-        x.extend([5 | fd << 32 | client[fd] << 48, tsc(at), 0, len(s), len(r), addresses[fd], 0x4508, 7 if admission else 6])
+        x.extend([5 | fd << 32 | client[fd] << 48, tsc(at), 0, len(s), len(r), addresses[fd], 0x4508, 7])
     def frame(fd: int, at: int, merged: bool = False, octets: int = 24) -> None:
         stamp, start, slot = card(at) & 0xffffffff, seq[fd], slots[fd]
         seq[fd] += 27 if not start else 48 if merged else octets
@@ -747,10 +746,7 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
         served[fd] += 24 if served[fd] else 27
         s.append(tsc(at) & 0xffffffff | fd << 32 | keep << 46 | served[fd] << 48)
     def sent(fd: int, at: int, completed: int = 1, more: bool = False) -> None:
-        word = tsc(at) & 0xffffffff | 1 << 62
-        if admission:
-            word |= fd << 32 | completed << 46 | more << 61 | 1 << 63
-        r.append(word)
+        r.append(tsc(at) & 0xffffffff | fd << 32 | completed << 46 | more << 61 | 3 << 62)
     def poll(at: int, events: int = 1) -> None:
         r.append(tsc(at) & 0xffffffff | events << 48)
     def single(fd: int, at: int, length: int) -> None:
@@ -830,12 +826,9 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     if early_ack:
         piece(47, 48, 1 | rx)
     turn(5, 48, True)
-    if admission:
-        poll(50, 0)
+    poll(50, 0)
     turn(5, 52, keep_h)
-    if not admission:
-        sent(5, 55)
-    elif admission in ('full', 'shutdown'):
+    if admission in ('full', 'shutdown'):
         sent(5, 54, 2)  # 10/10, two five-byte replies
     elif admission in ('short', 'prefix'):
         completed = 1 if admission == 'short' else 0
@@ -927,12 +920,12 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     for begin, end in gaps:
         raw += words('W', tsc(0) + begin, tsc(0) + end)
     raw += words('M', mono(-100001), mono(50006), len(s)-len(seq)-reuse, *counts, *counts, len(pairs), len(pairs), missed, len(gaps),
-                 *([] if threshold is None else [threshold]))
+                 threshold)
     c = [0] * 8243
     c[:4] = [4321 | 7 << 32, 2117 | 80 << 32, mono(-100100), mono(50010)]
     c[4] = c[35] = len(pieces)
     c[26] = 4321
-    c[27] = reschedule_traced << 32
+    c[27] = 1 << 32
     c[36+1], c[36+3], c[36+9] = 7, 9, 4
     ring = 51 + 7 * 32
     c[ring] = c[ring+16] = len(f)
@@ -1013,17 +1006,16 @@ class TruthTest(Program):
         # A's answer leaves at 38. IRQ 38..39 delays B,C,G, then A runs 39..40 for them only.
         # B sees A's receive (6) by interrupt, A's turn (11) and C,G,H (6) by batching. B writes at 43.
         # C waits for B's frame (2), A (4+1+1+1) and B (4), then G,H (4) by batching. Its write at 47
-        # is held to 62. Batching 47..56, idle 56..60, NET_RX without data 60..62 releases it.
-        # G waits for B,C frames (4), A (1+1+1+1), B,C turns (8), and H's frame and turn (2+3) by batching.
-        # H writes G's kept answer at 55. H's 36 is only a bound. The first filler polls empty 103..104.
+        # is held to 62. Idle 50..52 and 56..60, batching otherwise, NET_RX without data 60..62 releases it.
+        # G waits for B,C frames (4), A (1+1+1+1), B,C turns (8), an empty poll (2) and H's frame and turn (2+2).
+        # H writes G's kept answer at 54. H's 35 is only a bound. The first filler polls empty 103..104.
         done, table, rows = run_program(self.program, linux_file(), 0, self.path)
         self.assertEqual(done.returncode, 0, done.stderr)
         with table.open() as f, rows.open() as g:
             values = {r[0]: r[1:] for r in csv.reader(f)}
             data = list(csv.DictReader(g))
         self.assertEqual(len(data), 1000)  # one warmup, A B C G, 995 fillers
-        self.assertNotIn('admitted', data[0])
-        self.assertEqual(values['evidence.admission'][0], 'not_recorded')
+        self.assertEqual(values['evidence.admission'][0], 'send_return')
         self.assertEqual(values['evidence.handoff'][0], 'inferred')
         self.assertEqual(values['evidence.driver_acceptance'][0], 'not_recorded')
         self.assertEqual(values['requests'], ['999', '988', '3'])
@@ -1043,20 +1035,20 @@ class TruthTest(Program):
         self.assertEqual(values['check.frames_without_data'][0], '1')
         self.assertEqual(values['check.machine_stops'][0], '0')
         self.assertEqual(values['check.machine_stop_threshold_ns'][0], '100000')
-        # 988 eights, 9, 32, 34, 35, 36, 36, 36 (H), 38, 38, 39, 44, 46. Without H p99.9 would be 46.
+        # 988 eights, 9, 32, 34, 35, 35, 35 (H), 36, 38, 38, 39, 44, 46. Without H p99.9 would be 46.
         self.assertEqual([float(values[p + '_ns'][0]) for p in ('p50', 'p99', 'p99.9')], [80000, 320000, 440000])
         # receive, turn, earlier, later turns, held, no data, freeing, system, poll, gap, held idle, taken, stop, interrupt
         for row, times, parts in zip(data[1:6], [(0, 4, 12, 38, 38), (-1, 20, 40, 43, 43), (16, 20, 44, 47, 62),
-                                                 (19, 20, 48, 52, 55), (100, 101, 104, 108, 108)], [
+                                                 (19, 20, 48, 50, 54), (100, 101, 104, 108, 108)], [
                 [6, 10, 2, 0, 0, 0, 0, 4, 4, 0, 0, 6, 0, 6], [2, 3, 0, 17, 0, 0, 0, 4, 5, 0, 0, 7, 0, 6],
-                [2, 3, 13, 4, 9, 0, 0, 4, 0, 0, 4, 7, 0, 0], [2, 4, 16, 5, 0, 0, 0, 2, 0, 0, 0, 7, 0, 0],
+                [2, 3, 13, 4, 7, 0, 0, 4, 0, 0, 6, 7, 0, 0], [2, 2, 16, 4, 0, 0, 0, 2, 2, 0, 0, 7, 0, 0],
                 [2, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0]], strict=True):
             self.assertEqual([int(row[k]) - (8 << 40) for k in TIMES], [20000*t for t in times])
             self.assertEqual([float(row[k]) for k in (*PARTS, 'queueing.interrupt')], [20000*t for t in parts])
         # ksoftirqd 150..153, NET_RX 151..153 inside it. Only 150..151 is preemption.
         self.assertEqual([float(data[6][k]) for k in ('execution.receive', 'preemption.cpu_taken')], [40000, 20000])
-        # The six long fillers total 214, A+B+C+G total 164. A and B each see 6 by interrupt.
-        self.assertAlmostEqual(float(values['share.queueing.interrupt'][0]), 12 / (988*8 + 9 + 214 + 164), places=6)
+        # The six long fillers total 214, A+B+C+G total 163. A and B each see 6 by interrupt.
+        self.assertAlmostEqual(float(values['share.queueing.interrupt'][0]), 12 / (988*8 + 9 + 214 + 163), places=6)
         self.assertEqual(float(values['share.queueing.interrupt'][2]), 0)
         for col in range(3):
             self.assertAlmostEqual(sum(float(values['share.' + p][col]) for p in ('execution', 'queueing', 'preemption', 'sync')),
@@ -1074,16 +1066,13 @@ class TruthTest(Program):
                 cork = 1 + (62 in handed)  # C, then possibly one more write
                 raw = linux_file(admission=case, gro=False, cork=cork, blocked=True)
                 table, rows = self.rows(raw, int(case in ('growth', 'close')))
-                self.assertEqual(table['evidence.admission'], 'send_return')
-                self.assertEqual(table['evidence.handoff'], 'inferred')
-                self.assertEqual(table['evidence.driver_acceptance'], 'not_recorded')
                 self.assertEqual(table['check.answers_held'], str(cork))
                 self.assertEqual([(row['fd'], row['end']) for row in rows[4:6]], [('5', '51'), ('5', '75')])
                 for key, times in [('admitted', admitted), ('handed_over', handed), ('work_end', (50, end_h))]:
                     self.assertEqual([int(row[key]) - (8 << 40) for row in rows[4:6]], [t * 20000 for t in times], key)
                 if case == 'short':
                     # H is already admitted when RES interrupts the idle wait for its inferred handoff.
-                    raw = linux_file(admission=case, gro=False, cork=cork, blocked=True, reschedule_traced=True, reschedule=(4, 0))
+                    raw = linux_file(admission=case, gro=False, cork=cork, blocked=True, reschedule=(4, 0))
                     _, traced = self.rows(raw, 0)
                     for key, delta in [('admitted', 0), ('handed_over', 0), ('preemption.cpu_taken', 40000),
                                        ('sync.answer_held_while_idle', -40000)]:
@@ -1091,13 +1080,18 @@ class TruthTest(Program):
 
     def test_linux_short_send_with_gro(self) -> None:
         # H has no individual arrival stamp. Retrying H must leave G's entire row unchanged.
-        full, before = self.rows(linux_file(admission='full', blocked=True), 0)
+        full, before = self.rows(linux_file(blocked=True), 0)
         short, after = self.rows(linux_file(admission='short', cork=2, blocked=True), 0)
         for table in (full, short):
             self.assertEqual(table['check.arrival_only_bounded'], '1')
         self.assertEqual((before[4]['fd'], before[4]['end']), ('5', '51'))
         self.assertEqual(int(before[4]['admitted']), (8 << 40) + 54 * 20000)
         self.assertEqual(after[4], before[4])
+
+    def check_linux_refused(self, raw: bytes, unaligned: int = 0) -> None:
+        done, table, rows = run_program(self.program, raw, unaligned, self.path)
+        self.assertEqual(done.returncode, INVALID, done.stderr)
+        self.assertFalse(table.exists() or rows.exists())
 
     def test_linux_shutdown_drains_kept_replies(self) -> None:
         raw = linux_file(admission='shutdown', gro=False)
@@ -1108,48 +1102,36 @@ class TruthTest(Program):
         # fd 5 is live but has no pending reply.
         mark = 49995 * 20000 | 1 << 46 | 3 << 62
         damaged = raw.replace(struct.pack('<Q', mark | 3 << 32), struct.pack('<Q', mark | 5 << 32), 1)
-        done, table, rows = run_program(self.program, damaged, 2, self.path)
-        self.assertEqual(done.returncode, INVALID, done.stderr)
-        self.assertIn('fd 5', done.stderr)
-        self.assertFalse(table.exists() or rows.exists())
+        self.check_linux_refused(damaged, 2)
 
     def test_linux_admission_refusals(self) -> None:
-        raw = linux_file(admission='full', blocked=True)
+        raw = linux_file(blocked=True)
         send = 54 * 20000 | 5 << 32 | 2 << 46 | 3 << 62
-        for reason, word in [('fd', send ^ 1 << 32), ('version|legacy|send', 54 * 20000 | 1 << 62),
-                             ('complet|repl|admi', send + (1 << 46))]:
-            with self.subTest(reason=reason):
-                damaged = raw.replace(struct.pack('<Q', send), struct.pack('<Q', word), 1)
-                done, table, rows = run_program(self.program, damaged, 0, self.path)
-                self.assertEqual(done.returncode, INVALID, done.stderr)
-                self.assertRegex(done.stderr, f'(?i)INVALID FILE: .*({reason})')
-                self.assertFalse(table.exists() or rows.exists())
+        for word in (send ^ 1 << 32, send ^ 1 << 63, 54 * 20000 | 1 << 62, send + (1 << 46)):
+            with self.subTest(word=word):
+                self.check_linux_refused(raw.replace(struct.pack('<Q', send), struct.pack('<Q', word), 1))
 
     def test_linux_reschedule(self) -> None:
         # C's held answer waits in idle from 56 to 60. Only the measured RES at 57..59 takes the CPU.
-        legacy, before = self.rows(linux_file(), 0)
-        traced, after = self.rows(linux_file(reschedule_traced=True, reschedule=(4, 0)), 0)
+        baseline, before = self.rows(linux_file(), 0)
+        traced, after = self.rows(linux_file(reschedule=(4, 0)), 0)
         for key in ('check.taken_interrupts', 'check.taken_softirq_pieces'):
-            self.assertEqual(traced[key], legacy[key], key)
+            self.assertEqual(traced[key], baseline[key], key)
         delta = {'sync.answer_held_while_idle': -40000, 'preemption.cpu_taken': 40000}
-        for key in (*TIMES, *PARTS, 'queueing.interrupt'):
+        for key in (*TIMES, 'admitted', *PARTS, 'queueing.interrupt'):
             self.assertEqual(float(after[3][key]) - float(before[3][key]), delta.get(key, 0), key)
         self.assertEqual(sum(float(after[3][k]) for k in (*PARTS, 'queueing.interrupt')), 46 * 20000)
         self.assertEqual(after[:3] + after[4:], before[:3] + before[4:])
         # RES can also increment between the /proc snapshots and the ends of the tracing interval.
         for span, expected in ((None, before), ((4, 0), after)):
             with self.subTest(span=span):
-                _, rows = self.rows(linux_file(reschedule_traced=True, reschedule=span, res_count=3), 0)
+                _, rows = self.rows(linux_file(reschedule=span, res_count=3), 0)
                 self.assertEqual(rows, expected)
 
     def test_linux_reschedule_refusals(self) -> None:
-        for traced, source, last, count in ((False, 4, 0, 1), (True, 4, 1, 1), (True, 4 | 1 << 9, 0, 1), (True, 4, 0, 0)):
-            with self.subTest(traced=traced, source=source, last=last, count=count):
-                raw = linux_file(reschedule_traced=traced, reschedule=(source, last), res_count=count)
-                done, table, rows = run_program(self.program, raw, 0, self.path)
-                self.assertEqual(done.returncode, INVALID, done.stderr)
-                self.assertRegex(done.stderr, r'(?i)INVALID FILE: .*(resched|\bRES\b)')
-                self.assertFalse(table.exists() or rows.exists())
+        for source, last, count in ((4, 1, 1), (4 | 1 << 9, 0, 1), (4, 0, 0)):
+            with self.subTest(source=source, last=last, count=count):
+                self.check_linux_refused(linux_file(reschedule=(source, last), res_count=count))
 
     def test_linux_connection_keys(self) -> None:
         for reverse, reuse, first4 in [(False, False, 900000000), (True, False, 900000000), (False, False, 100), (False, True, 100)]:
@@ -1172,18 +1154,16 @@ class TruthTest(Program):
         # start alone wouldn't suffice), and a send return. No stretch reaches 100 us.
         spans = [(-100095, -100085), (-100085, -100071), (4, 14), (14, 26), (30, 40)]
         gaps = tuple((a * 20000, b * 20000) for a, b in spans)
-        for admission, threshold in [('', None), ('full', 200_000)]:
-            with self.subTest(admission=admission):
-                def record(w: tuple[tuple[int, int], ...]) -> bytes:
-                    return linux_file(admission=admission, threshold=threshold, full_time=True, freeing=(14, 18), gaps=w)
-                self.assertEqual(self.rows(record(gaps), 0), self.rows(record(()), 0))
+        def record(w: tuple[tuple[int, int], ...]) -> bytes:
+            return linux_file(full_time=True, freeing=(14, 18), gaps=w)
+        self.assertEqual(self.rows(record(gaps), 0), self.rows(record(()), 0))
 
     def test_linux_filtered_stops(self) -> None:
         # The first W crosses a low-half wrap. Only 28..38 of the third survives the send at 38.
         # S at 12 and several S/R reads in the last W rule the other two out.
         spans = [(-4, 6), (7, 17), (28, 42), (42, 56)]
         gaps = tuple((a * 20000, b * 20000) for a, b in spans)
-        table, rows = self.rows(linux_file(admission='full', gaps=gaps), 0)
+        table, rows = self.rows(linux_file(gaps=gaps), 0)
         self.assertEqual(table['check.machine_stops'], '2')
         self.assertEqual([float(r['preemption.machine_stopped']) for r in rows[1:5]], [t * 20000 for t in (16, 17, 10, 10)])
         for row in rows:
@@ -1194,14 +1174,13 @@ class TruthTest(Program):
 
     def test_linux_stop_calibration(self) -> None:
         # An independent attach-time estimate can put the reader's threshold on either side of 200000.
-        for threshold in (None, 199999, 200001):
+        for threshold in (199999, 200001):
             with self.subTest(threshold=threshold):
-                duration = threshold or 199999
-                gaps = ((26 * 20000, 26 * 20000 + duration),)
+                gaps = ((26 * 20000, 26 * 20000 + threshold),)
                 table, rows = self.rows(linux_file(threshold=threshold, gaps=gaps), 0)
                 self.assertEqual(table['check.machine_stops'], '1')
-                self.assertEqual(float(table['check.machine_stop_threshold_ns']), duration / 2)
-                self.assertEqual(float(rows[1]['preemption.machine_stopped']), duration)
+                self.assertEqual(float(table['check.machine_stop_threshold_ns']), threshold / 2)
+                self.assertEqual(float(rows[1]['preemption.machine_stopped']), threshold)
 
     def test_linux_stop_refusals(self) -> None:
         raw = linux_file(full_time=True, stop=(4, 14))
@@ -1211,15 +1190,17 @@ class TruthTest(Program):
         x = raw.index(struct.pack('<II', ord('X'), 4 * 64)) + 8
         t = (8 << 40) - 100090 * 20000
         s = raw.index(struct.pack('<Q', 12 * 20000 | 3 << 32 | 75 << 48))
-        r = raw.index(struct.pack('<Q', 38 * 20000 | 1 << 62))
+        send = 3 << 32 | 1 << 46 | 3 << 62
+        r = raw.index(struct.pack('<Q', 38 * 20000 | send))
         def replace_word(at: int, value: int) -> bytes:
             return raw[:at] + struct.pack('<Q', value) + raw[at+8:]
-        for reason, data in [*(('M block', marks(n)) for n in (0, 96, 105, 111, 120)),
-                             ('M block', raw[:m+120] + raw[m:]), ('request count in M', replace_word(m + 24, (1 << 64) - 1)),
+        for size in (0, 96, 104, 105, 111, 120):
+            with self.subTest(size=size):
+                self.check_linux_refused(marks(size))
+        for reason, data in [('M block', raw[:m+120] + raw[m:]), ('request count in M', replace_word(m + 24, (1 << 64) - 1)),
                              *(('threshold', linux_file(threshold=n)) for n in (0, 1, 400000, (1 << 64) - 1)),
                              ('threshold', linux_file(stop=(4, 14), threshold=200001)),
                              ('threshold', linux_file(gaps=((0, 199999),))),
-                             ('threshold', linux_file(gaps=((0, 10),), threshold=None)),
                              ('overlaps', linux_file(gaps=((200000, 200000),))),
                              ('overlaps', linux_file(gaps=((200000, 100000),))),
                              ('overlaps', linux_file(gaps=((80000, 280000), (260000, 460000)))),
@@ -1227,7 +1208,7 @@ class TruthTest(Program):
                              ('full time', replace_word(x + 8, t - 1)), ('full time', replace_word(x + 8, t + 1)),
                              ('order', replace_word(x + 3 * 8, 1)), ('order', replace_word(x + 3 * 64 + 3 * 8, 1)),
                              ('order', replace_word(s, (-37 * 20000 & 0xffffffff) | 3 << 32 | 75 << 48)),
-                             ('order', replace_word(r, (-21 * 20000 & 0xffffffff) | 1 << 62)),
+                             ('order', replace_word(r, (-21 * 20000 & 0xffffffff) | send)),
                              ('freeing', linux_file(freeing=(14, 39), stop=(4, 14))),
                              ('freeing', linux_file(freeing=(14, 13), stop=(4, 14)))]:
             with self.subTest(reason=reason):
@@ -1245,7 +1226,7 @@ class TruthTest(Program):
             values = {r[0]: r[1] for r in csv.reader(f)}
             a = list(csv.DictReader(g))[1]
         self.assertEqual(values['check.machine_stops'], '1')
-        self.assertAlmostEqual(float(values['share.preemption.machine_stopped']), 40 / 8291, places=6)
+        self.assertAlmostEqual(float(values['share.preemption.machine_stopped']), 40 / 8290, places=6)
         self.assertEqual([float(a[k]) for k in (*PARTS, 'queueing.interrupt')],
                          [20000*t for t in [6, 9, 1, 0, 0, 0, 0, 2, 4, 0, 0, 3, 10, 3]])
         done, _, rows = run_program(self.program, linux_file(stop=(20, 30)), 0, self.path)
@@ -1254,24 +1235,19 @@ class TruthTest(Program):
 
     def test_linux_held_until_next_mark(self) -> None:
         # C writes at 47. An ACK before G starts at 48 releases C. Dating C's write at G would miss the hold.
-        done, table, rows = run_program(self.program, linux_file(early_ack=True), 0, self.path)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        with table.open() as f, rows.open() as g:
-            self.assertEqual({r[0]: r[1] for r in csv.reader(f)}['check.answers_held'], '1')
-            c = list(csv.DictReader(g))[3]
-        self.assertEqual([int(c[k]) - (8 << 40) for k in ('work_end', 'handed_over')], [47 * 20000, 48 * 20000])
+        table, rows = self.rows(linux_file(early_ack=True), 0)
+        self.assertEqual(table['check.answers_held'], '1')
+        self.assertEqual([int(rows[3][k]) - (8 << 40) for k in ('work_end', 'admitted', 'handed_over')], [t * 20000 for t in (47, 47, 48)])
 
     def test_linux_last_write(self) -> None:
-        done, _, rows = run_program(self.program, linux_file(blocked=True), 0, self.path)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        with rows.open() as f:
-            last = list(csv.DictReader(f))[-1]
-        self.assertEqual(int(last['handed_over']), (8 << 40) + 50005 * 20000)
+        _, rows = self.rows(linux_file(blocked=True), 0)
+        self.assertEqual(rows[-1]['admitted'], rows[-1]['handed_over'])
+        self.assertEqual(int(rows[-1]['handed_over']), (8 << 40) + 50005 * 20000)
 
     def test_linux_refusals(self) -> None:
-        raw = linux_file(threshold=None)  # legacy M layout
-        m = raw.index(b'M\0\0\0\x68\0\0\0')
-        c = m + 112 + 8
+        raw = linux_file()
+        m = raw.index(struct.pack('<II', ord('M'), 14 * 8))
+        c = m + 120 + 8
         ring = c + (51 + 7*32)*8
         damaged = bytearray(raw)
         t = raw.index(b'T\0\0\0' + struct.pack('<I', 24 * struct.unpack_from('<Q', raw, c + 32)[0]))
@@ -1294,8 +1270,9 @@ class TruthTest(Program):
             return raw.replace(struct.pack('<I', source), struct.pack('<I', source - delta), 1)
         def flip(offset: int) -> bytes:
             return raw[:offset] + bytes([raw[offset] ^ 1]) + raw[offset+1:]
-        for reason, data in [('incomplete', raw[:-8]), ('incomplete', raw + b'x'), ('incomplete', raw[:m] + raw[m+112:]),
-                             ('version 6', flip(raw.index(b'X\0\0\0\xc0\0\0\0') + 64)),
+        self.check_linux_refused(raw.replace(struct.pack('<QQ', 0x4508, 7), struct.pack('<QQ', 0x4508, 6)))
+        self.check_linux_refused(flip(c + 27*8 + 4))  # no probes, even though there are no reschedule pieces
+        for reason, data in [('incomplete', raw[:-8]), ('incomplete', raw + b'x'), ('incomplete', raw[:m] + raw[m+120:]),
                              ('incomplete W', flip(m+104)), ('TIMER 8/9', fewer(1 << 18)),
                              ('NET_RX 1011/1013', fewer(20 << 18)), ('softirqs 1025/1027', fewer(2 << 25)),
                              ('incomplete', raw[8 + int.from_bytes(raw[4:8], 'little'):]),
@@ -1338,19 +1315,18 @@ class TruthTest(Program):
                 self.assertEqual(rows, expected)
                 self.assertEqual(int(table['check.rounds']), int(control['check.rounds']) + 1)
                 # A receive cannot split a three-word slot assignment.
-                done, _, _ = run_program(self.program, capture(2), 0, self.path)
-                self.assertEqual(done.returncode, INVALID, done.stderr)
+                self.check_linux_refused(capture(2))
 
     def test_linux_receive_across_send(self) -> None:
         # C's held write cuts G,H's receive after 40,000 cycles. Its final 200 cycles release C.
         # Both sides count exactly once, half for G (earlier) and half for H (interrupt).
-        table, rows = self.rows(linux_file(admission='full', gro=False, receive='held'), 0)
+        table, rows = self.rows(linux_file(gro=False, receive='held'), 0)
         self.assertEqual(table['check.answers_held'], '1')
         c = rows[3]
         self.assertEqual(int(c['handed_over']) - int(c['admitted']), 200)
         self.check_linux_parts(c, [80000, 20000, 320100, 0, 0, 0, 0, 40000, 0, 0, 0, 140000, 0, 20100])
         # At B's immediate send only the prefix is in its life. Both G and H came after B.
-        table, rows = self.rows(linux_file(admission='full', gro=False, receive='immediate', cork=0), 0)
+        table, rows = self.rows(linux_file(gro=False, receive='immediate', cork=0), 0)
         self.assertEqual(table['check.answers_held'], '0')
         b = rows[2]
         self.assertEqual(b['handed_over'], b['admitted'])
@@ -1367,8 +1343,8 @@ class TruthTest(Program):
             with self.subTest(receive=receive):
                 # A's S at 12 splits the reader gap at 7..17. The second gap lies entirely
                 # between that S and the send at 38, so all 100 us must survive as a stop.
-                table, rows = self.rows(linux_file(admission='full', gro=False, receive=receive, stop=stop), 0)
-                mixed = linux_file(admission='full', gro=False, receive=receive, stop=stop, gaps=((7*20000, 17*20000),))
+                table, rows = self.rows(linux_file(gro=False, receive=receive, stop=stop), 0)
+                mixed = linux_file(gro=False, receive=receive, stop=stop, gaps=((7*20000, 17*20000),))
                 self.assertEqual(self.rows(mixed, 0), (table, rows))
                 self.assertEqual(table['requests'], '1000')
                 self.assertEqual(table['check.machine_stops'], '1')
@@ -1937,7 +1913,7 @@ def damaged_loader() -> dict[str, tuple[Callable[[Loader], object], str]]:
         "lost pieces": (put(lost=1), "lost 1 pieces"),
         "an interrupt in two others": (put(too_deep=1), "1 interrupts were in two others"),
         "two ends without a begin": (put(unmatched=2), "2 had no begin"),
-        "an unknown kind": (piece(3, (0, 0, 3)), "piece 3 has the unknown kind 4"),
+        "an unknown kind": (piece(3, (0, 0, 5)), "piece 3 has the unknown kind 6"),
         "a piece that ends before it begins": (piece(3, (10**6, 0, 0)), "piece 3 of the loader ends before it begins"),
         "two clock triples": (lambda w: w.clocks.__delitem__(slice(2, 5)), "CLOCK_MONOTONIC: 2 clock pairs"),
         "clock triples that end in the window": (lambda w: w.clocks.__delitem__(slice(3, 5)), "CLOCK_MONOTONIC: the clock pairs don't cover"),

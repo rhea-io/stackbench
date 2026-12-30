@@ -166,7 +166,7 @@ class Loader:
         clocks = [block(b"K", struct.pack("<QQQ", *c)) for c in self.clocks]
         counters = struct.pack("<4I2Q", self.tid, self.cpu, self.port, 80, self.begin, self.end)
         counters += struct.pack("<2Q2I144xQ4I56xQ120x", written + self.written_off, self.lost, 0, 0, self.begin, self.running,
-                                self.unmatched, self.too_deep, 0, written + self.read_off)
+                                self.unmatched, self.too_deep, 1, written + self.read_off)
         counters += (bytes(256 * self.cpu) + struct.pack("<Q", self.frames)).ljust(256 * 256, b"\0")
         return b"".join([clocks[0], block(b"T", b"".join(pieces[:half])), *clocks[1:-1], block(b"T", b"".join(pieces[half:])),
                          clocks[-1], block(b"C", counters)])
