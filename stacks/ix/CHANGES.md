@@ -155,7 +155,7 @@ An ACK is the client's message that data has arrived; it also carries the window
 ## Integration
 
 ### I1 · Build IX as a C library
-- **Reason:** IX ships as a program of its own that loads the application; our applications link a library, against the DPDK that all stacks share (26.03).
+- **Reason:** IX ships as a program of its own that loads the application. Our applications link IX as a library against [Shared DPDK 26.03](../../deps/libs/dpdk/CHANGES.md).
 - **Change:** build files of our own. As the authors do, we compile with `-O3`; assertions are off, as for every stack. The option `NETSTACKBENCH_FIXED` builds `ix-fixed`; without it the TCP code is the authors', line by line.
 - **Commits:** [6c7a131](https://github.com/rhea-io/stackbench/commit/6c7a13184), [ca49696](https://github.com/rhea-io/stackbench/commit/ca4969643)
 

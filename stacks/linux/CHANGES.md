@@ -1,6 +1,6 @@
 # Our settings for Linux
 
-`linux` is the network stack of Ubuntu's own kernel, 6.8.0-149. We don't change its code, so there is no source of it here. This page says which settings of our server differ from a plain Ubuntu server, and what is as Ubuntu has it.
+`linux` uses the host kernel's network stack. We neither patch the kernel nor pin its version. The server whose settings we recorded in [14d78c7](https://github.com/rhea-io/stackbench/commit/14d78c7c091c073e475237c516ce1bfb039fe622) ran Ubuntu kernel 6.8.0-149. This page compares those settings with Ubuntu's defaults.
 
 | | Setting | On our server | Commit or date |
 |---|---|---|---|

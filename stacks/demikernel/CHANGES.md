@@ -27,6 +27,8 @@ Demikernel runs inside the application, on the thread that serves the requests, 
 | I5 | Tell C applications the segment size and the room to send | ✓ | ✓ | [da9edfe](https://github.com/rhea-io/stackbench/commit/da9edfed7) |
 | I6 | Build the repaired version from the same source | ✓ | ✓ | [bdb3af2](https://github.com/rhea-io/stackbench/commit/bdb3af26d) |
 | I7 | Build the C code with Clang as well as GCC | ✓ | ✓ | [fb9d63f](https://github.com/rhea-io/stackbench/commit/fb9d63ffb), [f3b9db7](https://github.com/rhea-io/stackbench/commit/f3b9db7cd) |
+| I8 | Let `libdemikernel.so` find DPDK at startup | ✓ | ✓ | [673565f](https://github.com/rhea-io/stackbench/commit/673565f8d6083e5e83eef5b14833fddb644c2636) |
+| I9 | Keep the generated DPDK bindings with the debug sources | ✓ | ✓ | [c929e52](https://github.com/rhea-io/stackbench/commit/c929e52ef239005c17a258c88d27b4146ae8d5f9) |
 | **Improvements** | | | | |
 | P1 | Let the start-up settings carry 32 MiB each way | | ✓ | [d35ad76](https://github.com/rhea-io/stackbench/commit/d35ad760a) |
 
@@ -36,7 +38,7 @@ This is about `demikernel`. One fault of the authors' code is behind both. A rea
 
 We ran our adapter and the authors' library in a simulation on one machine, over a virtual network port, against a client that compared every byte. No traffic went over a network card, and server and client shared one CPU. So the simulation shows that a fault is there, but not at which load a real card meets it.
 
-- **SPDK:** the first write of 128 KiB ends the process, already with one connection and one open request. So we have no launcher for it. With 16 connections and half writes it ended after 4 of 1,600 requests, in 3 of 3 runs. Reads alone work: 3,200 of 3,200 came back right.
+- **SPDK** — The first write of 128 KiB ends the process, already with one connection and one open request. SPDK is therefore unsupported on `demikernel` and has no launcher there ([9a3bab4](https://github.com/rhea-io/stackbench/commit/9a3bab44028fe203031b70858a286a5f5f83030d)). With 16 connections and half writes it ended after 4 of 1,600 requests, in 3 of 3 runs. With reads alone, 3,200 of 3,200 came back right.
 - **Overload in masstree, memcached, h2o and Knot:** simulated with a small program in their place, 256 connections and requests of 72 bytes at random times. Under high load the process ended in 11 of 16 runs, after 0.3 to 12 s, in one of them with at most 20 requests open on each connection. The other 5 went right for 40 s. In 3 of the 11 ends the packet buffers had run out instead, which [both versions have](#known-faults-we-dont-repair).
 
   When requests come faster than the server answers, or the server is held up, the card's queue fills up and drops a packet. What follows on that connection waits until the lost packet has been sent again, and then all of it is handed over at once. A client that waits for each answer before its next request on a connection can't cause it.
@@ -188,7 +190,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 ## Integration
 
 ### I1 · Package Catnip for DPDK 26.03
-- **Reason:** the authors supply no list of exact dependency versions, and their Rust code doesn't compile against DPDK 26.03 in ten places. All stacks here share that version.
+- **Reason** — The authors supply no list of exact dependency versions, and their Rust code doesn't compile against DPDK 26.03 in ten places. For the changes to DPDK itself, see [Shared DPDK 26.03](../../deps/libs/dpdk/CHANGES.md).
 - **Change:** build with the authors' compiler (nightly of 2025-02-17), lock the dependencies, and use DPDK's new field names.
 - **Commit:** [17779ae](https://github.com/rhea-io/stackbench/commit/17779ae93)
 
@@ -225,6 +227,16 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 - **Clang flags** — Choose the twin's flags by build type. Keep `-g` for RelWithDebInfo because replacing it with `-gline-tables-only` changes the code in Masstree and DPDK. Release twins still use `-gline-tables-only`. This includes evalsync, which always builds as Release.
 - **Test** — With Clang 19.1.7 in Release, each version's measured `libdemikernel.so` and its copy with debug information had identical `.text` sections. The same held for both versions in native RelWithDebInfo builds of Masstree. These checks do not exercise the TCP faults in F1 to F6.
 - **Commits** — [fb9d63f](https://github.com/rhea-io/stackbench/commit/fb9d63ffb), [f3b9db7](https://github.com/rhea-io/stackbench/commit/f3b9db7cd)
+
+### I8 · Let `libdemikernel.so` find DPDK at startup
+- **Reason** — Cargo left the library's `RUNPATH` empty. The loader doesn't use the application's `RUNPATH` for the libraries that `libdemikernel.so` needs, so the application couldn't start.
+- **Change** — Add DPDK's library directory to the `RUNPATH` of `libdemikernel.so`.
+- **Commit** — [673565f](https://github.com/rhea-io/stackbench/commit/673565f8d6083e5e83eef5b14833fddb644c2636)
+
+### I9 · Keep the generated DPDK bindings with the debug sources
+- **Reason** — The debug information points to `bindings.rs`, which Cargo generates during the build. The source tree alone lacks that file.
+- **Change** — The debug build saves `bindings.rs` at its original relative path in a separate output, `dpdkBindings`. The ordinary debug twin and its numbered layouts share that copy.
+- **Commit** — [c929e52](https://github.com/rhea-io/stackbench/commit/c929e52ef239005c17a258c88d27b4146ae8d5f9)
 
 ## Improvements
 

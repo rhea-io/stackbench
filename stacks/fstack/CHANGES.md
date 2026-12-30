@@ -15,7 +15,7 @@ Both keep F-Stack v2.0's RX timestamp handling. On ConnectX ports, DPDK 26.03's 
 | I1 | Build a library with shared DPDK | ✓ | ✓ | [b110e0a](https://github.com/rhea-io/stackbench/commit/b110e0ad0) |
 | I2 | Give the network card the same queue capacity as the other stacks | ✓ | ✓ | [a030e09](https://github.com/rhea-io/stackbench/commit/a030e09b7) |
 | I3 | Let one application thread drive the network loop | ✓ | ✓ | [27b87cc](https://github.com/rhea-io/stackbench/commit/27b87cc54) |
-| I4 | Build with Clang as well as GCC | ✓ | ✓ | [8aab6b6](https://github.com/rhea-io/stackbench/commit/8aab6b6bc) |
+| I4 | Build with Clang as well as GCC | ✓ | ✓ | [8aab6b6](https://github.com/rhea-io/stackbench/commit/8aab6b6bc), [4aee94d](https://github.com/rhea-io/stackbench/commit/4aee94dfc), [e947cec](https://github.com/rhea-io/stackbench/commit/e947ceccb) |
 | I5 | End a run without packet buffers with an error | ✓ | ✓ | [aa75b78](https://github.com/rhea-io/stackbench/commit/aa75b7868), [56642f0](https://github.com/rhea-io/stackbench/commit/56642f0ea), [d938c92](https://github.com/rhea-io/stackbench/commit/d938c9283), [f49ce6b](https://github.com/rhea-io/stackbench/commit/f49ce6b93) |
 | **Improvements** | none | | | |
 
@@ -72,13 +72,13 @@ The TCP is that of the package's own library, built as it is installed: `-O3 -ma
 ## Integration
 
 ### I1 · Build a library with shared DPDK
-- **Reason:** our applications use a shared build of DPDK 26.03. It lacks a private timer reset that F-Stack's bundled copy provides.
+- **Reason:** our applications use [Shared DPDK 26.03](../../deps/libs/dpdk/CHANGES.md). It lacks a private timer reset that F-Stack's bundled copy provides.
 - **Change:** package the library, headers and licence notices, include the network bonding driver and use DPDK's public timer setup for a fresh primary process. Use `-O3` instead of `-O2` outside Debug and `MK_SSP=no` to disable stack protection. Keep three false compiler warnings nonfatal, each only in its own file, and run each version's tests on its own library.
 - **Commit:** [b110e0a](https://github.com/rhea-io/stackbench/commit/b110e0ad0), [23cabf4](https://github.com/rhea-io/stackbench/commit/23cabf4dd)
 
 ### I2 · Give the network card the same queue capacity as the other stacks
-- **Reason:** F-Stack normally requests space for 512 packets each way and lets the driver change that number. The other stacks have room for 1,024.
-- **Change:** request 1,024 entries in each direction, reject a different capacity and report the actual queue and buffer pool sizes at startup.
+- **Reason:** F-Stack normally requests 512 descriptors each way and lets the driver change that number. Our runs need room for 1,024 packets each way, with one buffer per frame.
+- **Change:** with `graceful_reload` off, request 1,024 descriptors in each direction and reject any adjustment by the driver. Report the actual queue and buffer pool sizes at startup.
 - **Commit:** [a030e09](https://github.com/rhea-io/stackbench/commit/a030e09b7)
 
 ### I3 · Let one application thread drive the network loop
@@ -90,8 +90,8 @@ The TCP is that of the package's own library, built as it is installed: `-O3 -ma
 - **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. Clang rejects a few of the authors' options and warns about sources that GCC accepts.
 - **Change:** in the build files, for Clang alone, leave out three optimization options and two built-in macros, turn off two warnings that are off for GCC too, and keep six further warnings nonfatal, each by its name. Those build flags leave the authors' sources and GCC's machine code unchanged.
 - **Commit:** [8aab6b6](https://github.com/rhea-io/stackbench/commit/8aab6b6bc)
-- Only the **Clang Release debug twin** of each version uses our LLVM pass for `ff_subr_prf.o`. Clang 19.1.7 adds loop IDs for line tables that change how `SimplifyCFG` merges branches in `kvprintf`. Neither the stock flags we tested nor the 421 entries in `PassBuilder` let us remove just the IDs containing only source locations. Our pass removes them before optimization, preserving instruction locations and loop hints. The measured binaries are unchanged.
-- LLVM 19 folded two calls to `kmem_free` into a tail jump in `page_free` and marked both that jump and its inlined copy in `pcpu_page_free` as DWARF line 0. In `fstack` and `fstack-fixed`, we removed the F-Stack-only `startup_free` forwarding wrapper in `uma_core.c`. `page_free` keeps the `INVARIANTS` check for a boot or kernel slab and calls `kmem_free` at a single source line.
+- Only the **Clang Release debug twin** of each version uses our LLVM pass for `ff_subr_prf.o`. Clang 19.1.7 adds loop IDs for line tables that change how `SimplifyCFG` merges branches in `kvprintf`. Neither the stock flags we tested nor the 421 entries in `PassBuilder` let us remove just the IDs containing only source locations. Our pass removes them before optimization, preserving instruction locations and loop hints. The measured binaries are unchanged ([4aee94d](https://github.com/rhea-io/stackbench/commit/4aee94dfc)).
+- LLVM 19 folded two calls to `kmem_free` into a tail jump in `page_free` and marked both that jump and its inlined copy in `pcpu_page_free` as DWARF line 0. In `fstack` and `fstack-fixed`, we removed the F-Stack-only `startup_free` forwarding wrapper in `uma_core.c`. `page_free` keeps the `INVARIANTS` check for a boot or kernel slab and calls `kmem_free` at a single source line ([e947cec](https://github.com/rhea-io/stackbench/commit/e947ceccb)).
 
 ### I5 · End a run without packet buffers with an error
 - **Reason:** when F-Stack finds no packet buffer, it drops the packet or even the connection and says nothing. Such a run would look like a good one.

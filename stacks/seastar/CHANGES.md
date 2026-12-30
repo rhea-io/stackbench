@@ -21,6 +21,7 @@ There are two versions, built from the same files. `seastar` is the authors' net
 | I3 | Start on the chosen network card, with our queue size and MTU | ✓ | ✓ | [93e8b64](https://github.com/rhea-io/stackbench/commit/93e8b6494) |
 | I4 | Use the application's own limit for waiting connections | ✓ | ✓ | [efb294b](https://github.com/rhea-io/stackbench/commit/efb294b12) |
 | I5 | Build with Clang as well as GCC (Clang tested offline only) | ✓ | ✓ | [49c668a](https://github.com/rhea-io/stackbench/commit/49c668ab1), [591b08c](https://github.com/rhea-io/stackbench/commit/591b08cd4) |
+| I6 | Run the simulated tests of the repairs on both versions | ✓ | ✓ | [7ca53e2](https://github.com/rhea-io/stackbench/commit/7ca53e289c6af608bf86d7efd5bd51f28c63697b) |
 | **Improvements** | | | | |
 | P1 | Set the size of both buffers at the start | | ✓ | [6cd55bf](https://github.com/rhea-io/stackbench/commit/6cd55bf2a) |
 
@@ -182,7 +183,7 @@ Every byte was compared, and every segment with the highest edge of the client's
 ## Integration
 
 ### I1 · Build a shared C++23 library against shared DPDK 26.03
-- **Reason:** our adapters link a shared Seastar library with the DPDK that all stacks here share. The authors' build looks for the single drivers of their own static DPDK, and one source file uses `vector::assign_range`, which our compiler (GCC 14.3) doesn't have.
+- **Reason:** our adapters link a shared Seastar library against [Shared DPDK 26.03](../../deps/libs/dpdk/CHANGES.md). The authors' build looks for the single drivers of their own static DPDK, and one source file uses `vector::assign_range`, which our compiler (GCC 14.3) doesn't have.
 - **Change:** add the Nix recipe, find DPDK through its `libdpdk` package in the build and in the installed CMake files, and pass `begin()` and `end()` in `src/core/metrics.cc`.
 - **Commit:** [c324b25](https://github.com/rhea-io/stackbench/commit/c324b253a)
 
@@ -207,6 +208,10 @@ Every byte was compared, and every segment with the highest edge of the client's
 - **Change:** allow Clang for both versions. In `seastar-fixed` reuse the constant for twice the default ring size (2,048 send buffers). The pool still holds four times that ring size (4,096 buffers) only on `mlx5` with the huge page memory backend. With the private allocator (I2), remap the allocator symbols in both test objects before linking, as our adapters do. Otherwise code generated from Seastar's templates can free Seastar's memory through the system allocator.
 - **Test:** with the private allocator on and off, the simulated `mlx5` and TCP tests passed in `seastar-fixed`. In both Clang builds of `seastar`, the `mlx5` test reported the VFIO attempt and zero registered pools (F1), then exited on `SIGSEGV`. The test of the original requires a failure message and a nonzero exit. The TCP test reported the same 22 failures with either allocator.
 - **Commits:** [49c668a](https://github.com/rhea-io/stackbench/commit/49c668ab1), [591b08c](https://github.com/rhea-io/stackbench/commit/591b08cd4)
+
+### I6 · Run the simulated tests of the repairs on both versions
+- To check that the tests catch the original faults, `tests.simulated` runs `stackbench_mlx5_test` and `stackbench_tcp_test` against each installed library. Each test must exit with a failure message and a nonzero status on `seastar` and pass on `seastar-fixed`. Neither needs a network card, huge pages or `/sys`.
+- The tests give `pkg-config` the library directory explicitly because `seastar.pc` adds the installation prefix to a path that already includes it ([7ca53e2](https://github.com/rhea-io/stackbench/commit/7ca53e289c6af608bf86d7efd5bd51f28c63697b)).
 
 ## Improvements
 

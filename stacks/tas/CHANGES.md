@@ -17,7 +17,7 @@ TAS is a separate process that handles TCP on CPUs of its own. Applications reac
 | F7 | Don't take a late ACK for a loss | | ✓ | [f471f54](https://github.com/rhea-io/stackbench/commit/f471f549e) |
 | F8 | Start a connection's rate control at zero | | ✓ | [ca52207](https://github.com/rhea-io/stackbench/commit/ca5220795) |
 | F9 | Ask again when the ACK that opens a closed window is lost | | ✓ | [7c81399](https://github.com/rhea-io/stackbench/commit/7c813999f) |
-| F10 | Take the window together with the ACK, also after a lost packet | | ✓ | the one that adds this line |
+| F10 | Take the window together with the ACK, also after a lost packet | | ✓ | [aa3104a](https://github.com/rhea-io/stackbench/commit/aa3104acd) |
 | **Integration** | | | | |
 | I1 | Build with CMake and Nix against shared DPDK | ✓ | ✓ | [dfde7a5](https://github.com/rhea-io/stackbench/commit/dfde7a559) |
 | I2 | Give the network card the same queue capacity as the other stacks | ✓ | ✓ | [0020ab3](https://github.com/rhea-io/stackbench/commit/0020ab3ba) |
@@ -166,17 +166,17 @@ An ACK is the client's message that data has arrived; it also carries the window
   The client dropped nothing in these runs: it had made room again before the data arrived. With four open requests and a growing window, it takes the loss of one of a connection's first five requests. At the rate that TAS itself gives a new connection, the window has grown by then: in 240 simulated runs of 16 connections, half of their requests reads, TAS sent nothing beyond it without the fix either, with 0.1 or 1 % of the client's packets lost, or many in a row.
 - **Side effect:** none found. TAS also reads the ACK of a late copy of old data, which RFC 9293 would drop; now the window comes with it there, too. A request without loss takes 1,161 instructions in TAS's packet code instead of 1,167.
 - **Upstream:** not fixed.
-- **Commit:** the one that adds this entry
+- **Commit:** [aa3104a](https://github.com/rhea-io/stackbench/commit/aa3104acd)
 
 ## Integration
 
 ### I1 · Build with CMake and Nix against shared DPDK
-- **Reason:** the authors build with Make against an old DPDK and its kernel interface (KNI), which newer versions no longer have. All stacks here share DPDK 26.03.
+- **Reason:** the authors build with Make against an old DPDK and its kernel interface (KNI), which newer versions no longer have. Both versions use [Shared DPDK 26.03](../../deps/libs/dpdk/CHANGES.md).
 - **Change:** add CMake and Nix build files, use DPDK's current names, and leave KNI out. The compiler flags are the authors' `-O3 -fno-omit-frame-pointer`; assertions are off, as in the release build of every stack here. None of them does work the program needs.
 - **Commit:** [dfde7a5](https://github.com/rhea-io/stackbench/commit/dfde7a559)
 
 ### I2 · Give the network card the same queue capacity as the other stacks
-- **Reason:** the authors fix the card's queues at 256 packets to receive and 128 to send; every stack here gets 1,024 each way. TAS also no longer recognised our card (mlx5) by its name in today's DPDK, so it spread connections over its cores with a smaller table.
+- **Reason:** the authors fix the card's queues at 256 descriptors to receive and 128 to send. Our launcher requests 1,024 each way for TAS. TAS also no longer recognised our card (mlx5) by its name in today's DPDK, so it spread connections over its cores with a smaller table.
 - **Change:** add the options `--nic-rx-descriptor` and `--nic-tx-descriptor`, with the authors' sizes as defaults, let the packet buffers grow with them, and add the card's current names.
 - **Commit:** [0020ab3](https://github.com/rhea-io/stackbench/commit/0020ab3ba)
 

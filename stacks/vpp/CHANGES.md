@@ -10,11 +10,12 @@ VPP is a separate process that handles TCP on CPUs of its own. Applications reac
 | **Faults our side avoids** | | | |
 | A1 | Receive without waiting when a single call asks for it | ✓ | [dccec1c](https://github.com/rhea-io/stackbench/commit/dccec1cfa) |
 | **Integration** | | | |
-| I1 | Build with GCC and Nix against shared DPDK | ✓ | [054bc13](https://github.com/rhea-io/stackbench/commit/054bc1353) |
+| I1 | Build with GCC and Nix against shared DPDK | ✓ | [054bc13](https://github.com/rhea-io/stackbench/commit/054bc1353), [4af2f7a](https://github.com/rhea-io/stackbench/commit/4af2f7a90) |
 | I2 | Find the network card with DPDK 26.03's own macro | ✓ | [fd63194](https://github.com/rhea-io/stackbench/commit/fd63194bf) |
 | I3 | Count the CPU time spent on real work | ✓ | [939ac63](https://github.com/rhea-io/stackbench/commit/939ac63cd) |
 | I4 | Look for ready events before waiting | ✓ | [9c72e5b](https://github.com/rhea-io/stackbench/commit/9c72e5bd6) |
 | I5 | Build with Clang as well as GCC | ✓ | [2050edd](https://github.com/rhea-io/stackbench/commit/2050edd6f), [207cdb6](https://github.com/rhea-io/stackbench/commit/207cdb6e6759041d1ad6604c453a30834ebaa8f9) |
+| I6 | Keep source paths and generated API files with the debug symbols | ✓ | [76a59ba](https://github.com/rhea-io/stackbench/commit/76a59ba58ddce6ab5bfc9f8fb10f186f3b94c43f), [bf48ef6](https://github.com/rhea-io/stackbench/commit/bf48ef65f81e600af9687206e2221696ddad96dc), [a94ea84](https://github.com/rhea-io/stackbench/commit/a94ea84ae9fc21767344dfb5f43d8078be340502), [3e5a50e](https://github.com/rhea-io/stackbench/commit/3e5a50e487563776a5509e9623f4ec6353747bf1) |
 | **Improvements** | none | | |
 
 ## Fixes
@@ -42,8 +43,9 @@ None. The code of VPP's TCP and of VCL is the authors', apart from the counting 
 ## Integration
 
 ### I1 · Build with GCC and Nix against shared DPDK
-- **Reason:** all stacks here share DPDK 26.03; VPP brings 26.07. VPP reads its version from Git and the system's name from `/etc/os-release`, and a build in Nix has neither. The authors prefer Clang; we build every C and C++ stack with GCC. What that costs or gains VPP isn't measured.
+- **Reason:** VPP brings DPDK 26.07. Our shared build uses 26.03. VPP reads its version from Git and the system's name from `/etc/os-release`, and a build in Nix has neither. The authors prefer Clang. We build every C and C++ stack with GCC. What that costs or gains VPP isn't measured.
 - **Change:** supply both names, leave out VPP's flags for hardening (`-fstack-protector`, `_FORTIFY_SOURCE`), which our build rule has off for every stack, leave out its Python bindings, which nothing here uses and which are installed with pip, and give VPP's plugin the driver headers it needs from DPDK.
+- On Linux the plugin includes both PCI and VMBus headers even for a PCI card. VPP's build of [Shared DPDK 26.03](../../deps/libs/dpdk/CHANGES.md) enables the driver SDK and adds `bus/vmbus`. It passes `-j "$NIX_BUILD_CORES"` to `meson compile` so Meson respects Nix's limit on parallel jobs.
 - **Commits:** [054bc13](https://github.com/rhea-io/stackbench/commit/054bc1353), [4af2f7a](https://github.com/rhea-io/stackbench/commit/4af2f7a90)
 
 ### I2 · Find the network card with DPDK 26.03's own macro
@@ -67,6 +69,11 @@ None. The code of VPP's TCP and of VCL is the authors', apart from the counting 
 - **Change:** in the Nix file, switch that optimization on instead of leaving it to the check, and stop the build if the finished library shows no trace of it. Linking the library doesn't need the tool. The link names the level `-O3`; without it Clang takes `-O2` there, and GCC `-O3`. The authors' sources are unchanged, and GCC's build, where the check passes, has the same code as before.
 - **Test:** VPP's own unit tests and the tests of our adapters gave the same results with both compilers. masstree, h2o, memcached and Knot answered every request right over VPP on a virtual network link. Nothing ran over a network card.
 - **Commit:** [2050edd](https://github.com/rhea-io/stackbench/commit/2050edd6f), [207cdb6](https://github.com/rhea-io/stackbench/commit/207cdb6e6759041d1ad6604c453a30834ebaa8f9)
+
+### I6 · Keep source paths and generated API files with the debug symbols
+- VPP records `../build` as the compilation directory. In the symbols build we keep absolute paths under `/build/source/src` in the line tables so the debugger can find the sources ([76a59ba](https://github.com/rhea-io/stackbench/commit/76a59ba58ddce6ab5bfc9f8fb10f186f3b94c43f)).
+- VPP generates some of those files during the build. We save the API's C files and headers from `CMakeFiles` in a separate `apiSources` output and link it at `source/src/build` in the source tree so the debugger sees the files we compiled ([bf48ef6](https://github.com/rhea-io/stackbench/commit/bf48ef65f81e600af9687206e2221696ddad96dc), [a94ea84](https://github.com/rhea-io/stackbench/commit/a94ea84ae9fc21767344dfb5f43d8078be340502)).
+- With Clang in Release, keeping only line tables changes the machine code, and ThinLTO uses debug paths to name the functions it promotes. We keep full debug information (`-g`) and give the C files of `vppinfra` the same source and Clang header paths as in the measured build. We link `libvppinfra.so` with DWARF 4 so `debugedit` can restore absolute paths after ThinLTO. Assembly and all other targets keep absolute paths throughout ([3e5a50e](https://github.com/rhea-io/stackbench/commit/3e5a50e487563776a5509e9623f4ec6353747bf1)).
 
 ## Improvements
 

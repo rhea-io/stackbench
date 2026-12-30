@@ -19,6 +19,11 @@ There are two versions. `gvisor` is the authors' release and what it needs to ru
 | I5 | Let the launcher set the size of both buffers | ✓ | ✓ | [efc6853](https://github.com/rhea-io/stackbench/commit/efc6853315fda18ff4e64be95c42f7114b636d32), [4609dc0](https://github.com/rhea-io/stackbench/commit/4609dc02420322274414205703c8757a2c2c3801) |
 | I6 | Let the card split and join segments | ✓ | ✓ | [58109b2](https://github.com/rhea-io/stackbench/commit/58109b2fe13524a378b16ad6c00206f97b1ffdfb), [9c8e20e](https://github.com/rhea-io/stackbench/commit/9c8e20e849142aaba87dcbd137746172f4b72d28) |
 | I7 | Build with Clang as well as GCC (built, not yet run on a network card) | ✓ | ✓ | [876c18c](https://github.com/rhea-io/stackbench/commit/876c18cd0e4871ab57608334d33275b347a921ff) |
+| I8 | Choose `GOAMD64` for the CPU the C compiler targets | ✓ | ✓ | [d9700fa](https://github.com/rhea-io/stackbench/commit/d9700fa56088ba30ac922d6b40e31d6032ada089), [088be6e](https://github.com/rhea-io/stackbench/commit/088be6e2de90d640662eba013bc7a22d92c92755) |
+| I9 | Let the stack run after an empty poll | ✓ | ✓ | [a4c3e1c](https://github.com/rhea-io/stackbench/commit/a4c3e1c1ffb1cb357f45dccc138db04b2680bdd8), [a1a10d7](https://github.com/rhea-io/stackbench/commit/a1a10d77a3a9eff4c7d7762d5ab6a589a0d87964) |
+| I10 | Report packet losses at shutdown | ✓ | ✓ | [237eaa2](https://github.com/rhea-io/stackbench/commit/237eaa25fc782182622dc770abee9530943f6d5b), [a2930bd](https://github.com/rhea-io/stackbench/commit/a2930bd68d23dc52fb88355c0f1cc6991bfc4d6a), [1e3fe9a](https://github.com/rhea-io/stackbench/commit/1e3fe9ac4cb598b885ce7f5b6df372ce4bade349), [0304f2f](https://github.com/rhea-io/stackbench/commit/0304f2f9dc6db60fd768a7232dc77f56070a8cc6) |
+| I11 | Vary the spacing of Go functions in numbered layouts | ✓ | ✓ | [cbaf730](https://github.com/rhea-io/stackbench/commit/cbaf7307d004e714307b81dd7725a56577c3ad92) |
+| I12 | Match debug line numbers to the right cgo sources | ✓ | ✓ | [0e57436](https://github.com/rhea-io/stackbench/commit/0e57436a01780e1b8b63a20a0b1d8f7d2eb13e4c), [1461272](https://github.com/rhea-io/stackbench/commit/1461272898f5695c33db037b2e0434369a56e780) |
 | **Improvements** | none | | | |
 
 ## Fixes
@@ -131,6 +136,33 @@ We tested the fixes on one machine, not over a real network card.
 - **Change:** the set with Clang no longer refuses gVisor. In the set with debug info, Clang writes it in full for gVisor, because Go reads the C types from it.
 - **Test:** the part of gVisor we ship has no Go test files of its own. With both compilers our adapter tests pass, as does our `./bridge` suite on `gvisor-fixed`. On `gvisor` we skip the burst loss test that uses a real clock and check that five named tests fail for the expected reasons. masstree, h2o, memcached and Knot answered every request right over gVisor on a virtual network link. SPDK was only compiled.
 - **Commit:** [876c18c](https://github.com/rhea-io/stackbench/commit/876c18cd0e4871ab57608334d33275b347a921ff)
+
+### I8 · Choose `GOAMD64` for the CPU the C compiler targets
+- **Reason** — Go has no equivalent of `-march=native`. We first set `GOAMD64=v4` for machines with AVX-512, but that build wouldn't start on Broadwell.
+- **Change** — Ask the C compiler which instructions it can use. Choose `v4` if it has all five AVX-512 extensions that Go requires for that level and `v3` otherwise.
+- **Commits** — [d9700fa](https://github.com/rhea-io/stackbench/commit/d9700fa56088ba30ac922d6b40e31d6032ada089) (first setting), [088be6e](https://github.com/rhea-io/stackbench/commit/088be6e2de90d640662eba013bc7a22d92c92755) (choice by CPU)
+
+### I9 · Let the stack run after an empty poll
+- **Reason** — SPDK polls without ever waiting. On one core its thread can keep the only Go processor slot and delay the goroutines that handle packets.
+- **Change** — Socket-mux calls `gvisor_yield` only when `epoll_wait` with a timeout of zero returns no events. The bridge calls `runtime.Gosched()` to give ready goroutines a turn.
+- **Commits** — [a4c3e1c](https://github.com/rhea-io/stackbench/commit/a4c3e1c1ffb1cb357f45dccc138db04b2680bdd8) (bridge), [a1a10d7](https://github.com/rhea-io/stackbench/commit/a1a10d77a3a9eff4c7d7762d5ab6a589a0d87964) (socket-mux)
+
+### I10 · Report packet losses at shutdown
+- **Reason** — The send queue ignores failed writes to the link. A single failed write can leave part of a batch unsent.
+- **Change** — `gvisor_fini` reports drops at the packet socket, in the stack and at a full send queue. It counts failed writes and the packets they left unsent separately.
+- **Shutdown** — The bridge then calls `Stack.Destroy` and closes the packet socket ([db8612b](https://github.com/rhea-io/stackbench/commit/db8612b0d268405b821d1e6aa67e27cc1d89224f)). This release lets go of the stack lock before waiting for the receiver. On the earlier release we had to stop the receiver ourselves to avoid a deadlock ([4e4a8e1](https://github.com/rhea-io/stackbench/commit/4e4a8e1a4a4042eced3d929a227af7890ea4280d)).
+- **When** — The executor calls socket-mux's cleanup when the application returns. Otherwise h2o's `_exit` skips the exit handler and the report is lost.
+- **Commits** — [237eaa2](https://github.com/rhea-io/stackbench/commit/237eaa25fc782182622dc770abee9530943f6d5b) (socket and stack), [a2930bd](https://github.com/rhea-io/stackbench/commit/a2930bd68d23dc52fb88355c0f1cc6991bfc4d6a) (writes), [1e3fe9a](https://github.com/rhea-io/stackbench/commit/1e3fe9ac4cb598b885ce7f5b6df372ce4bade349) (full queue and unsent packets), [0304f2f](https://github.com/rhea-io/stackbench/commit/0304f2f9dc6db60fd768a7232dc77f56070a8cc6) (executor)
+
+### I11 · Vary the spacing of Go functions in numbered layouts
+- **Reason** — To measure how the placement of code affects performance, we need to move functions without changing their order. Go's own linker places the Go functions.
+- **Change** — Only numbered layouts use a copy of the Go linker built with `shift-layout.patch`. It links the same compiled code again, adding padding before functions according to the layout number and the library's name. Layout 0 uses the ordinary linker.
+- **Commit** — [cbaf730](https://github.com/rhea-io/stackbench/commit/cbaf7307d004e714307b81dd7725a56577c3ad92)
+
+### I12 · Match debug line numbers to the right cgo sources
+- **Reason** — Go gives six generated C files just two paths in the debug information. A file name and line number can then point to the wrong code.
+- **Change** — Only the debug build gives each file its own directory in the line tables. It saves the generated C sources and the bridge's Go declarations for source lookup. Its numbered layouts use the same files.
+- **Commits** — [0e57436](https://github.com/rhea-io/stackbench/commit/0e57436a01780e1b8b63a20a0b1d8f7d2eb13e4c) (build), [1461272](https://github.com/rhea-io/stackbench/commit/1461272898f5695c33db037b2e0434369a56e780) (source lookup)
 
 ## Improvements
 

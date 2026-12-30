@@ -28,7 +28,7 @@ Caladan's network code runs inside the application. A separate process, the ioke
 | **Improvements** | | | | |
 | Imp1 | Let a client have 32 MiB under way to the storage server (SPDK) | | ✓ | [2029ef6](https://github.com/rhea-io/stackbench/commit/2029ef688), [854c3b6](https://github.com/rhea-io/stackbench/commit/854c3b651) |
 
-`caladan-fixed` is a second version with our repairs. A switch at compile time (`NETSTACKBENCH_FIXED`) puts them in; without it, the compiler sees the code of `caladan`.
+The `caladan` baseline and `caladan-fixed` both include F1, which lets a trigger fire again after `poll_wait()`. The compile-time switch `NETSTACKBENCH_FIXED` adds F2 to F5 and Imp1 in `caladan-fixed`.
 
 We ran the tests in `tests/sim` on both versions with the compiler flags of the installed package (`-O3`, link-time optimisation, no assertions); only `mbuf_caches.c` goes without link-time optimisation, because it looks at the machine code of the package's libraries.
 
@@ -137,7 +137,7 @@ The authors fix a connection's receive window in the source (`TCP_DEFAULT_WIN`, 
 ## Integration
 
 ### I1 · Build with CMake and Nix against shared DPDK
-- **Reason:** the authors build with Make against their own copies of DPDK and of the libraries for the card and the CPU's counters. All stacks here share one DPDK.
+- **Reason:** the authors build with Make against their own copies of DPDK and of the libraries for the card and the CPU's counters. Both versions use [Shared DPDK 26.03](../../deps/libs/dpdk/CHANGES.md).
 - **Change:** add CMake and Nix build files and follow the newer DPDK's rules for buffers and card features. The card's time stamps and the control of memory bandwidth, which need those copies, are left out.
 - **Commit:** [7cafb36](https://github.com/rhea-io/stackbench/commit/7cafb36c1)
 

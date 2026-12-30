@@ -1,6 +1,8 @@
 # Our changes to mTCP
 
-Authors' commit: [0463aad5](https://github.com/mtcp-stack/mtcp/commit/0463aad5ecb6b5bca85903156ce1e314a58efc19). Left out are the authors' copy of DPDK, their kernel modules, their sample applications and the generated `Makefile.in` files. Settings aren't listed here; they are in the launcher's settings file.
+Authors' commit: [0463aad5](https://github.com/mtcp-stack/mtcp/commit/0463aad5ecb6b5bca85903156ce1e314a58efc19). We kept `apps/perf` and left out the other sample applications, the authors' copy of DPDK, their kernel modules and the generated `Makefile.in` files ([eed4493](https://github.com/rhea-io/stackbench/commit/eed449304)). Settings are in the launcher's settings file.
+
+The authors' gitlink for `mtcp/src/libccp` points to [68cce87a](https://github.com/ccp-project/libccp/commit/68cce87ae82008371d101ff56df971d24ec6acdd), which has no license file. We took [24ff8937](https://github.com/ccp-project/libccp/commit/24ff89373eee83f601c2bf93f17f09c7830d7ab2) because it includes the ISC license and has identical `.c` and `.h` files ([435be33](https://github.com/rhea-io/stackbench/commit/435be33e9)).
 
 `mtcp` is the authors' code and what it needs to run here. `mtcp-fixed` also has the fixes and the improvement below.
 
@@ -145,13 +147,14 @@ The two adapters between applications and mTCP do this with `mtcp` and with `mtc
 ## Integration
 
 ### I1 · Build `libmtcp.a` with CMake and Nix against DPDK 26.03
-- **Reason:** the authors ship autotools Makefiles targeting DPDK 17.11; StackBench builds static libraries with CMake and Nix against DPDK 26.03.
+- **Reason:** the authors' autotools Makefiles target an older DPDK. StackBench builds static libraries with CMake and Nix against [Shared DPDK 26.03](../../deps/libs/dpdk/CHANGES.md).
 - **Change:** add `CMakeLists.txt`, `mtcp/src/CMakeLists.txt`, `cmake/{MTCPConfig.cmake.in,FindGMP.cmake}`, and `default.nix`, keeping the authors' compiler flags (`-O3 -DNDEBUG -DNETSTAT -DINFO -DDBGERR -DDBGCERR -D__USRLIB__`), with minimal DPDK 26.03 API and `DISABLE_PSIO` compile updates.
 - **Commit:** [ec8edfa](https://github.com/rhea-io/stackbench/commit/ec8edfa6e)
 
 ### I2 · Configure card offloads, PCI allow-list, ring sizes, and port MTU
-- **Reason:** StackBench runs multiple NIC types and shares hosts with other ports; upstream hard-codes 128-entry rings, probes every PCI device, leaves device offloads unmasked, and fixes the port frame length.
+- **Reason:** StackBench uses several card types and MTUs on hosts with other ports. Upstream fixes the DPDK rings at 128 entries, probes every PCI device, leaves device offloads unmasked and assumes a 1,500-byte MTU for TCP.
 - **Change:** add `eal_allow`, `rx_descriptor`, `tx_descriptor`, and `mtu` options in `config.c`/`dpdk_module.c`, mask requested offloads and RSS fields against `dev_info` capabilities, cap the authors' `0x05` RSS key to `dev_info.hash_key_size`, set `rxmode.mtu = CONFIG.mtu` with an mbuf-room check, and keep the authors' `BUF_SIZE` (2,048), `NB_MBUF` (8,192), `MEMPOOL_F_NO_SPREAD`, and `frag_mp` sizing.
+- Both versions set the default TCP MSS to `mtu - 40` bytes to leave room for the IPv4 and TCP headers. The initial receive window is `10 × MSS`. At the default MTU of 1,500 bytes, these are still 1,460 and 14,600 bytes.
 - **Commit:** [32b96e7](https://github.com/rhea-io/stackbench/commit/32b96e7f6)
 
 ### I3 · Load config before CPU cap, fault-lock memory lazily, and run workers as pthreads
@@ -161,7 +164,8 @@ The two adapters between applications and mTCP do this with `mtcp` and with `mtc
 
 ### I4 · Add adapter interface for init, context lookup, half-close, abort, and drain
 - **Reason:** our `socket-mux` and `libevent-mux` adapters need process initialization from argv, per-CPU context lookup, non-blocking/linger queries, TCP write half-close, RST abort, synchronized context drain, and `mtcp_epoll_data.fd`.
-- **Change:** add `mtcp_init_main`, `mtcp_fetch_context`, `mtcp_getcpu`, `mtcp_getcpu_index`, `mtcp_set_port_affinity`, `mtcp_remote_getsockname`, `mtcp_getsock_nonblock`, `mtcp_getsock_abort`, `SO_LINGER`, `mtcp_shutdown(SHUT_WR)`, `mtcp_abort`, `mtcp_destroy_context_wait`, and `mtcp_epoll_data.fd` while keeping `mtcp_listen`'s upstream backlog check and `mtcp_init`'s upstream `SIGINT` handler intact.
+- **Change:** replace `mtcp_init(config_file)` with `mtcp_init(config_file, arp_file, route_file)` so the new `mtcp_init_main` can pass all three paths from the command line. Add `mtcp_fetch_context`, `mtcp_getcpu`, `mtcp_getcpu_index`, `mtcp_set_port_affinity`, `mtcp_remote_getsockname`, `mtcp_getsock_nonblock`, `mtcp_getsock_abort`, `SO_LINGER`, `mtcp_shutdown(SHUT_WR)`, `mtcp_destroy_context_wait` and `mtcp_epoll_data.fd`. Keep `mtcp_listen`'s backlog check and `mtcp_init`'s `SIGINT` handler.
+- An application can close or abort a stream while its half-close is still pending. `mtcp_close`, `mtcp_abort` and write shutdown now share one `closeq` entry per stream so the network thread can schedule a single FIN or give an abort priority. `mtcp_destroy_context_wait` waits for pending local closes without waiting for the peer's FIN.
 - **Commit:** [823958c](https://github.com/rhea-io/stackbench/commit/823958cdf)
 
 ### I5 · Ask again for sockets with unread data
