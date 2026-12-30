@@ -114,7 +114,7 @@ and so are our own new files, which are MIT.
 | `benchmarks/spdk/src/nvmf_main.c`, `benchmarks/spdk/src/nvmf_perf.c`, `benchmarks/spdk/src/userspace_tcp/{userspace_tcp.c,sock_internal.h,sock_kernel.h}` | SPDK | BSD-3-Clause |
 | `stacks/gvisor/shift-layout.patch` | Go's `cmd/link`, Copyright 2009 The Go Authors; `data.go` and `main.go` in part from Inferno, notice in those files | BSD-3-Clause AND MIT |
 | `tests/trace/kernel` | Linux | GPL-2.0-only; files under include/uapi WITH Linux-syscall-note |
-| `tests/trace/ebpf/collector.bpf.c` | ours | GPL-2.0-only OR MIT |
+| `launch/record/linux_record.bpf.c`, `tests/trace/ebpf/collector.bpf.c` | ours | GPL-2.0-only OR MIT |
 | `tests/provenance/upstream/linux-v6.12` | Linux | GPL-2.0-only, in part GPL-2.0-or-later |
 | `tests/provenance/upstream/*` | the project each directory names | as that tree above; ntcp: MIT |
 

@@ -137,7 +137,7 @@ struct lr_clock {
  * v6 marks full sends (TSC and SEND only). v7 sets ADMISSION on every positive return (SBL_R_* in latency_record.h).
  * X (eight words): kind | arg << 32, full TSC, place (0), preceding S count, preceding R count, a, b, c.
  * Kinds as in deps/latency-record/latency_record.rs: 1 time for next S or R, 3 freeing (a=end TSC),
- * 4 turn (fd|wrote_kept<<16), 5 open (fd|peer_port<<16, a=IPv4 pair, b=local port, wire order, c=version), 6 close (fd).
+ * 4 turn (fd|wrote_kept<<16), 5 open (fd|peer_port<<16, a=IPv4 pair, b=local port, wire order, c=version), 6 close (fd, c=served).
  * P (six words): REALTIME before, card, REALTIME after, TSC before, REALTIME, TSC after. Times in ns except TSC.
  * W (two words per block): begin TSC, end TSC of a gap of at least 100 us in the reader spin.
  * A before ready, B after end: one block per file, absolute path, NUL, then raw text to the block end.
