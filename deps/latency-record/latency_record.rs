@@ -27,6 +27,7 @@ impl Field {
 // The header.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"SBLATREC");
 pub const VERSION: u64 = 6;
+pub const LINUX_VERSION: u64 = 7;
 pub const HEADER_BYTES: u64 = 4096;
 pub const ALIGN: u64 = 64;
 pub const H_MAGIC: Field = Field(0, 0, 64);
@@ -137,7 +138,7 @@ pub const ROUND_FLUSHES: Field = Field(1, 48, 16);
 // last of its own stream.
 pub const S_TSC: Field = Field(0, 0, 32); // start of the request's own work
 pub const S_FD: Field = Field(0, 32, 14);
-pub const S_KEPT: Field = Field(0, 46, 1); // its turn wrote nothing: the answer leaves with a later one
+pub const S_KEPT: Field = Field(0, 46, 1); // input remains buffered, so the application expects to keep the answer
 pub const S_FLUSHED: Field = Field(0, 47, 1); // staged answers went to the driver since the last S, R or KIND_EMPTY_TURN
 pub const S_END: Field = Field(0, 48, 16); // of the request's end in the stream
 pub const R_TSC: Field = Field(0, 0, 32); // its start
@@ -145,6 +146,14 @@ pub const R_PLACE: Field = Field(0, 32, 16); // words of F before it
 pub const R_FRAMES: Field = Field(0, 48, 14); // received, those without data included
 pub const R_INSIDE: Field = Field(0, 62, 1); // it ran inside a read or write call
 pub const R_FLUSHED: Field = Field(0, 63, 1);
+
+// Linux R: a poll (R_TSC, R_FRAMES), or a send return. Version 6 marked only full sends, with R_TSC and R_SEND.
+// LINUX_VERSION marks every positive return, when the socket admitted bytes, including a prefix with no reply end.
+pub const R_SEND_FD: Field = Field(0, 32, 14);
+pub const R_SEND_COUNT: Field = Field(0, 46, 15); // FIFO reply ends crossed by this send
+pub const R_SEND_MORE: Field = Field(0, 61, 1); // short send or buffer growth while serializing a reply
+pub const R_SEND: Field = Field(0, 62, 1);
+pub const R_ADMISSION: Field = Field(0, 63, 1);
 
 // X, rare entries.
 pub const X_KIND: Field = Field(0, 0, 32);
@@ -160,7 +169,7 @@ pub const KIND_TIME: u64 = 1; // tsc = the time of the S or R entry that follows
 pub const KIND_ROUND_END: u64 = 2; // tsc = end of the last round, which ran inside a call; arg = CALL_READ or CALL_WRITE
 pub const KIND_FREEING: u64 = 3; // tsc = begin, a = end of a freeing of old values
 pub const KIND_EMPTY_TURN: u64 = 4; // tsc = begin of work that served no request, up to the next entry, a = flushes; see TURN_*
-pub const KIND_OPENED: u64 = 5; // OPEN_*, b = read, c = early_end on opening, served on closing
+pub const KIND_OPENED: u64 = 5; // OPEN_*, b = read, c = early_end (Linux: format version) on opening, served on closing
 pub const KIND_CLOSED: u64 = 6;
 pub const CALL_READ: u64 = 1;
 pub const CALL_WRITE: u64 = 2;

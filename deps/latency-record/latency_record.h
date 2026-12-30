@@ -14,6 +14,7 @@
 #define SBL_PUT_(word, low, bits, value) (((uint64_t)(value) & UINT64_MAX >> (64 - (bits))) << (low))
 
 #define SBL_VERSION 6
+#define SBL_LINUX_VERSION 7
 
 /* An entry of S beside ntcp: what stands in registers and memory anyway (REQUEST_* in latency_record.rs). */
 struct sbl_request {
@@ -26,6 +27,14 @@ struct sbl_request {
 #define SBL_S_FD 0, 32, 14
 #define SBL_S_KEPT 0, 46, 1
 #define SBL_S_END 0, 48, 16
+
+/* Linux R at a positive send return. */
+#define SBL_R_TSC 0, 0, 32
+#define SBL_R_SEND_FD 0, 32, 14
+#define SBL_R_SEND_COUNT 0, 46, 15
+#define SBL_R_SEND_MORE 0, 61, 1
+#define SBL_R_SEND 0, 62, 1
+#define SBL_R_ADMISSION 0, 63, 1
 
 #define SBL_KIND_TIME 1
 #define SBL_KIND_FREEING 3
