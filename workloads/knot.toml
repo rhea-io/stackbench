@@ -20,7 +20,7 @@ source = "user 2026-12-27"
 
 [client.cap]
 value = 1024
-reason = "This cap is a safety limit. If it holds back even one send, Xylem reports 'failed' with the reason 'cap-blocked sends'."
+reason = "This cap is a safety limit. Even one blocked open-loop send triggers Xylem's 'over' check for 'cap-blocked sends'."
 source = "user 2026-12-27"
 
 [client.curve]
