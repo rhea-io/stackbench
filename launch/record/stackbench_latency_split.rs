@@ -1220,10 +1220,16 @@ impl<'a> Split<'a> {
                 Some(cut) if cut.begin <= begin && cut.kind >= ROUND => {
                     let round = cut.kind - ROUND;
                     to = cut.end.min(end);
-                    what = (ROUND as u32) << KIND_SHIFT | round as u32;
-                    if self.round_net[round] == 0 { self.round_piece[round] = self.pieces() as u32 }
-                    self.round_net[round] += cycles(to - begin);
-                    self.round_end[round] = self.pieces() as u32 + 1;
+                    // A Linux SYN can advance F by a slot assignment alone. It still counts as NET_RX
+                    // for hand-off, but there are no data frames to share the interrupt's work.
+                    if self.data_frames_of(round).is_empty() {
+                        what = (IRQ_SYSTEM as u32) << KIND_SHIFT;
+                    } else {
+                        what = (ROUND as u32) << KIND_SHIFT | round as u32;
+                        if self.round_net[round] == 0 { self.round_piece[round] = self.pieces() as u32 }
+                        self.round_net[round] += cycles(to - begin);
+                        self.round_end[round] = self.pieces() as u32 + 1;
+                    }
                 }
                 Some(cut) if cut.begin <= begin => (what, to) = ((cut.kind as u32) << KIND_SHIFT, cut.end.min(end)),
                 Some(cut) => to = cut.begin.min(end),
@@ -1775,7 +1781,7 @@ impl<'a> Split<'a> {
 
     fn check_positions(&mut self) {
         if self.record.linux {
-            // Only a receive covered entirely by a stop has no emitted piece to mark its position.
+            // A slot assignment alone or a receive covered entirely by a stop has no ROUND piece.
             let rounds = std::mem::take(&mut self.taken.as_mut().unwrap().rounds);
             for (r, (_, end)) in rounds.into_iter().enumerate() {
                 if self.round_net[r] == 0 {
