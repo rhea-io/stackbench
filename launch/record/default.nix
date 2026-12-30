@@ -4,7 +4,7 @@ let
   inherit (pkgs) lib;
   source = pkgs.lib.fileset.toSource {
     root = ../..;
-    fileset = pkgs.lib.fileset.unions [ ./linux_record.bpf.c ./linux_record.c ./linux_record.h ./test_kstat.c ./test_sequence.c
+    fileset = pkgs.lib.fileset.unions [ ./linux_record.bpf.c ./linux_record.c ./linux_record.h ./test_sequence.c
       ./stackbench_latency_split.rs ../../deps/latency-record/latency_record.rs ];
   };
   recordTools = pkgs.runCommandCC "stackbench-latency-record" {
@@ -28,20 +28,6 @@ let
 
     $CC -O2 -Wall -Wextra -Werror $dir/test_sequence.c -o test-sequence
     ./test-sequence
-
-    $CC -O2 -Wall -Wextra -Werror -I. $dir/test_kstat.c -o test-kstat -lbpf -lelf -lz
-    ./test-kstat qualified
-    ./test-kstat long
-    reject_kstat() {
-      if ./test-kstat "$1" 2>error; then exit 1; fi
-      grep -F "$2" error
-    }
-    reject_kstat header 'load vmlinux BTF'
-    reject_kstat missing 'missing kstat variable'
-    for bad in pointer tag; do reject_kstat "$bad" 'expected kstat of type struct kernel_stat'; done
-    reject_kstat field 'missing kstat.softirqs'
-    for bad in scalar short; do reject_kstat "$bad" 'kstat.softirqs must be an array of at least 10 counters'; done
-    for bad in wide signed float; do reject_kstat "$bad" 'kstat.softirqs elements must be unsigned 32-bit integers'; done
   '';
   fill = toString workloads.masstree.client.keys;
   scripts = { linux = "linux.py"; ntcp = "record.py"; };

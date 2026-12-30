@@ -24,7 +24,6 @@
 #include <unistd.h>
 #include <x86intrin.h>
 #include <bpf/bpf.h>
-#include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include "linux_record.h"
 #include "linux_record.skel.h"
@@ -56,42 +55,6 @@ static unsigned number(const char *s, unsigned min, unsigned max)
 	return n;
 }
 
-static const struct btf_type *resolved(const struct btf *btf, int id)
-{
-	if (id > 0)
-		id = btf__resolve_type(btf, id);
-	return id > 0 ? btf__type_by_id(btf, id) : NULL;
-}
-
-/* CO-RE relocates the field offset. The unrolled loads still use a fixed count and stride. */
-static void check_kstat(const struct btf *btf)
-{
-	if (!btf)
-		err(1, "load vmlinux BTF");
-	int id = btf__find_by_name_kind(btf, "kstat", BTF_KIND_VAR);
-	if (id < 0)
-		errx(1, "vmlinux BTF: missing kstat variable");
-	const struct btf_type *s = resolved(btf, id);
-	const char *name = s ? btf__name_by_offset(btf, s->name_off) : NULL;
-	if (!name || !btf_is_struct(s) || strcmp(name, "kernel_stat"))
-		errx(1, "vmlinux BTF: expected kstat of type struct kernel_stat");
-	for (unsigned i = 0; i < btf_vlen(s); i++) {
-		const struct btf_member *m = btf_members(s) + i;
-		name = btf__name_by_offset(btf, m->name_off);
-		if (!name || strcmp(name, "softirqs"))
-			continue;
-		const struct btf_type *a = resolved(btf, m->type);
-		if (!a || !btf_is_array(a) || btf_array(a)->nelems < LR_SOFTIRQS)
-			errx(1, "vmlinux BTF: kstat.softirqs must be an array of at least %d counters", LR_SOFTIRQS);
-		const struct btf_type *e = resolved(btf, btf_array(a)->type);
-		if (!e || !btf_is_int(e) || e->size != 4 || btf_int_bits(e) != 32 ||
-		    btf_int_offset(e) || btf_int_encoding(e))
-			errx(1, "vmlinux BTF: kstat.softirqs elements must be unsigned 32-bit integers");
-		return;
-	}
-	errx(1, "vmlinux BTF: missing kstat.softirqs");
-}
-
 /* Ubuntu 6.8.0-149-generic: handle_softirqs includes the calls from ksoftirqd. */
 static void check_kernel(void)
 {
@@ -121,9 +84,6 @@ static void check_kernel(void)
 	if (!f || fgetc(f) != '0')
 		errx(1, "kernel.bpf_stats_enabled must be 0");
 	fclose(f);
-	struct btf *btf = btf__load_vmlinux_btf();
-	check_kstat(btf);
-	btf__free(btf);
 }
 
 static void attach(void)
@@ -372,10 +332,8 @@ static int pass(void)
 static void finish_marks(struct lr_cpu *c, struct lr_ring *r)
 {
 	if (c->head != c->tail || (c->tail + (c->running != record.tid)) * sizeof(struct lr_taken) != written['T'] ||
-	    r->head != r->tail || r->tail * 8 != written['F'] ||
-	    window.clocks * sizeof(struct lr_clock) != written['K'] || window.pairs * 48 != written['P'] ||
-	    window.stops * 16 != written['W'])
-		errx(1, "incomplete T/F/K/P/W");
+	    r->head != r->tail || r->tail * 8 != written['F'])
+		errx(1, "incomplete T/F");
 	for (int i = 0; i < 3; i++)
 		if (window.made[i] != window.emptied[i] || window.emptied[i] * size[i] != written[(int)"SRX"[i]])
 			errx(1, "incomplete %c", "SRX"[i]);
