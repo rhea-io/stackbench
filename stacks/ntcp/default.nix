@@ -16,6 +16,8 @@ let
       # archive compiles no Network on that link's backends beside DPDK's.
     , rx_poll_window ? false
     , loopback ? true
+      # The latency recorder (src/record.rs), which nothing else is built with.
+    , latency_record ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "ntcp: unsupported build_type";
@@ -126,7 +128,8 @@ let
 
         # The archive's Cargo features; the tests run on the loopback link
         # whatever the archive's.
-        cargoFeatures = pkgs.lib.optional (!loopback) "dpdk" ++ pkgs.lib.optional rx_poll_window "rx-poll-window";
+        cargoFeatures = pkgs.lib.optional (!loopback) "dpdk" ++ pkgs.lib.optional rx_poll_window "rx-poll-window"
+          ++ pkgs.lib.optional latency_record "latency-record";
         features = pkgs.lib.optionalString (!loopback) " --no-default-features"
           + pkgs.lib.optionalString (cargoFeatures != [ ]) " --features ${builtins.concatStringsSep "," cargoFeatures}";
 
@@ -148,7 +151,7 @@ let
             source = "cargo rustc --crate-type staticlib --profile release (codegen-units 1, fat LTO), CARGO_PROFILE_RELEASE_OPT_LEVEL=${optLevel}, CARGO_PROFILE_RELEASE_DEBUG=${debugLevel}${features} (stacks/ntcp)";
           };
 
-        shim = rustPlatform.buildRustPackage {
+        shim = rustPlatform.buildRustPackage ({
           pname = "ntcp-mux";
           version = "0.0.1";
 
@@ -167,7 +170,7 @@ let
           buildNoDefaultFeatures = !loopback;
           buildFeatures = cargoFeatures;
           checkNoDefaultFeatures = false;
-          checkFeatures = [ ];
+          checkFeatures = pkgs.lib.optional latency_record "latency-record";
           CARGO_PROFILE_RELEASE_OPT_LEVEL = optLevel;
           CARGO_PROFILE_RELEASE_DEBUG = debugLevel;
           RUSTFLAGS = libs.native.rustflags;
@@ -272,7 +275,14 @@ let
             license = pkgs.lib.licenses.mit;
             platforms = [ "x86_64-linux" ];
           };
-        };
+        } // pkgs.lib.optionalAttrs latency_record {
+          postPatch = ''
+            substituteInPlace src/record.rs --replace-fail ../../../deps/latency-record ${../../deps/latency-record}
+          '';
+          postInstall = ''
+            install -Dm644 -t $out/include include/ntcp_mux_record.h
+          '';
+        });
       in
       {
         inherit shim;

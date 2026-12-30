@@ -15,6 +15,8 @@ mod dpdk;
 mod engine;
 mod errno;
 mod owner;
+#[cfg(feature = "latency-record")]
+mod record;
 #[cfg(feature = "dpdk")]
 mod residence;
 mod status;
@@ -1220,6 +1222,32 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
     if let Some(probe) = probe {
         owner.set_probe(probe);
     }
+    #[cfg(feature = "latency-record")]
+    if let Some(settings) = &config.latency_record {
+        let shared = config.housekeeping_cpus.as_ref();
+        let started = match (&config.cpus, &global.port) {
+            (Some(cpus), Some(started))
+                if config.owners == 1 && !shared.is_some_and(|s| s.contains(&settings.cpu)) =>
+            {
+                // Keep the configured port open throughout the recorder thread's clock reads.
+                let port = Arc::clone(&started.port);
+                let clock = Box::new(move || port.read_clock());
+                let state = &record::ntcp_mux_record;
+                record::start(
+                    settings,
+                    state,
+                    clock,
+                    cpus[index],
+                    owner::tsc_hz(),
+                    config.mtu,
+                )
+            }
+            _ => Err("it needs \"cpus\", one owner on a DPDK port and a CPU to itself".into()),
+        };
+        let recorder =
+            started.map_err(|why| built((libc::EINVAL, format!("the latency recorder: {why}"))))?;
+        owner.set_recorder(recorder);
+    }
     Ok(Started {
         owner,
         floor,
@@ -1351,6 +1379,11 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
     }
     // SAFETY: ntcp_mux_thread_init's Box, no longer reachable.
     let mut current = unsafe { Box::from_raw(current) };
+    #[cfg(feature = "latency-record")]
+    if let Err(why) = current.owner.finish_recorder() {
+        diagnose("the latency recorder", format!("INVALID, no file: {why}"));
+        RECORD_FAILED.store(true, Ordering::Relaxed);
+    }
     current.owner.flush();
     if let Some(tx) = current.owner.tx_external() {
         eprintln!(
@@ -1380,6 +1413,62 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
             -e.raw_os_error().unwrap_or(libc::EIO)
         }
     }
+}
+
+/// The latency recorder's calls, include/ntcp_mux_record.h.
+#[cfg(feature = "latency-record")]
+static RECORD_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "latency-record")]
+fn recorded(
+    fd: c_int,
+    f: impl FnOnce(&mut record::Server, &mut dyn Engine, Option<ntcp_native::ConnId>),
+) {
+    let called = on_owner(false, |owner| {
+        if let Some((recorder, net, id)) = owner.recorded(fd) {
+            f(recorder, net, id);
+        }
+        Ok(())
+    });
+    called.expect("the recorder is called by the owner's thread");
+}
+
+#[cfg(feature = "latency-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_record_rare(what: u64, tsc: u64, a: u64) {
+    recorded(-1, |recorder, net, _| {
+        recorder.rare(net, what, tsc, [a, 0, 0]);
+    });
+}
+
+#[cfg(feature = "latency-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_record_opened(fd: c_int) {
+    recorded(fd, |recorder, net, id| recorder.opened(net, fd, id));
+}
+
+#[cfg(feature = "latency-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_record_closed(fd: c_int, served: u64) {
+    recorded(fd, |recorder, net, id| recorder.closed(net, fd, id, served));
+}
+
+#[cfg(feature = "latency-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_record_switch(requests: u64) {
+    recorded(-1, |recorder, net, _| recorder.switch(net, requests));
+}
+
+#[cfg(feature = "latency-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_record_row(fd: c_int, served: u64) {
+    recorded(fd, |recorder, net, id| recorder.row(net, fd, id, served));
+}
+
+#[cfg(feature = "latency-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_record_finish() -> c_int {
+    -c_int::from(RECORD_FAILED.load(Ordering::Relaxed))
 }
 
 /// Tear down the process's stack once every owner thread finished.
@@ -4141,6 +4230,10 @@ mod tests {
         uncounted!(ref stack_counters() -> ntcp_native::Counters);
         uncounted!(ref icmp_counters() -> ntcp_native::IcmpOutputCounters);
         uncounted!(mut set_wake_fd(fd: std::os::fd::OwnedFd) -> ntcp_native::Result<()>);
+        #[cfg(feature = "latency-record")]
+        uncounted!(ref arrival_position() -> u64);
+        #[cfg(feature = "latency-record")]
+        uncounted!(ref tx_bursts() -> *const u64);
     }
 
     /// The iovecs of `buffer` cut in `slice`-byte pieces.
