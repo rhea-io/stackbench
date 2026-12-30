@@ -1387,21 +1387,38 @@ def debugger_root(directory, mode="ok"):
 class Runner:
     def __init__(self, cmd):
         self.cmd = cmd
+        self.started = self.proc = None
+        self.calls = []
+        self.wait_seconds = self.kill_seconds = 0.0
 
     def start(self, argv, name):
-        return self.cmd.start(argv, name)
+        result = self.cmd.start(argv, name)
+        self.started = time.monotonic()
+        self.proc = result[0]
+        return result
 
     def wait(self, proc, seconds):
-        return self.cmd.wait(proc, seconds)
+        self.calls.append(("wait", seconds))
+        started = time.monotonic()
+        try:
+            return self.cmd.wait(proc, seconds)
+        finally:
+            self.wait_seconds = time.monotonic() - started
 
     def kill(self, proc, wait):
-        for sig in (SIGTERM, SIGKILL):
-            if proc.poll() is None:
-                proc.send_signal(sig)
-                end = time.monotonic() + wait
-                while proc.poll() is None and time.monotonic() < end:
-                    time.sleep(0.05)
-        proc.wait(2)
+        self.calls.append(("kill", wait))
+        started = time.monotonic()
+        try:
+            for sig in (SIGTERM, SIGKILL):
+                if proc.poll() is None:
+                    proc.send_signal(sig)
+                    self.calls.append(("signal", sig))
+                    end = time.monotonic() + wait
+                    while proc.poll() is None and time.monotonic() < end:
+                        time.sleep(0.05)
+            self.calls.append(("reap", proc.wait(2)))
+        finally:
+            self.kill_seconds = time.monotonic() - started
 
 
 class DiagnosticsTest(Quiet):
@@ -1465,13 +1482,37 @@ class DiagnosticsTest(Quiet):
             with self.subTest(mode=mode):
                 debugger = (["/nonexistent/gdb"] if mode == "missing"
                             else [sys.executable, str(self.tmp / "fake_debugger.py"), mode])
-                diagnostics = haproxy_diagnostics.Diagnostics(Runner(self.cmd), self.tmp / mode, debugger,
-                                                              dict(haproxy=1), gdb_seconds=1)
+                out = self.tmp / mode
+                out.mkdir()
+                runner = Runner(self.cmd)
+                diagnostics = haproxy_diagnostics.Diagnostics(runner, out, debugger, dict(haproxy=1), gdb_seconds=1)
+                self.assertFalse((out / "diagnostics").exists())
                 started = time.monotonic()
                 record = diagnostics.capture("haproxy", target.pid, ["unit test"], mode)
-                self.assertLessEqual(time.monotonic() - started, bound)
-                self.assertLessEqual(record["seconds"], bound)
-                self.assertAlmostEqual(diagnostics.seconds, record["seconds"], places=2)
+                finished = time.monotonic()
+                total = finished - started
+                # Only a successfully started debugger has a deadline. Include everything through capture's return.
+                post_start = finished - runner.started if runner.started is not None else 0.0
+                timings = (f"pre-start={total - post_start:.3f}s wait={runner.wait_seconds:.3f}s "
+                           f"kill/reap={runner.kill_seconds:.3f}s post-start={post_start:.3f}s total={total:.3f}s")
+                if expected:
+                    self.assertIsNotNone(runner.started, timings)
+                    self.assertLessEqual(post_start, bound, timings)
+                    self.assertEqual(runner.proc.returncode, {"ok": 0, "fail": 1}.get(mode, -SIGKILL), timings)
+                else:
+                    self.assertIsNone(runner.started, timings)
+                calls = [("wait", 1)] if expected else []
+                if mode.endswith("hang"):
+                    calls.extend([("kill", 1), ("signal", SIGTERM), ("signal", SIGKILL), ("reap", -SIGKILL)])
+                self.assertEqual(runner.calls, calls, timings)
+                # Accounting includes the cold snapshot and launch, ending just before capture prints its result.
+                self.assertEqual(record["seconds"], round(diagnostics.seconds, 3), timings)
+                minimum = haproxy_diagnostics.SAMPLE_GAP + runner.wait_seconds + runner.kill_seconds
+                self.assertGreaterEqual(diagnostics.seconds, minimum, timings)
+                self.assertLessEqual(diagnostics.seconds, total, timings)
+                self.assertAlmostEqual(diagnostics.seconds, total, delta=H.STEP_SECONDS, msg=timings)
+                self.assertTrue((out / "diagnostics").is_dir(), timings)
+                self.assertEqual(Path(record["threads"]).parent, out / "diagnostics", timings)
                 snapshot = json.loads(Path(record["threads"]).read_text())
                 self.assertEqual(snapshot["threads"][0]["tid"], target.pid)
                 for name in ("stat", "status", "wchan", "syscall", "cpu_ticks_between_samples"):
