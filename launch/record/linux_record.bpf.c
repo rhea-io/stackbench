@@ -10,7 +10,8 @@
  * T, who has the server's CPU: irq_enter_rcu() and irq_exit_rcu() enclose every
  * interrupt but the reschedule IPI and NMIs, and the softirqs that follow one run
  * inside the latter. handle_softirqs() also runs when bottom halves are enabled
- * again and in ksoftirqd. sched_switch tells the threads.
+ * again and in ksoftirqd. The x86 reschedule vector has its own entry and exit
+ * tracepoints. sched_switch tells the threads.
  *
  * Each ring has one writer at a time, so no head needs an atomic. F: the function
  * runs in softirq context, or with softirqs off, on the ring's CPU, and softirqs
@@ -87,6 +88,9 @@ struct lr_connection reached[65536];
 __u32 full;
 
 struct lr_cpu cpu __attribute__((aligned(128)));
+__u64 reschedule_begin;
+__u32 reschedule_duplicate, reschedule_unmatched;
+_Bool reschedule_before;
 
 /* F: one value per CPU, a ring's words; user space sets both sizes. */
 struct {
@@ -230,16 +234,19 @@ int BPF_PROG(on_frames, struct list_head *first)
 	return 0;
 }
 
-static __always_inline int on_server_cpu(int entering)
+static __always_inline int enter(__u32 state)
 {
-	__u32 state = active;
-	if (!state || bpf_get_smp_processor_id() != server_cpu)
-		return 0;
-	if (entering && state == LR_LAST && !cpu.depth && !cpu.in_softirq) {
+	if (state == LR_LAST && !cpu.depth && !cpu.in_softirq && !reschedule_begin) {
 		active = 0;
 		return 0;
 	}
 	return 1;
+}
+
+static __always_inline int on_server_cpu(int entering)
+{
+	__u32 state = active;
+	return state && bpf_get_smp_processor_id() == server_cpu && (!entering || enter(state));
 }
 
 static __always_inline void put(__u64 begin, __u64 end, __u32 source, __u32 last)
@@ -249,9 +256,7 @@ static __always_inline void put(__u64 begin, __u64 end, __u32 source, __u32 last
 	__u32 zero = 0;
 
 	t = bpf_map_lookup_elem(&taken, &zero);
-	if (!t)
-		return;
-	if (head - *(volatile __u64 *)&cpu.tail > taken_mask) {
+	if (!t || head - *(volatile __u64 *)&cpu.tail > taken_mask) {
 		cpu.lost++;
 		return;
 	}
@@ -359,6 +364,56 @@ int BPF_PROG(on_softirq_exit)
 		return 0;
 	cpu.in_softirq = 0;
 	close(&cpu.softirq, LR_SOFTIRQ);
+	return 0;
+}
+
+/* The vector runs with interrupts off, possibly inside another piece. Remember
+ * an inactive entry only to recognize an exit straddling activation. Attach
+ * exit first so an IPI during attachment cannot leave a stale entry. */
+SEC("tp_btf/reschedule_exit")
+int BPF_PROG(on_resched_exit, int vector)
+{
+	__u64 begin;
+
+	(void)ctx;
+	(void)vector;
+	if (bpf_get_smp_processor_id() != server_cpu)
+		return 0;
+	if (reschedule_before) {
+		reschedule_before = 0;
+		return 0;
+	}
+	if (!active)
+		return 0;
+	begin = reschedule_begin;
+	if (!begin) {
+		reschedule_unmatched++;
+		return 0;
+	}
+	reschedule_begin = 0;
+	put(begin, bpf_ktime_get_ns(), LR_RESCHED, 0);
+	return 0;
+}
+
+SEC("tp_btf/reschedule_entry")
+int BPF_PROG(on_resched_enter, int vector)
+{
+	__u32 state = active;
+
+	(void)ctx;
+	(void)vector;
+	if (bpf_get_smp_processor_id() != server_cpu)
+		return 0;
+	if (!state) {
+		reschedule_before = 1;
+		return 0;
+	}
+	if (reschedule_before || reschedule_begin) {
+		reschedule_duplicate++;
+		return 0;
+	}
+	if (enter(state))
+		reschedule_begin = bpf_ktime_get_ns();
 	return 0;
 }
 

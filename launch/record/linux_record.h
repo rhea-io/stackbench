@@ -25,7 +25,7 @@
 #define LR_MAX_CPUS 256U
 #define LR_MAX_SKBS 64U		/* of one list; more are counted in cut_lists */
 
-#define LR_LAST 2	/* active until the next outermost IRQ or softirq begins */
+#define LR_LAST 2	/* active until the next outermost IRQ, softirq or reschedule IPI begins */
 #define LR_LONG 0xffffU
 #define LR_IN_ORDER (1ULL << 48)
 #define LR_MERGED (1ULL << 50)
@@ -67,6 +67,7 @@ struct lr_taken {
 #define LR_IRQ 1	/* interrupt with the softirqs that follow it */
 #define LR_THREAD 2	/* another thread, ksoftirqd too */
 #define LR_SOFTIRQ 3	/* softirqs outside an IRQ, including in ksoftirqd */
+#define LR_RESCHED 4	/* x86 reschedule IPI, no softirq bits, last = 0 */
 #define LR_IDLE 5
 
 #define LR_SOFTIRQS 10
@@ -79,7 +80,7 @@ struct lr_piece {
 /* The server's CPU. */
 struct lr_cpu {
 	unsigned long long head;	/* T entries written */
-	unsigned long long lost;	/* not written, the ring was full */
+	unsigned long long lost;	/* T entries lost to a full ring or failed lookup */
 	unsigned int depth;		/* interrupts under way, 0 to 2 */
 	unsigned int in_softirq;
 	struct lr_piece irq[2], softirq;
@@ -89,7 +90,7 @@ struct lr_cpu {
 	unsigned int running;
 	unsigned int unmatched;		/* interrupts begun before the window: 0 or 1 */
 	unsigned int too_deep;		/* begun inside two others, not recorded: must be 0 */
-	unsigned int zero;
+	unsigned int reschedule_traced;	/* 1 with both reschedule probes attached, 0 in older files */
 	unsigned long long pad[7];
 	unsigned long long tail;	/* written by the reader only: entries read */
 	unsigned long long repeats[LR_SOFTIRQS], pad2[5];	/* repeats per vector for diagnostics */

@@ -158,6 +158,9 @@ static void attach(void)
 	}
 	if (linux_record__attach(skel))
 		err(1, "attach linux_record");
+	if (!skel->links.on_resched_enter || !skel->links.on_resched_exit)
+		errx(1, "missing reschedule tracepoint link");
+	skel->bss->cpu.reschedule_traced = 1;
 }
 
 static void block(unsigned tag, void *data, unsigned bytes)
@@ -362,7 +365,8 @@ static void finish(void)
 	__atomic_store_n(&skel->bss->active, LR_LAST, __ATOMIC_RELEASE);
 	while (load(&skel->bss->active))
 		if (now() >= deadline)
-			errx(1, "no end of last piece within one second");
+			errx(1, "no end of last piece within one second, reschedule begin %llu",
+			     load(&skel->bss->reschedule_begin));
 	record.end = now();
 	if (marks) {
 		snapshot('B');
@@ -373,6 +377,9 @@ static void finish(void)
 		err(1, "global membarrier");
 	pass();
 	if (skel->bss->full) errx(1, "F: all four consecutive connection slots are occupied");
+	if (skel->bss->reschedule_duplicate || skel->bss->reschedule_unmatched || skel->bss->reschedule_begin)
+		errx(1, "T reschedule: duplicate %u, unmatched %u, open since %llu",
+		     skel->bss->reschedule_duplicate, skel->bss->reschedule_unmatched, skel->bss->reschedule_begin);
 	*c = skel->bss->cpu;
 	memcpy(record.rings, skel->bss->rings, sizeof(record.rings));
 	if (c->running != record.tid) {

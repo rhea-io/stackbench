@@ -734,6 +734,7 @@ const L_KIND: Field = Field(2, 0, 8);
 const L_INTERRUPT: u64 = 1; // with the softirqs that follow it
 const L_THREAD: u64 = 2;
 const L_SOFTIRQ: u64 = 3; // in a thread's time
+const L_RESCHED: u64 = 4; // reschedule IPI, outside the generic IRQ count
 const L_IDLE: u64 = 5;
 const L_COUNTERS_WORDS: usize = 8243;
 const L_MARKS_WORDS: usize = 13;
@@ -748,6 +749,7 @@ const L_LOST: Field = Field(5, 0, 64);
 const L_RUNNING: Field = Field(26, 0, 32); // the thread at the end
 const L_UNMATCHED: Field = Field(26, 32, 32);
 const L_TOO_DEEP: Field = Field(27, 0, 32);
+const L_RESCHEDULE_TRACED: Field = Field(27, 32, 32);
 const L_READ: Field = Field(35, 0, 64);
 const L_REPEATS_AT: usize = 36; // ten softirq vectors, for diagnostics
 const L_FRAMES_AT: usize = 51; // from here on: counts of linux's frames
@@ -790,6 +792,9 @@ impl Taken {
         refuse_if!(entries.len() as u64 != written + added || read != written, "the loader's file has {} pieces, but its \
             programs wrote {written}, it read {read} and added {added}", entries.len());
 
+        let traced = L_RESCHEDULE_TRACED.get(c);
+        refuse_if!(traced > 1, "unknown reschedule_traced flag {traced}");
+        let (mut reschedules, mut reschedule_end, mut last_exit) = (0u64, 0, 0);
         let (mut rounds, mut net_rx, mut place, mut counts) = (Vec::new(), Vec::new(), 0, [0u64; 4]);
         let mut hint = 0;
         let mut at = |ns| clocks.tsc_at(ns, &mut hint);
@@ -799,7 +804,19 @@ impl Taken {
         let (mut pieces, mut begun, mut away_until) = (Vec::with_capacity(entries.len()), [0; L_IDLE as usize + 1], 0);
         for (i, entry) in entries.iter().enumerate() {
             let (kind, begin, end) = (L_KIND.get(entry), L_BEGIN.get(entry), L_END.get(entry));
-            refuse_if!(![L_INTERRUPT, L_THREAD, L_SOFTIRQ, L_IDLE].contains(&kind), "piece {i} has the unknown kind {kind}");
+            refuse_if!(![L_INTERRUPT, L_THREAD, L_SOFTIRQ, L_RESCHED, L_IDLE].contains(&kind), "piece {i} has the unknown kind {kind}");
+            if kind == L_RESCHED {
+                refuse_if!(traced == 0, "piece {i} has the unknown kind {kind} without reschedule_traced");
+                refuse_if!(entry[2] != L_RESCHED, "reschedule piece {i} has extra payload");
+                refuse_if!(i as u64 >= written || begin >= end || begin < L_FROM.get(c) || end > L_TO.get(c),
+                    "invalid reschedule interval {begin}..{end} at piece {i}");
+                // T is written on exit. Nothing else exits inside a reschedule IPI, even in an idle thread.
+                refuse_if!(begin < last_exit, "reschedule piece {i} overlaps an earlier exit or is out of order");
+                reschedule_end = end;
+                reschedules += 1;
+            }
+            refuse_if!(end < reschedule_end, "piece {i} ends before a preceding reschedule");
+            last_exit = last_exit.max(end);
             refuse_if!(end < begin, "piece {i} of the loader ends before it begins");
             let mut piece = Cut { begin: at(begin), end: at(end), kind: if kind == L_IDLE { ASLEEP } else { TAKEN } };
             if record.linux && matches!(kind, L_INTERRUPT | L_SOFTIRQ) {
@@ -832,6 +849,11 @@ impl Taken {
         let [interrupts, softirqs, switches] = [L_INTERRUPT, L_SOFTIRQ, L_THREAD].map(|kind| begun[kind as usize]);
         if record.linux {
             refuse_if!(place != record.f.len(), "incomplete T for F");
+            // The snapshots bracket the enabled period and can count additional IPIs at either edge.
+            if traced != 0 {
+                let res = record.grown(1);
+                refuse_if!(reschedules > res, "entries/kernel reschedule {reschedules}/{res}");
+            }
             let softirqs = (6..READING_SWITCHES).map(|i| record.grown(i)).sum();
             let kernel = [record.kernel["interrupts"], record.grown(7), record.grown(9), softirqs];
             if counts.into_iter().zip(kernel).any(|(n, k)| too_far(n, k, k)) {
