@@ -2,7 +2,7 @@
 //! stackbench-linux-record wrote beside it, or the one file it wrote for Linux (launch/record/linux_record.h).
 //!
 //! A request's time runs from the arrival of its last octet at the card to the hand-over of its answer to the card's
-//! driver. Linux infers that hand-off. Its send marks in version 7 record admission by the socket.
+//! driver. Linux infers that hand-off. Its send marks record admission by the socket.
 //! Every moment of the interval has one name:
 //!   execution   the round's share for its own frame (a round that takes K frames is divided by K), and its own turn
 //!   queueing    the CPU works for others: earlier requests, by arrival; frames handled by interrupt on Linux;
@@ -186,13 +186,8 @@ impl<'a> Record<'a> {
             }
             let Some(i) = b"FSRXTKPWMC".iter().position(|&k| k == tag) else { refuse!("unknown block {tag}") };
             let width = [1, 1, 1, 8, L_PIECE_WORDS, 3, 6, 2, L_MARKS_WORDS, L_COUNTERS_WORDS][i] * 8;
-            if tag == b'M' {
-                // The original M ended with the W count. Both formats have exactly one M just before C.
-                refuse_if!(size != width && size != 13 * 8 || !bytes.starts_with(b"C\0\0\0"), "incomplete or misplaced M block");
-            } else {
-                refuse_if!(size % width != 0 || i >= 5 && size != width || tag == b'C' && !bytes.is_empty(),
-                    "incomplete or misplaced {} block", tag as char);
-            }
+            refuse_if!(size % width != 0 || i >= 5 && size != width || tag == b'M' && !bytes.starts_with(b"C\0\0\0") ||
+                tag == b'C' && !bytes.is_empty(), "incomplete or misplaced {} block", tag as char);
             streams[i].extend(data.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())));
         }
         let [f, s, r, x, t, k, p, w, m, c, h] = streams;
@@ -217,13 +212,8 @@ impl<'a> Record<'a> {
         h.resize(HEADER_BYTES as usize / 8, 0);
         h[H_SERVER_CPU.0] = H_SERVER_CPU.put(cpu) | H_SERVER_THREAD.put(tid);
         h[H_TSC_HZ.0] = hz;
-        // The reader calibrated 100 us separately across attach(). In old files its threshold is unknown,
-        // but it cannot have exceeded the shortest gap it wrote. Allow the usual 0.1 % between calibrations.
-        let nominal = hz / 10_000;
-        let stops = stop_pairs(w);
-        let threshold = if m.len() == L_MARKS_WORDS { L_STOP_THRESHOLD.get(m) } else {
-            stops.iter().filter_map(|[a, b]| b.checked_sub(*a)).fold(nominal, u64::min)
-        };
+        // The reader calibrated 100 us separately across attach(). Allow 0.1 % between calibrations.
+        let (nominal, threshold) = (hz / 10_000, L_STOP_THRESHOLD.get(m));
         refuse_if!(threshold == 0 || too_far(threshold, nominal, nominal),
             "invalid Linux stop threshold {threshold} cycles for a TSC of {hz} Hz");
         h[H_STOP_THRESHOLD.0] = threshold;
@@ -240,7 +230,7 @@ impl<'a> Record<'a> {
         h[COUNTERS_AT + 2 * COUNTER_DATA_FRAMES + 1] = ring[6];
         h[COUNTERS_AT + 2 * COUNTER_RECEIVED + 1] = kernel["rx_packets"];
         let length = (end - start) as i64;
-        let mut record = Record { header: h, f, s, r, x, stops, start, length, window: 0..length, linux: true, kernel,
+        let mut record = Record { header: h, f, s, r, x, stops: stop_pairs(w), start, length, window: 0..length, linux: true, kernel,
             ..Default::default() };
         let mono = Clocks::new(&record, "CLOCK_MONOTONIC", &pairs, 1_000_000_000);
         refuse_if!(m[0] < c[2] || m[1] > c[3] || m[1] <= m[0].saturating_add(1_000_000_000), "incomplete Linux window");
@@ -705,7 +695,7 @@ struct Connection {
     inside_frame: bool, // the last request ended before its frame did
     segments: VecDeque<Segment>, // not yet served
     copies: Vec<Copy>, // disjoint pending ranges in stream order, NONE for an explicit unknown
-    kept: VecDeque<u32>, // pending answers in order, including the active request on Linux with admission marks
+    kept: VecDeque<u32>, // pending answers in order, including the active request on Linux
     held: u32,      // held answers after round `held_after`, writes since
     held_after: u32,
     held_writes: u32,
@@ -741,7 +731,6 @@ struct Open {
 #[derive(Default)]
 struct Split<'a> {
     record: Record<'a>,
-    admission: bool, // Linux recorded each positive send return
     clocks: Clocks,
     hint_tsc: usize,
     hint_card: usize,
@@ -888,8 +877,7 @@ impl Taken {
         refuse_if!(entries.len() as u64 != written + added || read != written, "the loader's file has {} pieces, but its \
             programs wrote {written}, it read {read} and added {added}", entries.len());
 
-        let traced = L_RESCHEDULE_TRACED.get(c);
-        refuse_if!(traced > 1, "unknown reschedule_traced flag {traced}");
+        refuse_if!(L_RESCHEDULE_TRACED.get(c) != 1, "missing reschedule probes");
         let (mut reschedules, mut reschedule_end, mut last_exit) = (0u64, 0, 0);
         let (mut rounds, mut net_rx, mut place, mut counts) = (Vec::new(), Vec::new(), 0, [0u64; 4]);
         let mut hint = 0;
@@ -902,7 +890,6 @@ impl Taken {
             let (kind, begin, end) = (L_KIND.get(entry), L_BEGIN.get(entry), L_END.get(entry));
             refuse_if!(![L_INTERRUPT, L_THREAD, L_SOFTIRQ, L_RESCHED, L_IDLE].contains(&kind), "piece {i} has the unknown kind {kind}");
             if kind == L_RESCHED {
-                refuse_if!(traced == 0, "piece {i} has the unknown kind {kind} without reschedule_traced");
                 refuse_if!(entry[2] != L_RESCHED, "reschedule piece {i} has extra payload");
                 refuse_if!(i as u64 >= written || begin >= end || begin < L_FROM.get(c) || end > L_TO.get(c),
                     "invalid reschedule interval {begin}..{end} at piece {i}");
@@ -946,10 +933,8 @@ impl Taken {
         if record.linux {
             refuse_if!(place != record.f.len(), "incomplete T for F");
             // The snapshots bracket the enabled period and can count additional IPIs at either edge.
-            if traced != 0 {
-                let res = record.grown(1);
-                refuse_if!(reschedules > res, "entries/kernel reschedule {reschedules}/{res}");
-            }
+            let res = record.grown(1);
+            refuse_if!(reschedules > res, "entries/kernel reschedule {reschedules}/{res}");
             let softirqs = (6..READING_SWITCHES).map(|i| record.grown(i)).sum();
             let kernel = [record.kernel["interrupts"], record.grown(7), record.grown(9), softirqs];
             if counts.into_iter().zip(kernel).any(|(n, k)| too_far(n, k, k)) {
@@ -1138,24 +1123,19 @@ impl<'a> Split<'a> {
             (*of_fd, *of_slot) = (i as u32, i as u32);
         }
         let mut openings = HashMap::<_, VecDeque<_>>::new();
-        let mut linux_version = None;
         for x in record.x.iter().filter(|x| X_KIND.get(x) == KIND_OPENED) {
             let (fd, slot, first, next) = (OPEN_FD.get(x), OPEN_SLOT.get(x), OPEN_FIRST.get(x), OPEN_NEXT.get(x));
-            if record.linux {
-                let version = X_C.get(x);
-                refuse_if!(!matches!(version, VERSION | LINUX_VERSION) || linux_version.is_some_and(|v| v != version),
-                    "Linux openings must agree on version {VERSION} or {LINUX_VERSION}, found {version}");
-                linux_version = Some(version);
+            if linux {
+                refuse_if!(X_C.get(x) != LINUX_VERSION, "Linux opening has version {}, expected {LINUX_VERSION}", X_C.get(x));
                 openings.entry((X_A.get(x), slot | X_B.get(x) << 16)).or_default().push_back(connections.len() as u32);
                 connections.push(Connection::new(fd, 0, 0, 0, 0, 0, 0));
             } else {
                 connections.push(Connection::new(fd, slot, first, next, X_B.get(x), 0, X_C.get(x)));
             }
         }
-        refuse_if!(record.linux && linux_version.is_none(), "no Linux opening with a version");
+        refuse_if!(linux && openings.is_empty(), "no Linux opening");
         Split {
             record,
-            admission: linux_version == Some(LINUX_VERSION),
             clocks,
             taken,
             cuts,
@@ -1276,7 +1256,7 @@ impl<'a> Split<'a> {
         }
     }
 
-    /// On Linux with admission marks an fd can close and reopen between two sends with the same S count.
+    /// On Linux an fd can close and reopen between two sends with the same S count.
     /// Follow those X entries in the merged stream, including any after the last S.
     fn follow_connection(&mut self, requests: bool, x: &[u64]) {
         let (open, key) = if requests { (&mut self.by_fd, OPEN_FD) } else { (&mut self.by_slot, OPEN_SLOT) };
@@ -1288,8 +1268,8 @@ impl<'a> Split<'a> {
         } else if X_KIND.get(x) == KIND_CLOSED {
             refuse_if!(*id == NONE, "fd {fd} was closed, but isn't open");
             let c = &self.connections[*id as usize];
-            refuse_if!(self.admission && !c.kept.is_empty(), "fd {fd} closed with {} replies missing a send", c.kept.len());
-            refuse_if!(requests && (!self.record.linux || self.admission) && c.served != X_C.get(x),
+            refuse_if!(self.record.linux && !c.kept.is_empty(), "fd {fd} closed with {} replies missing a send", c.kept.len());
+            refuse_if!(requests && c.served != X_C.get(x),
                 "positions of fd {fd} differ at its closing: requests");
             if !requests {
                 let accepted = accepted_position(OPEN_FIRST.get(x), OPEN_NEXT.get(x), X_B.get(x));
@@ -1442,12 +1422,12 @@ impl<'a> Split<'a> {
     /// Matches a request to its frames. Returns its connection.
     fn serve(&mut self, request: usize) -> usize {
         let word = self.record.s[request];
-        if !self.admission { self.follow_openings(true, request as u64) }
+        if !self.record.linux { self.follow_openings(true, request as u64) }
         let fd = S_FD.get(&[word]);
         let id = self.by_fd.map[fd as usize] as usize;
         refuse_if!(id == NONE as usize, "request {request} is of fd {fd}, which isn't open");
         let c = &mut self.connections[id];
-        if self.admission { c.kept.push_back(request as u32) }
+        if self.record.linux { c.kept.push_back(request as u32) }
         let octets = (S_END.get(&[word]) as u16).wrapping_sub(c.served as u16) as u64;
         refuse_if!(octets == 0, "request {request} of fd {fd} has no octets");
         let (begin, end) = (c.served, c.served + octets);
@@ -1574,7 +1554,7 @@ impl<'a> Split<'a> {
         refuse_if!(!linux && (rounds.time != 0 || R_TSC.get(r) as u32 != self.record.start as u32 || R_INSIDE.get(r) != 0),
             "the window doesn't begin with the start of a round");
         loop {
-            let timed = |x: &&[u64]| self.admission || matches!(X_KIND.get(x), KIND_FREEING | KIND_EMPTY_TURN);
+            let timed = |x: &&[u64]| linux || matches!(X_KIND.get(x), KIND_FREEING | KIND_EMPTY_TURN);
             while self.record.x.get(x_timed).is_some_and(|x| !timed(x)) {
                 x_timed += 1;
             }
@@ -1584,7 +1564,7 @@ impl<'a> Split<'a> {
             let t = if over { length } else { ts.min(tr).min(tx) };
             refuse_if!(ts != NEVER && ts == tr, "request {} begins on the clock read of round {}: its mark took the round's \
                 time, not its own", requests.next, rounds.next);
-            if let Some(x) = x.filter(|_| self.admission && tx == t) {
+            if let Some(x) = x.filter(|_| linux && tx == t) {
                 refuse_if!(X_SERVED.get(x) != requests.next as u64 || X_ROUNDS.get(x) != rounds.next as u64,
                     "rare entry {x_timed} disagrees with the order of requests and sends");
                 refuse_if!(X_KIND.get(x) == KIND_ROUND_END, "Linux rare entry {x_timed} ends a round inside a call");
@@ -1605,11 +1585,8 @@ impl<'a> Split<'a> {
             let completed = R_SEND_COUNT.get(&[word]) as usize;
             if linux && is_round {
                 let marked = R_ADMISSION.get(&[word]) != 0;
-                let payload = R_PLACE.get(&[word]) != 0 || R_FRAMES.get(&[word]) != 0;
-                refuse_if!(marked != (sent && self.admission) || sent && !marked && payload ||
-                    !sent && (R_PLACE.get(&[word]) != 0 || R_SEND_MORE.get(&[word]) != 0),
-                    "Linux R entry {} has inconsistent send format for version {}", rounds.next,
-                    if self.admission { LINUX_VERSION } else { VERSION });
+                refuse_if!(marked != sent || !sent && (R_PLACE.get(&[word]) != 0 || R_SEND_MORE.get(&[word]) != 0),
+                    "Linux R entry {} has inconsistent send format", rounds.next);
             }
             if !linux && R_INSIDE.get(&[word]) != 0 {
                 while self.record.x.get(x_end).is_some_and(|x| X_KIND.get(x) != KIND_ROUND_END) {
@@ -1622,7 +1599,7 @@ impl<'a> Split<'a> {
                 };
                 refuse_if!(!end.is_some_and(its), "round {} ran inside a call, but its end isn't recorded", rounds.next);
             }
-            let sending = (sent && self.admission).then(|| self.sending(R_SEND_FD.get(&[word]), completed, more));
+            let sending = sent.then(|| self.sending(R_SEND_FD.get(&[word]), completed, more));
             // A growth send or retry continues its own turn. At shutdown, draining a different fd ends a kept
             // turn just like a poll would. The other fd's send never continues that request's work.
             let interrupts = more && sending == turn || freeing.is_some() || end.is_some_and(|x| X_ARG.get(x) == CALL_WRITE);
@@ -1661,15 +1638,14 @@ impl<'a> Split<'a> {
             }
             if let Some(connection) = turn.filter(|_| !interrupts && matches!(doing, Doing::Turn | Doing::System)) {
                 if doing == Doing::Turn {
-                    if !self.admission { self.connections[connection].kept.push_back(owner as u32) }
+                    if !linux { self.connections[connection].kept.push_back(owner as u32) }
                     if let Some(detail) = self.details.get_mut(owner) {
                         detail.work_end = t;
                     }
                 }
                 if doing == Doing::System || S_KEPT.get(&s[owner..]) == 0 || short {
-                    refuse_if!(linux && (!sent || self.admission && sending != turn),
-                        "missing mux_send return for fd {}", self.connections[connection].fd);
-                    if !self.admission { self.write_answers(connection, t, self.connections[connection].kept.len()) }
+                    refuse_if!(linux && sending != turn, "missing mux_send return for fd {}", self.connections[connection].fd);
+                    if !linux { self.write_answers(connection, t, self.connections[connection].kept.len()) }
                 }
             }
             if over {
@@ -1689,7 +1665,7 @@ impl<'a> Split<'a> {
             if is_request {
                 owner = requests.next;
                 if S_FLUSHED.get(&s[owner..]) != 0 {
-                    refuse_if!(self.admission, "Linux request {owner} has a flush bit");
+                    refuse_if!(linux, "Linux request {owner} has a flush bit");
                     self.hand_over(false);
                 }
                 let id = self.serve(owner);
@@ -1710,12 +1686,12 @@ impl<'a> Split<'a> {
                     continue;
                 }
                 if TURN_FLUSHED.get(x) != 0 {
-                    refuse_if!(self.admission, "Linux rare entry {x_timed} has a flush bit");
+                    refuse_if!(linux, "Linux rare entry {x_timed} has a flush bit");
                     self.hand_over(false);
                 }
                 let wrote = TURN_WROTE_KEPT.get(x) != 0;
-                if wrote || self.admission {
-                    if !self.admission { self.follow_openings(true, requests.next as u64) }
+                if wrote || linux {
+                    if !linux { self.follow_openings(true, requests.next as u64) }
                     let fd = TURN_FD.get(x);
                     let id = self.by_fd.map[fd as usize] as usize;
                     refuse_if!(id == NONE as usize, "rare entry {x_timed} is of fd {fd}, which isn't open");
@@ -1734,13 +1710,13 @@ impl<'a> Split<'a> {
                     if turn != Some(id) { doing = Doing::System }
                     self.write_answers(id, t, completed);
                     short = more && self.connections[id].kept.len() > 1;
-                } else if !sent {
+                } else {
                     doing = if R_FRAMES.get(&[word]) == 0 { Doing::Poll } else { Doing::System };
                 }
                 // After the final send, only other requests see the rest of this turn.
                 turn = if more { sending } else { None };
                 rounds.unwrap(&self.record);
-                refuse_if!(self.admission && rounds.time == t, "Linux R entries share a timestamp at {t:+}");
+                refuse_if!(rounds.time == t, "Linux R entries share a timestamp at {t:+}");
                 continue;
             }
             refuse_if!(self.held_open != 0, "{} held answers fit no write before round {round}", self.held_open);
@@ -2336,7 +2312,7 @@ impl Split<'_> {
                 for time in [life.arrival, taken, d.work_start, d.work_end] {
                     put(out, format_args!(",{}", self.record.start + time as u64));
                 }
-                if self.admission {
+                if self.record.linux {
                     let admitted = self.piece_start[self.written_piece[i] as usize];
                     put(out, format_args!(",{}", self.record.start + admitted as u64));
                 }
@@ -2465,8 +2441,7 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: Opti
         }
     }
     if record.linux {
-        let admission = if split.admission { "send_return" } else { "not_recorded" };
-        for (name, evidence) in [("admission", admission), ("handoff", "inferred"), ("driver_acceptance", "not_recorded")] {
+        for (name, evidence) in [("admission", "send_return"), ("handoff", "inferred"), ("driver_acceptance", "not_recorded")] {
             row(&format!("evidence.{name}"), [evidence.into(), String::new(), String::new()]);
         }
         row("check.arrival_only_bounded", [split.bounded.len().to_string(), String::new(), String::new()]);
@@ -2584,7 +2559,7 @@ fn main() {
 
     let mut requests = requests_path.map(|path| create(&path));
     if let Some(out) = &mut requests {
-        let admitted = if split.admission { "admitted," } else { "" };
+        let admitted = if split.record.linux { "admitted," } else { "" };
         put(out, format_args!("fd,end,arrival,round,work_start,work_end,{admitted}handed_over,{}\n", columns.join(",")));
     }
     let mut all = [Group::new(0..=u64::MAX)];

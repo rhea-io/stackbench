@@ -113,7 +113,7 @@ struct lr_cpu {
 	unsigned int running;
 	unsigned int unmatched;		/* interrupts begun before the window: 0 or 1 */
 	unsigned int too_deep;		/* begun inside two others, not recorded: must be 0 */
-	unsigned int reschedule_traced;	/* 1 with both reschedule probes attached, 0 in older files */
+	unsigned int reschedule_traced;	/* 1: both reschedule probes attached */
 	unsigned long long pad[7];
 	unsigned long long tail;	/* written by the reader only: entries read */
 	unsigned long long repeats[LR_SOFTIRQS], pad2[5];	/* repeats per vector for diagnostics */
@@ -133,11 +133,11 @@ struct lr_clock {
 
 /* MARKS_FD only. Words are u64. Concatenate each of S, R, X in file order, no padding.
  * S (one word): 0-31 start TSC, 32-45 fd, 46 kept, 47 flushed (0), 48-63 request end in octets.
- * R (one word): 0-31 TSC at epoll_wait start (48-61 events returned, rest zero) or mux_send return (62 SEND).
- * v6 marks full sends (TSC and SEND only). v7 sets ADMISSION on every positive return (SBL_R_* in latency_record.h).
+ * R (one word): 0-31 TSC at epoll_wait start (48-61 events returned, rest zero) or positive mux_send return
+ * (62 SEND, 63 ADMISSION, SBL_R_* in latency_record.h).
  * X (eight words): kind | arg << 32, full TSC, place (0), preceding S count, preceding R count, a, b, c.
  * Kinds as in deps/latency-record/latency_record.rs: 1 time for next S or R, 3 freeing (a=end TSC),
- * 4 turn (fd|wrote_kept<<16), 5 open (fd|peer_port<<16, a=IPv4 pair, b=local port, wire order, c=version), 6 close (fd, c=served).
+ * 4 turn (fd|wrote_kept<<16), 5 open (fd|peer_port<<16, a=IPv4 pair, b=local port, wire order, c=7), 6 close (fd, c=served).
  * P (six words): REALTIME before, card, REALTIME after, TSC before, REALTIME, TSC after. Times in ns except TSC.
  * W (two words per block): begin TSC, end TSC of a gap of at least 100 us in the reader spin.
  * A before ready, B after end: one block per file, absolute path, NUL, then raw text to the block end.
