@@ -431,20 +431,22 @@
                 roots = app: [ app ] ++ lib.filter lib.isDerivation [ app.backendLibs app.custom_dpdk ];
                 runtime = pkgs.closureInfo { rootPaths = roots twin; };
                 moved = lib.optionals (twin ? unshifted) (libs.layouts.moved build);
-                # Resolve the ELF providers before shifting: evalsync-cpp moves behind the join,
-                # while Masstree's own jemalloc stays fixed across layouts.
-                masstreeLibs =
+                # SPDK takes evalsync-cpp directly. For the other apps, look through
+                # evalsync-combined before shifting the provider to the twin's layout.
+                appLibs =
                   let
                     input = name: lib.findSingle (pkg: lib.getName pkg == name)
-                      (throw "benchmarks-symbols: missing Masstree ${name} input")
-                      (throw "benchmarks-symbols: multiple Masstree ${name} inputs");
+                      (throw "benchmarks-symbols: missing ${app} ${name} input")
+                      (throw "benchmarks-symbols: multiple ${app} ${name} inputs");
                     jemalloc = input "jemalloc" build.buildInputs;
-                    cpp = input "evalsync-cpp" (input "evalsync-combined" build.buildInputs).joined;
+                    cpp = input "evalsync-cpp" (
+                      if app == "spdk" then build.buildInputs
+                      else (input "evalsync-combined" build.buildInputs).joined
+                    );
                     shift = twin.shift or lib.id;
-                  in [
-                    "${shift jemalloc}/lib/libjemalloc.so.2"
-                    "${shift cpp}/lib/libevalsync.so"
-                  ];
+                  in
+                  lib.optional (app == "masstree") "${shift jemalloc}/lib/libjemalloc.so.2"
+                  ++ [ "${shift cpp}/lib/libevalsync.so" ];
                 # The adapters include these headers directly. Their paths in a static
                 # archive need not be store references of the application that links it.
                 headers = pkgs.closureInfo {
@@ -491,9 +493,8 @@
                       mkdir -p "$name/nix/store"
                       ln -sT "$package" "$name/nix/store/''${target##*/}"
                     done < ${headers}/store-paths
-                  '' + lib.optionalString (app == "masstree") ''
                     mkdir -p "$out/lib"
-                    for library in ${lib.escapeShellArgs masstreeLibs}; do
+                    for library in ${lib.escapeShellArgs appLibs}; do
                       [ -f "$library" ] || { echo "missing $library" >&2; exit 1; }
                       ln -sT "$library" "$out/lib/''${library##*/}"
                     done
