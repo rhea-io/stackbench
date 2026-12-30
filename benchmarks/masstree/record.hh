@@ -57,7 +57,7 @@ __attribute__((always_inline)) static inline void record_request(C* c, bool hand
     // 32 bits of time are enough only within half a turn of the last entry of S.
     if (__builtin_expect((now - r.s_last) >> 31, 0))
         ntcp_mux_record_rare(SBL_KIND_TIME, now, 0);
-    r.s_last = now;
+    r.s_last = now; c->kvout->record_begin();
     r.s[at % (NTCP_MUX_RECORD_S / 2)] = SBL_PUT(SBL_S_TSC, now) | SBL_PUT(SBL_S_FD, c->fd)
         | SBL_PUT(SBL_S_KEPT, left != 0) | SBL_PUT(SBL_S_END, end);
     __atomic_store_n(&r.s_at, at + 1, __ATOMIC_RELEASE);
@@ -138,4 +138,10 @@ __attribute__((always_inline)) static inline void record_window(const M& connect
 // Both always run.
 #define RECORD_FINISH(status) ((status) | ntcp_mux_record_finish())
 
+#endif
+
+#ifdef MASSTREE_RECORD_LINUX
+#define RECORD_REPLY(connection) if ((connection)->kvout->reply_ends) (connection)->kvout->record_reply();
+#else
+#define RECORD_REPLY(connection)
 #endif

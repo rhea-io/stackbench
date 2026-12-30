@@ -9,6 +9,41 @@ import sys
 import tempfile
 import time
 
+KIND_OPENED, KIND_CLOSED = 5, 6
+SBL_LINUX_VERSION = 7
+
+
+def before(a, b):
+    return 0 < (b - a) % 2**32 < 2**31
+
+
+def check_marks(served, rounds, rare):
+    # The only client stays connected until this loader exits.
+    changes = [rare[i:i+8] for i in range(0, len(rare), 8) if rare[i] & 0xffffffff in (KIND_OPENED, KIND_CLOSED)]
+    assert len(changes) == 1
+    what, opened, _, s_at, r_at, _, _, version = changes[0]
+    assert what & 0xffffffff == KIND_OPENED and what >> 48 and version == SBL_LINUX_VERSION
+    fd = what >> 32 & 0xffff
+    assert 0 < fd < 1 << 14 and s_at == 0 and 0 < r_at < len(rounds)
+    assert before(rounds[r_at-1], opened) and before(opened, rounds[r_at]) and before(opened, served[0])
+    for entries in (served, rounds):
+        assert all(before(a, b) for a, b in zip(entries, entries[1:]))
+
+    # Each small reply, including the handshake, leaves in one send before the next request.
+    assert all(w >> 32 & 0xffff == fd for w in served)  # neither kept nor flushed
+    writes = []
+    for i, w in enumerate(rounds):
+        if w & (1 << 62):
+            assert i >= r_at and w >> 61 == 0b110  # new format, SEND, no continuation
+            assert w >> 32 & 0x3fff == fd and w >> 46 & 0x7fff == 1
+            writes.append(w)
+        else:
+            assert w >> 32 & 0xffff == 0 and w >> 48 <= 100  # epoll_wait, max_events
+    assert len(writes) == len(served)
+    assert all(before(a, w) for a, w in zip(served, writes))
+    assert all(before(w, b) for w, b in zip(writes, served[1:]))
+
+
 if len(sys.argv) == 11:
     _, tid, cpu, reader, out, port, fd, interface, after, delay, window = sys.argv
     assert Path(f"/proc/{os.getppid()}/task/{tid}").exists() and int(tid) != os.getppid()
@@ -32,14 +67,8 @@ if len(sys.argv) == 11:
         time.sleep(.001)
     time.sleep((int(delay) + int(window)) / 1000)
     s, r, x, requests = data[4], data[7], data[8], data[9]
-    assert s == requests + 1 == int(after) + 1 and r > 1
-    for start, count in [(4096, s), (528384, r)]:
-        entries = data[start // 8:start // 8 + count]
-        assert all(0 < (b - a) % 2**32 < 2**31 for a, b in zip(entries, entries[1:]))
-    writes = [w for w in entries if w & (1 << 62)]
-    assert len(writes) == s < r and all(w >> 32 == 1 << 30 for w in writes)
-    assert all(0 < (w - a) % 2**32 < 2**31 for a, w in zip(data[4096 // 8:][:s], writes))
-    assert any(w & 0xffffffff == 5 and w >> 48 for w in data[1052672 // 8::8][:x])
+    assert s == requests + 1 == int(after) + 1 and s < r <= 65536 and 0 < x <= 4096
+    check_marks(data[4096 // 8:][:s], data[528384 // 8:][:r], data[1052672 // 8:][:8*x])
     print(f'{out}: requests={requests} handshakes=1 S={s} R={r} X={x}', file=sys.stderr)
     sys.exit(int(out == 'failed'))
 

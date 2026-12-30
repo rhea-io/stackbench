@@ -43,6 +43,28 @@ struct kvout {
     unsigned capacity; // allocated size of buf
     unsigned n;   // # of chars we've written to buf
 
+#ifdef MASSTREE_RECORD_LINUX
+    // A synchronous flush keeps buf intact through every retry. Ends are exclusive
+    // offsets in that buffer, relative to the admitted prefix at flush entry.
+    uint64_t admitted;
+    unsigned* reply_ends;
+    unsigned first_reply, nreplies;
+    bool serializing;
+    void record_open();
+    // Each S expects an answer, including the handshake and warmup. Growth
+    // can flush an older answer and part of this one before we know its end.
+    void record_begin() {
+        if (__builtin_expect(!reply_ends || serializing, 0))
+            record_failed(reply_ends ? "missing reply end" : "missing stream origin");
+        serializing = true;
+    }
+    void record_reply();
+    void record_send(uint64_t now, size_t sent, size_t count);
+    void record_failed(const char* why) const;
+    void record_close();
+#endif
+#line 45
+
 #if defined(SOCKET_MUX_USE_COMPLETION)
     struct mux_ring* ring;
     int ring_offset;

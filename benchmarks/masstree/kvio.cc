@@ -36,6 +36,16 @@
 extern "C" int masstree_worker_stopping();
 #endif
 
+#ifdef MASSTREE_RECORD_LINUX
+#include <x86intrin.h>
+#define RECORD_SENT(kv, sent, cc) \
+    if ((cc) > 0 && (kv)->reply_ends) (kv)->record_send(__rdtsc(), sent, cc);
+#define RECORD_FAILED(kv) if ((kv)->reply_ends) (kv)->record_failed("send failed");
+#else
+#define RECORD_SENT(kv, sent, cc)
+#define RECORD_FAILED(kv)
+#endif
+#line 39
 // API to allocate a new kvout.
 #if defined(SOCKET_MUX_USE_COMPLETION)
 kvout* new_kvout(int fd, int buflen, struct mux_ring* ring, int ring_offset)
@@ -57,6 +67,11 @@ kvout* new_kvout(int fd, int buflen)
 #endif
     assert(kv->buf);
     kv->fd = fd;
+#ifdef MASSTREE_RECORD_LINUX
+    if (fd >= 0)
+        kv->record_open();
+#endif
+#line 60
     return kv;
 }
 
@@ -82,6 +97,10 @@ void kvout_reset(kvout* kv) {
 // API to free a kvout.
 // does not close() the fd.
 void free_kvout(kvout* kv) {
+#ifdef MASSTREE_RECORD_LINUX
+    kv->record_close();
+#endif
+#line 85
     if (kv->buf)
         free(kv->buf);
     kv->buf = 0;
@@ -129,7 +148,7 @@ int kvflush(kvout* kv) {
     while (kv->n > sent) {
 
 #ifdef SOCKET_MUX_ENABLED
-        ssize_t cc = mux_send(kv->fd, kv->buf + sent, kv->n - sent, 0);
+        ssize_t cc = mux_send(kv->fd, kv->buf + sent, kv->n - sent, 0); RECORD_SENT(kv, sent, cc)
 #else
         ssize_t cc = write(kv->fd, kv->buf + sent, kv->n - sent);
 #endif
@@ -142,7 +161,7 @@ int kvflush(kvout* kv) {
             if (error == EWOULDBLOCK || error == EAGAIN) {
 #ifdef SOCKET_MUX_ENABLED
                 if (masstree_worker_stopping()) {
-                    kv->failed = true;
+                    kv->failed = true; RECORD_FAILED(kv)
                     kv->n = 0;
                     return -1;
                 }
@@ -156,7 +175,7 @@ int kvflush(kvout* kv) {
             mux_worker_guard guard;
 #endif
             printf("write error! %d: %s\n", error, strerror(error));
-            kv->failed = true;
+            kv->failed = true; RECORD_FAILED(kv)
             kv->n = 0;
             return -1;
         }

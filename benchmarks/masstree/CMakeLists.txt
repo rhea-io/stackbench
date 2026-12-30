@@ -105,7 +105,7 @@ if (LATENCY_RECORD)
         target_sources(mtd PRIVATE record_linux.cc)
         target_include_directories(mtd PRIVATE ${NTCP_RECORD_INCLUDE})
         target_compile_definitions(mtd PRIVATE MASSTREE_RECORD_LINUX)
-        target_link_options(mtd PRIVATE -Wl,--wrap=mux_listen,--wrap=mux_recv,--wrap=mux_send,--wrap=mux_epoll_wait)
+        target_link_options(mtd PRIVATE -Wl,--wrap=mux_listen,--wrap=mux_recv,--wrap=mux_epoll_wait)
     endif()
 endif()
 

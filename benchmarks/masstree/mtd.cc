@@ -1812,7 +1812,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                         goto closed;
                     }
                     int ret = handshake(request, *ti);
-                    msgpack::unparse(*c->kvout, request);
+                    msgpack::unparse(*c->kvout, request); RECORD_REPLY(c)
 #if defined(MASSTREE_TRACE_FRAMES)
                     kvout_response_end(c->kvout);
 #endif
@@ -1847,7 +1847,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                     ti->rcu_stop();
                 }
 
-                msgpack::unparse(*c->kvout, request);
+                msgpack::unparse(*c->kvout, request); RECORD_REPLY(c)
                 request.clear();
 #if defined(MASSTREE_TRACE_FRAMES)
                 kvout_response_end(c->kvout);

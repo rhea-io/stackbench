@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <x86intrin.h>
+#include "kvio.hh"
 
 // Reserve whole pages for MAP_FIXED. record.hh names the first member directly.
 struct Marks {
@@ -24,6 +25,7 @@ asm(".globl ntcp_mux_record\n.set ntcp_mux_record, marks");
 static auto& r = marks.page;
 static pid_t child;
 static uint64_t last_round;
+static bool invalid_admission;
 static char* record_program = getenv("SB_RECORD");
 uint64_t record_enabled = record_program && *record_program;
 
@@ -32,11 +34,9 @@ uint64_t record_enabled = record_program && *record_program;
     "cmpq $0, " #flag "(%rip)\nje __real_mux_" #name "\njmp record_" #name)
 WRAP(listen, record_enabled);
 WRAP(recv, ntcp_mux_record);
-WRAP(send, ntcp_mux_record);
 WRAP(epoll_wait, ntcp_mux_record);
 extern "C" int __real_mux_listen(int, int);
 extern "C" ssize_t __real_mux_recv(int, void*, size_t, int);
-extern "C" ssize_t __real_mux_send(int, const void*, size_t, int);
 extern "C" int __real_mux_epoll_wait(int, epoll_event*, int, int);
 
 extern "C" int record_listen(int fd, int backlog) {
@@ -81,7 +81,7 @@ extern "C" int record_listen(int fd, int backlog) {
 
 int ntcp_mux_record_finish() {
     if (!child)
-        return 0;
+        return invalid_admission;
     int status;
     pid_t done = waitpid(child, &status, WNOHANG);
     if (!done) {
@@ -91,7 +91,7 @@ int ntcp_mux_record_finish() {
     } else if (done < 0 || status)
         warnx("%s failed", record_program);
     else
-        return 0;
+        return invalid_admission;
     return 1;
 }
 
@@ -116,7 +116,7 @@ void ntcp_mux_record_opened(int fd) {
         err(1, "record: getsockname");
     uint64_t at = r.x_at, what = SBL_KIND_OPENED | uint64_t(fd) << 32 | uint64_t(peer.sin_port) << 48;
     marks.x[at % 4096] = {what, __rdtsc(), 0, r.s_at, r.r_at,
-                          peer.sin_addr.s_addr | uint64_t(local.sin_addr.s_addr) << 32, local.sin_port, SBL_VERSION};
+                          peer.sin_addr.s_addr | uint64_t(local.sin_addr.s_addr) << 32, local.sin_port, SBL_LINUX_VERSION};
     __atomic_store_n(&r.x_at, at + 1, __ATOMIC_RELEASE);
 }
 
@@ -142,12 +142,63 @@ static inline void record_round(uint64_t now, uint64_t bits) {
     __atomic_store_n(&r.r_at, at + 1, __ATOMIC_RELEASE);
 }
 
-extern "C" ssize_t record_send(int fd, const void* buf, size_t size, int flags) {
-    ssize_t n = __real_mux_send(fd, buf, size, flags);
-    uint64_t now = __rdtsc();
-    if (n == ssize_t(size))
-        record_round(now, 1ULL << 62);
-    return n;
+// Fail the recording, preserving the socket's own error handling and shutdown.
+__attribute__((cold)) void kvout::record_failed(const char* why) const {
+    if (!invalid_admission) {
+        invalid_admission = true;
+        warnx("record: fd %d: %s", fd, why);
+    }
+}
+
+static constexpr unsigned max_replies = (1U << 15) - 1;
+
+void kvout::record_open() {
+    if (!r.on)
+        return;
+    if (unsigned(fd) >= 1U << 14)
+        return record_failed("fd does not fit a send mark");
+    // One allocation per recorded connection. Only touch the entries in use.
+    reply_ends = static_cast<unsigned*>(malloc(max_replies * sizeof(*reply_ends)));
+    if (!reply_ends)
+        record_failed("cannot allocate reply ends");
+}
+
+void kvout::record_reply() {
+    if (!serializing || !n || (nreplies && reply_ends[nreplies - 1] >= n))
+        return record_failed("invalid reply end");
+    if (nreplies == max_replies || n > UINT64_MAX - admitted)
+        return record_failed("reply count or offset overflow");
+    reply_ends[nreplies++] = n;
+    serializing = false;
+}
+
+// Called at each positive mux_send return, including short sends and growth.
+// A growth flush cannot complete the reply still being serialized.
+void kvout::record_send(uint64_t now, size_t sent, size_t count) {
+    if (sent >= n || count > n - sent || count > UINT64_MAX - admitted)
+        return record_failed("invalid admitted prefix");
+    if (!serializing && (!nreplies || reply_ends[nreplies - 1] != n))
+        return record_failed("send without reply end");
+    admitted += count;
+    const unsigned before = first_reply;
+    const bool partial = sent + count < n;
+    if (partial) {
+        while (first_reply < nreplies && reply_ends[first_reply] <= sent + count)
+            ++first_reply;
+    } else
+        first_reply = nreplies;
+    const unsigned completed = first_reply - before;
+    if (!partial)
+        first_reply = nreplies = 0;
+    record_round(now, SBL_PUT(SBL_R_SEND_FD, fd) | SBL_PUT(SBL_R_SEND_COUNT, completed)
+                 | SBL_PUT(SBL_R_SEND_MORE, partial || serializing)
+                 | SBL_PUT(SBL_R_SEND, 1) | SBL_PUT(SBL_R_ADMISSION, 1));
+}
+
+void kvout::record_close() {
+    if (reply_ends && (failed || n || nreplies || serializing))
+        record_failed("unresolved reply at close");
+    free(reply_ends);
 }
 
 extern "C" int record_epoll_wait(int fd, epoll_event* events, int max, int timeout) {
