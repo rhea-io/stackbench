@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025-2026 Minhu Wang
 """A real mtd and loopback client with this script as the loader. No BPF."""
 import mmap
 import os
