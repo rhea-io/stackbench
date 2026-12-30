@@ -91,17 +91,20 @@ def range_list(unit, offset):
             yield (origin + entry.begin_offset) & mask, (origin + entry.end_offset) & mask
 
 
+def die_ranges(unit, die):
+    attrs = die.attributes
+    if "DW_AT_ranges" in attrs:
+        return list(range_list(unit, attrs["DW_AT_ranges"].value))
+    if "DW_AT_low_pc" in attrs and "DW_AT_high_pc" in attrs:
+        start, high = attrs["DW_AT_low_pc"].value, attrs["DW_AT_high_pc"]
+        return [(start, high.value if high.form.startswith("DW_FORM_addr") else start + high.value)]
+
+
 def subprogram_ranges(units):
     for unit in units:
         for die in unit.iter_DIEs():
-            if die.tag != "DW_TAG_subprogram":
-                continue
-            attrs = die.attributes
-            if "DW_AT_ranges" in attrs:
-                yield die, list(range_list(unit, attrs["DW_AT_ranges"].value))
-            elif "DW_AT_low_pc" in attrs and "DW_AT_high_pc" in attrs:
-                start, high = attrs["DW_AT_low_pc"].value, attrs["DW_AT_high_pc"]
-                yield die, [(start, high.value if high.form.startswith("DW_FORM_addr") else start + high.value)]
+            if die.tag == "DW_TAG_subprogram" and (ranges := die_ranges(unit, die)) is not None:
+                yield die, ranges
 
 
 def split_fragments(units, row_starts):
@@ -224,6 +227,185 @@ def gcc_cleanups(units, ranges, symbols, row_starts, gaps):
         if (matches_linkage(unit, die, base.encode(), required=False) and resumes_unwind(unit, die, end)
                 and cleanup_prefix(unit, die, start, end)):
             yield (start, end), hot
+
+
+def gcc_dispatch(code, start, init, model, clones):
+    """GCC 14.3 x86-64 dispatch, including the CPU tests, all branches and all six linked operands."""
+    # The linker relaxed the CPU model load to mov imm32. The call and four LEAs are PC-relative.
+    at = 0
+    for instructions, target in (("4883ec08 e8", init), ("48c7c0", model),
+                                 ("f6400e01 740c 488d05", clones["bmi"]),
+                                 ("4883c408 c3 83780402 7509 488d05", clones["arch_core2"]),
+                                 ("ebec 83780401 7509 488d05", clones["arch_atom"]),
+                                 ("ebdd 488d05", clones["default"])):
+        prefix = bytes.fromhex(instructions)
+        if not code.startswith(prefix, at):
+            return False
+        at += len(prefix) + 4
+        operand, = struct.unpack_from("<i", code, at - 4)
+        if operand + (0 if target is model else start + at) != target["st_value"]:
+            return False
+    return code[at:] == b"\xeb\xd4"
+
+
+def gcc_symbols(binary, text):
+    """Index uncollapsed symbols only for an otherwise plausible out-of-CU dispatch."""
+    symbols, extents = collections.defaultdict(list), []
+    for table in (".symtab", ".dynsym"):
+        section = binary.get_section_by_name(table)
+        if section:
+            for symbol in section.iter_symbols():
+                if table == ".symtab":
+                    symbols[symbol.name].append(symbol)
+                extents.append((symbol["st_value"], symbol["st_size"]))
+    index = binary.get_section_index(".text")
+
+    def unique(name, bind, *types, hidden=False):
+        if len(symbols[name]) != 1:
+            return None
+        s, = symbols[name]
+        info, a, n = s["st_info"], s["st_value"], s["st_size"]
+        if (info["bind"] != bind or info["type"] not in types or not n or
+                s["st_other"]["visibility"] != ("STV_HIDDEN" if hidden else "STV_DEFAULT")):
+            return None
+        if info["type"] == "STT_OBJECT":
+            if not isinstance(s["st_shndx"], int) or not 0 < s["st_shndx"] < binary.num_sections() or n != 16:
+                return None
+            section = binary.get_section(s["st_shndx"])
+            if section["sh_flags"] & (ALLOC | EXECINSTR) != ALLOC:
+                return None
+        elif s["st_shndx"] == index:
+            section = text
+        else:
+            return None
+        if 0 <= a - section["sh_addr"] <= section["sh_size"] - n:
+            return s
+
+    return unique, extents
+
+
+Resolver = collections.namedtuple("Resolver", "error unit span clones")
+
+
+def gcc_resolvers(elf, units, ranges, program, bounds, outside):
+    """Prove the single closing-brace row GCC emits outside its CU for a target_clones resolver."""
+    if len(units) != 1 or not ranges or program["version"] != 5:
+        return
+    unit, = units
+    attrs = unit.get_top_DIE().attributes
+    language, producer = attrs.get("DW_AT_language"), attrs.get("DW_AT_producer")
+    if not (language and language.value == ENUM_DW_LANG["DW_LANG_C99"] and producer
+            and producer.value.startswith(b"GNU C99 14.3.0 ") and "DW_AT_name" in attrs and "DW_AT_comp_dir" in attrs):
+        return
+    markers = [(i, rows[0], rows[1].address) for i, rows in outside if len(rows) == 2
+               and rows[1].address - rows[0].address == 73 and rows[0].is_stmt and not rows[0].discriminator
+               and not (rows[0].basic_block or rows[0].prologue_end or rows[0].epilogue_begin)
+               and all(r.file == 1 and r.column == 1 and r.line == rows[0].line for r in rows)]
+    if not markers or len(program["file_entry"]) < 2:
+        return
+    binary, text = elf.elf, elf.sections.get(".text")
+    if (binary["e_machine"] != "EM_X86_64" or binary.elfclass != 64 or not binary.little_endian
+            or binary["e_ident"]["EI_OSABI"] not in ("ELFOSABI_LINUX", "ELFOSABI_SYSV")
+            or binary["e_type"] != "ET_EXEC" or not text or not text["sh_flags"] & ALLOC):
+        return
+    directory = attrs["DW_AT_comp_dir"].value
+    primary = os.path.normpath(os.path.join(directory, attrs["DW_AT_name"].value)).decode()
+    if source_name(program, directory, 1) != primary:
+        return
+    # Replay only this candidate's bounded rows. No out-of-CU row can supply the maximum or a clone entry.
+    rows = list(elf.line_rows(program, [], bounds=bounds))
+    last = max((line for _, _, _, line, _ in rows), default=0)
+    entries = {a for a, _, index, _, _ in rows if index == 1}
+    # A genuine epilogue row must start on the clone's final one-byte RET, before any alignment padding.
+    returns = {a + 1: line for a, _, index, line, column in rows if index == 1 and column == 1}
+    base, code = text["sh_addr"], text.data()
+    unique, extents = gcc_symbols(binary, text)
+    init = unique("__cpu_indicator_init", "STB_GLOBAL", "STT_FUNC", hidden=True)
+    model = unique("__cpu_model", "STB_GLOBAL", "STT_OBJECT", hidden=True)
+    if not init or not model:
+        return
+
+    def overlaps(low, high):
+        # Include zero-sized labels and functions beginning to the left.
+        return sum(a < high and (a >= low or a + n > low) for a, n in extents)
+
+    # All dispatchers use the CU's last closing brace. Prove it from the clones independently
+    # of whether the dispatcher for that final definition has a line sequence of its own.
+    dies = {spans[0]: die for die, spans in subprogram_ranges(units) if len(spans) == 1}
+    families, terminal = {}, {}
+    for pc, size, symbol in elf.function_symbols:
+        if (pc, pc + size) not in dies or not re.fullmatch(r"[A-Za-z_]\w*\.default", symbol, re.ASCII):
+            continue
+        name = symbol.removesuffix(".default")
+        clones = {suffix: unique(f"{name}.{suffix}", "STB_LOCAL", "STT_FUNC")
+                  for suffix in ("default", "bmi", "arch_core2", "arch_atom")}
+        if not all(clones.values()):
+            continue
+        parts = [(s["st_value"], s["st_value"] + s["st_size"]) for s in clones.values()]
+        if any(overlaps(a, b) != 1 for a, b in parts):
+            continue
+        origins, epilogues = set(), set()
+        for a, b in parts:
+            die = dies.get((a, b))
+            if (not die or "DW_AT_abstract_origin" not in die.attributes or a not in entries or b not in returns
+                    or code[b - base - 1] != 0xc3 or not any(x <= a and b <= y for x, y in ranges)):
+                break
+            origin = die.get_DIE_from_attribute("DW_AT_abstract_origin")
+            decl = origin.attributes
+            if (not matches_linkage(unit, die, name.encode(), required=False) or "DW_AT_name" in die.attributes
+                    or "DW_AT_declaration" in decl or "DW_AT_declaration" in die.attributes
+                    or not {"DW_AT_name", "DW_AT_decl_file", "DW_AT_decl_line"} <= decl.keys()
+                    or decl["DW_AT_name"].value != name.encode() or decl["DW_AT_decl_file"].value != 1
+                    or not 0 < decl["DW_AT_decl_line"].value < returns[b]):
+                break
+            origins.add(origin.offset)
+            epilogues.add(returns[b])
+        else:
+            if len(origins) == len(epilogues) == 1:
+                owners = {part: dies[part] for part in parts}
+                families[name] = clones, owners
+                if last in epilogues:
+                    terminal.update(owners)
+    if not terminal:
+        return
+    for name, (clones, owners) in families.items():
+        resolver = unique(name + ".resolver", "STB_WEAK", "STT_FUNC")
+        alias = unique(name, "STB_GLOBAL", "STT_LOOS", "STT_GNU_IFUNC")
+        if not resolver or not alias:
+            continue
+        for i, marker, end in markers:
+            start = marker.address
+            if (marker.line == last and overlaps(start, end) == 2
+                    and all((s["st_value"], s["st_size"]) == (start, end - start) for s in (resolver, alias))
+                    and gcc_dispatch(code[start - base:end - base], start, init, model, clones)):
+                yield Resolver(i, unit, (start, end), owners | terminal)
+
+
+def gcc_resolver_conflicts(candidates, sequences, empty, claims):
+    """A disjoint stub has no owner. Each clone has exactly its own CU and concrete DIE."""
+    owners = {}
+    for candidate in candidates:
+        owners[candidate.span] = None
+        owners.update(candidate.clones)
+    conflicts = {(a, b) for (a, b), owner in owners.items() if sum(x < b and a < y for x, y in sequences) != 1
+                 or any(a <= pc <= b for pc in empty)
+                 or sum(x < b and a < y for ranges in claims for x, y in ranges) != int(owner is not None)}
+    dwarf = candidates[0].unit.dwarfinfo
+    aranges = dwarf.get_aranges()
+    if aranges:
+        for entry in aranges.entries:
+            for (a, b), owner in owners.items():
+                if (entry.begin_addr < b and a < entry.begin_addr + entry.length
+                        and (not owner or entry.info_offset != owner.cu.cu_offset)):
+                    conflicts.add((a, b))
+    # Only scan other DIEs once a dispatch and its source clones have been proved. Include CUs without lines.
+    for unit in dwarf.iter_CUs():
+        for die in unit.iter_DIEs():
+            for low, high in die_ranges(unit, die) or ():
+                for (a, b), owner in owners.items():
+                    if low < b and a < high and (not owner or die not in (owner, owner.cu.get_top_DIE())):
+                        conflicts.add((a, b))
+    return conflicts
 
 
 def go_stub(units, program, start, end, name):
@@ -367,7 +549,7 @@ class Elf:
                 yield low, high
 
     @staticmethod
-    def line_rows(program, sequences, errors=None, bounds=None, empty=None):
+    def line_rows(program, sequences, errors=None, bounds=None, empty=None, outside=None):
         """Credit positive rows only once their entire sequence has been checked."""
         entries = program.get_entries()
         first = int(program["version"] < 5)
@@ -397,6 +579,8 @@ class Elf:
             if low == high and len(rows) > 1:
                 continue
             if bounds is not None and not bounds.contains(low, high):
+                if outside is not None:
+                    outside.append((len(errors), rows))
                 errors.append(f"line sequence {low:#x}..{high:#x} outside its compilation unit")
                 continue
             sequences.append((low, high))
@@ -676,8 +860,9 @@ class FunctionLines:
 
     def __init__(self, elf, functions, fingerprint, references=(), unreachable=()):
         self.entries, self.expected, self.spans, self.errors = set(), set(), [], []
-        self.unreachable, self.cleanups = set(), {}
+        self.unreachable, self.cleanups, self.resolvers = set(), {}, {}
         claims, all_sequences, empty, owners = [], [], set(), {}
+        candidates, rejected = [], []
         starts = [a for a, _, _ in functions]
         addresses = set(starts)
         ends = {a + size for a, size, _ in functions}
@@ -686,9 +871,10 @@ class FunctionLines:
         hashes = [hashlib.sha256() for _ in functions] if fingerprint else []
         missing = []
         for ranges, directories, program, units in elf.line_tables():
-            sequences, names, row_starts, spans = [], {}, [], []
+            sequences, names, row_starts, spans, outside = [], {}, [], [], []
             bounds = LineBounds(ranges, starts, furthest) if ranges is not None else None
-            for low, high, index, line, column in elf.line_rows(program, sequences, self.errors, bounds, empty):
+            rows = elf.line_rows(program, sequences, self.errors, bounds, empty, outside)
+            for low, high, index, line, column in rows:
                 row_starts.append(low)
                 if low in addresses:
                     self.entries.add(low)
@@ -706,6 +892,9 @@ class FunctionLines:
                     spans.append([low, high])
             self.spans.extend(spans)
             all_sequences.extend(sequences)
+            if outside:
+                rejected.extend((seq[0].address, seq[-1].address) for _, seq in outside)
+                candidates.extend(gcc_resolvers(elf, units, ranges, program, bounds, outside))
 
             # A cold fragment can start late. Its sequence must still end on an independent boundary.
             # Go splits one range into functions, GCC can span multiple ranges with a single sequence.
@@ -790,15 +979,26 @@ class FunctionLines:
                            for a, b in ranges for low, high in ((start, end), hot))):
                 self.errors.append(f"conflicting sequence or CU for GCC exception cleanup at {start:#x}")
                 self.entries.discard(start)
+        if candidates:
+            conflicts = gcc_resolver_conflicts(candidates, all_sequences + rejected, empty, claims)
+            proved = set()
+            for candidate in candidates:
+                start, end = candidate.span
+                self.entries.discard(start)
+                if candidate.span not in conflicts and conflicts.isdisjoint(candidate.clones):
+                    self.resolvers[start] = end - start
+                    proved.add(candidate.error)
+            # Remove just the original bounds errors for proved sequences. They never supplied spans or entries.
+            self.errors = [error for i, error in enumerate(self.errors) if i not in proved]
         for start, _, name in unreachable:
             if start not in self.unreachable:
                 raise ValueError(f"jemallocUnreachable: no compilation unit for {name}")
         self.errors.extend(missing)
-        self.signatures = [(size, name, h.digest(), start in self.cleanups)
+        self.signatures = [(size, name, h.digest(), start in self.cleanups, start in self.resolvers)
                            for (start, size, name), h in zip(functions, hashes)]
 
 
-def coverage(elf, required=(), reference=None, line_references=(), unreachable=None, *, cleanups=None):
+def coverage(elf, required=(), reference=None, line_references=(), unreachable=None, *, cleanups=None, resolvers=None):
     """The share of function bytes with a source line, functions with none, and failures of correspondence."""
     functions = elf.functions(required)
     if not functions:
@@ -828,7 +1028,7 @@ def coverage(elf, required=(), reference=None, line_references=(), unreachable=N
             low, high = merged[index]
             count += min(high, address + size) - max(low, address)
             index += 1
-        if address in rows.unreachable or address in rows.cleanups:
+        if address in rows.unreachable or address in rows.cleanups or address in rows.resolvers:
             count = 0  # Never credit carried or conflicting spans to a line-free function.
         covered += count
         if not count:
@@ -866,6 +1066,8 @@ def coverage(elf, required=(), reference=None, line_references=(), unreachable=N
             differences.append(f"function-relative source lines differ from {reference} at {first}")
     if cleanups is not None:
         cleanups.update(rows.cleanups)
+    if resolvers is not None:
+        resolvers.update(rows.resolvers)
     return covered / total, [name for _, name in sorted(without, reverse=True)], differences
 
 
@@ -1093,9 +1295,9 @@ class Check:
             if self.known.numbered and twin == self.programs[1][0] and not reference:
                 differences.append("no ordinary line reference for the numbered program")
             proof = self.unreachable.pop(twin, None) if not direct else None
-            cleanups = {}
+            cleanups, resolvers = {}, {}
             share, without, missing = coverage(theirs, required, reference, self.line_references, proof,
-                                               cleanups=cleanups)
+                                               cleanups=cleanups, resolvers=resolvers)
             differences.extend(missing)
             if differences:
                 self.fail(label, measured, twin, differences)
@@ -1109,6 +1311,8 @@ class Check:
                 if cleanups:
                     print(f"  GCC C++ exception cleanups: {len(cleanups)} fragments, "
                           f"{sum(cleanups.values())} bytes uncovered")
+                if resolvers:
+                    print(f"  GCC target_clones: {len(resolvers)} resolvers, {sum(resolvers.values())} bytes uncovered")
         paths = measured, twin
         return [(*edge, paths) for edge in self.needed(label, both, paths)]
 
