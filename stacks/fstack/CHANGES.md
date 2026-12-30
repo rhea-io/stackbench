@@ -86,10 +86,10 @@ The TCP is that of the package's own library, built as it is installed: `-O3 -ma
 
 ### I4 · Build with Clang as well as GCC
 - **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. Clang rejects a few of the authors' options and warns about sources that GCC accepts.
-- **Change:** in the build files, for Clang alone, leave out three optimization options and two built-in macros, turn off two warnings that are off for GCC too, and keep six further warnings nonfatal, each by its name. The authors' sources are unchanged, and GCC's machine code is the same as before.
+- **Change:** in the build files, for Clang alone, leave out three optimization options and two built-in macros, turn off two warnings that are off for GCC too, and keep six further warnings nonfatal, each by its name. Those build flags leave the authors' sources and GCC's machine code unchanged.
 - **Commit:** [8aab6b6](https://github.com/rhea-io/stackbench/commit/8aab6b6bc)
 - Only the **Clang Release debug twin** of each version uses our LLVM pass for `ff_subr_prf.o`. Clang 19.1.7 adds loop IDs for line tables that change how `SimplifyCFG` merges branches in `kvprintf`. Neither the stock flags we tested nor the 421 entries in `PassBuilder` let us remove just the IDs containing only source locations. Our pass removes them before optimization, preserving instruction locations and loop hints. The measured binaries are unchanged.
-- Both Clang Release H2O twins still fail the source-line check in `tests.text-identity`. In `uma_core.o`, Clang merges two calls to `kmem_free` into one five-byte tail jump in `page_free` and inlines it in `pcpu_page_free`. Both jumps already had DWARF line 0 before this change. The file and function names survive, but neither jump has a unique source line.
+- LLVM 19 folded two calls to `kmem_free` into a tail jump in `page_free` and marked both that jump and its inlined copy in `pcpu_page_free` as DWARF line 0. In `fstack` and `fstack-fixed`, we removed the F-Stack-only `startup_free` forwarding wrapper in `uma_core.c`. `page_free` keeps the `INVARIANTS` check for a boot or kernel slab and calls `kmem_free` at a single source line.
 
 ### I5 · End a run without packet buffers with an error
 - **Reason:** when F-Stack finds no packet buffer, it drops the packet or even the connection and says nothing. Such a run would look like a good one.

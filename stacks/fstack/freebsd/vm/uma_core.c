@@ -2105,12 +2105,6 @@ startup_alloc(uma_zone_t zone, vm_size_t bytes, int domain, uint8_t *pflag,
 	return page_alloc(zone, bytes, domain, pflag, wait);
 }
 
-static void
-startup_free(void *mem, vm_size_t bytes)
-{
-	kmem_free(mem, bytes);
-}
-
 #endif
 
 #if defined(UMA_USE_DMAP) && !defined(UMA_MD_SMALL_ALLOC)
@@ -2150,6 +2144,7 @@ static void
 page_free(void *mem, vm_size_t size, uint8_t flags)
 {
 
+#ifndef FSTACK
 	if ((flags & UMA_SLAB_BOOT) != 0) {
 		startup_free(mem, size);
 		return;
@@ -2157,6 +2152,11 @@ page_free(void *mem, vm_size_t size, uint8_t flags)
 
 	KASSERT((flags & UMA_SLAB_KERNEL) != 0,
 	    ("UMA: page_free used with invalid flags %x", flags));
+#else
+	/* F-Stack returns both boot and kernel slabs via kmem_free. */
+	KASSERT((flags & (UMA_SLAB_BOOT | UMA_SLAB_KERNEL)) != 0,
+	    ("UMA: page_free used with invalid flags %x", flags));
+#endif
 
 	kmem_free(mem, size);
 }
