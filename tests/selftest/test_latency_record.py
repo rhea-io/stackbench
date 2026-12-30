@@ -699,7 +699,8 @@ def stop_until_a_rounds_end(short_by: int) -> Record:
 
 def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0, irq_off: int = 0,
                reverse: bool = False, reuse: bool = False, first4: int = 900000000, reordered: bool = False,
-               blocked: bool = False, drop: str = '', early_ack: bool = False, stop: tuple[int, int] | None = None) -> bytes:
+               blocked: bool = False, drop: str = '', early_ack: bool = False, stop: tuple[int, int] | None = None,
+               reschedule_traced: bool = False, reschedule: tuple[int, int] | None = None, res_count: int = 1) -> bytes:
     # One unit = 10 us, 20,000 TSC cycles, 10,002 card ticks. The low words wrap during the file.
     def tsc(t: int) -> int:
         return (8 << 40) + 20000 * t
@@ -801,6 +802,8 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     turn(5, 52)
     sent(55)
     poll(56)
+    if reschedule is not None:
+        pieces.append((mono(57), mono(59), *reschedule))  # source, last, nested in idle and written on exit
     piece(60, 62, 1 | rx)
     piece(56, 62, 5)
     for i in range(fillers):
@@ -816,7 +819,7 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     def snapshots(tag: str, n: int) -> bytes:
         irq = sum(p[2] & 255 == 1 for p in pieces) + irq_off
         net = sum(bool(p[2] & rx) for p in pieces) + 9
-        files = {'interrupts': f' CPU0 CPU7\n 88: 0 {n * irq} mlx5\n RES: 0 {n}\n',
+        files = {'interrupts': f' CPU0 CPU7\n 88: 0 {n * irq} mlx5\n RES: 0 {n * res_count}\n',
                  'softirqs': f' CPU0 CPU7\n TIMER: 0 {9 * n}\n NET_RX: 0 {n * net}\n RCU: 0 {5 * n}\n',
                  '4321/status': f'nonvoluntary_ctxt_switches:\t{n}\n', '4321/schedstat': f'{750550000 * n} {100 * n} 2\n',
                  'net/netstat': f'TcpExt: TCPAutoCorking TCPOFOQueue ListenDrops {drop or "PruneCalled"}\n'
@@ -843,6 +846,7 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     c[:4] = [4321 | 7 << 32, 2117 | 80 << 32, mono(-100100), mono(50010)]
     c[4] = c[35] = len(pieces)
     c[26] = 4321
+    c[27] = reschedule_traced << 32
     c[36+1], c[36+3], c[36+9] = 7, 9, 4
     ring = 51 + 7 * 32
     c[ring] = c[ring+16] = len(f)
@@ -967,6 +971,32 @@ class TruthTest(Program):
         for col in range(3):
             self.assertAlmostEqual(sum(float(values['share.' + p][col]) for p in ('execution', 'queueing', 'preemption', 'sync')),
                                    1.0, places=5)
+
+    def test_linux_reschedule(self) -> None:
+        # C's held answer waits in idle from 56 to 60. Only the measured RES at 57..59 takes the CPU.
+        legacy, before = self.rows(linux_file(), 0)
+        traced, after = self.rows(linux_file(reschedule_traced=True, reschedule=(4, 0)), 0)
+        for key in ('check.taken_interrupts', 'check.taken_softirq_pieces'):
+            self.assertEqual(traced[key], legacy[key], key)
+        delta = {'sync.answer_held_while_idle': -40000, 'preemption.cpu_taken': 40000}
+        for key in (*TIMES, *PARTS, 'queueing.interrupt'):
+            self.assertEqual(float(after[3][key]) - float(before[3][key]), delta.get(key, 0), key)
+        self.assertEqual(sum(float(after[3][k]) for k in (*PARTS, 'queueing.interrupt')), 46 * 20000)
+        self.assertEqual(after[:3] + after[4:], before[:3] + before[4:])
+        # RES can also increment between the /proc snapshots and the ends of the tracing interval.
+        for span, expected in ((None, before), ((4, 0), after)):
+            with self.subTest(span=span):
+                _, rows = self.rows(linux_file(reschedule_traced=True, reschedule=span, res_count=3), 0)
+                self.assertEqual(rows, expected)
+
+    def test_linux_reschedule_refusals(self) -> None:
+        for traced, source, last, count in ((False, 4, 0, 1), (True, 4, 1, 1), (True, 4 | 1 << 9, 0, 1), (True, 4, 0, 0)):
+            with self.subTest(traced=traced, source=source, last=last, count=count):
+                raw = linux_file(reschedule_traced=traced, reschedule=(source, last), res_count=count)
+                done, table, rows = run_program(self.program, raw, 0, self.path)
+                self.assertEqual(done.returncode, INVALID, done.stderr)
+                self.assertRegex(done.stderr, r'(?i)INVALID FILE: .*(resched|\bRES\b)')
+                self.assertFalse(table.exists() or rows.exists())
 
     def test_linux_connection_keys(self) -> None:
         for reverse, reuse, first4 in [(False, False, 900000000), (True, False, 900000000), (False, False, 100), (False, True, 100)]:
@@ -1301,12 +1331,12 @@ class DefinitionTest(unittest.TestCase):
         fields |= {f"L_{name}": f"lr_counters, {member}" for name, member in (
             ("TID", "tid"), ("CPU", "server_cpu"), ("PORT", "port"), ("FROM", "begin"), ("TO", "end"), ("WRITTEN", "cpu.head"),
             ("LOST", "cpu.lost"), ("RUNNING", "cpu.running"), ("UNMATCHED", "cpu.unmatched"), ("TOO_DEEP", "cpu.too_deep"),
-            ("READ", "cpu.tail"))}
+            ("RESCHEDULE_TRACED", "cpu.reschedule_traced"), ("READ", "cpu.tail"))}
         numbers = {"L_PIECE_WORDS": "sizeof(struct lr_taken) / 8", "L_COUNTERS_WORDS": "sizeof(struct lr_counters) / 8",
                    "L_MARKS_WORDS": "sizeof(struct lr_marks) / 8", "L_RING_WORDS": "sizeof(struct lr_ring) / 8",
                    "L_REPEATS_AT": "offsetof(struct lr_counters, cpu.repeats) / 8",
                    "L_FRAMES_AT": "offsetof(struct lr_counters, rings) / 8", "L_INTERRUPT": "LR_IRQ", "L_THREAD": "LR_THREAD",
-                   "L_SOFTIRQ": "LR_SOFTIRQ", "L_IDLE": "LR_IDLE"}
+                   "L_SOFTIRQ": "LR_SOFTIRQ", "L_RESCHED": "LR_RESCHED", "L_IDLE": "LR_IDLE"}
         lines = [f'printf("{name} %zu, %zu, %zu\\n", offsetof(struct {of}) / 8, offsetof(struct {of}) % 8 * 8, 8 * sizeof(((struct '
                  f'{of.split(", ")[0]} *)0)->{of.split(", ")[1]}));' for name, of in fields.items()]
         lines += [f'printf("{name} %zu\\n", (size_t)({value}));' for name, value in numbers.items()]
