@@ -103,6 +103,12 @@ struct Record<'a> {
     kernel: BTreeMap<&'static str, u64>,
 }
 
+fn stop_pairs(words: &[u64]) -> Vec<[u64; 2]> {
+    let pairs = words.chunks_exact(2);
+    refuse_if!(!pairs.remainder().is_empty(), "incomplete stop pair");
+    pairs.map(|p| [p[0], p[1]]).collect()
+}
+
 impl<'a> Record<'a> {
     fn new(words: &'a [u64], size: u64, unpacked: &'a mut Unpacked) -> Self {
         refuse_if!(size < HEADER_BYTES, "{size} bytes are less than a header");
@@ -152,7 +158,7 @@ impl<'a> Record<'a> {
             conn_start: rows(SECTION_CONN_START),
             conn_end: rows(SECTION_CONN_END),
             pairs: rows(SECTION_PAIRS),
-            stops: at[SECTION_STOPS].as_chunks::<2>().0.to_vec(),
+            stops: stop_pairs(at[SECTION_STOPS]),
             start,
             length: H_WINDOW_END.get(header).wrapping_sub(start) as i64,
             count_from: H_COUNT_FROM.get(header).wrapping_sub(start) as i64,
@@ -214,7 +220,7 @@ impl<'a> Record<'a> {
         // The reader calibrated 100 us separately across attach(). In old files its threshold is unknown,
         // but it cannot have exceeded the shortest gap it wrote. Allow the usual 0.1 % between calibrations.
         let nominal = hz / 10_000;
-        let stops = w.as_chunks::<2>().0;
+        let stops = stop_pairs(w);
         let threshold = if m.len() == L_MARKS_WORDS { L_STOP_THRESHOLD.get(m) } else {
             stops.iter().filter_map(|[a, b]| b.checked_sub(*a)).fold(nominal, u64::min)
         };
@@ -234,7 +240,7 @@ impl<'a> Record<'a> {
         h[COUNTERS_AT + 2 * COUNTER_DATA_FRAMES + 1] = ring[6];
         h[COUNTERS_AT + 2 * COUNTER_RECEIVED + 1] = kernel["rx_packets"];
         let length = (end - start) as i64;
-        let mut record = Record { header: h, f, s, r, x, stops: stops.to_vec(), start, length, window: 0..length, linux: true, kernel,
+        let mut record = Record { header: h, f, s, r, x, stops, start, length, window: 0..length, linux: true, kernel,
             ..Default::default() };
         let mono = Clocks::new(&record, "CLOCK_MONOTONIC", &pairs, 1_000_000_000);
         refuse_if!(m[0] < c[2] || m[1] > c[3] || m[1] <= m[0].saturating_add(1_000_000_000), "incomplete Linux window");
