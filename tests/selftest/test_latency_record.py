@@ -709,8 +709,6 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
         return (8 << 40) + 20000 * t
     def mono(t: int) -> int:
         return 10**15 + 10000 * t
-    def real(t: int) -> int:
-        return 17 * 10**17 + 10000 * t
     def card(t: int) -> int:
         return (9 << 40) + 10002 * t + 4000000
     def block(tag: str, data: bytes) -> bytes:
@@ -910,7 +908,7 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     raw = snapshots('A', 0)
     for t in pairs:
         raw += words('K', tsc(t) - 5, mono(t), tsc(t) + 5)
-        raw += words('P', real(t) - 10, card(t), real(t) + 10, tsc(t + 2) - 2, real(t + 2), tsc(t + 2) + 2)
+        raw += words('P', tsc(t) - 22, card(t), tsc(t) + 22)
     raw += words('F', *f[:2]) + words('X', *x) + words('S', *s) + words('R', *r) + words('F', *f[2:])
     raw += block('T', b''.join(struct.pack('<QQII', *p) for p in pieces)) + snapshots('B', 1)
     counts = [len(s), len(r), len(x)//8]
@@ -1246,6 +1244,8 @@ class TruthTest(Program):
 
     def test_linux_refusals(self) -> None:
         raw = linux_file()
+        p = raw.index(struct.pack('<II', ord('P'), 24)) + 8
+        before = struct.unpack_from('<Q', raw, p)[0]
         m = raw.index(struct.pack('<II', ord('M'), 14 * 8))
         c = m + 120 + 8
         ring = c + (51 + 7*32)*8
@@ -1273,6 +1273,8 @@ class TruthTest(Program):
         self.check_linux_refused(raw.replace(struct.pack('<QQ', 0x4508, 7), struct.pack('<QQ', 0x4508, 6)))
         self.check_linux_refused(flip(c + 27*8 + 4))  # no probes, even though there are no reschedule pieces
         for reason, data in [('incomplete', raw[:-8]), ('incomplete', raw + b'x'), ('incomplete', raw[:m] + raw[m+120:]),
+                             ('P block', raw[:p-4] + struct.pack('<I', 48) + bytes(24) + raw[p:]),
+                             ('clock pair 0 is 11000 ns wide', raw[:p+16] + struct.pack('<Q', before + 22000) + raw[p+24:]),
                              ('incomplete W', flip(m+104)), ('TIMER 8/9', fewer(1 << 18)),
                              ('NET_RX 1011/1013', fewer(20 << 18)), ('softirqs 1025/1027', fewer(2 << 25)),
                              ('incomplete', raw[8 + int.from_bytes(raw[4:8], 'little'):]),
@@ -1609,7 +1611,7 @@ class DefinitionTest(unittest.TestCase):
     def test_the_loaders_header_says_the_same(self) -> None:
         """The program's numbers of stackbench-linux-record's file, as the compiler lays out linux_record.h."""
         fields = {"L_TAG": "lr_block, tag", "L_BYTES": "lr_block, bytes", "L_BEGIN": "lr_taken, begin", "L_END": "lr_taken, end",
-                  "PAIR_BEFORE": "lr_clock, tsc_before", "PAIR_CARD": "lr_clock, monotonic_ns", "PAIR_AFTER": "lr_clock, tsc_after",
+                  "PAIR_BEFORE": "lr_clock, tsc_before", "PAIR_CARD": "lr_clock, ns", "PAIR_AFTER": "lr_clock, tsc_after",
                   "L_STOP_THRESHOLD": "lr_marks, stop_threshold"}
         fields |= {f"L_{name}": f"lr_counters, {member}" for name, member in (
             ("TID", "tid"), ("CPU", "server_cpu"), ("PORT", "port"), ("FROM", "begin"), ("TO", "end"), ("WRITTEN", "cpu.head"),
