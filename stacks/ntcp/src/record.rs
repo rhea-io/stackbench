@@ -668,6 +668,7 @@ impl Thread {
         let first = readings("/proc", cpu, thread)?;
         let first_done = tsc();
 
+        self.last = first_done;
         wanted.store(1, Release);
         let start = self.until(|_| link.edges[0].get())?;
         self.until(|now| (now >= start.tsc + window).then_some(()))?;
@@ -719,7 +720,9 @@ impl Thread {
         let (mut rows, mut on_disk) = ([[0; 3]; ENTRY_WORDS.len()], [0; ENTRY_WORDS.len()]);
         for (i, words) in sections.into_iter().enumerate() {
             let size = 8 * ENTRY_WORDS[i] as u64;
-            let written = self.file.write_at(bytes(words), at).map_err(failed)? as u64;
+            let data = bytes(words);
+            self.file.write_all_at(data, at).map_err(failed)?;
+            let written = data.len() as u64;
             on_disk[i] = written / size;
             rows[i] = entry(&[
                 (SECTION_OFFSET, at),
@@ -841,20 +844,21 @@ type Gap = ([u64; 2], [usize; 2]);
 /// a read counts. `kept`: S, R, X.
 fn stops(gaps: &[Gap], kept: [&[u64]; 3], window: [u64; 2], least: u64) -> (Vec<[u64; 2]>, u64) {
     let (mut stops, mut made) = (Vec::new(), 0);
-    for ([begin, end], before) in gaps {
-        if *end <= window[0] || *begin >= window[1] {
+    for &([begin, end], before) in gaps {
+        let (begin, end) = (begin.max(window[0]), end.min(window[1]));
+        if begin >= end || end - begin < least {
             continue;
         }
         let length = (end - begin) as i64;
         let mut reads = vec![0, length];
-        for (words, before) in kept.iter().zip(*before) {
+        for (words, before) in kept.iter().zip(before) {
             // REQUEST_TSC and ROUND_TSC, from shortly before the gap on.
             let times = words[before..].chunks(S_WORDS as usize);
-            let times = times.map(|entry| entry[0].wrapping_sub(*begin) as i64);
+            let times = times.map(|entry| entry[0].wrapping_sub(begin) as i64);
             reads.extend(times.take_while(|t| *t < length).filter(|t| *t > 0));
         }
         let rare = kept[2].chunks(X_WORDS);
-        let times = rare.map(|x| X_TSC.get(x).wrapping_sub(*begin) as i64);
+        let times = rare.map(|x| X_TSC.get(x).wrapping_sub(begin) as i64);
         reads.extend(times.filter(|t| (1..length).contains(t)));
         reads.sort_unstable();
         let stretches = reads.windows(2).map(|w| (w[1] - w[0], w[0]));

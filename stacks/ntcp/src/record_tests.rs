@@ -376,6 +376,32 @@ fn a_gap_is_the_machines_only_where_the_owner_read_no_clock() {
 }
 
 #[test]
+fn only_the_part_of_a_gap_inside_the_window_can_be_a_stop() {
+    let wrap = 7_u64 << 32;
+    let (start, end) = (wrap - 60_000, wrap + 60_000);
+    let (early, late) = (start - 200_000, end + 200_000);
+    let gap = |begin, finish, rounds: &[u64]| {
+        let gaps = [([begin, finish], [0, 0])];
+        let (stops, made) = stops(&gaps, [&[], rounds, &[]], [start, end], 100_000);
+        assert_eq!(stops.len() as u64, made);
+        stops
+    };
+    // A stale tick before the first round, or a late one after the final drain.
+    assert!(gap(early, start + 99_999, &[start, 0]).is_empty());
+    assert!(gap(end - 99_999, late, &[]).is_empty());
+    assert!(gap(early, start - 1, &[]).is_empty());
+    assert!(gap(end + 1, late, &[]).is_empty());
+    // Exactly the threshold survives at either edge, even across a low-half wrap.
+    assert_eq!(
+        gap(early, start + 100_000, &[start, 0]),
+        [[start, start + 100_000]]
+    );
+    assert_eq!(gap(end - 100_000, late, &[]), [[end - 100_000, end]]);
+    // A round at the wrap leaves neither side long enough.
+    assert!(gap(early, late, &[start, 0, wrap, 0]).is_empty());
+}
+
+#[test]
 fn the_readings_take_the_cpus_own_column() {
     let proc = std::env::temp_dir().join(format!("record-proc-{}", std::process::id()));
     let task = proc.join("self/task/42");
