@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025-2026 Minhu Wang
+//
+// mtd's part of the latency recorder on ntcp (stacks/ntcp/include/ntcp_mux_record.h), with MASSTREE_LATENCY_RECORD
+// defined, which only makeMasstree { latency_record = true; } does. In every other build the hooks below are empty,
+// and mtd.cc has them on lines that were there before: always_assert's __LINE__ and so the machine code stay as they
+// were.
+//
+// A turn of tcp_threadfunc serves one request. Its entry S begins with the turn's own read: at that call's clock,
+// which the port keeps, or at a clock read here if the turn found its request in the buffer. It lasts until the next
+// entry. A turn that serves nobody has an entry too, or its time would count for the request before it.
+#pragma once
+
+#if !defined(MASSTREE_LATENCY_RECORD)
+#define RECORD_FIELD
+#define RECORD_OPENED(connection)
+#define RECORD_CLOSED(connection)
+#define RECORD_WINDOW(connections, requests)
+#define RECORD_HANDSHAKE(connection)
+#define RECORD_REQUEST(connection)
+#define RECORD_NOTHING(connection, before)
+#define RECORD_BEFORE_FLUSH(connection)
+#define RECORD_FINISH(status) (status)
+#else
+
+#include <latency_record.h>
+#include <ntcp_mux_record.h>
+#include <stdint.h>
+#include <x86intrin.h>
+
+#include "record_freeing.hh"
+
+// How often staged answers went to the driver so far.
+__attribute__((always_inline)) static inline uint64_t record_flushes() {
+#ifdef MASSTREE_RECORD_LINUX
+    return 0;
+#else
+    const uint64_t* bursts = ntcp_mux_record.bursts;
+    return bursts[0] - bursts[8];
+#endif
+}
+
+// The turn's request is complete, its work begins. Bytes left in the buffer: the answer is kept for a later turn's
+// write. A handshake's never is.
+template <typename C>
+__attribute__((always_inline)) static inline void record_request(C* c, bool handshake = false) {
+    struct ntcp_mux_record& r = ntcp_mux_record;
+    if (!__builtin_expect(r.on, 1))
+        return;
+    uint64_t now = r.read_clock;
+    if (__builtin_expect(!now, 0))
+        now = __rdtsc();
+    r.read_clock = 0;
+    const uint64_t at = r.s_at;
+    const uint32_t end = c->xposition(), left = handshake ? 0 : c->check(0);
+#ifdef MASSTREE_RECORD_LINUX
+    // 32 bits of time are enough only within half a turn of the last entry of S.
+    if (__builtin_expect((now - r.s_last) >> 31, 0))
+        ntcp_mux_record_rare(SBL_KIND_TIME, now, 0);
+    r.s_last = now;
+    r.s[at % (NTCP_MUX_RECORD_S / 2)] = SBL_PUT(SBL_S_TSC, now) | SBL_PUT(SBL_S_FD, c->fd)
+        | SBL_PUT(SBL_S_KEPT, left != 0) | SBL_PUT(SBL_S_END, end);
+    __atomic_store_n(&r.s_at, at + 1, __ATOMIC_RELEASE);
+#else
+    auto* entry = reinterpret_cast<sbl_request*>(r.s + at % NTCP_MUX_RECORD_S);
+    entry->tsc = now;
+    entry->fd = c->fd;
+    entry->flushes = record_flushes();
+    entry->end = end;
+    entry->left = left;
+    __atomic_store_n(&r.s_at, at + 2, __ATOMIC_RELEASE);
+#endif
+}
+
+template <typename C>
+__attribute__((noinline, cold)) static void record_handshake(C* c) {
+    record_request(c, true);
+}
+
+// The turn's reads gave no whole request; it began at octet `before`. In every state it keeps where the last request
+// ended, unless the turn before stopped inside the same one: the tables at the window's edges need that.
+template <typename C>
+static inline void record_nothing(C* c, uint64_t before) {
+    if (before != c->stopped_at)
+        c->request_end = before;
+    c->stopped_at = c->xposition();
+    if (!ntcp_mux_record.on)
+        return;
+    const uint64_t begin = ntcp_mux_record.read_clock ? ntcp_mux_record.read_clock : __rdtsc();
+    ntcp_mux_record.read_clock = 0;
+    ntcp_mux_record_rare(SBL_KIND_EMPTY_TURN | SBL_PUT(SBL_TURN_FD, c->fd), begin, record_flushes());
+}
+
+// Octets of the stream up to the end of the last request.
+template <typename C>
+static inline uint64_t record_served(const C* c) {
+    return c->xposition() == c->stopped_at ? c->request_end : c->xposition();
+}
+
+// A flush before a read. It writes only if the bytes behind the last request weren't a whole one: the answers kept
+// for that turn leave now, for nobody's request.
+template <typename C>
+__attribute__((always_inline)) static inline void record_before_flush(C* c) {
+    if (__builtin_expect(c->kvout->n != 0, 0) && ntcp_mux_record.on)
+        ntcp_mux_record_rare(SBL_KIND_EMPTY_TURN | SBL_PUT(SBL_TURN_FD, c->fd) | SBL_PUT(SBL_TURN_WROTE_KEPT, 1),
+                             __rdtsc(), record_flushes());
+}
+
+static void record_freed(uint64_t begin, uint64_t end) {
+    if (ntcp_mux_record.on)
+        ntcp_mux_record_rare(SBL_KIND_FREEING, begin, end);
+}
+
+// Between two rounds: `connections` maps descriptors to conn*.
+template <typename M>
+__attribute__((noinline, cold)) static void record_switch(const M& connections, uint64_t requests) {
+    threadinfo_freed = record_freed;
+    ntcp_mux_record_switch(requests);
+    for (const auto& entry : connections)
+        ntcp_mux_record_row(entry.second->fd, record_served(entry.second));
+}
+
+template <typename M>
+__attribute__((always_inline)) static inline void record_window(const M& connections, uint64_t requests) {
+    __atomic_store_n(&ntcp_mux_record.requests, requests, __ATOMIC_RELAXED); // the recording begins after so many
+    if (__builtin_expect(__atomic_load_n(&ntcp_mux_record.wanted, __ATOMIC_ACQUIRE) != ntcp_mux_record.on, 0))
+        record_switch(connections, requests);
+}
+
+#define RECORD_FIELD uint64_t request_end = 0, stopped_at = 0; // record_nothing
+#define RECORD_OPENED(connection) ntcp_mux_record_opened((connection)->fd)
+#define RECORD_CLOSED(connection) ntcp_mux_record_closed((connection)->fd, record_served(connection))
+#define RECORD_WINDOW(connections, requests) record_window(connections, requests)
+#define RECORD_HANDSHAKE(connection) record_handshake(connection)
+#define RECORD_REQUEST(connection) record_request(connection)
+#define RECORD_NOTHING(connection, before) record_nothing(connection, before)
+#define RECORD_BEFORE_FLUSH(connection) record_before_flush(connection),
+// Both always run.
+#define RECORD_FINISH(status) ((status) | ntcp_mux_record_finish())
+
+#endif

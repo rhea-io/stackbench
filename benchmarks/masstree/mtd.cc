@@ -66,7 +66,7 @@
 #include "masstree_scan.hh"
 #include "msgpack.hh"
 #include "masstree_tp.h"
-
+#include "record.hh"
 
 #include <algorithm>
 #include <deque>
@@ -571,7 +571,7 @@ struct conn {
           inbuftotal_(0), handshake_done(false) {
     }
 #endif
-    ~conn() {
+    ~conn() { RECORD_CLOSED(this);
         if (mux_close(fd)) { network_error("close"); _Exit(EXIT_FAILURE); }
         free_kvout(kvout);
         delete[] inbuf_;
@@ -666,7 +666,7 @@ struct conn {
     std::vector<char*> oldinbuf_;
     msgpack::streaming_parser parser_;
   public:
-    struct kvout *kvout;
+    struct kvout *kvout; RECORD_FIELD
   private:
     uint64_t inbuftotal_;
 #if defined(SOCKET_MUX_USE_COMPLETION)
@@ -713,7 +713,7 @@ int conn::hard_check(int tryhard) {
         struct timeval tv = {0, 0};
         if (select(fd + 1, &rfds, NULL, NULL, &tv) <= 0)
             return 0;
-    } else if (kvflush(kvout) < 0)
+    } else if (RECORD_BEFORE_FLUSH(this) kvflush(kvout) < 0)
         return -1;
 
     ssize_t r = mux_recv(fd, inbuf_ + inbufpos_, inbufsz - inbufpos_, 0);
@@ -1157,7 +1157,7 @@ static int run_server(int, char **)
 
   // Keep group join on its native controller (required by batch executors).
   canceling(workers);
-  return owner_stats_finish() ? EXIT_FAILURE : 0;
+  return RECORD_FINISH(owner_stats_finish()) ? EXIT_FAILURE : 0;
 }
 
 static int owner_stats_write()
@@ -1672,7 +1672,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
 #if defined(SOCKET_MUX_USE_COMPLETION)
         int nev = sloop.wait(events, 1);
 #else
-        int nev = sloop.wait(events, ready.empty() ? 1 : 0);
+        RECORD_WINDOW(sloop.connections, transactions); int nev = sloop.wait(events, ready.empty() ? 1 : 0);
 #line 1533
 #endif
         if (nev < 0) {
@@ -1784,20 +1784,20 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                 struct conn *c = new conn(new_fd, ring, slot);
 #else
 #line 1649
-                struct conn *c = new conn(new_fd);
+                struct conn *c = new conn(new_fd); RECORD_OPENED(c);
 #endif
                 sloop.add(c->fd, c);
             } else if (c) {
                 // Should not block as suggested by epoll
                 uint64_t xposition = c->xposition();
                 int received = c->try_receive();
-                if (received == 0) {
+                if (received == 0) { RECORD_NOTHING(c, xposition);
                     continue;
                 }
                 Json& request = c->fetch();
 
                 int ret;
-                if (unlikely(!request)) {
+                if (unlikely(!request)) { RECORD_NOTHING(c, xposition);
                     if (received > 0)
                         network_error("request receive");
                     goto closed;
@@ -1806,7 +1806,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                 mux_trace_request_end(c->fd, c->xposition());
 #endif
 
-                if (!c->is_handshake_done()) {
+                if (!c->is_handshake_done()) { RECORD_HANDSHAKE(c);
                     if (!request.is_a() || request.size() < 2 || !request[1].is_i() || request[1].as_i() != Cmd_Handshake) {
                         fprintf(stderr, "failed handshake\n");
                         goto closed;
@@ -1828,7 +1828,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                     continue;
                 }
 
-                ti->rcu_start();
+                RECORD_REQUEST(c); ti->rcu_start();
 
 #if defined (TRACEPOINT_ENABLED)
                 start = __rdtsc();

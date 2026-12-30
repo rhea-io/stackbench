@@ -13,6 +13,7 @@ set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for n
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 option(PROFILING "compile binary for profiling" OFF)
 option(TRACEPOINT "compile lttng tracepoint" OFF)
+set(LATENCY_RECORD "" CACHE PATH "deps/latency-record for mtd on Linux or ntcp")
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -93,6 +94,19 @@ if (TRACEPOINT)
     target_include_directories(mtd PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}
     )
+endif()
+
+if (LATENCY_RECORD)
+    # json holds kvthread.cc.
+    target_compile_definitions(json PRIVATE MASSTREE_LATENCY_RECORD)
+    target_compile_definitions(mtd PRIVATE MASSTREE_LATENCY_RECORD)
+    target_include_directories(mtd PRIVATE ${LATENCY_RECORD})
+    if (BACKEND STREQUAL "linux")
+        target_sources(mtd PRIVATE record_linux.cc)
+        target_include_directories(mtd PRIVATE ${NTCP_RECORD_INCLUDE})
+        target_compile_definitions(mtd PRIVATE MASSTREE_RECORD_LINUX)
+        target_link_options(mtd PRIVATE -Wl,--wrap=mux_listen,--wrap=mux_recv,--wrap=mux_send,--wrap=mux_epoll_wait)
+    endif()
 endif()
 
 if (NOT SANITIZER STREQUAL "")

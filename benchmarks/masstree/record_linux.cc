@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025-2026 Minhu Wang
+#include <latency_record.h>
+#include <ntcp_mux_record.h>
+#include <err.h>
+#include <netinet/in.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <x86intrin.h>
+
+// Reserve whole pages for MAP_FIXED. record.hh names the first member directly.
+struct Marks {
+    struct ntcp_mux_record page;
+    alignas(4096) uint64_t s[65536], rounds[65536];
+    struct X { uint64_t what, tsc, place, served, rounds, a, b, c; } x[4096];
+} marks;
+asm(".globl ntcp_mux_record\n.set ntcp_mux_record, marks");
+static auto& r = marks.page;
+static pid_t child;
+static uint64_t last_round;
+static char* record_program = getenv("SB_RECORD");
+uint64_t record_enabled = record_program && *record_program;
+
+// When off, branch straight to the original function, before any prologue.
+#define WRAP(name, flag) asm(".text\n.globl __wrap_mux_" #name "\n__wrap_mux_" #name ":\n" \
+    "cmpq $0, " #flag "(%rip)\nje __real_mux_" #name "\njmp record_" #name)
+WRAP(listen, record_enabled);
+WRAP(recv, ntcp_mux_record);
+WRAP(send, ntcp_mux_record);
+WRAP(epoll_wait, ntcp_mux_record);
+extern "C" int __real_mux_listen(int, int);
+extern "C" ssize_t __real_mux_recv(int, void*, size_t, int);
+extern "C" ssize_t __real_mux_send(int, const void*, size_t, int);
+extern "C" int __real_mux_epoll_wait(int, epoll_event*, int, int);
+
+extern "C" int record_listen(int fd, int backlog) {
+    int mem = memfd_create("marks", 0), pipefd[2];
+    if (mem < 0 || ftruncate(mem, sizeof(marks)) || pipe(pipefd)
+        || mmap(&marks, sizeof(marks), PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED, mem, 0) == MAP_FAILED)
+        err(1, "record: shared memory and pipe");
+    r.s = marks.s;
+    char tid[16], descriptor[] = "3";
+    snprintf(tid, sizeof(tid), "%d", gettid());
+    char* args[] = {record_program, tid, getenv("SB_SERVER"), getenv("SB_READER"), getenv("SB_OUT"),
+                    getenv("SB_PORT"), descriptor, getenv("SB_INTERFACE"), getenv("SB_AFTER"),
+                    getenv("SB_DELAY"), getenv("SB_WINDOW"), nullptr};
+    posix_spawn_file_actions_t files;
+    posix_spawnattr_t attr;
+    sigset_t all, empty;
+    sigfillset(&all);
+    sigemptyset(&empty);
+    int e;
+    if ((e = posix_spawn_file_actions_init(&files)) || (e = posix_spawnattr_init(&attr))
+        || (e = posix_spawn_file_actions_adddup2(&files, pipefd[1], 1))
+        || (e = posix_spawn_file_actions_adddup2(&files, mem, 3))
+        || (e = posix_spawn_file_actions_addclosefrom_np(&files, 4))
+        || (e = posix_spawnattr_setsigdefault(&attr, &all)) || (e = posix_spawnattr_setsigmask(&attr, &empty))
+        || (e = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+        || (e = posix_spawn(&child, record_program, &files, &attr, args, environ)))
+        errx(1, "%s: %s", record_program, strerror(e));
+    posix_spawn_file_actions_destroy(&files);
+    posix_spawnattr_destroy(&attr);
+    close(mem);
+    close(pipefd[1]);
+    FILE* ready = fdopen(pipefd[0], "r");
+    char line[8];
+    if (!ready || !fgets(line, sizeof(line), ready) || strcmp(line, "ready\n")) {
+        ntcp_mux_record_finish();
+        errx(1, "%s: not ready", record_program);
+    }
+    fclose(ready);
+    r.wanted = 1; // record_window installs the freeing hook before the first round.
+    return __real_mux_listen(fd, backlog);
+}
+
+int ntcp_mux_record_finish() {
+    if (!child)
+        return 0;
+    int status;
+    pid_t done = waitpid(child, &status, WNOHANG);
+    if (!done) {
+        kill(child, SIGTERM);
+        waitpid(child, &status, 0);
+        warnx("%s: stopped before the end", record_program);
+    } else if (done < 0 || status)
+        warnx("%s failed", record_program);
+    else
+        return 0;
+    return 1;
+}
+
+void ntcp_mux_record_switch(uint64_t) { r.on = r.wanted; }
+void ntcp_mux_record_row(int, uint64_t) { abort(); }
+
+void ntcp_mux_record_rare(uint64_t what, uint64_t time, uint64_t a) {
+    uint64_t at = r.x_at;
+    bool closed = uint32_t(what) == SBL_KIND_CLOSED;
+    marks.x[at % 4096] = {what, time, 0, r.s_at, r.r_at, closed ? 0 : a, 0, closed ? a : 0};
+    __atomic_store_n(&r.x_at, at + 1, __ATOMIC_RELEASE);
+}
+
+void ntcp_mux_record_opened(int fd) {
+    if (!r.on)
+        return;
+    sockaddr_in peer, local;
+    socklen_t n = sizeof(peer);
+    if (getpeername(fd, (sockaddr*)&peer, &n))
+        err(1, "record: getpeername");
+    if (getsockname(fd, (sockaddr*)&local, &n))
+        err(1, "record: getsockname");
+    uint64_t at = r.x_at, what = SBL_KIND_OPENED | uint64_t(fd) << 32 | uint64_t(peer.sin_port) << 48;
+    marks.x[at % 4096] = {what, __rdtsc(), 0, r.s_at, r.r_at,
+                          peer.sin_addr.s_addr | uint64_t(local.sin_addr.s_addr) << 32, local.sin_port, SBL_VERSION};
+    __atomic_store_n(&r.x_at, at + 1, __ATOMIC_RELEASE);
+}
+
+void ntcp_mux_record_closed(int fd, uint64_t served) {
+    if (r.on) {
+        r.read_clock = 0;
+        ntcp_mux_record_rare(SBL_KIND_CLOSED | uint64_t(fd) << 32, __rdtsc(), served);
+    }
+}
+
+extern "C" ssize_t record_recv(int fd, void* buf, size_t size, int flags) {
+    if (!r.read_clock)
+        r.read_clock = __rdtsc();
+    return __real_mux_recv(fd, buf, size, flags);
+}
+
+static inline void record_round(uint64_t now, uint64_t bits) {
+    if (__builtin_expect((now - last_round) >> 31, 0))
+        ntcp_mux_record_rare(SBL_KIND_TIME, now, 0);
+    last_round = now;
+    uint64_t at = r.r_at;
+    marks.rounds[at % 65536] = uint32_t(now) | bits;
+    __atomic_store_n(&r.r_at, at + 1, __ATOMIC_RELEASE);
+}
+
+extern "C" ssize_t record_send(int fd, const void* buf, size_t size, int flags) {
+    ssize_t n = __real_mux_send(fd, buf, size, flags);
+    uint64_t now = __rdtsc();
+    if (n == ssize_t(size))
+        record_round(now, 1ULL << 62);
+    return n;
+}
+
+extern "C" int record_epoll_wait(int fd, epoll_event* events, int max, int timeout) {
+    r.read_clock = 0;
+    uint64_t now = __rdtsc();
+    int n = __real_mux_epoll_wait(fd, events, max, timeout);
+    record_round(now, uint64_t(n < 0 ? 0 : n) << 48);
+    return n;
+}

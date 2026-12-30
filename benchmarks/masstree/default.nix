@@ -27,11 +27,14 @@ let
     , backend ? "linux"
     , compiler ? libs.compiler
     , ntcp_rx_poll_window ? false
+    , latency_record ? false
     , local_dev ? false
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
+      recordArgs = pkgs.lib.optionalString latency_record " -DLATENCY_RECORD=${../../deps/latency-record}"
+        + pkgs.lib.optionalString (latency_record && backend == "linux") " -DNTCP_RECORD_INCLUDE=${../../stacks/ntcp/include}";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       record = libs.buildType.follows {
         checked = !profiling;
@@ -56,6 +59,7 @@ let
       } // pkgs.lib.optionalAttrs (backend == "ntcp") {
         # mtd serves on DPDK alone: no Network on ntcp's loopback link.
         inherit ntcp_rx_poll_window;
+        ntcp_latency_record = latency_record;
         ntcp_loopback = false;
       });
       # Older stacks expose their actual DPDK as an input rather than passthru
@@ -70,8 +74,9 @@ let
         else if nativeDpdkInputs == [ ] then socketMuxPkg.custom_dpdk
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
+    assert pkgs.lib.assertMsg (!latency_record || builtins.elem backend [ "linux" "ntcp" ]) "latency_record requires linux or ntcp";
     selectedStdenv.mkDerivation (finalAttrs: {
-      pname = "masstree-${backend}";
+      pname = "masstree-${backend}" + pkgs.lib.optionalString latency_record "-record";
       version = "0.0.1";
 
       # Without tests/: a test's edit leaves mtd's build alone.
@@ -99,6 +104,22 @@ let
             jemalloc = jemallocRecord;
             dpdk = if custom_dpdk == null then null else libs.buildType.recordOf custom_dpdk;
           };
+        };
+      } // pkgs.lib.optionalAttrs (latency_record && backend == "linux") {
+        tests.marks = pkgs.runCommand "masstree-linux-record-marks" { } ''
+          ${pkgs.python3}/bin/python3 -B ${./tests}/record_linux.py ${finalAttrs.finalPackage}/bin/mtd > $out
+        '';
+      } // pkgs.lib.optionalAttrs (latency_record && backend == "ntcp") {
+        # mtd's marks against a stand-in for the port:
+        # nix build .#launch-record.masstree.ntcp.variant.tests.marks
+        tests.marks = selectedStdenv.mkDerivation {
+          name = "masstree-ntcp-record-marks";
+          dontUnpack = true;
+          buildPhase = ''
+            $CXX -std=c++17 -O2 -Wall -Wextra -Werror -DMASSTREE_LATENCY_RECORD -I${./.} -I${socketMuxPkg.backendLibs}/include \
+              -I${../../deps/latency-record} ${./tests/record_marks.cc} -o marks
+          '';
+          installPhase = "./marks > $out";
         };
       } // pkgs.lib.optionalAttrs (backend == "epoll_uring") {
         # mtd's completion paths on loopback: split requests, short sends, more connections than its
@@ -136,7 +157,7 @@ let
       ];
 
       configurePhase = ''
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs}${recordArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out
       '';
 
       buildPhase = ''
