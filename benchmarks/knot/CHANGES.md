@@ -20,7 +20,7 @@ We use [Knot DNS 3.6.2](upstream.json). The [stock build](stock.nix) runs the au
 
 ### I2 · Check the zone separately from the load
 - **Workload** — The [client](../../workloads/knot.toml) asks for A records for random names from a million-name zone, without recursion or EDNS.
-- **Check** — The [standalone checker](../../launch/knot_names.py) can verify the expected address and 300-second TTL before load. The current measurement client does not check both fields on every reply.
+- **Check** — The [standalone checker](../../launch/knot_names.py) can verify the expected address and 300-second TTL before load. In ordinary Rhea measurements, Xylem checks both fields on every matched reply.
 - **Commit** — [b731f38](https://github.com/rhea-io/stackbench/commit/b731f389435a42409322eb519c3d7522b442d0a8)
 
 ## Improvements
