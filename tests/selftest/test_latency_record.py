@@ -700,6 +700,7 @@ def stop_until_a_rounds_end(short_by: int) -> Record:
 def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0, irq_off: int = 0,
                reverse: bool = False, reuse: bool = False, first4: int = 900000000, reordered: bool = False,
                blocked: bool = False, drop: str = '', early_ack: bool = False, stop: tuple[int, int] | None = None,
+               admission: str = '', gro: bool = True,
                reschedule_traced: bool = False, reschedule: tuple[int, int] | None = None, res_count: int = 1) -> bytes:
     # One unit = 10 us, 20,000 TSC cycles, 10,002 card ticks. The low words wrap during the file.
     def tsc(t: int) -> int:
@@ -727,10 +728,10 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     def syn(fd: int) -> None:
         f.extend([65535 << 32, client[fd] | 0x4508 << 16 | slots[fd] << 32, addresses[fd]])
     def opened(fd: int, at: int) -> None:
-        x.extend([5 | fd << 32 | client[fd] << 48, tsc(at), 0, len(s), len(r), addresses[fd], 0x4508, 6])
-    def frame(fd: int, at: int, merged: bool = False) -> None:
+        x.extend([5 | fd << 32 | client[fd] << 48, tsc(at), 0, len(s), len(r), addresses[fd], 0x4508, 7 if admission else 6])
+    def frame(fd: int, at: int, merged: bool = False, octets: int = 24) -> None:
         stamp, start, slot = card(at) & 0xffffffff, seq[fd], slots[fd]
-        seq[fd] += 27 if not start else 48 if merged else 24
+        seq[fd] += 27 if not start else 48 if merged else octets
         if not start or merged:
             f.extend([stamp | 65535 << 32 | (seq[fd] - start) << 48,
                       first[fd] + start | slot << 32 | bool(start) << 48 | merged << 50,
@@ -742,8 +743,11 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     def turn(fd: int, at: int, keep: bool = False) -> None:
         served[fd] += 24 if served[fd] else 27
         s.append(tsc(at) & 0xffffffff | fd << 32 | keep << 46 | served[fd] << 48)
-    def sent(at: int) -> None:
-        r.append(tsc(at) & 0xffffffff | 1 << 62)
+    def sent(fd: int, at: int, completed: int = 1, more: bool = False) -> None:
+        word = tsc(at) & 0xffffffff | 1 << 62
+        if admission:
+            word |= fd << 32 | completed << 46 | more << 61 | 1 << 63
+        r.append(word)
     def poll(at: int, events: int = 1) -> None:
         r.append(tsc(at) & 0xffffffff | events << 48)
     def single(fd: int, at: int, length: int) -> None:
@@ -753,7 +757,7 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
         if at == 100:
             poll(103, 0)  # an empty poll after the frame has already been received
         turn(fd, at + 4)
-        sent(at + length)
+        sent(fd, at + length)
         poll(at + length + 1)
 
     poll(-100090)
@@ -783,24 +787,49 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     else:
         frame(4, -1)  # B arrived before A, processed in a later interrupt
         frame(4, 16)  # C
-    frame(5, 19, True)  # G, H
+    keep_h = admission in ('growth', 'close')
+    if gro:
+        frame(5, 19, True)  # G, H: H's arrival is only bounded
+    else:
+        frame(5, 18)
+        frame(5, 19, octets=25 if keep_h else 24)  # one byte past H keeps its reply
     piece(23, 25, 1)  # an interrupt nested in the receive, already seeing the new F position
     piece(20, 30, 1 | rx | timer | 97 << 18 | 16 << 25)  # ten NET_RX and eight TIMER rounds, still one receive
     piece(30, 31, 1 | timer)
     piece(33, 34, 3 | rx)
     piece(32, 36, 2)
     piece(36, 37, 3 | 1 << 17 | 4 << 25)  # five RCU rounds
-    sent(38)
+    sent(3, 38)
     piece(38, 39, 1)  # after A's write, before the next turn
     turn(4, 40)
-    sent(43)
+    sent(4, 43)
     turn(4, 44)
-    sent(47)
+    sent(4, 47)
     if early_ack:
         piece(47, 48, 1 | rx)
     turn(5, 48, True)
-    turn(5, 52)
-    sent(55)
+    if admission:
+        poll(50, 0)
+    turn(5, 52, keep_h)
+    if not admission:
+        sent(5, 55)
+    elif admission in ('full', 'shutdown'):
+        sent(5, 54, 2)  # 10/10, two five-byte replies
+    elif admission in ('short', 'prefix'):
+        completed = 1 if admission == 'short' else 0
+        sent(5, 54, completed, True)  # 5/10 or 4/10. EAGAIN leaves no mark.
+        sent(5, 55, 2 - completed)  # 5/5 or 6/6
+    elif keep_h:
+        growth = admission == 'growth'
+        if growth:
+            sent(5, 53, 1, True)  # a full buffer: G and a prefix of H, still being serialized
+        poll(54, 0)
+        # A pre-read flush has WROTE_KEPT. An invalid next request gives an empty turn, then a close flush.
+        x.extend([4 | 5 << 32 | growth << 48, tsc(54) + 10000, 0, len(s), len(r), 0, 0, 0])
+        sent(5, 55, 1 if growth else 2)
+        x.extend([(4 if growth else 6) | 5 << 32, tsc(55) + 10000, 0, len(s), len(r), 0, 0, 0 if growth else served[5]])
+    else:
+        raise ValueError(admission)
     poll(56)
     if reschedule is not None:
         pieces.append((mono(57), mono(59), *reschedule))  # source, last, nested in idle and written on exit
@@ -809,13 +838,24 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     for i in range(fillers):
         length = 9 if i == 1 else 8  # no tie at the lower edge of the p99 band
         single(3, 100 + i * 50, length if i < fillers - slow else [32, 34, 35, 36, 38, 39][i % 6])
-    single(3, 49997 if blocked else 50000, 8)
-    r.pop()  # a blocked epoll_wait has no entry
-    if not blocked:
-        r.pop()  # M.end is in the last turn, before its send
+    if admission == 'shutdown':
+        # Stop with both fds still in ready. The server drains them in order without another poll.
+        frame(3, 49980, octets=25)
+        frame(4, 49981, octets=25)
+        piece(49982, 49984, 1 | rx)
+        piece(49980, 49984, 5)
+        turn(3, 49985, True)
+        turn(4, 49990, True)
+        sent(3, 49995)
+        sent(4, 50000)
+    else:
+        single(3, 49997 if blocked else 50000, 8)
+        r.pop()  # a blocked epoll_wait has no entry
+        if not blocked:
+            r.pop()  # M.end is in the last turn, before its send
 
-    # The card also took one pure ACK. GRO made two data frames into one skb.
-    packets, skbs = len(s) + 1, len(s)
+    # The card also took one pure ACK. GRO makes G and H one skb.
+    packets, skbs = len(s) + 1, len(s) + 1 - gro
     def snapshots(tag: str, n: int) -> bytes:
         irq = sum(p[2] & 255 == 1 for p in pieces) + irq_off
         net = sum(bool(p[2] & rx) for p in pieces) + 9
@@ -851,9 +891,9 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     ring = 51 + 7 * 32
     c[ring] = c[ring+16] = len(f)
     c[ring+3] = skbs
-    c[ring+5] = len(s)-1
+    c[ring+5] = len(s) - gro
     c[ring+6] = len(s)
-    c[ring+7] = 1
+    c[ring+7] = gro
     return raw + words('C', *c)
 
 
@@ -936,6 +976,10 @@ class TruthTest(Program):
             values = {r[0]: r[1:] for r in csv.reader(f)}
             data = list(csv.DictReader(g))
         self.assertEqual(len(data), 1000)  # one warmup, A B C G, 995 fillers
+        self.assertNotIn('admitted', data[0])
+        self.assertEqual(values['evidence.admission'][0], 'not_recorded')
+        self.assertEqual(values['evidence.handoff'][0], 'inferred')
+        self.assertEqual(values['evidence.driver_acceptance'][0], 'not_recorded')
         self.assertEqual(values['requests'], ['999', '988', '3'])
         self.assertEqual(values['check.requests_before_count_from'][0], '1')
         self.assertEqual(values['check.requests_left_out_arrived_before_window'][0], '3')
@@ -971,6 +1015,69 @@ class TruthTest(Program):
         for col in range(3):
             self.assertAlmostEqual(sum(float(values['share.' + p][col]) for p in ('execution', 'queueing', 'preemption', 'sync')),
                                    1.0, places=5)
+
+    def test_linux_admission(self) -> None:
+        # With distinct frames both G and H have rows. A second positive send before NET_RX at 62
+        # can hold the replies it completes, even when the first send finished no reply.
+        for case, admitted, handed, end_h in [('full', (54, 54), (54, 54), 54),
+                                             ('short', (54, 55), (54, 62), 55),
+                                             ('prefix', (55, 55), (62, 62), 55),
+                                             ('growth', (53, 55), (53, 62), 54),
+                                             ('close', (55, 55), (55, 55), 54)]:
+            with self.subTest(case=case):
+                cork = 1 + (62 in handed)  # C, then possibly one more write
+                raw = linux_file(admission=case, gro=False, cork=cork, blocked=True)
+                table, rows = self.rows(raw, int(case in ('growth', 'close')))
+                self.assertEqual(table['evidence.admission'], 'send_return')
+                self.assertEqual(table['evidence.handoff'], 'inferred')
+                self.assertEqual(table['evidence.driver_acceptance'], 'not_recorded')
+                self.assertEqual(table['check.answers_held'], str(cork))
+                self.assertEqual([(row['fd'], row['end']) for row in rows[4:6]], [('5', '51'), ('5', '75')])
+                for key, times in [('admitted', admitted), ('handed_over', handed), ('work_end', (50, end_h))]:
+                    self.assertEqual([int(row[key]) - (8 << 40) for row in rows[4:6]], [t * 20000 for t in times], key)
+                if case == 'short':
+                    # H is already admitted when RES interrupts the idle wait for its inferred handoff.
+                    raw = linux_file(admission=case, gro=False, cork=cork, blocked=True, reschedule_traced=True, reschedule=(4, 0))
+                    _, traced = self.rows(raw, 0)
+                    for key, delta in [('admitted', 0), ('handed_over', 0), ('preemption.cpu_taken', 40000),
+                                       ('sync.answer_held_while_idle', -40000)]:
+                        self.assertEqual(float(traced[5][key]) - float(rows[5][key]), delta, key)
+
+    def test_linux_short_send_with_gro(self) -> None:
+        # H has no individual arrival stamp. Retrying H must leave G's entire row unchanged.
+        full, before = self.rows(linux_file(admission='full', blocked=True), 0)
+        short, after = self.rows(linux_file(admission='short', cork=2, blocked=True), 0)
+        for table in (full, short):
+            self.assertEqual(table['check.arrival_only_bounded'], '1')
+        self.assertEqual((before[4]['fd'], before[4]['end']), ('5', '51'))
+        self.assertEqual(int(before[4]['admitted']), (8 << 40) + 54 * 20000)
+        self.assertEqual(after[4], before[4])
+
+    def test_linux_shutdown_drains_kept_replies(self) -> None:
+        raw = linux_file(admission='shutdown', gro=False)
+        _, rows = self.rows(raw, 2)  # a byte left after each of the two last requests
+        self.assertEqual([row['fd'] for row in rows[-2:]], ['3', '4'])
+        for key, times in [('work_end', (49990, 49995)), ('admitted', (49995, 50000))]:
+            self.assertEqual([int(row[key]) - (8 << 40) for row in rows[-2:]], [t * 20000 for t in times], key)
+        # fd 5 is live but has no pending reply.
+        mark = 49995 * 20000 | 1 << 46 | 3 << 62
+        damaged = raw.replace(struct.pack('<Q', mark | 3 << 32), struct.pack('<Q', mark | 5 << 32), 1)
+        done, table, rows = run_program(self.program, damaged, 2, self.path)
+        self.assertEqual(done.returncode, INVALID, done.stderr)
+        self.assertIn('fd 5', done.stderr)
+        self.assertFalse(table.exists() or rows.exists())
+
+    def test_linux_admission_refusals(self) -> None:
+        raw = linux_file(admission='full', blocked=True)
+        send = 54 * 20000 | 5 << 32 | 2 << 46 | 3 << 62
+        for reason, word in [('fd', send ^ 1 << 32), ('version|legacy|send', 54 * 20000 | 1 << 62),
+                             ('complet|repl|admi', send + (1 << 46))]:
+            with self.subTest(reason=reason):
+                damaged = raw.replace(struct.pack('<Q', send), struct.pack('<Q', word), 1)
+                done, table, rows = run_program(self.program, damaged, 0, self.path)
+                self.assertEqual(done.returncode, INVALID, done.stderr)
+                self.assertRegex(done.stderr, f'(?i)INVALID FILE: .*({reason})')
+                self.assertFalse(table.exists() or rows.exists())
 
     def test_linux_reschedule(self) -> None:
         # C's held answer waits in idle from 56 to 60. Only the measured RES at 57..59 takes the CPU.
@@ -1319,6 +1426,8 @@ class DefinitionTest(unittest.TestCase):
         rust = dict(re.findall(r"^pub const (\w+): \w+ = (?:Field\()?([\d, ]+)\)?;", (directory / "latency_record.rs").read_text(), re.M))
         header = re.findall(r"^#define SBL_(\w+) (.*)$", (directory / "latency_record.h").read_text(), re.M)
         self.assertTrue(header)
+        self.assertLessEqual({'LINUX_VERSION', 'R_TSC', 'R_SEND_FD', 'R_SEND_COUNT', 'R_SEND_MORE', 'R_SEND', 'R_ADMISSION'},
+                             dict(header).keys())
         for name, numbers in header:
             with self.subTest(name):
                 self.assertEqual(numbers, rust.get(name))
