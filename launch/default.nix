@@ -25,7 +25,9 @@ let
   # (send stays 7 slots); SPDK's 32 MiB changes nothing in iip and is its window in iip-fixed.
   source = lib.fileset.toSource {
     root = ./..;
-    fileset = lib.fileset.fileFilter (file: file.hasExt "py" && file.name != "knot_names.py") ./.;
+    fileset = lib.fileset.difference
+      (lib.fileset.fileFilter (file: file.hasExt "py" && file.name != "knot_names.py") ./.)
+      ./record;
   };
   library = pkgs.runCommand "stackbench-launch-library" { } ''
     install -Dm444 -t $out ${source}/launch/*.py

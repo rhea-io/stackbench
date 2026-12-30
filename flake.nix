@@ -341,7 +341,8 @@
               (name: fixedPrograms.${app}.${lib.removeSuffix "-fixed" name})) { inherit masstree memcached h2o spdk knot; };
             # Layout k of an application on a stack: what takes a package that its launcher names (the application, the
             # stack's daemon, DPDK) to the same package with its functions shifted (deps/libs/layouts).
-            layout = app: stack: number: libs.layouts.layout number tablePrograms.${app} measuredPrograms.${app}.${stack};
+            layoutFor = programs: app: stack: number: libs.layouts.layout number tablePrograms.${app} programs.${app}.${stack};
+            layout = layoutFor measuredPrograms;
             # Each of them of the twin set (stacksFor's symbols): every layer of the server (the
             # application, socket-mux or libevent-mux, stack-executor, the stack's library and
             # daemons, DPDK with its mlx5 PMD, masstree's jemalloc, SPDK, Knot's core, Rust and Go
@@ -802,6 +803,7 @@
             clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux build_type; };
 
             launch = import ./launch { inherit pkgs evalsync layout workloads fixedNames; benchmarks = measuredPrograms; };
+            launch-record = import ./launch/record { inherit pkgs evalsync masstree workloads layoutFor shiftedProgram; };
 
             # Live test framework (NixOS guest, host tools, self-tests); xylem built
             # for the tree's CPU (libs.native.march: "native" is its packages.default)
@@ -899,7 +901,7 @@
               caladan-fixed = measuredPrograms.masstree.caladan-fixed.backendLibs.tests.faults;
             };
             # nix build .#launch.masstree.linux: how a cell starts on a server (launch)
-            inherit launch;
+            inherit launch launch-record;
 
             lib = {
               inherit measuredPrograms stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot haproxy;
@@ -971,7 +973,7 @@
         clangTrees = machine: builtins.mapAttrs (_: tree (clangStacks machine)) libs.buildType.switch;
         clangOf = machine: builtins.mapAttrs
           (_: set: {
-            inherit (set) stacks frameworks benchmarks benchmarks-trace benchmarks-symbols benchmarks-symbols-of launch checks;
+            inherit (set) stacks frameworks benchmarks benchmarks-trace benchmarks-symbols benchmarks-symbols-of launch launch-record checks;
             deps = { inherit ((clangStacks machine).libs) dpdk dpdk2603; };
           })
           (clangTrees machine);
@@ -982,7 +984,7 @@
       {
         # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
         legacyPackages = {
-          inherit (release) stacks frameworks tests benchmarks benchmarks-trace benchmarks-symbols benchmarks-symbols-of launch;
+          inherit (release) stacks frameworks tests benchmarks benchmarks-trace benchmarks-symbols benchmarks-symbols-of launch launch-record;
 
           tools = {
             latency-trace = release.tests.traceTools;
