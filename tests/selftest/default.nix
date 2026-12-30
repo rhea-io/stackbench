@@ -5,7 +5,7 @@
 # perf matches the kernel and that Caladan's modules carry the kernel's vermagic.
 # Every plugin's test_*.py (tests/smoke, tests/benchmarks/<name>) runs here too,
 # and a plugin's own `selftest` derivation is built as a dependency, as is the provenance gate (tests/provenance).
-{ pkgs, kernelPackages, guests, plugins, profileTools, traceTools, provenance, workload }:
+{ pkgs, kernelPackages, guests, plugins, profileTools, traceTools, recordTools, provenance, workload }:
 let
   inherit (pkgs) lib;
 
@@ -72,7 +72,7 @@ selftest (pkgs.runCommand "stackbench-tests-selftest-core"
 {
   # stdenv's C compiler, which builds the trace tools' joiner (tests/trace), for
   # test_latency_trace's band driver around that joiner's source
-  nativeBuildInputs = [ pkgs.python310 pkgs.python3 pkgs.kmod pkgs.stdenv.cc ];
+  nativeBuildInputs = [ pkgs.python310 pkgs.python3 pkgs.kmod pkgs.stdenv.cc recordTools ];
   # the profiling pipeline's tools, for its test on a canned perf script
   STACKBENCH_PROFILE_TOOLS = profileTools;
   # the latency-breakdown tracer tools, for offline ctrl/join selftests
@@ -82,6 +82,8 @@ selftest (pkgs.runCommand "stackbench-tests-selftest-core"
     root = ../../stacks/ntcp/src;
     fileset = lib.fileset.unions [ ../../stacks/ntcp/src/status.rs ../../stacks/ntcp/src/engine.rs ];
   };
+  # the definition of a latency recorder's file, for test_latency_record's DefinitionTest
+  STACKBENCH_LATENCY_RECORD = ../../deps/latency-record;
   # Caladan's sources that size its hugepages, for test_stacks' CaladanHugepagesTest
   STACKBENCH_CALADAN_SRC = lib.fileset.toSource {
     root = ../../stacks/caladan;

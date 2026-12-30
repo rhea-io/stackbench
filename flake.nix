@@ -809,6 +809,7 @@
             # for the tree's CPU (libs.native.march: "native" is its packages.default)
             tests = import ./tests {
               inherit pkgs libs evalsync stack-executor benchmarks-trace launch workload;
+              inherit (launch-record) recordTools;
               inherit (nixpkgs.lib) nixosSystem;
               xylem = (xylem.lib.${system}.packagesFor libs.native.march).default;
               benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached clickhouse spdk; };

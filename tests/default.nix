@@ -6,7 +6,7 @@
 # `benchmarks` (the flake's benchmark sets), `profileTools` (the framework's
 # flamegraph tools) and `xylem` (the latency measurement tool, a measure-mode
 # load) are what plugins may take beside pkgs.
-{ pkgs, libs, nixosSystem, evalsync, stack-executor, benchmarks, benchmarks-trace ? { }, xylem, launch, workload }:
+{ pkgs, libs, nixosSystem, evalsync, stack-executor, benchmarks, benchmarks-trace ? { }, xylem, launch, workload, recordTools }:
 let
   inherit (pkgs) lib;
 
@@ -85,7 +85,7 @@ let
   provenance = import ./provenance { inherit pkgs benchmarks; };
 
   selftest = import ./selftest {
-    inherit pkgs kernelPackages guests profileTools traceTools provenance workload;
+    inherit pkgs kernelPackages guests profileTools traceTools recordTools provenance workload;
     plugins = { inherit smoke; } // plugins;
   };
 
