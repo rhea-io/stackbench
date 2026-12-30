@@ -81,6 +81,10 @@ __attribute__((noinline, cold)) static void record_handshake(C* c) {
 // ended, unless the turn before stopped inside the same one: the tables at the window's edges need that.
 template <typename C>
 static inline void record_nothing(C* c, uint64_t before) {
+#ifdef MASSTREE_RECORD_LINUX
+    if (!ntcp_mux_record.on)
+        return;
+#endif
     if (before != c->stopped_at)
         c->request_end = before;
     c->stopped_at = c->xposition();
@@ -116,13 +120,25 @@ template <typename M>
 __attribute__((noinline, cold)) static void record_switch(const M& connections, uint64_t requests) {
     threadinfo_freed = record_freed;
     ntcp_mux_record_switch(requests);
+#ifdef MASSTREE_RECORD_LINUX
+    if (!ntcp_mux_record.on)
+        threadinfo_freed = nullptr;
+    (void)connections;
+#else
     for (const auto& entry : connections)
         ntcp_mux_record_row(entry.second->fd, record_served(entry.second));
+#endif
 }
 
 template <typename M>
 __attribute__((always_inline)) static inline void record_window(const M& connections, uint64_t requests) {
+#ifdef MASSTREE_RECORD_LINUX
+    // The close pass publishes its final count before releasing on. Never advance it again.
+    if (ntcp_mux_record.on)
+        __atomic_store_n(&ntcp_mux_record.requests, requests, __ATOMIC_RELAXED);
+#else
     __atomic_store_n(&ntcp_mux_record.requests, requests, __ATOMIC_RELAXED); // the recording begins after so many
+#endif
     if (__builtin_expect(__atomic_load_n(&ntcp_mux_record.wanted, __ATOMIC_ACQUIRE) != ntcp_mux_record.on, 0))
         record_switch(connections, requests);
 }

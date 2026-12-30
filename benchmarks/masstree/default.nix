@@ -106,7 +106,16 @@ let
           };
         };
       } // pkgs.lib.optionalAttrs (latency_record && backend == "linux") {
-        tests.marks = pkgs.runCommand "masstree-linux-record-marks" { } ''
+        tests.marks = pkgs.runCommand "masstree-linux-record-marks"
+          { nativeBuildInputs = [ selectedStdenv.cc pkgs.cmake ]; } ''
+          mt=${finalAttrs.src}
+          echo "configure_file($mt/cmake-config.h.in config.h)" > config.cmake
+          cmake -DCACHE_LINE_SIZE=64 -DMASSTREE_MAXKEYLEN=255 -P config.cmake
+          c++ -std=c++17 -O2 -include config.h -I$mt -DUSE_LINUX -DSOCKET_MUX_ENABLED \
+            -DMASSTREE_LATENCY_RECORD -DMASSTREE_RECORD_LINUX -I${../../deps/latency-record} -I${../../stacks/ntcp/include} \
+            -I${../../frameworks/socket-mux/src/include} -I${../../frameworks/stack-executor/include} \
+            ${./tests}/record_sends.cc $mt/kvio.cc -o sends
+          ./sends
           ${pkgs.python3}/bin/python3 -B ${./tests}/record_linux.py ${finalAttrs.finalPackage}/bin/mtd > $out
         '';
       } // pkgs.lib.optionalAttrs (latency_record && backend == "ntcp") {

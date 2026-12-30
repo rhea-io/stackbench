@@ -3,8 +3,10 @@
 #include <latency_record.h>
 #include <ntcp_mux_record.h>
 #include <err.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <spawn.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,14 +20,20 @@
 // Reserve whole pages for MAP_FIXED. record.hh names the first member directly.
 struct Marks {
     struct ntcp_mux_record page;
+    uint64_t invalid_admission;
     alignas(4096) uint64_t s[65536], rounds[65536];
     struct X { uint64_t what, tsc, place, served, rounds, a, b, c; } x[4096];
 } marks;
+static_assert(offsetof(Marks, page.s_at) == 32 && offsetof(Marks, page.r_at) == 56
+              && offsetof(Marks, page.x_at) == 64 && offsetof(Marks, page.requests) == 72);
+static_assert(offsetof(Marks, page.wanted) == 128 && offsetof(Marks, invalid_admission) == 256);
+static_assert(offsetof(Marks, s) == 4096 && offsetof(Marks, rounds) == 528384
+              && offsetof(Marks, x) == 1052672 && sizeof(Marks) == 1314816);
 asm(".globl ntcp_mux_record\n.set ntcp_mux_record, marks");
 static auto& r = marks.page;
 static pid_t child;
 static uint64_t last_round;
-static bool invalid_admission;
+static int recorder_status;
 static char* record_program = getenv("SB_RECORD");
 uint64_t record_enabled = record_program && *record_program;
 
@@ -64,6 +72,7 @@ extern "C" int record_listen(int fd, int backlog) {
         || (e = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
         || (e = posix_spawn(&child, record_program, &files, &attr, args, environ)))
         errx(1, "%s: %s", record_program, strerror(e));
+    recorder_status = 1;
     posix_spawn_file_actions_destroy(&files);
     posix_spawnattr_destroy(&attr);
     close(mem);
@@ -75,28 +84,54 @@ extern "C" int record_listen(int fd, int backlog) {
         errx(1, "%s: not ready", record_program);
     }
     fclose(ready);
-    r.wanted = 1; // record_window installs the freeing hook before the first round.
+    __atomic_store_n(&r.wanted, 1, __ATOMIC_RELEASE); // record_window installs the freeing hook before the first round.
     return __real_mux_listen(fd, backlog);
+}
+
+static pid_t wait_recorder(int* status, int milliseconds) {
+    for (;;) {
+        pid_t done = waitpid(child, status, milliseconds < 0 ? 0 : WNOHANG);
+        if (done < 0 && errno == EINTR)
+            continue;
+        if (done || !milliseconds)
+            return done;
+        usleep(1000);
+        --milliseconds;
+    }
 }
 
 int ntcp_mux_record_finish() {
     if (!child)
-        return invalid_admission;
+        return recorder_status;
+    bool closed = r.requests && !r.on && !__atomic_load_n(&r.wanted, __ATOMIC_ACQUIRE);
     int status;
-    pid_t done = waitpid(child, &status, WNOHANG);
+    pid_t done = wait_recorder(&status, closed ? 2000 : 0);
     if (!done) {
         kill(child, SIGTERM);
-        waitpid(child, &status, 0);
+        if (!wait_recorder(&status, 1000)) {
+            kill(child, SIGKILL);
+            wait_recorder(&status, -1);
+        }
         warnx("%s: stopped before the end", record_program);
-    } else if (done < 0 || status)
+    } else if (done < 0 || status || !closed || marks.invalid_admission)
         warnx("%s failed", record_program);
     else
-        return invalid_admission;
-    return 1;
+        recorder_status = 0;
+    child = 0;
+    return recorder_status;
 }
 
-void ntcp_mux_record_switch(uint64_t) { r.on = r.wanted; }
-void ntcp_mux_record_row(int, uint64_t) { abort(); }
+void ntcp_mux_record_switch(uint64_t) {
+    uint64_t wanted = __atomic_load_n(&r.wanted, __ATOMIC_ACQUIRE);
+    if (!wanted) {
+        // SIGINT can arrive while the reader still needs /proc/<owner> for its
+        // final snapshot. Reap before this thread exits, then report after join.
+        struct KeepOwner { ~KeepOwner() { ntcp_mux_record_finish(); } };
+        static thread_local KeepOwner owner;
+    }
+    __atomic_store_n(&r.on, wanted, __ATOMIC_RELEASE);
+}
+void ntcp_mux_record_row(int, uint64_t) {}
 
 void ntcp_mux_record_rare(uint64_t what, uint64_t time, uint64_t a) {
     uint64_t at = r.x_at;
@@ -144,8 +179,8 @@ static inline void record_round(uint64_t now, uint64_t bits) {
 
 // Fail the recording, preserving the socket's own error handling and shutdown.
 __attribute__((cold)) void kvout::record_failed(const char* why) const {
-    if (!invalid_admission) {
-        invalid_admission = true;
+    if (r.on && !marks.invalid_admission) {
+        __atomic_store_n(&marks.invalid_admission, 1, __ATOMIC_RELEASE);
         warnx("record: fd %d: %s", fd, why);
     }
 }
@@ -164,6 +199,8 @@ void kvout::record_open() {
 }
 
 void kvout::record_reply() {
+    if (!r.on)
+        return;
     if (!serializing || !n || (nreplies && reply_ends[nreplies - 1] >= n))
         return record_failed("invalid reply end");
     if (nreplies == max_replies || n > UINT64_MAX - admitted)
@@ -175,6 +212,8 @@ void kvout::record_reply() {
 // Called at each positive mux_send return, including short sends and growth.
 // A growth flush cannot complete the reply still being serialized.
 void kvout::record_send(uint64_t now, size_t sent, size_t count) {
+    if (!r.on)
+        return;
     if (sent >= n || count > n - sent || count > UINT64_MAX - admitted)
         return record_failed("invalid admitted prefix");
     if (!serializing && (!nreplies || reply_ends[nreplies - 1] != n))
@@ -196,7 +235,7 @@ void kvout::record_send(uint64_t now, size_t sent, size_t count) {
 }
 
 void kvout::record_close() {
-    if (reply_ends && (failed || n || nreplies || serializing))
+    if (r.on && reply_ends && (failed || n || nreplies || serializing))
         record_failed("unresolved reply at close");
     free(reply_ends);
 }
