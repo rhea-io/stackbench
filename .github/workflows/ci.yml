@@ -1,13 +1,39 @@
 name: CI
 
 on:
-  push:
-    branches: [main, master]
+  schedule:
+    - cron: '0 21 * * *'
+  workflow_dispatch:
   pull_request:
-    branches: [main, master]
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE*'
+      - '.gitignore'
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  check:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      successes: ${{ steps.history.outputs.successes }}
+    steps:
+      - id: history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1" \
+            --jq '"successes=\(.total_count)"' >> "$GITHUB_OUTPUT"
+
   build:
+    needs: check
+    if: ${{ !cancelled() && (github.event_name != 'schedule' || needs.check.outputs.successes == '0') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
