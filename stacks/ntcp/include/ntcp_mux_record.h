@@ -40,6 +40,7 @@ struct ntcp_mux_record {
     uint64_t r_at, x_at;
     uint64_t requests;     /* served so far, handshakes not counted, as of the owner's last loop pass */
     uint64_t s_last;       /* on Linux: the full TSC of the last S entry */
+    uint64_t s_words;      /* on ntcp: zero for the ring, otherwise the capacity in words */
     /* The recorder's thread asks for the window here: `on` follows at the owner's next loop pass. */
     uint64_t wanted __attribute__((aligned(128)));
 } __attribute__((aligned(128)));
