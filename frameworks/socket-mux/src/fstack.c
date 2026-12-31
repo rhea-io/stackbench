@@ -1,5 +1,8 @@
 #if defined(USE_FSTACK)
 #include "socket_mux.h"
+#ifdef STACKBENCH_ETHDEV_RECORD
+#include "ethdev_pass.h"
+#endif
 #include <pthread.h>
 #include <ff_api.h>
 #include <ff_epoll.h>
@@ -102,7 +105,18 @@ int stack_exec_fstack_global_fini(void)
     return rc;
 }
 int mux_fini(void) { return result(stack_exec_fstack_global_fini()); }
-int mux_sync(void) { return ready() ? -1 : result(ff_run_once()); }
+int mux_sync(void)
+{
+    if (ready()) return -1;
+#ifdef STACKBENCH_ETHDEV_RECORD
+    const struct sb_event *first = sb_next;
+#endif
+    int rc = ff_run_once();
+#ifdef STACKBENCH_ETHDEV_RECORD
+    record_ethdev_pass(first);
+#endif
+    return result(rc);
+}
 int mux_getcpu_index(void) { return ready() ? -1 : 0; }
 int mux_getcpu(void) { return ready() ? -1 : sched_getcpu(); }
 int mux_setport_affinity(int cpu, int port) { (void)cpu; (void)port; return fail(ENOTSUP); }

@@ -51,6 +51,7 @@ let
     , ntcp_loopback ? true
       # ntcp's latency recorder (stacks/ntcp makeNtcp's latency_record).
     , ntcp_latency_record ? false
+    , ethdev_record ? false
       # -fPIC archives (this one and the executor's), for consumers that link
       # a PIE with another compiler than this one.
     , pic ? false
@@ -64,9 +65,13 @@ let
       assert pkgs.lib.assertMsg (!ntcp_latency_record || backend == "ntcp")
         "ntcp_latency_record requires the ntcp backend";
       let
-        executor = stack-executor.makeStackExecutor ({
+        nativeExecutor = stack-executor.makeStackExecutor ({
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator fixed;
         } // pkgs.lib.optionalAttrs pic { inherit pic; });
+        # For F-Stack and IIP the executor propagates only its own choice of DPDK.
+        executor = if !ethdev_record then nativeExecutor else nativeExecutor.overrideAttrs {
+          propagatedBuildInputs = [ backendLibs.dpdk ];
+        };
 
         custom_dpdk =
           if backend == "rdma" then null
@@ -81,6 +86,7 @@ let
         # These occupy three CPUs: their polling threads count their useful time (deps/useful-cpu).
         usefulCpuArgs = pkgs.lib.optionalString (builtins.elem backend [ "tas" "caladan" "vpp" ])
           " -DCMAKE_C_FLAGS='-DSTACKBENCH_USEFUL_CPU -I${../../deps/useful-cpu}'";
+        ethdevArgs = pkgs.lib.optionalString ethdev_record " -DSTACKBENCH_ETHDEV_RECORD=ON";
         picArgs = pkgs.lib.optionalString pic " -DCMAKE_POSITION_INDEPENDENT_CODE=ON";
         sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
 
@@ -107,10 +113,18 @@ let
             demikernel.makeDemikernel stackArgs
           else if backend == "fstack" then
             assert fstack != null;
-            fstack.makeFStack stackArgs
+            fstack.makeFStack (stackArgs // { inherit ethdev_record; })
           else if backend == "iip" then
             assert iip != null;
-            iip.makeIIP stackArgs
+            # IIP's src includes its Nix recipe. Keep other consumers' packages unchanged.
+            let
+              engine = iip.makeIIP stackArgs;
+              dpdk = libs.makeDPDK (stackArgs // { version = "26.03"; inherit ethdev_record; });
+            in
+            if !ethdev_record then engine else engine.overrideAttrs (old: {
+              propagatedBuildInputs = [ dpdk ];
+              passthru = old.passthru // { inherit dpdk; };
+            })
           else if backend == "vpp" then
             assert vpp != null;
             vpp.makeVPP stackArgs
@@ -185,7 +199,7 @@ let
         ];
 
         configurePhase = ''
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor${usefulCpuArgs}${picArgs}
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor${usefulCpuArgs}${ethdevArgs}${picArgs}
         '';
 
         buildPhase = ''
@@ -234,11 +248,12 @@ let
     , ntcp_rx_poll_window ? false
     , ntcp_loopback ? true
     , ntcp_latency_record ? false
+    , ethdev_record ? false
     , pic ? false
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window ntcp_latency_record pic fixed;
+        inherit profiling tracepoint sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window ntcp_latency_record ethdev_record pic fixed;
       };
     in
     let

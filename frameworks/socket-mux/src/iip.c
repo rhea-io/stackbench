@@ -2,6 +2,9 @@
 #define _GNU_SOURCE
 #include "iip.h"
 #include "socket_mux.h"
+#ifdef STACKBENCH_ETHDEV_RECORD
+#include "ethdev_pass.h"
+#endif
 #include <arpa/inet.h>
 #include <assert.h>
 #include <fcntl.h>
@@ -542,6 +545,9 @@ static void __app_loop(void *workspace, uint8_t mac[], uint32_t ip, uint32_t *ne
 int mux_sync(void)
 {
     if (!current) return fail(EPERM);
+#ifdef STACKBENCH_ETHDEV_RECORD
+    const struct sb_event *first = sb_next;
+#endif
     /* Every sync polls RX, so every sync restarts the gap. */
     current->sync_quiet_until = rte_rdtsc() + sync_gap - 1;
     uint32_t next;
@@ -576,6 +582,9 @@ int mux_sync(void)
             }
         }
     }
+#ifdef STACKBENCH_ETHDEV_RECORD
+    record_ethdev_pass(first);
+#endif
     return 0;
 }
 static void __attribute__((cold, noinline)) sync_now(void) { mux_sync(); }
