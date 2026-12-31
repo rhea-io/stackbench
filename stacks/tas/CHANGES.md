@@ -25,6 +25,7 @@ TAS is a separate process that handles TCP on CPUs of its own. Applications reac
 | I4 | Let our socket adapters use the library | ✓ | ✓ | [ade72c3](https://github.com/rhea-io/stackbench/commit/ade72c37b) |
 | I5 | Count the CPU time spent on real work | ✓ | ✓ | [514c132](https://github.com/rhea-io/stackbench/commit/514c132af), [4d6b88f](https://github.com/rhea-io/stackbench/commit/4d6b88f3a) |
 | I6 | Build with Clang as well as GCC | ✓ | ✓ | [9266a95](https://github.com/rhea-io/stackbench/commit/9266a9580) |
+| I7 | Use the RSS table size reported by DPDK | ✓ | ✓ | [825e322](https://github.com/rhea-io/stackbench/commit/825e32253) |
 | **Improvements** | | | | |
 | P1 | Use 32 MiB each way on a connection | | ✓ | [1d70118](https://github.com/rhea-io/stackbench/commit/1d7011824) |
 
@@ -176,8 +177,8 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **Commit:** [dfde7a5](https://github.com/rhea-io/stackbench/commit/dfde7a559)
 
 ### I2 · Give the network card the same queue capacity as the other stacks
-- **Reason:** the authors fix the card's queues at 256 descriptors to receive and 128 to send. Our launcher requests 1,024 each way for TAS. TAS also no longer recognised our card (mlx5) by its name in today's DPDK, so it spread connections over its cores with a smaller table.
-- **Change:** add the options `--nic-rx-descriptor` and `--nic-tx-descriptor`, with the authors' sizes as defaults, let the packet buffers grow with them, and add the card's current names.
+- **Reason:** the authors fix the card's queues at 256 descriptors to receive and 128 to send. Our launcher requests 1,024 each way for TAS.
+- **Change:** add the options `--nic-rx-descriptor` and `--nic-tx-descriptor`, with the authors' sizes as defaults, and let the packet buffers grow with them.
 - **Commit:** [0020ab3](https://github.com/rhea-io/stackbench/commit/0020ab3ba)
 
 ### I3 · Start the control thread on its own CPU, after the packet threads
@@ -199,6 +200,11 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **Reason:** we build every stack with GCC for the measurements, and a second set with Clang beside it. TAS answers a packet that belongs to no connection with a reset. If the packet has no time stamp, the authors' code passes on a value it never set, which C leaves undefined: Clang drops the check for the time stamp, and TAS crashes on such a packet.
 - **Change:** `ts_val` in `send_reset()` starts at 0. It is only used when `ts_opt` is set, so only for a packet with a time stamp. GCC's build sends the same packets as before.
 - **Commit:** [9266a95](https://github.com/rhea-io/stackbench/commit/9266a9580)
+
+### I7 · Use the RSS table size reported by DPDK
+- **Reason** · The authors asked for 512 entries on mlx5 because the default RSS table had one entry per queue. More entries help TAS spread work evenly when the number of active cores changes. The card on hp172 supports 256 entries and rejected 512 at startup.
+- **Change** · DPDK 26.03 reports the usable table size before TAS configures the port. Both versions use that size. Cards that support at least 512 entries keep 512.
+- **Commit** · [825e322](https://github.com/rhea-io/stackbench/commit/825e32253)
 
 ## Improvements
 
