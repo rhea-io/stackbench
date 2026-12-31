@@ -8,12 +8,13 @@ import sys
 from tempfile import TemporaryDirectory
 
 RX, TX, OPEN, CLOSE, READ, WRITE, REQUEST, PASS, END, QUIET, RESUME = range(1, 12)
+A, B = 7, 8
 
 
 def burst(kind, tsc, *frames, first=False, flags=0x10):
     data = pack("@QQ", kind | (len(frames) << 8) | (first << 32), tsc)
-    for seq, length, stamp in frames:
-        data += pack("@IIHHBBH", htonl(1), htonl(seq), htons(40000), length,
+    for fd, seq, length, stamp in frames:
+        data += pack("@IIHHBBH", htonl(1), htonl(seq), htons(40000 + fd), length,
                      flags, bool(stamp), htons(2117))
         if kind == RX:
             data += pack("@Q", stamp)
@@ -24,57 +25,60 @@ def mark(kind, tsc):
     return pack("@Q", kind | (tsc << 8))
 
 
-def app(kind, n=0, reply=0):
-    return pack("@Q", kind | (7 << 8) | (n << 24) | (reply << 40))
+def app(fd, kind, n=0, reply=0):
+    return pack("@Q", kind | (fd << 8) | (n << 24) | (reply << 40))
+
+
+def connect(fd, t):
+    # Each handshake contributes four request bytes and eight reply bytes to the first deltas.
+    return b"".join([
+        burst(RX, t + 10, (fd, 100, 0, 400 + t // 2), first=True, flags=0x02),
+        burst(TX, t + 20, (fd, 500, 0, 0), flags=0x12), mark(PASS, t + 24),
+        app(fd, OPEN, 40000 + fd), pack("@Q", 1), mark(END, t + 26),
+        burst(RX, t + 40, (fd, 101, 4, 415 + t // 2), first=True), mark(PASS, t + 50),
+        app(fd, READ, 4), app(fd, WRITE, 8), burst(TX, t + 70, (fd, 501, 8, 0)), mark(END, t + 80),
+    ])
 
 
 _, join = sys.argv
-warmup = b"".join([
-    burst(RX, 10, (100, 0, 450), first=True, flags=0x02),
-    burst(TX, 20, (500, 0, 0), flags=0x12), mark(PASS, 24),
-    app(OPEN, 40000), pack("@Q", 1), mark(END, 26),
-    # The handshake contributes four request bytes and eight reply bytes to the first deltas.
-    burst(RX, 40, (101, 4, 465), first=True), mark(PASS, 50), app(READ, 4),
-    app(WRITE, 8), burst(TX, 70, (501, 8, 0)), mark(END, 80),
-])
+warmup = connect(A, 0) + connect(B, 100)
 active = b"".join([
-    # Request ends 14, 24, 34, 44 and reply ends 24, 40, 56, 72.
-    burst(RX, 140, (105, 10, 509), (115, 20, 515), first=True), mark(PASS, 200),
-    app(READ, 30), app(REQUEST, 14, 24), app(REQUEST, 10, 16),
-    # send reserves WRITE before a nested pass and the first inline TX.
-    app(WRITE, 32),
-    # A late duplicate of bytes already read precedes the fourth request.
-    burst(RX, 260, (105, 30, 565), (135, 10, 575), first=True), mark(PASS, 320),
-    burst(TX, 380, (509, 16, 0)), mark(QUIET, 440),
-    burst(TX, 620, (525, 16, 0), first=True), mark(PASS, 680),
-    app(REQUEST, 10, 16), mark(END, 800),  # Buffered since the first READ.
-    mark(RESUME, 860), app(WRITE, 16), mark(QUIET, 980),
-    burst(TX, 1160, (541, 16, 0), first=True), mark(PASS, 1220),
-    app(READ, 10), app(REQUEST, 10, 16), app(WRITE, 16), mark(END, 1280),
+    burst(RX, 240, (A, 105, 10, 509), (B, 105, 10, 515), first=True), mark(PASS, 320),
+    app(A, READ, 10), app(A, REQUEST, 14, 24), app(A, WRITE, 16),
+    app(B, READ, 10), app(B, REQUEST, 14, 24), app(B, WRITE, 16), mark(QUIET, 480),
+    # One epoll_wait spins from 720 to 960 between passes while B1 awaits TX.
+    burst(TX, 640, (A, 509, 16, 0), first=True), mark(PASS, 720),
+    burst(RX, 960, (A, 105, 10, 860), (A, 115, 20, 870), first=True), mark(PASS, 1040),
+    # Ignore the late copy of A1. A3 is buffered, so A2 and A3 flush together next batch.
+    app(A, READ, 20), app(A, REQUEST, 10, 16), mark(END, 1200),
+    mark(RESUME, 1280), app(A, REQUEST, 10, 16), app(A, WRITE, 32),
+    burst(TX, 1440, (A, 525, 32, 0)), mark(QUIET, 1520),
+    burst(RX, 1640, (B, 115, 10, 1210), first=True), burst(TX, 1680, (B, 509, 16, 0)),
+    mark(PASS, 1760), app(B, READ, 10), app(B, REQUEST, 10, 16), app(B, WRITE, 16), mark(END, 1840),
 ])
 count = (len(warmup) + len(active)) // 8
 header = pack("@16Q", 0x5342455448440003, count, len(warmup) // 8, count, 2_000_000_000,
-              1000, 1600, 100, 500, 1300, 1100, 11, 22, 33, 44, 5)
+              1000, 1900, 200, 500, 2000, 1400, 11, 22, 33, 44, 5)
 with TemporaryDirectory() as tmp:
     trace, table = Path(tmp) / "trace", Path(tmp) / "table.csv"
     trace.write_bytes(header + warmup + active)
     subprocess.run([join, trace, table], check=True)
     output = table.read_text()
 
-# At 2 GHz the three card lags are 11, 5, 5 ns. RX to TX in ns by request:
-#   pass + own + other + unassigned = elapsed
-#     60 +  30 +    30 +          0 = 120  (shared batch clipped at inline TX)
-#     60 +  45 +    45 +         90 = 240  (90 after WRITE)
-#     90 +  60 +    90 +        270 = 510  (120 before, 60 around, 90 after WRITE)
+# At 2 GHz the fitted card lags are 11, 5, 10, 10 ns. RX to TX in ns:
+#        pass + own + other + unassigned = elapsed
+# A1       40 +  40 +    40 +         80 = 200  (quiet after WRITE)
+# B1      140 +  40 +   240 +        300 = 720  (80 quiet + 120 spin + 40 wait + 60 quiet)
+# A2, A3   40 +  80 +    80 +         40 = 240  (wait before WRITE, A3 clipped at inline TX)
 assert output == (
     "row,event,fd,reason,start_ns,stop_ns,counted,assigned,unassigned,card_clock,"
-    "valid_stamps,missing_stamps,invalid_stamps,mean_card_to_rx_ns,mean_rx_to_tx_ns,"
+    "valid_stamps,missing_stamps,invalid_stamps,mean_fitted_card_to_rx_ns,mean_rx_to_tx_ns,"
     "empty_rx,empty_tx,rx_acks,tx_acks,words,bytes,active_words,active_bytes,"
     "rx_bursts,tx_bursts,rx_frames,tx_frames,opens,closes,reads,writes,passes,ends,quiets,resumes,skips,"
     "mark_clocks,unlogged_rx,hot_clocks,estimated_turns,mean_pass_us,mean_estimated_own_turn_us,"
-    "mean_estimated_other_turn_us,mean_unassigned_us,mean_unassigned_before_write_us,"
-    "mean_unassigned_after_write_us,mean_unassigned_write_ambiguous_us,mean_awaiting_tx_quiet_us\n"
-    "unassigned,69,7,missing_tx_at_end,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,\n"
-    "summary,,,,1000,1600,4,3,1,present,3,0,0,7.000,290.000,11,22,33,44,72,576,46,368,"
-    "2,3,4,3,0,0,2,3,4,2,2,1,0,9,5,19,3,0.070,0.045,0.055,0.120,0.040,0.060,0.020,0.060\n"
+    "mean_estimated_other_turn_us,mean_unassigned_us,mean_unassigned_before_write_lower_bound_us,"
+    "mean_unassigned_after_write_lower_bound_us,mean_unassigned_write_ambiguous_us,mean_awaiting_tx_quiet_us\n"
+    "unassigned,104,8,missing_tx_at_end,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,\n"
+    "summary,,,,1000,1900,5,4,1,present,4,0,0,9.000,350.000,11,22,33,44,107,856,55,440,"
+    "3,3,5,3,0,0,4,4,4,2,2,1,0,9,5,20,4,0.065,0.060,0.110,0.115,0.020,0.095,0.000,0.055\n"
 ), output
