@@ -349,6 +349,11 @@ class PlanTest(Host):
                 self.assertRegex(hook["name"], RHEA_NAME)
                 self.assertNotIn("..", hook["name"])
                 self.assertIsInstance(hook["privileged"], bool)
+        if on == "linux":
+            ready = result["hooks"]["ApplicationReady"]
+            self.assertEqual([(h["name"], h["privileged"]) for h in ready],
+                             [("ring_losses", False), ("retransmits", False)])
+            self.assertEqual(result["hooks"]["WorkloadDone"], ready)
         return result
 
     def helper_payload(self, item):
@@ -374,10 +379,10 @@ class PlanTest(Host):
             stop=dict(signal="SIGINT", timeout_s=10),
             privileged=False,
         )])
-        self.assertEqual([(h["name"], h["privileged"]) for h in result["hooks"]["ApplicationReady"]],
-                         [("ring_losses", False)])
-        self.assertEqual(result["hooks"]["WorkloadDone"], result["hooks"]["ApplicationReady"])
         self.assertEqual(result["hooks"]["postprocess"], [])
+        if os.access("/proc/net/snmp", os.R_OK):
+            argv = result["hooks"]["ApplicationReady"][1]["argv"]
+            self.assertRegex(subprocess.check_output(argv, text=True, timeout=10), r"^[0-9]+$")
 
     def test_ntcp_hooks_and_vfio_bind(self):
         mlx5 = self.run_plan("ntcp", cpus=[1, 2])
@@ -604,8 +609,9 @@ class PlanTest(Host):
                 c_cmd, c_payload = self.helper_payload(cleanup)
                 self.assertEqual(c_cmd, "cleanup-leftovers")
                 self.assertIn(str(raw), c_payload["patterns"])
-                expected_hooks = ["ring_losses"] if on == "linux" else ["ring_losses", "retransmits"]
-                self.assertEqual([h["name"] for h in active["hooks"]["ApplicationReady"]], expected_hooks)
+                if on == "ntcp":
+                    self.assertEqual([h["name"] for h in active["hooks"]["ApplicationReady"]],
+                                     ["ring_losses", "retransmits"])
             # plan.py strictly rejects legacy recorder fields and arrival_stamps.
             for bad_opts in (
                 dict(record=dict(dir="/var/tmp/x", delay_ms=0, window_ms=500, max_requests=100, interruptions=True)),
