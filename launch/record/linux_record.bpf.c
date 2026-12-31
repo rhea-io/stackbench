@@ -75,7 +75,7 @@ extern const struct kernel_stat kstat __ksym;
 /* Set before loading. */
 const volatile __u16 port = 0;		/* the server's */
 const volatile __u32 ring_mask = 0;	/* words of a CPU's ring - 1 */
-/* Without a card that stamps: the kernel's clock in units of 1,024 ns, read per skb. */
+/* Without a card that stamps: CLOCK_MONOTONIC in ns, read per skb. */
 const volatile _Bool clock_stamp = 0;
 const volatile __u32 server_cpu = 0;
 const volatile __u32 server_tid = 0;
@@ -193,14 +193,16 @@ int BPF_PROG(on_frames, struct list_head *first)
 			continue;
 
 		shared = bpf_core_cast(skb->head + skb->end, struct skb_shared_info);
-		stamp = shared->hwtstamps.hwtstamp;
 		segs = shared->gso_segs;
 		r->data_skbs++;
 		r->data_frames += segs > 1 ? segs : 1;
 		r->merged += segs > 1;
-		r->unstamped += !stamp;
-		if (clock_stamp)
-			stamp = bpf_ktime_get_ns() >> 10;
+		if (clock_stamp) {
+			stamp = bpf_ktime_get_ns();
+		} else {
+			stamp = shared->hwtstamps.hwtstamp;
+			r->unstamped += !stamp;
+		}
 
 		tcp = slot;
 		if (in_order && segs <= 1 && tcp != LR_LONG) {

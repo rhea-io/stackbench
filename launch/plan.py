@@ -6,6 +6,7 @@ recorder wrapper for launch-record packages), and prints a generic version-1 pla
 with tasks, host requirements, and lifecycle hooks.
 """
 from array import array
+import errno
 import fcntl
 import glob
 import importlib
@@ -349,6 +350,7 @@ def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, re
     if recorder and cell["stack"] == "linux" and legacy["app"].get("record") not in (None, False):
         # The child restores early after the recording window. Keep independent rollback for SIGKILL.
         hwtstamp = dict(interface=legacy["nic"]["interface"], state=str(workdir / ".stackbench-hwtstamp-state.json"))
+        launched["processes"][-1]["env"]["SB_HWTSTAMP_STATE"] = hwtstamp["state"]
         setup_tasks.append(_oneshot("save-hwtstamp", _helper_argv("save-hwtstamp", hwtstamp), setup_cpus))
         postprocess.append(dict(
             name="restore-hwtstamp", argv=_helper_argv("restore-hwtstamp", hwtstamp), privileged=True,
@@ -442,17 +444,33 @@ def _save_state(path, saved):
         json.dump(saved, state)
 
 
-def _hwtstamp(interface, config=None):
+def _hwtstamp(interface, config=None, *, probe=False):
     """Get or set Linux hwtstamp_config as [flags, tx_type, rx_filter]."""
     buffer = array("i", [0, 0, 0] if config is None else config)
     ifreq = struct.pack("16sP16x", interface.encode(), buffer.buffer_info()[0])
+    request = SIOCGHWTSTAMP if config is None else SIOCSHWTSTAMP
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        fcntl.ioctl(sock.fileno(), SIOCGHWTSTAMP if config is None else SIOCSHWTSTAMP, ifreq)
+        fd = sock.fileno()
+        try:
+            fcntl.ioctl(fd, request, ifreq)
+        except OSError as error:
+            if probe and request == SIOCGHWTSTAMP and error.errno in (errno.EOPNOTSUPP, errno.ERANGE, errno.EINVAL):
+                return None
+            raise
     return buffer.tolist()
 
 
 def _helper_save_hwtstamp(payload):
-    _save_state(payload["state"], _hwtstamp(payload["interface"]))
+    saved = _hwtstamp(payload["interface"], probe=True)
+    if saved is not None:
+        _save_state(payload["state"], saved)
+        return
+    # A stale snapshot must never authorize the reader's SET, even when the probe was unsupported.
+    try:
+        os.lstat(payload["state"])
+    except FileNotFoundError:
+        return
+    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), payload["state"])
 
 
 def _helper_restore_hwtstamp(payload):

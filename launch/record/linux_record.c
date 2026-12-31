@@ -12,10 +12,13 @@
 #include <sys/ioctl.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -29,6 +32,7 @@
 
 #define WORDS (1U << 18)
 #define TAKEN (1U << 17)
+_Static_assert(sizeof(struct lr_marks) == 17 * 8, "lr_marks size");
 static struct lr_counters record;
 static struct linux_record *skel;
 static struct lr_taken *taken;
@@ -36,6 +40,7 @@ static __u64 *frames;
 static int out;
 static clockid_t phc;
 static int control = -1;
+static bool software_poll;
 static struct ifreq nic;
 static struct hwtstamp_config saved;
 static char *pending;
@@ -108,6 +113,7 @@ static void attach(void)
 	skel->rodata->server_cpu = record.server_cpu;
 	skel->rodata->server_tid = record.tid;
 	skel->rodata->port = record.port;
+	skel->rodata->clock_stamp = software_poll;
 	skel->rodata->ring_mask = WORDS - 1;
 	skel->rodata->taken_mask = TAKEN - 1;
 	if (bpf_program__set_autoload(skel->progs.on_frames, record.port != 0) ||
@@ -151,8 +157,9 @@ static int restore(void)
 	int fd = control;
 	control = -1;
 	nic.ifr_data = (void *)&config;
-	return ioctl(fd, SIOCSHWTSTAMP, &nic) || ioctl(fd, SIOCGHWTSTAMP, &nic) ||
-	       memcmp(&config, &saved, sizeof(saved));
+	int failed = ioctl(fd, SIOCSHWTSTAMP, &nic) || ioctl(fd, SIOCGHWTSTAMP, &nic) ||
+		     memcmp(&config, &saved, sizeof(saved));
+	return close(fd) || failed;
 }
 
 static void cleanup(void)
@@ -162,11 +169,61 @@ static void cleanup(void)
 		warnx("cannot restore %s timestamps", nic.ifr_name);
 }
 
+static bool unsupported_hwtstamp(int error)
+{
+	return error == EOPNOTSUPP || error == ERANGE || error == EINVAL;
+}
+
+static bool enable_hwtstamp(int fd)
+{
+	nic.ifr_data = (void *)&saved;
+	if (ioctl(fd, SIOCGHWTSTAMP, &nic)) {
+		if (unsupported_hwtstamp(errno))
+			return false;
+		err(1, "get %s timestamps", nic.ifr_name);
+	}
+	/* The query launcher must be able to undo a successful SET even after a crash. */
+	const char *state = getenv("SB_HWTSTAMP_STATE");
+	if (state) {
+		struct stat st;
+		if (stat(state, &st))
+			err(1, "hwtstamp snapshot %s", state);
+		if (!S_ISREG(st.st_mode))
+			errx(1, "hwtstamp snapshot %s is not a regular file", state);
+	}
+	struct hwtstamp_config config = saved;
+	config.rx_filter = HWTSTAMP_FILTER_ALL;
+	nic.ifr_data = (void *)&config;
+	if (ioctl(fd, SIOCSHWTSTAMP, &nic)) {
+		if (unsupported_hwtstamp(errno))
+			return false;
+		err(1, "set %s timestamps", nic.ifr_name);
+	}
+	return true;
+}
+
 static void stamps(const char *name)
 {
+	if (snprintf(nic.ifr_name, IFNAMSIZ, "%s", name) >= IFNAMSIZ)
+		errx(1, "invalid interface %s", name);
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0)
+		err(1, "socket");
+	if (!enable_hwtstamp(fd)) {
+		if (close(fd))
+			err(1, "close %s timestamp socket", name);
+		software_poll = true;
+		return;
+	}
+	control = fd;
+	struct hwtstamp_config actual = {0};
+	nic.ifr_data = (void *)&actual;
+	if (ioctl(fd, SIOCGHWTSTAMP, &nic))
+		err(1, "verify %s timestamps", name);
+	if (actual.rx_filter != HWTSTAMP_FILTER_ALL)
+		errx(1, "%s timestamps rx_filter %d after setting HWTSTAMP_FILTER_ALL", name, actual.rx_filter);
 	char path[128];
 	glob_t g;
-	snprintf(nic.ifr_name, IFNAMSIZ, "%s", name);
 	snprintf(path, sizeof(path), "/sys/class/net/%s/device/ptp/ptp*", name);
 	if (glob(path, 0, NULL, &g))
 		errx(1, "no clock at %s", path);
@@ -175,16 +232,6 @@ static void stamps(const char *name)
 	int ptp = open(path, O_RDONLY);
 	if (ptp < 0) err(1, "%s", path);
 	phc = (clockid_t)((~(unsigned)ptp << 3) | 3U); /* Linux FD_TO_CLOCKID */
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	nic.ifr_data = (void *)&saved;
-	if (ioctl(fd, SIOCGHWTSTAMP, &nic))
-		err(1, "get %s timestamps", name);
-	control = fd;
-	struct hwtstamp_config config = saved;
-	config.rx_filter = HWTSTAMP_FILTER_ALL;
-	nic.ifr_data = (void *)&config;
-	if (ioctl(fd, SIOCSHWTSTAMP, &nic))
-		err(1, "set %s timestamps", name);
 }
 
 static void snapshot(unsigned tag)
@@ -255,7 +302,7 @@ static unsigned long long sample(void)
 	struct lr_clock c = tightest(CLOCK_MONOTONIC);
 	window.clocks++;
 	block('K', &c, sizeof(c));
-	if (marks) {
+	if (marks && !software_poll) {
 		struct lr_clock p = tightest(phc);
 		window.pairs++;
 		block('P', &p, sizeof(p));
@@ -344,7 +391,16 @@ static void finish_marks(struct lr_cpu *c, struct lr_ring *r)
 	for (int i = 0; i < 3; i++)
 		if (window.made[i] != window.emptied[i] || window.emptied[i] * size[i] != written[(int)"SRX"[i]])
 			errx(1, "incomplete %c", "SRX"[i]);
-	if (restore())
+	if (software_poll) {
+		struct {
+			struct lr_marks marks;
+			__u64 flags;
+		} m = { .marks = window, .flags = LR_FLAG_SOFTWARE_POLL };
+		_Static_assert(sizeof(m) == 18 * 8, "software_poll M size");
+		block('M', &m, sizeof(m));
+		return;
+	}
+	if (control < 0 || restore())
 		errx(1, "cannot restore %s timestamps", nic.ifr_name);
 	block('M', &window, sizeof(window));
 }
@@ -441,6 +497,8 @@ int main(int argc, char **argv)
 		err(1, "%s", path);
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
+	if (marks)
+		stamps(argv[7]);
 	struct lr_clock a = tightest(CLOCK_MONOTONIC);
 	attach();
 	struct lr_clock b = tightest(CLOCK_MONOTONIC);
@@ -456,7 +514,6 @@ int main(int argc, char **argv)
 		err(1, "%s", argv[4]);
 	if (marks) {
 		pending = argv[4];
-		stamps(argv[7]);
 		snapshot('A');
 	}
 	unsigned long long last = sample();

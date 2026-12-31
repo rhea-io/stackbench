@@ -3,10 +3,11 @@
  * What linux_record.bpf.c writes: stream F, arrivals of TCP data frames, in
  * 64-bit words, and stream T, who had the server's CPU, in 24-byte entries. The
  * long F's bits from 49 up and T's source are proposals: the format's owner
- * decides. T uses CLOCK_MONOTONIC in ns. F uses the card's clock in ns.
+ * decides. T uses CLOCK_MONOTONIC in ns. F uses the card's clock in ns, or
+ * CLOCK_MONOTONIC in ns with LR_FLAG_SOFTWARE_POLL.
  *
- * F, short, one word: bits 0-31 the low half of the card's stamp (skb_hwtstamps,
- * ns), 32-47 connection slot, 48-63 the low half of the TCP sequence number
+ * F, short, one word: bits 0-31 the low half of the stamp (skb_hwtstamps or
+ * CLOCK_MONOTONIC, ns), 32-47 connection slot, 48-63 the low half of the TCP sequence number
  * after the last octet, as on the wire. It says the frame starts at the highest
  * number its connection's entries have reached.
  * F, long, three words, for every other frame: a gap in front, octets that came
@@ -138,12 +139,14 @@ struct lr_clock {
  * X (eight words): kind | arg << 32, full TSC, place (0), preceding S count, preceding R count, a, b, c.
  * Kinds as in deps/latency-record/latency_record.rs: 1 time for next S or R, 3 freeing (a=end TSC),
  * 4 turn (fd|wrote_kept<<16), 5 open (fd|peer_port<<16, a=IPv4 pair, b=local port, wire order, c=7), 6 close (fd, c=served).
- * P (one lr_clock): the card's clock in ns between two TSC reads.
+ * P (one lr_clock): the card's clock in ns between two TSC reads; omitted with LR_FLAG_SOFTWARE_POLL.
  * W (two words per block): begin TSC, end TSC of a gap of at least 100 us in the reader spin.
  * A before ready, B after end: one block per file, absolute path, NUL, then raw text to the block end.
- * M (one lr_marks before C): begin, end (CLOCK_MONOTONIC ns, score from begin + 1 s), requests since startup
- * excluding handshakes, made S/R/X, emptied S/R/X, K count, P count, total recursion misses, W count,
- * W threshold in TSC cycles, then begin, begin + 1 s and end in Unix ns. */
+ * M (one lr_marks before C, with an optional 18th u64 flags word): begin, end (CLOCK_MONOTONIC ns, score from
+ * begin + 1 s), requests since startup excluding handshakes, made S/R/X, emptied S/R/X, K count, P count, total
+ * recursion misses, W count, W threshold in TSC cycles, then begin, begin + 1 s and end in Unix ns. */
+#define LR_FLAG_SOFTWARE_POLL 8ULL
+
 struct lr_marks {
 	unsigned long long begin, end, requests, made[3], emptied[3];
 	unsigned long long clocks, pairs, recursion_misses, stops, stop_threshold;

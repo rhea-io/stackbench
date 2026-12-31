@@ -1,8 +1,9 @@
 //! Where every request's time in the server went, from the file its recorder left (deps/latency-record) and the one that
 //! stackbench-linux-record wrote beside it, or the one file it wrote for Linux (launch/record/linux_record.h).
 //!
-//! A request's time runs from the arrival of its last octet at the card to the hand-over of its answer to the card's
-//! driver. Linux infers that hand-off. Its send marks record admission by the socket.
+//! A request's time runs from the arrival of its last octet to the hand-over of its answer to the card's driver.
+//! Arrival is measured at the card or, in software_poll mode, when software first sees the frame.
+//! Linux infers the hand-off. Its send marks record admission by the socket.
 //! Every moment of the interval has one name:
 //!   execution   the round's share for its own frame (a round that takes K frames is divided by K), and its own turn
 //!   queueing    the CPU works for others: earlier requests, by arrival; frames handled by interrupt on Linux;
@@ -118,7 +119,7 @@ impl<'a> Record<'a> {
         refuse_if!(version != VERSION || bytes != HEADER_BYTES,
             "version {version} with a header of {bytes} bytes, this program reads version {VERSION} with {HEADER_BYTES}");
         let flags = H_FLAGS.get(header);
-        refuse_if!(flags & !(FLAG_COUNTS | FLAG_READINGS) != 0, "unknown flags {flags:#x}");
+        refuse_if!(flags & !(FLAG_COUNTS | FLAG_READINGS | FLAG_SOFTWARE_POLL) != 0, "unknown flags {flags:#x}");
 
         // In the order of their offsets the sections follow each other with at most the padding between them.
         let row = |i: usize| &header[SECTIONS_AT + 3 * i..];
@@ -185,7 +186,8 @@ impl<'a> Record<'a> {
                 continue;
             }
             let Some(i) = b"FSRXTKPWMC".iter().position(|&k| k == tag) else { refuse!("unknown block {tag}") };
-            let width = [1, 1, 1, 8, L_PIECE_WORDS, 3, 3, 2, L_MARKS_WORDS, L_COUNTERS_WORDS][i] * 8;
+            let mut width = [1, 1, 1, 8, L_PIECE_WORDS, 3, 3, 2, L_MARKS_WORDS, L_COUNTERS_WORDS][i] * 8;
+            if tag == b'M' && size == width + 8 { width += 8 }
             refuse_if!(size % width != 0 || i >= 5 && size != width || tag == b'M' && !bytes.starts_with(b"C\0\0\0") ||
                 tag == b'C' && !bytes.is_empty(), "incomplete or misplaced {} block", tag as char);
             streams[i].extend(data.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())));
@@ -193,6 +195,11 @@ impl<'a> Record<'a> {
         let [f, s, r, x, t, k, p, w, m, c, h] = streams;
         refuse_if!(c.len() != L_COUNTERS_WORDS || m.is_empty() || k.len() < 9 || s.is_empty() || r.is_empty(),
             "incomplete Linux recording");
+        let flags = match m.get(L_MARKS_WORDS) {
+            None => 0,
+            Some(&FLAG_SOFTWARE_POLL) => FLAG_SOFTWARE_POLL,
+            Some(&flags) => refuse!("unknown flags {flags:#x} in Linux M block"),
+        };
         let counts = [s.len() as u64, r.len() as u64, (x.len() / 8) as u64];
         refuse_if!(m[3..6] != counts || m[6..9] != counts || m[9] != (k.len() / 3) as u64 || m[10] != (p.len() / 3) as u64,
             "incomplete S/R/X/K/P streams");
@@ -218,10 +225,10 @@ impl<'a> Record<'a> {
             "invalid Linux stop threshold {threshold} cycles for a TSC of {hz} Hz");
         h[H_STOP_THRESHOLD.0] = threshold;
         h[UTC_AT..UTC_AT + 3].copy_from_slice(&m[14..17]);
-        h[H_CARD_HZ.0] = 1_000_000_000;
+        if flags == 0 { h[H_CARD_HZ.0] = 1_000_000_000 }
         h[H_WINDOW_END.0] = end;
         h[H_PLACE_END.0] = f.len() as u64;
-        h[H_MAX_FRAME_DATA.0] = H_MAX_FRAME_DATA.put(u16::MAX as u64);
+        h[H_MAX_FRAME_DATA.0] = H_MAX_FRAME_DATA.put(u16::MAX as u64) | H_FLAGS.put(flags);
         let mut kernel = linux_counts(&texts, h, cpu, tid);
         kernel.insert("skbs", ring[3]);
         let x: Vec<_> = x.chunks_exact(8).collect();
@@ -270,7 +277,11 @@ impl<'a> Record<'a> {
         let h = self.header;
         let (tsc_hz, card_hz, max_data) = (H_TSC_HZ.get(h), H_CARD_HZ.get(h), H_MAX_FRAME_DATA.get(h));
         refuse_if!(!(100_000_000..=10_000_000_000).contains(&tsc_hz), "a TSC of {tsc_hz} Hz");
-        refuse_if!(!(1_000_000..=10_000_000_000).contains(&card_hz), "a card's clock of {card_hz} Hz");
+        if self.has(FLAG_SOFTWARE_POLL) {
+            refuse_if!(card_hz != 0, "software_poll with a card's clock of {card_hz} Hz");
+        } else {
+            refuse_if!(!(1_000_000..=10_000_000_000).contains(&card_hz), "a card's clock of {card_hz} Hz");
+        }
         let (start, end) = (self.start, H_WINDOW_END.get(h));
         refuse_if!(end <= start || end - start > 1 << 50, "the window runs from {start} to {end}");
         refuse_if!(self.count_from < 0 || self.count_from > self.length,
@@ -659,7 +670,7 @@ struct Taken {
     interrupts: u32, // begun in the window, as the other two
     softirqs: u32,
     switches: u32, // from the server to another thread
-    rounds: Vec<(usize, i64)>, // F's place and the TSC at each Linux receive's end
+    rounds: Vec<(usize, i64, Range<u64>)>, // F's place and TSC at receive end, raw CLOCK_MONOTONIC bounds in ns
     net_rx: Vec<i64>,
     mixed_net_rx_pieces: u32,
     mixed_net_rx_cycles: i64,
@@ -727,9 +738,9 @@ struct Open {
 #[derive(Default)]
 struct Split<'a> {
     record: Record<'a>,
-    clocks: Clocks,
+    card: Option<Clocks>,
     hint_tsc: usize,
-    hint_card: usize,
+    hint_stamp: usize,
     taken: Option<Taken>,
     cuts: Vec<Cut>, // disjoint and in order
     cut_at: usize,
@@ -924,7 +935,7 @@ impl Taken {
                     if last != place {
                         refuse_if!(last < place || last > record.f.len(), "incomplete F at piece {i}");
                         piece.kind = ROUND + rounds.len();
-                        rounds.push((last, piece.end));
+                        rounds.push((last, piece.end, begin..end));
                         place = last;
                     }
                 }
@@ -1114,7 +1125,7 @@ enum Doing {
 }
 
 impl<'a> Split<'a> {
-    fn new(record: Record<'a>, clocks: Clocks, taken: Option<Taken>, with_details: bool) -> Self {
+    fn new(record: Record<'a>, card: Option<Clocks>, taken: Option<Taken>, with_details: bool) -> Self {
         let (nf, ns, nr) = (record.f.len(), record.s.len(), record.r.len());
         let linux = record.linux;
         let nr = if linux { taken.as_ref().unwrap().rounds.len() } else { nr };
@@ -1144,7 +1155,7 @@ impl<'a> Split<'a> {
         refuse_if!(linux && openings.is_empty(), "no Linux opening");
         Split {
             record,
-            clocks,
+            card,
             taken,
             cuts,
             connections,
@@ -1303,10 +1314,17 @@ impl<'a> Split<'a> {
     /// F's words from `from` to `to`, logged after round `round` began; the round ended at `end`.
     fn take_frames(&mut self, round: usize, from: usize, to: usize, end: i64) {
         let (f, header) = (self.record.f, self.record.header);
-        let card_end = interpolate(&self.clocks.tsc, &self.clocks.ticks, end as f64, &mut self.hint_tsc);
-        let ticks_end = self.clocks.first.wrapping_add_signed(card_end.round() as i64);
+        // Unwrap F_STAMP against the round's end in the same clock. Linux T gives that time in ns directly.
         let card_hz = H_CARD_HZ.get(header) as f64;
-        let early_limit = (self.clocks.tolerance * (card_hz / H_TSC_HZ.get(header) as f64)) as i32 + 2;
+        let (ticks_end, early_limit) = if let Some(card) = &self.card {
+            let ticks = interpolate(&card.tsc, &card.ticks, end as f64, &mut self.hint_tsc);
+            let limit = (card.tolerance * (card_hz / H_TSC_HZ.get(header) as f64)) as i32 + 2;
+            (card.first.wrapping_add_signed(ticks.round() as i64), limit)
+        } else if self.record.linux {
+            (self.taken.as_ref().unwrap().rounds[round].2.end, 0)
+        } else {
+            (self.record.start.wrapping_add_signed(end), 0)
+        };
         let max_data = H_MAX_FRAME_DATA.get(header);
 
         self.round_frame[round] = self.frame_arrival.len() as u32;
@@ -1367,12 +1385,32 @@ impl<'a> Split<'a> {
 
             // 0 is a stamp too: check_header has refused the file if ntcp met a frame without one.
             let since_end = stamp.wrapping_sub(ticks_end as u32) as i32;
-            refuse_if!(since_end > early_limit, "a frame of fd {fd} arrived {:.0} ns after the end of the round that took it",
-                since_end as f64 / card_hz * 1e9);
-            let arrival = self.clocks.tsc_at(ticks_end.wrapping_add_signed(since_end as i64), &mut self.hint_card);
-            self.late_frames += (arrival > end) as u32; // within the clock pairs' own error
+            let arrival = if let Some(card) = &self.card {
+                refuse_if!(since_end > early_limit, "a frame of fd {fd} arrived {:.0} ns after the end of the round that took it",
+                    since_end as f64 / card_hz * 1e9);
+                let t = card.tsc_at(ticks_end.wrapping_add_signed(since_end as i64), &mut self.hint_stamp);
+                self.late_frames += (t > end) as u32; // within the clock pairs' own error
+                t
+            } else {
+                // A deferred ntcp frame keeps its burst's TSC, even from before the window.
+                refuse_if!(since_end > 0, "software_poll frame of fd {fd} arrived after the end of the round that took it");
+                refuse_if!(since_end == i32::MIN, "ambiguous software_poll stamp for fd {fd}");
+                let capture = ticks_end.checked_add_signed(since_end as i64)
+                    .unwrap_or_else(|| refuse!("software_poll stamp for fd {fd} precedes clock zero"));
+                if linux {
+                    let taken = self.taken.as_ref().unwrap();
+                    refuse_if!(capture < taken.rounds[round].2.start,
+                        "software_poll frame of fd {fd} arrived before the start of the receive");
+                    let t = taken.clocks.tsc_at(capture, &mut self.hint_stamp);
+                    refuse_if!(t < 0 || t > self.record.length, "software_poll stamp for fd {fd} outside the K recording");
+                    t
+                } else {
+                    self.record.since_start(capture)
+                }
+            };
             let frame = self.frame_arrival.len() as u32;
-            self.frame_arrival.push(arrival.min(end));
+            let stored = if self.card.is_some() { arrival.min(end) } else { arrival };
+            self.frame_arrival.push(stored);
             self.frame_round.push(round as u32);
             if linux { self.bounded_frame.push(false) }
 
@@ -1408,7 +1446,7 @@ impl<'a> Split<'a> {
                 self.merged += n - 1;
                 for j in 0..n {
                     if j != 0 {
-                        self.frame_arrival.push(arrival.min(end));
+                        self.frame_arrival.push(stored);
                         self.frame_round.push(round as u32);
                         self.bounded_frame.push(true);
                     }
@@ -1552,7 +1590,7 @@ impl<'a> Split<'a> {
         let linux = self.record.linux;
         if linux {
             for round in 0..self.round_net.len() {
-                let (to, end) = self.taken.as_ref().unwrap().rounds[round];
+                let (to, end, _) = self.taken.as_ref().unwrap().rounds[round];
                 self.take_frames(round, at_word, to, end);
                 at_word = to;
             }
@@ -1773,7 +1811,7 @@ impl<'a> Split<'a> {
         if self.record.linux {
             // A slot assignment alone or a receive covered entirely by a stop has no ROUND piece.
             let rounds = std::mem::take(&mut self.taken.as_mut().unwrap().rounds);
-            for (r, (_, end)) in rounds.into_iter().enumerate() {
+            for (r, (_, end, _)) in rounds.into_iter().enumerate() {
                 if self.round_net[r] == 0 {
                     self.round_piece[r] = self.piece_start.partition_point(|&t| t < end) as u32;
                     self.round_end[r] = self.round_piece[r];
@@ -2367,7 +2405,7 @@ fn general(value: f64) -> String {
 }
 
 fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: Option<u64>) -> String {
-    let (record, clocks) = (&split.record, &split.clocks);
+    let record = &split.record;
     let ns = record.ns();
     let mut out = "name,all,around_p50,around_p99\n".to_string();
     let mut row = |name: &str, values: [String; 3]| out += &format!("{name},{}\n", values.join(","));
@@ -2428,11 +2466,6 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: Opti
         ("partial_bursts", H_PARTIAL_BURSTS.get(record.header) as f64),
         ("machine_stops", record.stops.len() as f64),
         ("machine_stop_threshold_ns", H_STOP_THRESHOLD.get(record.header) as f64 * ns),
-        ("clock_pairs", record.pairs.len() as f64),
-        ("clock_pair_half_width_max_ns", clocks.tolerance * ns),
-        ("clock_pair_off_its_neighbours_max_ns", clocks.residual * ns),
-        ("card_clock_off_nominal_ppm", clocks.deviation * 1e6),
-        ("frames_after_their_round_within_clock_error", split.late_frames as f64),
     ] {
         if record.linux && matches!(name, "flush_excess" | "flush_remainder" | "partial_bursts") { continue }
         row(&format!("check.{name}"), [general(value), String::new(), String::new()]);
@@ -2442,6 +2475,17 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: Opti
             row(&format!("check.{name}_expected"), [count, String::new(), String::new()]);
         }
     }
+    if let Some(card) = &split.card {
+        for (name, value) in [
+            ("clock_pairs", record.pairs.len() as f64),
+            ("clock_pair_half_width_max_ns", card.tolerance * ns),
+            ("clock_pair_off_its_neighbours_max_ns", card.residual * ns),
+            ("card_clock_off_nominal_ppm", card.deviation * 1e6),
+        ] {
+            row(&format!("check.{name}"), [general(value), String::new(), String::new()]);
+        }
+    }
+    row("check.frames_after_their_round_within_clock_error", [split.late_frames.to_string(), String::new(), String::new()]);
     for (name, value) in [("arrival_variance_over_mean_10us", split.arrival_variance_over_mean),
                           ("multi_request_frame_share", split.multi_request_frame_share)] {
         row(&format!("check.{name}"), [value.map_or_else(|| "not_recorded".into(), general), String::new(), String::new()]);
@@ -2463,6 +2507,8 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: Opti
             row("check.mixed_net_rx_ns", [general(taken.mixed_net_rx_cycles as f64 * ns), String::new(), String::new()]);
         }
     }
+    let arrival = if record.has(FLAG_SOFTWARE_POLL) { "software_poll" } else { "nic_hw" };
+    row("evidence.arrival", [arrival.into(), String::new(), String::new()]);
     if record.linux {
         for (name, evidence) in [("admission", "send_return"), ("handoff", "inferred"), ("driver_acceptance", "not_recorded")] {
             row(&format!("evidence.{name}"), [evidence.into(), String::new(), String::new()]);
@@ -2571,9 +2617,14 @@ fn main() {
     };
     record.check_rare_entries();
     record.check_stops();
-    let clocks = Clocks::new(&record, "the card's clock", &record.pairs, H_CARD_HZ.get(record.header));
+    let card = if record.has(FLAG_SOFTWARE_POLL) {
+        refuse_if!(!record.pairs.is_empty(), "software_poll with card clock pairs");
+        None
+    } else {
+        Some(Clocks::new(&record, "the card's clock", &record.pairs, H_CARD_HZ.get(record.header)))
+    };
     let columns = &PARTS[..PARTS.len() - !record.linux as usize];
-    let mut split = Split::new(record, clocks, taken, requests_path.is_some());
+    let mut split = Split::new(record, card, taken, requests_path.is_some());
     split.lay_out();
     split.check_positions();
     split.check_counts(expected);
