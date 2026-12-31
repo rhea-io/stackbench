@@ -5,7 +5,7 @@
 # perf matches the kernel and that Caladan's modules carry the kernel's vermagic.
 # Every plugin's test_*.py (tests/smoke, tests/benchmarks/<name>) runs here too,
 # and a plugin's own `selftest` derivation is built as a dependency, as is the provenance gate (tests/provenance).
-{ pkgs, kernelPackages, guests, plugins, profileTools, traceTools, recordTools, provenance, workload }:
+{ pkgs, kernelPackages, guests, plugins, profileTools, recordTools, provenance, workload }:
 let
   inherit (pkgs) lib;
 
@@ -24,7 +24,6 @@ let
       ../guest/agent
       ../stacks
       ../smoke
-      ../trace
       ../launch
       ../../launch
       (lib.fileset.maybeMissing ../benchmarks)
@@ -70,13 +69,10 @@ assert original.hash == (workload longer app).hash;
 assert original.hash != (workload (lib.recursiveUpdate common { client.client_threads.value = 4; }) app).hash;
 selftest (pkgs.runCommand "stackbench-tests-selftest-core"
 {
-  # stdenv's C compiler, which builds the trace tools' joiner (tests/trace), for
-  # test_latency_trace's band driver around that joiner's source
+  # test_latency_record uses the C compiler to check the layout of linux_record.h.
   nativeBuildInputs = [ pkgs.python310 pkgs.python3 pkgs.kmod pkgs.stdenv.cc recordTools ];
   # the profiling pipeline's tools, for its test on a canned perf script
   STACKBENCH_PROFILE_TOOLS = profileTools;
-  # the latency-breakdown tracer tools, for offline ctrl/join selftests
-  STACKBENCH_TRACE_TOOLS = traceTools;
   # the ntcp shim's sources that emit a DPDK owner's shim "tx", for test_stacks' ShimTxSourceTest
   STACKBENCH_NTCP_SRC = lib.fileset.toSource {
     root = ../../stacks/ntcp/src;

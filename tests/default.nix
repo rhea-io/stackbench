@@ -6,7 +6,7 @@
 # `benchmarks` (the flake's benchmark sets), `profileTools` (the framework's
 # flamegraph tools) and `xylem` (the latency measurement tool, a measure-mode
 # load) are what plugins may take beside pkgs.
-{ pkgs, libs, nixosSystem, evalsync, stack-executor, benchmarks, benchmarks-trace ? { }, xylem, launch, workload, recordTools }:
+{ pkgs, libs, nixosSystem, evalsync, stack-executor, benchmarks, xylem, launch, workload, recordTools }:
 let
   inherit (pkgs) lib;
 
@@ -41,10 +41,6 @@ let
     ln -s ${pkgs.inferno}/bin/inferno-collapse-perf ${pkgs.inferno}/bin/inferno-flamegraph $out/bin/
   '';
 
-  # Opt-in per-request latency breakdown tools (tests/trace): CO-RE eBPF collector,
-  # control window helper, and offline 5-bucket joiner.
-  traceTools = import ./trace { inherit pkgs; };
-
   # evalsync's interpreter, a root of the cases whose server its launcher starts (run.py --launcher), for
   # tests/guest/agent/evalsync_manager.py.
   launchTools = pkgs.writeShellScriptBin "stackbench-evalsync-python" ''
@@ -53,9 +49,8 @@ let
 
   # Plugins: their guest roots and client tools as derivations. A plugin's
   # default.nix takes the inputs it names of { pkgs, evalsync, stack-executor,
-  # benchmarks, benchmarks-trace, profileTools, traceTools, xylem } and may add
-  # `selftest`, which tests.selftest builds.
-  pluginInputs = { inherit pkgs evalsync stack-executor benchmarks benchmarks-trace profileTools traceTools xylem; };
+  # benchmarks, profileTools, xylem } and may add `selftest`, which tests.selftest builds.
+  pluginInputs = { inherit pkgs evalsync stack-executor benchmarks profileTools xylem; };
   importPlugin = path:
     let f = import path; in f (builtins.intersectAttrs (builtins.functionArgs f) pluginInputs);
   smoke = importPlugin ./smoke;
@@ -85,7 +80,7 @@ let
   provenance = import ./provenance { inherit pkgs benchmarks; };
 
   selftest = import ./selftest {
-    inherit pkgs kernelPackages guests profileTools traceTools recordTools provenance workload;
+    inherit pkgs kernelPackages guests profileTools recordTools provenance workload;
     plugins = { inherit smoke; } // plugins;
   };
 
@@ -93,7 +88,7 @@ let
   upstream = import ./upstream { inherit pkgs libs; };
 in
 {
-  inherit defaultKernel hostTools bareTools selftest smoke profileTools traceTools launchTools provenance upstream launch;
+  inherit defaultKernel hostTools bareTools selftest smoke profileTools launchTools provenance upstream launch;
   benchmarks = plugins;
   kernels = lib.mapAttrs (_: kp: kp.kernel.version) kernelPackages;
   agent = guest.agent;

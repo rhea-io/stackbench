@@ -1,8 +1,7 @@
-"""The server VF's RX hardware timestamping in a kernel stack's case (STACKS), traced or not, so both
+"""For kernel stacks (STACKS), set RX hardware timestamps on the server VF so both case phases
 see the same RX path: rx_filter HWTSTAMP_FILTER_ALL by SIOCSHWTSTAMP (tx_type kept), read back by
-SIOCGHWTSTAMP and set back at cleanup. The latency tracer (tests/trace) only checks the filter: with it
-the kernel's RX records carry the NIC's stamp (t0). A port whose `ethtool -T` lists no hardware-receive
-is recorded unsupported and left as it is.
+SIOCGHWTSTAMP and set back at cleanup. A port whose `ethtool -T` lists no hardware-receive is
+recorded unsupported and left as it is.
 
 Standard library only (Python 3.10+); installed into the guest agent beside case.py by
 tests/guest/default.nix.

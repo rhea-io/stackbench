@@ -313,25 +313,6 @@
 
             # Benchmarks
             masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux build_type; };
-            masstree-trace = {
-              linux = masstree.makeMasstree { backend = "linux"; latency_trace = true; };
-              gvisor = masstree.makeMasstree { backend = "gvisor"; latency_trace = true; };
-              ntcp = masstree.makeMasstree { backend = "ntcp"; latency_trace = true; };
-              caladan = masstree.makeMasstree { backend = "caladan"; latency_trace = true; };
-              epoll_uring = masstree.makeMasstree { backend = "epoll_uring"; latency_trace = true; };
-              seastar = masstree.makeMasstree { backend = "seastar"; latency_trace = true; };
-              fstack = masstree.makeMasstree { backend = "fstack"; latency_trace = true; };
-              mtcp = masstree.makeMasstree { backend = "mtcp"; latency_trace = true; };
-              iip = masstree.makeMasstree { backend = "iip"; latency_trace = true; };
-              demikernel = masstree.makeMasstree { backend = "demikernel"; latency_trace = true; };
-              ix = masstree.makeMasstree { backend = "ix"; latency_trace = true; };
-              tas = masstree.makeMasstree { backend = "tas"; latency_trace = true; };
-              vpp = masstree.makeMasstree { backend = "vpp"; latency_trace = true; };
-              make = args: masstree.makeMasstree (args // { latency_trace = true; });
-            };
-            benchmarks-trace = {
-              masstree = masstree-trace;
-            };
             # The programs of a benchmark table, recorded with perf: benchmarks.<application>.<stack>'s
             # bin/<program>.
             tablePrograms = { masstree = "mtd"; memcached = "memcached"; h2o = "h2o"; spdk = "nvmf_tgt_userspace"; knot = "knot-bench"; };
@@ -808,7 +789,7 @@
             # Live test framework (NixOS guest, host tools, self-tests); xylem built
             # for the tree's CPU (libs.native.march: "native" is its packages.default)
             tests = import ./tests {
-              inherit pkgs libs evalsync stack-executor benchmarks-trace launch workload;
+              inherit pkgs libs evalsync stack-executor launch workload;
               inherit (launch-record) recordTools;
               inherit (nixpkgs.lib) nixosSystem;
               xylem = (xylem.lib.${system}.packagesFor libs.native.march).default;
@@ -893,7 +874,7 @@
 
           in
           {
-            inherit stacks frameworks benchmarks tests benchmarks-trace benchmarks-symbols benchmarks-symbols-of;
+            inherit stacks frameworks benchmarks tests benchmarks-symbols benchmarks-symbols-of;
             checks = {
               application-compilers = applicationCompilers libs build_type benchmarks;
               fstack-fixed = import ./tests/selftest/fstack-fixed.nix { inherit pkgs measuredPrograms; };
@@ -974,7 +955,7 @@
         clangTrees = machine: builtins.mapAttrs (_: tree (clangStacks machine)) libs.buildType.switch;
         clangOf = machine: builtins.mapAttrs
           (_: set: {
-            inherit (set) stacks frameworks benchmarks benchmarks-trace benchmarks-symbols benchmarks-symbols-of launch launch-record checks;
+            inherit (set) stacks frameworks benchmarks benchmarks-symbols benchmarks-symbols-of launch launch-record checks;
             deps = { inherit ((clangStacks machine).libs) dpdk dpdk2603; };
           })
           (clangTrees machine);
@@ -985,10 +966,9 @@
       {
         # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
         legacyPackages = {
-          inherit (release) stacks frameworks tests benchmarks benchmarks-trace benchmarks-symbols benchmarks-symbols-of launch launch-record;
+          inherit (release) stacks frameworks tests benchmarks benchmarks-symbols benchmarks-symbols-of launch launch-record;
 
           tools = {
-            latency-trace = release.tests.traceTools;
             # The in-kernel latency tracer's patch series for Ubuntu's Noble kernel, as a plain store path.
             latency-trace-kernel-patches = builtins.path { path = ./tests/trace/kernel; name = "latency-trace-kernel-patches"; };
           };

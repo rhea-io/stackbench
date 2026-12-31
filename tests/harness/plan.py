@@ -59,8 +59,6 @@ from stacks import native as stack_native
 HOST_TOOLS = ("qemu", "squashfsTools", "utilLinux", "iproute2", "kmod")
 # The guest's flamegraph tools (tests.profileTools), a root of the cases that record one.
 PROFILE_TOOLS = "profileTools"
-# The guest's latency-breakdown tracer tools (tests.traceTools), a root of latency-breakdown cases.
-TRACE_TOOLS = "traceTools"
 # evalsync's interpreter for the processes a launcher starts (tests.launchTools), a root of a launcher's cases.
 LAUNCH_TOOLS = "launchTools"
 # What a launcher's case tells it, by benchmark: the connections to serve, as an outside runner's cells have, and
@@ -267,9 +265,6 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
         others = [v.name for v in variants if v.stack not in applies]
         require(not others, f"--diagnostic {diagnostic} changes {', '.join(applies)} only; "
                 f"variants {', '.join(others)} are not of it (a diagnostic run has no baseline case)")
-        if diagnostic == stacks.LATENCY_BREAKDOWN:
-            require(plugin.supports_latency_breakdown,
-                    f"--diagnostic {diagnostic}: {plugin.name} has no latency-trace build")
     unknown = [name for name in rates if name not in plugin.load_workloads]
     require(not unknown, f"--measure-open-loop-rps: {plugin.name} has no load workload "
             f"{', '.join(map(repr, unknown))} (workloads: {', '.join(plugin.load_workloads) or 'none'})")
@@ -281,17 +276,15 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
     for variant in variants:
         if stack_native.unmet(variant.stack, plugin.requirements):  # refused()
             continue
-        selected_variant = plugin.variant_for_diagnostic(variant, diagnostic)
-        if not selected_variant.per_owner:
-            cases.append(Case(plugin.name, selected_variant.name, selected_variant, None, "serve",
-                              stacks.native_owners(selected_variant.stack, 1)))
+        if not variant.per_owner:
+            cases.append(Case(plugin.name, variant.name, variant, None, "serve", stacks.native_owners(variant.stack, 1)))
             continue
         for owners in workers:
-            kind = stacks.case_kind(selected_variant.stack, owners)
+            kind = stacks.case_kind(variant.stack, owners)
             if kind is None:  # neither served nor to be refused: no case
                 continue
-            cases.append(Case(plugin.name, f"{selected_variant.name}-{owners}", selected_variant, owners,
-                              kind, stacks.native_owners(selected_variant.stack, owners)))
+            cases.append(Case(plugin.name, f"{variant.name}-{owners}", variant, owners, kind,
+                              stacks.native_owners(variant.stack, owners)))
     require(cases, f"{plugin.name}: no selected variant serves or must refuse owner counts {workers}"
             + "".join(f"; {refused_text(case)}" for case in refused(plugin, variants, workers)))
     cases = [replace(case, flamegraphs=bool(flamegraphs and plugin.flamegraph(case)),
@@ -422,9 +415,6 @@ def root_requests(plugin, cases, kernel):
         if case.flamegraphs:
             requests[f"framework.{PROFILE_TOOLS}"] = (("tests", PROFILE_TOOLS), ())
             keys.append(f"framework.{PROFILE_TOOLS}")
-        if case.diagnostic == stacks.LATENCY_BREAKDOWN:
-            requests[f"framework.{TRACE_TOOLS}"] = (("tests", TRACE_TOOLS), ())
-            keys.append(f"framework.{TRACE_TOOLS}")
         if case.launcher:
             requests[f"framework.{LAUNCH_TOOLS}"] = (("tests", LAUNCH_TOOLS), ())
             keys.append(f"framework.{LAUNCH_TOOLS}")

@@ -2,31 +2,25 @@
 # variant's identity as evaluated for the build-identity checks, and bin/masstree-test-python, the
 # client's interpreter), the plugin's own sandbox test: whole cases of the real stock binary and
 # Linux variant on loopback, and the variant under pipelined requests, and the measure-mode load roots: xylem (bin/xylem) and linuxptp (bin/hwstamp_ctl).
-{ pkgs, benchmarks, benchmarks-trace ? { }, xylem }:
+{ pkgs, benchmarks, xylem }:
 let
   inherit (pkgs) lib;
   masstree = benchmarks.masstree;
-  masstreeTrace = benchmarks-trace.masstree or { };
 
   # The stock binary and the variants of the stacks, with what the build checks compare: paths only
   # (no build of any variant follows from the guest root). Linux's socket-mux has no backendLibs ("").
   variants = lib.filterAttrs
     (name: value: lib.isDerivation value && (name == "stock" || (value.backend or null) == name))
     masstree;
-  traceVariants = lib.filterAttrs
-    (name: value: lib.isDerivation value && (value.backend or null) == name)
-    masstreeTrace;
   path = value: if value == null || value == "" then null else builtins.unsafeDiscardStringContext (toString value);
-  describeVariants = attrs: builtins.toJSON (lib.mapAttrs
+  builds = pkgs.writeText "stackbench-masstree-builds.json" (builtins.toJSON (lib.mapAttrs
     (name: value: {
       backend = value.backend or null;
       path = path value.outPath;
       backendLibs = path (value.backendLibs or null);
       custom_dpdk = path (value.custom_dpdk or null);
     })
-    attrs);
-  builds = pkgs.writeText "stackbench-masstree-builds.json" (describeVariants variants);
-  buildsTrace = pkgs.writeText "stackbench-masstree-builds-trace.json" (describeVariants traceVariants);
+    variants));
 
   guest = pkgs.runCommand "stackbench-masstree-guest" { } ''
     d=$out/share/stackbench-plugin
@@ -34,7 +28,6 @@ let
     install -Dm444 ${./masstree_client.py} $d/masstree_client.py
     install -Dm444 ${../../../launch/masstree_server.py} $d/masstree_server.py
     install -Dm444 ${builds} $d/builds.json
-    install -Dm444 ${buildsTrace} $d/builds-trace.json
     mkdir -p $out/bin
     printf '#!%s\nexec %s "$@"\n' ${pkgs.runtimeShell} ${pkgs.python3}/bin/python3 > $out/bin/masstree-test-python
     chmod 555 $out/bin/masstree-test-python

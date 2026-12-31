@@ -62,13 +62,6 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(config, linux)
         requests, _ = planning.root_requests(PLUGIN, list(cases.values()), "6_12")
         self.assertEqual(requests["variant.stock"], (("benchmarks", "masstree", "stock"), ()))
-        # the latency breakdown traces socket-mux's workers: no stock build of it
-        with self.assertRaisesRegex(ValueError, "--diagnostic latency-breakdown: stock has no latency-trace build"):
-            planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["stock"]), [1],
-                                diagnostic=stacks.LATENCY_BREAKDOWN)
-        (case,) = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux"]), [1],
-                                      diagnostic=stacks.LATENCY_BREAKDOWN)
-        self.assertEqual(case.variant.attribute, ("benchmarks-trace", "masstree", "linux"))
 
     def test_roots(self):
         cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux,ntcp"]), [1, 2, 4])
