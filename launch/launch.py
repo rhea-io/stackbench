@@ -171,7 +171,7 @@ def required_hugepages(cell, given, app=None, stack=None):
     return pages
 
 
-def launch(cell, text, root=Path("/")):
+def launch(cell, text, root=Path("/"), *, privileged_daemon=None):
     """The output for the input <text> of the cell <cell> (dict(app=, stack=, variant=, paths=), the store paths of
     the variant and of what the stack needs beside it, and data= where the application reads files of the store) on the
     host under <root>, its files written."""
@@ -185,6 +185,7 @@ def launch(cell, text, root=Path("/")):
     buffers = cell_buffers(name, app.buffers)
     given["buffers"], given["data"], given["root"] = buffers, cell.get("data"), root
     given["fixed"] = cell.get("fixed", False)
+    given["privileged_daemon"] = privileged_daemon
     roles = split(name, given["cpus"], given["app"]["threads"], stack.housekeeping)
     cpus, nic = roles["application"], given["nic"]
     require(not stack.app_pins or app.binds or len(cpus) == 1, f"{app.name} can't bind its threads to CPUs on {name}: it "

@@ -20,7 +20,8 @@ class H2O(App):
     def command(self, variant, given, owners, native_args, cores):
         docs = h2o_server.write_documents(given["dir"], path=self.path, body_bytes=self.body_bytes)
         return h2o_server.argv(variant, given["dir"], given["address"], self.port, docs, owners, native_args,
-                               cores=cores, connections=self.connections, idle_seconds=IDLE_SECONDS)
+                               privileged=given["privileged_daemon"], cores=cores, connections=self.connections,
+                               idle_seconds=IDLE_SECONDS)
 
 
 APP = H2O

@@ -18,7 +18,7 @@ class Memcached(App):
 
     def command(self, variant, given, owners, native_args, cores):
         return memcached_server.argv(variant, owners, given["address"], self.port, self.memory_mb,
-                                     native_args, connections=self.connections,
+                                     native_args, privileged=given["privileged_daemon"], connections=self.connections,
                                      options=f"hashpower={self.hashpower},{memcached_server.NO_BACKGROUND}")
 
 

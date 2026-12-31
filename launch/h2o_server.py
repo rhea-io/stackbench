@@ -56,13 +56,14 @@ RUNNER = {("/small", 64): bytes.fromhex(
     "e1e8cc4fedcfb53de4d4a601d8cb15438d34af1c8fd81166d122dcba2a94027e")}
 
 
-def argv(variant, directory, address, port, docs, threads, native_args=(), **settings):
+def argv(variant, directory, address, port, docs, threads, native_args=(), *, privileged=None, **settings):
     """h2o of the variant <variant> (its store path), its configuration (h2o_conf(), <settings> its optional
-    arguments) written to <directory>/h2o.conf, as root if this process is (h2o refuses to run as root without a
-    user); the stack's native arguments follow a standalone `--` (socket-mux's controller splits h2o's arguments
-    there)."""
+    arguments) written to <directory>/h2o.conf, as root if <privileged> (defaults to this process's identity).
+    The stack's native arguments follow a standalone `--` (socket-mux's controller splits h2o's arguments there)."""
+    if privileged is None:
+        privileged = os.geteuid() == 0
     conf = Path(directory) / CONF
-    conf.write_text(h2o_conf(address, port, docs, threads, "root" if os.geteuid() == 0 else None, **settings))
+    conf.write_text(h2o_conf(address, port, docs, threads, "root" if privileged else None, **settings))
     command = [f"{variant}/{EXECUTABLE}", "-c", str(conf)]
     return command + ["--", *native_args] if native_args else command
 

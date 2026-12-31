@@ -21,9 +21,9 @@ SPARE_CONNECTIONS = 1024
 NO_BACKGROUND = "no_hashexpand,no_lru_crawler,no_lru_maintainer,no_slab_reassign"
 
 
-def argv(variant, owners, address, port, memory_mb, native_args=(), connections=None, options=None):
+def argv(variant, owners, address, port, memory_mb, native_args=(), connections=None, options=None, *, privileged=None):
     """memcached of the variant <variant> (its store path) with <owners> owners on <address>:<port>, TCP only,
-    caching in <memory_mb> MiB, as root if this process is (memcached requires -u of root); the stack's native
+    caching in <memory_mb> MiB, as root if <privileged> (defaults to this process's identity). The stack's native
     arguments follow a standalone `--` (stack_controller_run splits memcached's arguments there). With
     <connections>, it admits that many and SPARE_CONNECTIONS more; without, its default of 1024 in all. <options>:
     its extended options, -o's. It has no option that binds a worker to a CPU (thread.c: every worker's cpu is -1)."""
@@ -33,6 +33,8 @@ def argv(variant, owners, address, port, memory_mb, native_args=(), connections=
         command += ["-c", str(connections + SPARE_CONNECTIONS)]
     if options is not None:
         command += ["-o", options]
-    if os.geteuid() == 0:
+    if privileged is None:
+        privileged = os.geteuid() == 0
+    if privileged:
         command += ["-u", "root"]
     return command + ["--", *native_args] if native_args else command
