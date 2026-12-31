@@ -5,8 +5,8 @@
 //! The owner's thread (`Server`, and the application for S) stores an entry in
 //! a ring and raises the ring's index, whether there is room or not. The
 //! recorder's own thread (`Thread`), on a CPU of its own, copies the entries
-//! out, pairs the card's clock with the TSC, watches for stops of the whole
-//! machine and writes the file after the window. Anything missing or lost ends
+//! out, pairs the card's clock (if used) with the TSC, watches for stops of the
+//! whole machine and writes the file after the window. Anything missing or lost ends
 //! the recording: no file, the reason on stderr, and the application fails.
 //!
 //! The window opens and closes between two rounds. The recorder's thread asks
@@ -492,7 +492,8 @@ struct Thread {
     settings: Settings,
     file: File,
     loader: Option<Child>,
-    clock: CardClock,
+    /// Without a card clock, ntcp stamps each nonempty poll with the TSC.
+    clock: Option<CardClock>,
     hz: u64,
     mtu: u16,
     /// The owner's CPU and thread.
@@ -502,7 +503,7 @@ struct Thread {
     /// S, R, X.
     streams: [Stream; 3],
     pairs: Vec<[u64; ENTRY_WORDS[SECTION_PAIRS]]>,
-    /// The first frames' stamps are of the card's clock.
+    /// The first frames' stamps match the selected clock.
     stamps_fit: bool,
     gaps: Vec<Gap>,
     kept_before: [usize; 2],
@@ -536,8 +537,11 @@ impl Thread {
         let mut best = (u64::MAX, [0; 3]);
         for _ in 0..PAIR_TRIES {
             self.tick();
+            let Some(clock) = self.clock.as_ref() else {
+                return Ok(());
+            };
             let before = tsc_fenced();
-            let card = (self.clock)().map_err(|e| format!("read the card's clock: {e}"))?;
+            let card = clock().map_err(|e| format!("read the card's clock: {e}"))?;
             let after = tsc_fenced();
             if after - before < best.0 {
                 let pair = [
@@ -585,17 +589,22 @@ impl Thread {
             .map_err(|e| format!("UTC at TSC {edge}: {e}"))
     }
 
-    /// Once, at the first frames: the newest stamp must be of the card's clock.
+    /// Check the newest stamp once, when the first frames arrive.
     fn check_stamps(&mut self) -> Result<(), String> {
         let Some(stamp) = newest_stamp(&self.f) else {
             return Ok(());
         };
-        self.pair()?;
-        let card = PAIR_CARD.get(&self.pairs[self.pairs.len() - 1]);
-        let second = self.card_hz(self.last);
-        if !just_before(stamp, card, second) {
+        let (clock, now, second) = if self.clock.is_some() {
+            self.pair()?;
+            let card = PAIR_CARD.get(&self.pairs[self.pairs.len() - 1]);
+            ("the card's clock", card, self.card_hz(self.last))
+        } else {
+            // A poll may have followed `last` while we drained F.
+            ("the TSC", tsc(), self.hz)
+        };
+        if !just_before(stamp, now, second) {
             return Err(format!(
-                "a frame's stamp {stamp:#x} isn't of the card's clock, {card:#x} just after it, \
+                "a frame's stamp {stamp:#x} isn't of {clock}, {now:#x} just after it, \
                  at {second} a second"
             ));
         }
@@ -656,7 +665,7 @@ impl Thread {
                     "stopped before the end; it begins after {after} requests, {served} were served"
                 ));
             }
-            if self.last >= self.next_pair {
+            if self.clock.is_some() && self.last >= self.next_pair {
                 self.pair()?;
             }
             if self.last >= self.next_empty {
@@ -674,8 +683,8 @@ impl Thread {
         let delay = cycles_of(self.settings.delay_ms * 1_000_000, self.hz);
         let window = cycles_of(LEAD_NS + self.settings.window_ms * 1_000_000, self.hz);
         self.last = tsc();
-        // The window comes PAIR_NS or more after the first pair, however late
-        // this thread is: the card's clock's rate is measured in between.
+        // Leave at least PAIR_NS to measure the card's rate. Software polling
+        // needs no calibration, so next_pair stays zero.
         self.pair()?;
         let ready = self.next_pair;
         let (served, after) = (&self.shared.requests, self.settings.after_requests);
@@ -789,6 +798,11 @@ impl Thread {
             ));
         }
 
+        let (card_hz, stamp_flag) = if self.clock.is_some() {
+            (self.card_hz(start.tsc), 0)
+        } else {
+            (0, FLAG_SOFTWARE_POLL)
+        };
         // What isn't set is 0: nothing is lost.
         let mut header: [u64; HEADER_BYTES as usize / 8] = entry(&[
             (H_MAGIC, MAGIC),
@@ -796,10 +810,10 @@ impl Thread {
             (H_PARTIAL_BURSTS, end.partial_bursts - start.partial_bursts),
             (H_HEADER_BYTES, HEADER_BYTES),
             (H_TSC_HZ, self.hz),
-            (H_CARD_HZ, self.card_hz(start.tsc)),
+            (H_CARD_HZ, card_hz),
             (H_WINDOW_START, start.tsc),
             (H_WINDOW_END, end.tsc),
-            (H_FLAGS, FLAG_COUNTS | FLAG_READINGS),
+            (H_FLAGS, FLAG_COUNTS | FLAG_READINGS | stamp_flag),
             // Without IPv4's and TCP's headers, which have no options.
             (H_MAX_FRAME_DATA, u64::from(self.mtu) - 40),
             (H_STOP_THRESHOLD, self.stop),
@@ -1010,7 +1024,7 @@ fn ring(words: usize) -> &'static [AtomicU64] {
 pub fn start(
     settings: &Settings,
     shared: &'static Shared,
-    clock: CardClock,
+    clock: Option<CardClock>,
     server_cpu: usize,
     hz: u64,
     mtu: u16,
@@ -1023,7 +1037,10 @@ pub fn start(
     }
     let file = File::create_new(name.with_added_extension("partial"));
     let link: &'static Link = Box::leak(Box::default());
-    let (log, reader) = arrival_ring(ring(F_RING)).map_err(|e| e.to_string())?;
+    let (mut log, reader) = arrival_ring(ring(F_RING)).map_err(|e| e.to_string())?;
+    if clock.is_none() {
+        log = log.with_poll_clock(tsc);
+    }
     // Written once, so that the pages are there, and not with zeroes, which
     // the allocator may promise instead.
     let memory = |words| {

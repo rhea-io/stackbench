@@ -1229,9 +1229,11 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
             (Some(cpus), Some(started))
                 if config.owners == 1 && !shared.is_some_and(|s| s.contains(&settings.cpu)) =>
             {
-                // Keep the configured port open throughout the recorder thread's clock reads.
-                let port = Arc::clone(&started.port);
-                let clock = Box::new(move || port.read_clock());
+                let clock = started.hardware_stamps.then(|| -> record::CardClock {
+                    // Keep the port open throughout the recorder thread's clock reads.
+                    let port = Arc::clone(&started.port);
+                    Box::new(move || port.read_clock())
+                });
                 let state = &record::ntcp_mux_record;
                 record::start(
                     settings,

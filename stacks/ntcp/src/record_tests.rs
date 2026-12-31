@@ -1,6 +1,6 @@
-//! The recorder without a card: a Network on the loopback link, the TSC in the
-//! place of the card's clock, and the application's part played here. The file's
-//! places are numbers here, to hold the recorder against the format as written.
+//! The recorder on a loopback Network. The hardware cases use the TSC in
+//! place of the card's clock. The file's places are numbers here, to hold
+//! the recorder against the format as written.
 
 use super::*;
 use crate::engine::Wire;
@@ -16,10 +16,16 @@ struct Run {
 }
 
 fn run(name: &str, clock: CardClock) -> Run {
-    run_after(60, 60, name, clock, None)
+    run_after(60, 60, name, Some(clock), None)
 }
 
-fn run_after(delay: u64, window: u64, name: &str, clock: CardClock, loader: Option<&str>) -> Run {
+fn run_after(
+    delay: u64,
+    window: u64,
+    name: &str,
+    clock: Option<CardClock>,
+    loader: Option<&str>,
+) -> Run {
     let dir = std::env::temp_dir().join(format!("record-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
@@ -95,7 +101,13 @@ fn card() -> CardClock {
 
 #[test]
 fn a_window_becomes_a_file_with_nothing_missing() {
-    let mut run = run_after(0, 400, "window", card(), None);
+    check_window("window", Some(card()));
+    check_window("poll", None);
+}
+
+fn check_window(name: &str, clock: Option<CardClock>) {
+    let software = clock.is_none();
+    let mut run = run_after(0, 400, name, clock, None);
     run.open();
     // At most a request in 2 us, so that the thread has 130 ms to come back
     // from another; many times what the ring holds.
@@ -121,17 +133,9 @@ fn a_window_becomes_a_file_with_nothing_missing() {
     assert!((1.4..5.0).contains(&window), "{window} s");
     // Requests count from a second after its start.
     assert_eq!(words[91] - start, words[2]);
-    // The card's clock is the TSC here.
-    assert!(
-        words[3].abs_diff(words[2]) < words[2] / 10_000,
-        "{} {}",
-        words[2],
-        words[3]
-    );
-    assert_eq!(
-        (words[6], words[22..32].to_vec()),
-        (6 | 1460 << 32, vec![0; 10])
-    );
+    let flags = if software { 6 | 8 } else { 6 };
+    assert_eq!(words[6], flags | 1460 << 32);
+    assert_eq!(words[22..32], [0; 10]);
     // Requests and frames against the application's count.
     assert_eq!([words[18], words[19]], [0, run.requests]);
     let count = |stream: usize| {
@@ -144,7 +148,21 @@ fn a_window_becomes_a_file_with_nothing_missing() {
     assert_eq!([0, 1, 6].map(count), [0, run.requests, 0]);
     // A round for each request.
     assert_eq!(count(2), run.requests);
-    assert!(count(4) >= 3);
+    let pairs = count(4);
+    assert_eq!(words[51], pairs);
+    if software {
+        assert_eq!(words[3], 0);
+        assert_eq!(pairs, 0);
+    } else {
+        assert!(pairs >= 3);
+        // The card's clock is the TSC here.
+        assert!(
+            words[3].abs_diff(words[2]) < words[2] / 10_000,
+            "{} {}",
+            words[2],
+            words[3]
+        );
+    }
     let mut at = 4096;
     for (i, section) in words[32..59].as_chunks::<3>().0.iter().enumerate() {
         assert_eq!(section[0], at, "section {i}");
@@ -181,7 +199,7 @@ fn the_window_needs_the_loaders_ready_success_and_file() {
         ("missing", "ready", "exit 0", false, false),
     ] {
         let script = format!("trap '{on_term}; exit 0' TERM\necho {ready}\nwhile :; do :; done");
-        let mut run = run_after(100, 400, name, card(), Some(&script));
+        let mut run = run_after(100, 400, name, Some(card()), Some(&script));
         let reached = std::time::Instant::now();
         run.shared.requests.store(1000, Relaxed);
         while !run.server.thread.is_finished() {
@@ -239,7 +257,7 @@ fn an_overrun_ring_ends_the_recording_and_not_the_owner() {
 #[test]
 fn no_file_without_a_window_a_clock_or_a_connections_positions() {
     // One request short of the 1000 that the recording waits for.
-    let stopped = run_after(0, 60, "stopped", card(), None);
+    let stopped = run_after(0, 60, "stopped", Some(card()), None);
     stopped.shared.requests.store(999, Relaxed);
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert_eq!(stopped.shared.wanted.load(Relaxed), 0);

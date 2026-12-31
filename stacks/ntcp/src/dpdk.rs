@@ -88,6 +88,9 @@ pub struct Started {
     /// Whether every attached queue leaves its segments' TCP checksums to
     /// the device.
     pub tx_checksum: bool,
+    /// Whether the recorder's frames carry timestamps from the card.
+    #[cfg(feature = "latency-record")]
+    pub hardware_stamps: bool,
     /// The mbufs of each queue's pool (PortConfig::mbufs_per_queue).
     pub mbufs_per_queue: u32,
     /// The arguments EAL was initialized with (eal_args), as the status
@@ -317,11 +320,14 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
     // (ENOTSUP), and the mlx5 PMD registers the mbuf timestamp field at
     // queue setup, which each queue's attach() looks up.
     port_config.rx_timestamps = config.residence;
-    // Arrival stamps can be measured with the recorder off. Residence
-    // requests its own timestamps and disables the fast path.
+    // Only a recording can fall back to poll time. Measuring stamps with
+    // the recorder off requires them, and residence requests its own.
     #[cfg(feature = "latency-record")]
-    {
-        port_config.arrival_stamps = config.arrival_stamps && !config.residence;
+    if config.arrival_stamps && !config.residence {
+        port_config.arrival_stamps = config.latency_record.is_none()
+            || eal
+                .supports_arrival_stamps(&device)
+                .map_err(|e| failed(format!("probe arrival stamps on DPDK port {device}"), e))?;
     }
     check_room(&port_config).map_err(|why| (libc::EINVAL, format!("DPDK port {device}: {why}")))?;
     let port = Port::start(eal, port_config.clone())
@@ -383,6 +389,8 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
             tcp_segmentation: port.tcp_segmentation(),
             rx_checksum: port.rx_checksum(),
             tx_checksum: port.tx_checksum(),
+            #[cfg(feature = "latency-record")]
+            hardware_stamps: port_config.rx_timestamps || port_config.arrival_stamps,
             mbufs_per_queue: port_config.mbufs_per_queue,
             eal_args: args,
             driver,
