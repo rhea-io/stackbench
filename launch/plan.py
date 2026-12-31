@@ -439,7 +439,7 @@ def _helper_cleanup_modules(payload):
 
 
 def _save_state(path, saved):
-    with open(path, "x") as state:
+    with open(path, "w") as state:
         json.dump(saved, state)
 
 
@@ -463,13 +463,6 @@ def _helper_save_hwtstamp(payload):
     saved = _hwtstamp(payload["interface"], probe=True)
     if saved is not None:
         _save_state(payload["state"], saved)
-        return
-    # A stale snapshot must never authorize the reader's SET, even when the probe was unsupported.
-    try:
-        os.lstat(payload["state"])
-    except FileNotFoundError:
-        return
-    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), payload["state"])
 
 
 def _helper_restore_hwtstamp(payload):
