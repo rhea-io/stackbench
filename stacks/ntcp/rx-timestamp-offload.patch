@@ -1,0 +1,14 @@
+--- a/lib/ethdev/rte_ethdev.c
++++ b/lib/ethdev/rte_ethdev.c
+@@ -1344,6 +1344,11 @@ rte_eth_dev_configure(uint16_t port_id, uint16_t nb_rx_q, uint16_t nb_tx_q,
+ 		return -EINVAL;
+ 	}
+ 
++	/* Plain ntcp diagnostic: require RX timestamps through both offload checks. */
++	struct rte_eth_conf requested = *dev_conf;
++	requested.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_TIMESTAMP;
++	dev_conf = &requested;
++
+ 	if (dev->dev_ops->dev_configure == NULL)
+ 		return -ENOTSUP;
+ 
