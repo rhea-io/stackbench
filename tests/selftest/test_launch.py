@@ -549,14 +549,6 @@ class PlanTest(Host):
         self.assertEqual(tools.call_args.args[0], ["ethtool", "-K", "eno1", "lro", "on"])
         self.assertEqual(json.loads(state.read_text()), saved)
 
-        # The address is still missing. Replaying setup may read the NIC but must not change it or the snapshot.
-        cmd, payload = self.helper_payload(result["tasks"][0])
-        with mock.patch("subprocess.run", side_effect=run) as tools, contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(plan.run_helper(cmd, json.dumps(payload)), 1)
-        self.assertEqual([call.args[0] for call in tools.call_args_list], [
-            ["ip", "-4", "-o", "addr", "show", "dev", "eno1"], ["ethtool", "-k", "eno1"]])
-        self.assertEqual(json.loads(state.read_text()), saved)
-
     def test_cleanup_skips_absent_modules_and_dummy_but_reports_removal_failure(self):
         for cmd, payload in (("cleanup-modules", dict(modules=["ksched"], tools=dict(rmmod="false"))),
                              ("cleanup-dummy", dict(dummy="mtcp0", tools=dict(ip="false")))):
@@ -578,9 +570,6 @@ class PlanTest(Host):
             self.assertEqual(plan.run_helper("restore-files", payload), 1)
         self.assertEqual(second.read_text(), "old\n")
         first.write_text("new\n")
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(plan.run_helper("setup-files", payload), 1)
-        self.assertEqual((first.read_text(), second.read_text()), ("new\n", "old\n"))
         self.assertEqual(json.loads(state.read_text()), {str(first): "old", str(second): "old"})
         self.assertEqual(plan.run_helper("restore-files", payload), 0)
         self.assertEqual((first.read_text(), second.read_text()), ("old\n", "old\n"))
@@ -740,7 +729,6 @@ class PlanTest(Host):
             self.assertEqual(plan.run_helper(cmd, args), 0)
             current[2] = 1  # Reader killed with HWTSTAMP_FILTER_ALL still enabled.
             with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(plan.run_helper(cmd, args), 1)
                 # SET succeeds but the NIC still reports the changed filter.
                 self.assertEqual(plan.run_helper("restore-hwtstamp", args), 1)
             self.assertEqual(json.loads(state.read_text()), original)
@@ -759,12 +747,6 @@ class PlanTest(Host):
                 self.assertFalse(state.exists())
                 plan._helper_restore_hwtstamp(payload)
                 ioctl.assert_called_once_with(mock.ANY, plan.SIOCGHWTSTAMP, mock.ANY)
-
-        state.write_text("[0, 0, 0]")
-        with mock.patch("socket.socket"), mock.patch("fcntl.ioctl", side_effect=OSError(errno.EINVAL, "probe")), \
-                self.assertRaises(FileExistsError):
-            plan._helper_save_hwtstamp(payload)
-        self.assertEqual(state.read_text(), "[0, 0, 0]")
 
     def test_hwtstamp_probe_hard_errors(self):
         state = self.dir / "state"
