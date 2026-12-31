@@ -697,6 +697,10 @@ def stop_until_a_rounds_end(short_by: int) -> Record:
                    [(0, 0, 0), (100 * us, 64, 0), (1292 * us, 0, 1)], [(164 * us, 1164 * us - short_by)])
 
 
+LINUX_UTC = (1_754_987_654_123_456_789, 1_754_987_655_123_456_803, 1_754_987_655_623_526_817)
+M_BYTES = 17 * 8
+
+
 def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0, irq_off: int = 0,
                reverse: bool = False, reuse: bool = False, first4: int = 900000000, reordered: bool = False,
                blocked: bool = False, drop: str = '', early_ack: bool = False, stop: tuple[int, int] | None = None,
@@ -918,7 +922,7 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     for begin, end in gaps:
         raw += words('W', tsc(0) + begin, tsc(0) + end)
     raw += words('M', mono(-100001), mono(50006), len(s)-len(seq)-reuse, *counts, *counts, len(pairs), len(pairs), missed, len(gaps),
-                 threshold)
+                 threshold, *LINUX_UTC)
     c = [0] * 8243
     c[:4] = [4321 | 7 << 32, 2117 | 80 << 32, mono(-100100), mono(50010)]
     c[4] = c[35] = len(pieces)
@@ -976,9 +980,30 @@ class TruthTest(Program):
         done, table, rows = run_program(self.program, record, 0, self.path)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(hashlib.sha256(table.read_bytes()).hexdigest(),
-                         "0a55c044a325218190b06a9daba165435dee79be8a58749c27d2249dbffc1a0c")
+                         "90f88edf27d1c6ef43cb70f35719524bd383f632f09c076d06090186a40a3a03")
         self.assertEqual(hashlib.sha256(rows.read_bytes()).hexdigest(),
                          "f3c753060d758698d3d1a8f1e464e52f64a3143dd3c72cf40adf3f8bcb2e2c08")
+
+    def test_utc_windows(self) -> None:
+        record = by_hand([60000], [140000], [(0, 0, 0), (100000, 1, 0), (180000, 0, 1)])
+        record.header['count_from'] += 12_346
+        ntcp_utc = (1_700_000_000_123_456_789, 1_700_000_000_123_469_135, 1_700_000_000_125_456_789)
+        names = ('active_start_unix_ns', 'counted_start_unix_ns', 'counted_end_unix_ns')
+        for source, raw, utc in [('ntcp', record.to_bytes(), ntcp_utc), ('linux', linux_file(), LINUX_UTC)]:
+            with self.subTest(source):
+                done, table, _ = run_program(self.program, raw, 0, self.path)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                with table.open() as f:
+                    rows = [row for row in csv.reader(f) if row[0].endswith('_unix_ns')]
+                self.assertCountEqual(rows, [[name, str(ns), '', ''] for name, ns in zip(names, utc)])
+            active, start, end = utc
+            for bad in [(0, start, end), (start + 1, start, end), (active, start, start), (active, start, start - 1)]:
+                with self.subTest(source, utc=bad):
+                    data = raw.replace(struct.pack('<3Q', *utc), struct.pack('<3Q', *bad))
+                    done, table, rows_path = run_program(self.program, data, 0, self.path)
+                    self.assertEqual(done.returncode, INVALID, done.stderr)
+                    self.assertIn('invalid UTC window', done.stderr)
+                    self.assertFalse(table.exists() or rows_path.exists())
 
     def test_arrivals_in_complete_bins(self) -> None:
         r = by_hand([1955000, 1956000, 1958000, 1985000, 1996000], [1998000 + i * 100 for i in range(5)],
@@ -1182,9 +1207,10 @@ class TruthTest(Program):
 
     def test_linux_stop_refusals(self) -> None:
         raw = linux_file(full_time=True, stop=(4, 14))
-        m = raw.index(struct.pack('<II', ord('M'), 14 * 8))
+        m = raw.index(struct.pack('<II', ord('M'), M_BYTES))
+        end = m + 8 + M_BYTES
         def marks(size: int) -> bytes:
-            return raw[:m+4] + struct.pack('<I', size) + raw[m+8:m+120][:size].ljust(size, b'\0') + raw[m+120:]
+            return raw[:m+4] + struct.pack('<I', size) + raw[m+8:end][:size].ljust(size, b'\0') + raw[end:]
         x = raw.index(struct.pack('<II', ord('X'), 4 * 64)) + 8
         t = (8 << 40) - 100090 * 20000
         s = raw.index(struct.pack('<Q', 12 * 20000 | 3 << 32 | 75 << 48))
@@ -1192,10 +1218,10 @@ class TruthTest(Program):
         r = raw.index(struct.pack('<Q', 38 * 20000 | send))
         def replace_word(at: int, value: int) -> bytes:
             return raw[:at] + struct.pack('<Q', value) + raw[at+8:]
-        for size in (0, 96, 104, 105, 111, 120):
+        for size in (0, 96, 104, 105, 111, 112, 120, 135, 144):
             with self.subTest(size=size):
                 self.check_linux_refused(marks(size))
-        for reason, data in [('M block', raw[:m+120] + raw[m:]), ('request count in M', replace_word(m + 24, (1 << 64) - 1)),
+        for reason, data in [('M block', raw[:end] + raw[m:]), ('request count in M', replace_word(m + 24, (1 << 64) - 1)),
                              *(('threshold', linux_file(threshold=n)) for n in (0, 1, 400000, (1 << 64) - 1)),
                              ('threshold', linux_file(stop=(4, 14), threshold=200001)),
                              ('threshold', linux_file(gaps=((0, 199999),))),
@@ -1246,8 +1272,9 @@ class TruthTest(Program):
         raw = linux_file()
         p = raw.index(struct.pack('<II', ord('P'), 24)) + 8
         before = struct.unpack_from('<Q', raw, p)[0]
-        m = raw.index(struct.pack('<II', ord('M'), 14 * 8))
-        c = m + 120 + 8
+        m = raw.index(struct.pack('<II', ord('M'), M_BYTES))
+        end = m + 8 + M_BYTES
+        c = end + 8
         ring = c + (51 + 7*32)*8
         damaged = bytearray(raw)
         t = raw.index(b'T\0\0\0' + struct.pack('<I', 24 * struct.unpack_from('<Q', raw, c + 32)[0]))
@@ -1272,7 +1299,7 @@ class TruthTest(Program):
             return raw[:offset] + bytes([raw[offset] ^ 1]) + raw[offset+1:]
         self.check_linux_refused(raw.replace(struct.pack('<QQ', 0x4508, 7), struct.pack('<QQ', 0x4508, 6)))
         self.check_linux_refused(flip(c + 27*8 + 4))  # no probes, even though there are no reschedule pieces
-        for reason, data in [('incomplete', raw[:-8]), ('incomplete', raw + b'x'), ('incomplete', raw[:m] + raw[m+120:]),
+        for reason, data in [('incomplete', raw[:-8]), ('incomplete', raw + b'x'), ('incomplete', raw[:m] + raw[end:]),
                              ('P block', raw[:p-4] + struct.pack('<I', 48) + bytes(24) + raw[p:]),
                              ('clock pair 0 is 11000 ns wide', raw[:p+16] + struct.pack('<Q', before + 22000) + raw[p+24:]),
                              ('incomplete W', flip(m+104)), ('TIMER 8/9', fewer(1 << 18)),

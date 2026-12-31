@@ -136,6 +136,9 @@ class Record:
             head += struct.pack("<3Q", *(len(section) + n for n in off))
         head = head.ljust(704, b"\0") + struct.pack("<IIQQQ", 7, 4321, *self.reading_times, h["count_from"])
         head += b"".join(struct.pack("<QQ", *row) for row in self.readings)
+        active = 1_700_000_000_123_456_789
+        head += struct.pack("<3Q", *(active + (h[k] - h["start"]) * 1_000_000_000 // h["tsc_hz"]
+                                    for k in ("start", "count_from", "end")))
         return head.ljust(4096, b"\0") + bytes(body)
 
 
