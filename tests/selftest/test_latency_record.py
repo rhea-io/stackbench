@@ -707,7 +707,7 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
                admission: str = 'full', gro: bool = True, reschedule: tuple[int, int] | None = None, res_count: int = 1,
                threshold: int = 200_000, gaps: tuple[tuple[int, int], ...] = (), clipped: bool = False,
                full_time: bool = False, freeing: tuple[int, int] | None = None, receive: str = '',
-               syn_words: int | None = None) -> bytes:
+               syn_words: int | None = None, mixed_edges: bool = False) -> bytes:
     # One unit = 10 us, 20,000 TSC cycles, 10,002 card ticks. The low words wrap during the file.
     def tsc(t: int) -> int:
         return (8 << 40) + 20000 * t
@@ -747,6 +747,8 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     def turn(fd: int, at: int, keep: bool = False) -> None:
         served[fd] += 24 if served[fd] else 27
         s.append(tsc(at) & 0xffffffff | fd << 32 | keep << 46 | served[fd] << 48)
+        if freeing and at == (12 if freeing[0] < 48 else 48):  # in A or G
+            x.extend([3, tsc(freeing[0]), 0, len(s), len(r), tsc(freeing[1]), 0, 0])
     def sent(fd: int, at: int, completed: int = 1, more: bool = False) -> None:
         r.append(tsc(at) & 0xffffffff | fd << 32 | completed << 46 | more << 61 | 3 << 62)
     def poll(at: int, events: int = 1) -> None:
@@ -781,12 +783,12 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
         syn(3)
         opened(3, -60)
     single(3, -40, 19)
+    if mixed_edges:  # move seven TIMER rounds here, one to the end
+        piece(-2, 1, 3 | rx | timer | 6 << 18 | 6 << 25)
     frame(3, 0)  # A
     piece(4, 10, 1 | rx)
     piece(-15, 10, 5)
     turn(3, 12)
-    if freeing:
-        x.extend([3, tsc(freeing[0]), 0, len(s), len(r), tsc(freeing[1]), 0, 0])
     if reordered:
         # C jumps over B, then B fills the gap. Both long entries give the same highest end.
         b = first[4] + seq[4]
@@ -804,7 +806,10 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
             frame(5, 19, octets=25 if keep_h else 24)  # one byte past H keeps its reply
     piece(23, 25, 1)  # an interrupt nested in the receive, already seeing the new F position
     begin = {'tail': 12, 'middle': 16}.get(receive, 20)
-    piece(begin, 30, 1 | rx | timer | 97 << 18 | 16 << 25)  # ten NET_RX and eight TIMER rounds, still one receive
+    if mixed_edges:
+        piece(begin, 30, 1 | rx | 90 << 18 | 9 << 25)  # ten NET_RX rounds alone
+    else:
+        piece(begin, 30, 1 | rx | timer | 97 << 18 | 16 << 25)  # ten NET_RX and eight TIMER rounds, still one receive
     piece(30, 31, 1 | timer)
     piece(33, 34, 3 | rx)
     piece(32, 36, 2)
@@ -885,6 +890,8 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
         if not blocked:
             r.pop()  # M.end is in the last turn, before its send
 
+    if mixed_edges:
+        piece(50005, 50008, 1 | rx | timer)
     # The card also took one pure ACK and optionally fd 6's SYN. GRO makes G and H one skb.
     packets = len(s) + 1 + (syn_words is not None)
     skbs = packets - gro
@@ -928,7 +935,7 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     c[4] = c[35] = len(pieces)
     c[26] = 4321
     c[27] = 1 << 32
-    c[36+1], c[36+3], c[36+9] = 7, 9, 4
+    c[36+1], c[36+3], c[36+9] = 7 - mixed_edges, 9, 4
     ring = 51 + 7 * 32
     c[ring] = c[ring+16] = len(f)
     c[ring+3] = skbs
@@ -980,7 +987,7 @@ class TruthTest(Program):
         done, table, rows = run_program(self.program, record, 0, self.path)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(hashlib.sha256(table.read_bytes()).hexdigest(),
-                         "90f88edf27d1c6ef43cb70f35719524bd383f632f09c076d06090186a40a3a03")
+                         "bd3146242e8b1391ce73b59956c29d97746c6542197cd09dab515bcd5c1d9ffb")
         self.assertEqual(hashlib.sha256(rows.read_bytes()).hexdigest(),
                          "f3c753060d758698d3d1a8f1e464e52f64a3143dd3c72cf40adf3f8bcb2e2c08")
 
@@ -1015,9 +1022,19 @@ class TruthTest(Program):
         r.conn_end[:2] = [[3, 1, 1000, 1048, 48, 48, 1048], r.conn_start[1]]
         names = ('check.arrival_variance_over_mean_10us', 'check.multi_request_frame_share')
         r.header['count_from'] += 1955000  # [3, 0, 0, 1] and a final 5 us excluded
-        table, _ = self.rows(r, 1)
+        # The fourth turn frees for 60 ns while the first three answers await the flush.
+        t = r.s[3][0] + 10
+        r.x.append([3, 0, t, r.header['place_end'], 4, 2, t + 60, 0, 0])
+        table, rows = self.rows(r, 1)
         self.assertEqual([table[k] for k in names], ['1.5', '0.25'])
-        r.header['count_from'] += 40000  # one answered request, no complete bins
+        checks = ('check.requests_over_several_frames', 'check.requests_sharing_a_frame',
+                  'check.requests_whose_answer_waited_after_its_write', 'check.answer_wait_freeing_ns_per_request')
+        self.assertEqual([table[k] for k in checks], ['1', '2', '4', '36'])  # 3 * 60 / 5
+        r.header['count_from'] += 2000  # omit the two that share a frame
+        table, same = self.rows(r, 1)
+        self.assertEqual(same, rows)
+        self.assertEqual([table[k] for k in checks], ['0', '0', '2', '20'])  # 1 * 60 / 3
+        r.header['count_from'] += 38000  # one answered request, no complete bins
         table, _ = self.rows(r, 1)
         self.assertEqual([table[k] for k in names], ['not_recorded', 'not_recorded'])
 
@@ -1049,6 +1066,10 @@ class TruthTest(Program):
         # Exclude the GRO follower, include the last arrival whose answer falls outside the window.
         self.assertAlmostEqual(float(values['check.arrival_variance_over_mean_10us'][0]), 1 - 1000 / 50007, places=11)
         self.assertEqual(values['check.multi_request_frame_share'], ['0', '', ''])
+        # The raw IRQ includes 23..25 even though the nested interrupt gets that time in the split.
+        self.assertEqual(values['check.mixed_net_rx_pieces'], ['1', '', ''])
+        self.assertEqual(values['check.mixed_net_rx_ns'], ['100000', '', ''])
+        self.assertEqual(values['check.answer_wait_freeing_ns_per_request'], ['0', '', ''])
         self.assertEqual(values['check.answers_held'][0], '1')
         self.assertEqual(values['kernel.TCPAutoCorking'][0], '1')
         self.assertEqual(values['check.data_frames'][0], '1005')
@@ -1076,6 +1097,13 @@ class TruthTest(Program):
         for col in range(3):
             self.assertAlmostEqual(sum(float(values['share.' + p][col]) for p in ('execution', 'queueing', 'preemption', 'sync')),
                                    1.0, places=5)
+
+        # Only [-1, 1) of the softirq and [50005, 50006) of the IRQ lie in the count.
+        edges, after = self.rows(linux_file(mixed_edges=True, freeing=(49, 50)), 0)
+        self.assertEqual((edges['check.mixed_net_rx_pieces'], edges['check.mixed_net_rx_ns']), ('2', '30000'))
+        # C's answer waits through G's 10 us of freeing. That time stays in C's batching share.
+        self.assertAlmostEqual(float(edges['check.answer_wait_freeing_ns_per_request']), 10000 / 999)
+        self.assertEqual(after[3]['queueing.batching.answer_waits'], data[3]['queueing.batching.answer_waits'])
 
     def test_linux_admission(self) -> None:
         # With distinct frames both G and H have rows. A second positive send before NET_RX at 62
@@ -1558,8 +1586,13 @@ class TruthTest(Program):
         self.assertEqual(same, rows)
         self.assertEqual((early["requests"], early["check.requests_before_count_from"]), (str(len(rows)), "0"))
         self.assertNotEqual(early["p99_ns"], late["p99_ns"])
+        scoped = {"check.requests_that_arrived_during_a_round", "check.requests_with_octets_missing_in_front",
+                  "check.requests_whose_answer_waited_after_its_write"}
         self.assertEqual({k for k in early if k.startswith("check.") and early[k] != late[k]},
-                         {"check.requests_before_count_from", "check.arrival_variance_over_mean_10us"})
+                         {"check.requests_before_count_from", "check.arrival_variance_over_mean_10us"} | scoped)
+        for name in scoped:
+            self.assertLess(int(late[name]), int(early[name]), name)
+        self.assertEqual(late["check.requests_with_octets_missing_in_front"], "0")
 
     def test_an_octet_without_an_entry_costs_its_request_only(self) -> None:
         server = Server(lost_frame())
