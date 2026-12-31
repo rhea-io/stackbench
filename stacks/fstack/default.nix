@@ -7,6 +7,7 @@ let
     , profiling ? false
     , sanitizer ? ""
     , fixed ? false
+    , ethdev_record ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "F-Stack: unsupported build_type";
@@ -26,7 +27,7 @@ let
         '';
         dpdk = (libs.makeDPDK {
           version = "26.03";
-          inherit build_type compiler profiling sanitizer;
+          inherit build_type compiler profiling sanitizer ethdev_record;
           dpdk_option = "-Denable_driver_sdk=true";
         }).overrideAttrs (old: {
           # Native ff_dpdk_if.c unconditionally includes and calls the bonding PMD.
@@ -67,7 +68,9 @@ let
           # MK_SSP=no: no mk/kern.mk -fstack-protector, as the build rule has hardening off
           # (deps/libs/native's wrapper hook fails a compile with it).
           make -C lib -j "$NIX_BUILD_CORES" libfstack.a CC=${compiler} MK_SSP=no \
-            ${pkgs.lib.optionalString (compiler == "gcc") ''
+            ${pkgs.lib.optionalString ethdev_record ''
+              --eval='ff_dpdk_if.o: HOST_CFLAGS += -DSTACKBENCH_ETHDEV_RECORD' \
+            ''}${pkgs.lib.optionalString (compiler == "gcc") ''
               --eval='ff_ini_parser.o: HOST_CFLAGS += -Wno-error=stringop-truncation' \
               --eval='tcp_output.o: CFLAGS += -Wno-error=uninitialized' \
               --eval='rack.o: CFLAGS += -Wno-error=uninitialized' \
