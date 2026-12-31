@@ -1694,7 +1694,18 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
 #if defined(SOCKET_MUX_USE_COMPLETION)
         int nev = sloop.wait(events, 1);
 #else
+#ifdef STACKBENCH_ETHDEV_RECORD
+        sb_record_wait_begin();
+#endif
+#line 1536
         RECORD_WINDOW(sloop.connections, transactions); int nev = sloop.wait(events, ready.empty() ? 1 : 0);
+#ifdef STACKBENCH_ETHDEV_RECORD
+        sb_record_wait_end(nev > 0 || !ready.empty());
+#endif
+#endif
+#if defined(SOCKET_MUX_USE_COMPLETION)
+#line 1675
+#else
 #line 1533
 #endif
         if (nev < 0) {

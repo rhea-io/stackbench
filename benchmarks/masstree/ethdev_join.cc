@@ -4,17 +4,20 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <err.h>
 #include <fcntl.h>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <map>
+#include <string>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
-#include <vector>
 
 using std::cout;
 
@@ -22,118 +25,219 @@ static uint64_t endpoint(uint32_t address, uint16_t port) {
     return (uint64_t(address) << 16) | port;
 }
 
-static uint64_t wire_endpoint(uint32_t address, uint16_t port) {
-    return endpoint(ntohl(address), ntohs(port));
-}
+struct Record {
+    uint64_t word, tag, next, tsc;
+    uint8_t kind() const { return tag; }
+    uint16_t fd() const { return tag >> 8; }
+    uint16_t frames() const { return tag >> 8; }
+    bool burst() const { return kind() == SB_RX || kind() == SB_TX; }
+    bool first() const { return burst() && (tag & SB_FIRST); }
+    bool timed() const { return burst() || (kind() >= SB_PASS && kind() <= SB_RESUME); }
+};
 
-static bool is_frame(const sb_event& e) {
-    return e.kind == SB_RX || e.kind == SB_TX;
-}
+struct Trace {
+    const sb_header& h;
+    const uint64_t* words;
 
-struct Prefix { uint64_t pass = 0, turn = 0; };
-struct Frame { const sb_event* event; Prefix before; };
-
-// Only adapter passes and uninterrupted application turns are timed.
-// WRITE and untimed REQUEST timestamps need not follow the order of the file.
-struct Timeline {
-    Prefix done;
-    uint64_t first = UINT64_MAX, last_tsc = 0;
-
-    Prefix replay(const sb_event* events, uint64_t i, uint64_t count) {
-        const auto& e = events[i];
-        if (!is_frame(e) && e.kind != SB_PASS && !(e.kind == SB_REQUEST && (e.flags & 1)))
-            return done;
-        if (e.tsc < last_tsc)
-            errx(1, "reversed timeline at index %lu", i);
-        Prefix at = done;
-        if (is_frame(e)) {
-            // A PASS can cover just a suffix of a consecutive run of frames.
-            if (!i || !is_frame(events[i - 1])) {
-                uint64_t j = i + 1;
-                while (j < count && is_frame(events[j]))
-                    ++j;
-                if (j < count && events[j].kind == SB_PASS) {
-                    first = events[j].app.end;
-                    if (first < i || first >= j)
-                        errx(1, "invalid pass start at index %lu", j);
-                }
-            }
-            if (i >= first)
-                at.pass += e.tsc - events[first].tsc;
-        } else if (e.kind == SB_PASS) {
-            if (first >= i)
-                errx(1, "pass without frames at index %lu", i);
-            done.pass += e.tsc - events[first].tsc;
-            first = UINT64_MAX;
-        } else {
-            if (e.app.turn_ticks > e.tsc - last_tsc)
-                errx(1, "invalid timed turn at index %lu", i);
-            done.turn += e.app.turn_ticks;
-        }
-        last_tsc = e.tsc;
-        return at;
+    Record at(uint64_t i) const {
+        Record e{i, words[i], i + 1, words[i] >> 8};
+        if (e.burst()) {
+            if (!e.frames())
+                errx(1, "empty burst at word %lu", i);
+            e.next += 1 + (e.kind() == SB_RX ? 3 : 2) * e.frames();
+        } else if (e.kind() == SB_OPEN)
+            ++e.next;
+        else if (!e.kind() || e.kind() > SB_SKIP
+                 || ((e.kind() == SB_READ || e.kind() == SB_WRITE) && !(e.tag >> 24)))
+            errx(1, "invalid record at word %lu", i);
+        if (e.next > h.count || (i < h.first && h.first < e.next) || (i < h.last && h.last < e.next))
+            errx(1, "incomplete record at word %lu", i);
+        if (e.burst())
+            e.tsc = words[i + 1];
+        return e;
     }
 };
 
-struct Results {
-    const sb_header& h;
-    const sb_event* events;
-    uint64_t counted = 0, assigned = 0, unassigned = 0;
-    uint64_t valid = 0, missing = 0, invalid = 0, passes = 0, timed_turns = 0;
-    long double card_rx = 0, rx_read = 0, read_write = 0, write_tx = 0;
-    long double pass = 0, own = 0, other = 0, residual = 0;
+// Mark words retain the low 56 bits. A recording spans far less than half a wrap.
+static uint64_t ticks(uint64_t from, const Record& to) {
+    uint64_t dt = (to.tsc - from) & (UINT64_MAX >> 8);
+    if (dt >= (UINT64_C(1) << 55))
+        errx(1, "reversed timeline at word %lu", to.word);
+    return dt;
+}
 
-    void reason_row(const sb_event& req, const char* row, const char* reason) const {
-        cout << row << ',' << &req - events << ',' << req.app.fd << ',' << reason
-             << ",,,,,,,,,,,,," ",,,,,,,,,,\n";
+struct Prefix { uint64_t pass = 0, app = 0, unassigned = 0, quiet = 0; };
+struct Bounds { uint64_t left, right, quiet; };
+struct Batch { uint64_t begin = 0, end = 0, turns = 0; };
+
+struct Timeline {
+    const Trace& trace;
+    Prefix now{};
+    Batch batch{};
+    uint64_t last = 0;
+    bool started = false, service = false, open = false, quiet = false, bounded = false;
+    Bounds bounds{};
+
+    // Look ahead once per outer batch. Nested passes suspend application work.
+    // Empty or unfinished batches contribute no marked application interval.
+    Batch measure(const Record& start) const {
+        Batch b{now.app, now.app, 0};
+        uint64_t from = start.tsc;
+        for (uint64_t i = start.next; i < trace.h.count;) {
+            auto e = trace.at(i);
+            i = e.next;
+            if (e.kind() == SB_REQUEST)
+                ++b.turns;
+            else if (e.kind() == SB_PASS)
+                from = e.tsc;
+            else if (e.first() || e.kind() == SB_END || e.kind() == SB_QUIET) {
+                b.end += ticks(from, e);
+                if (!e.first())
+                    return b;
+            }
+        }
+        return {};
     }
 
-    void reject(const sb_event& req, const char* reason) {
+    Prefix until(const Record& e) const {
+        Prefix p = now;
+        uint64_t dt = started ? ticks(last, e) : 0;
+        if (service)
+            p.pass += dt;
+        else if (batch.turns)
+            p.app += dt;
+        else {
+            p.unassigned += dt;
+            if (quiet)
+                p.quiet += dt;
+        }
+        return p;
+    }
+
+    void clock(const Record& e) {
+        now = until(e);
+        last = e.tsc;
+        started = true;
+        bounded = false;
+        quiet = e.kind() == SB_QUIET;
+        if (e.first()) {
+            if (service)
+                errx(1, "overlapping passes at word %lu", e.word);
+            service = true;
+        } else if (e.kind() == SB_PASS || e.kind() == SB_RESUME) {
+            if (service != (e.kind() == SB_PASS))
+                errx(1, "invalid pass at word %lu", e.word);
+            service = false;
+            if (!open)
+                batch = measure(e);
+            open = true;
+        } else if (e.kind() == SB_END || quiet) {
+            if (service)
+                errx(1, "unfinished pass at word %lu", e.word);
+            batch = {};
+            open = false;
+        }
+    }
+
+    // All WRITEs between adjacent host clocks share the same residual bounds.
+    Bounds write(const Record& write) {
+        if (!bounded) {
+            for (uint64_t i = write.next; i < trace.h.count;) {
+                auto e = trace.at(i);
+                i = e.next;
+                if (e.timed()) {
+                    auto right = until(e);
+                    bounds = {now.unassigned, right.unassigned, right.quiet};
+                    bounded = true;
+                    break;
+                }
+            }
+        }
+        if (!bounded)
+            errx(1, "missing TX clock after WRITE at word %lu", write.word);
+        return bounds;
+    }
+};
+
+struct Stamp { uint64_t raw; bool valid; };
+struct Frame { uint64_t word, tsc; Stamp stamp; Prefix at; };
+struct Request { Record event; uint64_t reply; Frame rx; Batch batch; };
+
+static constexpr std::string_view columns =
+    "row,event,fd,reason,start_ns,stop_ns,counted,assigned,unassigned,card_clock,"
+    "valid_stamps,missing_stamps,invalid_stamps,mean_card_to_rx_ns,mean_rx_to_tx_ns,"
+    "empty_rx,empty_tx,rx_acks,tx_acks,words,bytes,active_words,active_bytes,"
+    "rx_bursts,tx_bursts,rx_frames,tx_frames,opens,closes,reads,writes,passes,ends,quiets,resumes,skips,"
+    "mark_clocks,unlogged_rx,hot_clocks,estimated_turns,mean_pass_us,mean_estimated_own_turn_us,"
+    "mean_estimated_other_turn_us,mean_unassigned_us,mean_unassigned_before_write_us,"
+    "mean_unassigned_after_write_us,mean_unassigned_write_ambiguous_us,mean_awaiting_tx_quiet_us";
+
+struct Results {
+    const sb_header& h;
+    uint64_t counts[SB_SKIP + 1]{}, rx_frames = 0, tx_frames = 0;
+    uint64_t assigned = 0, unassigned = 0, estimated = 0, valid = 0, missing = 0, invalid = 0;
+    long double card_rx = 0, rx_tx = 0, pass = 0, own = 0, other = 0, residual = 0;
+    long double before = 0, after = 0, ambiguous = 0, quiet = 0;
+
+    void reason_row(const Record& req, const char* row, const char* reason) const {
+        static const std::string blanks(std::count(columns.begin(), columns.end(), ',') - 3, ',');
+        cout << row << ',' << req.word << ',' << req.fd() << ',' << reason << blanks << '\n';
+    }
+
+    void reject(const Record& req, const char* reason) {
         ++unassigned;
         reason_row(req, "unassigned", reason);
     }
 
-    void record(const sb_event& req, const Frame& arrival, uint64_t read, uint64_t write, const Frame& sent) {
-        const auto& rx = *arrival.event;
-        uint64_t tx = sent.event->tsc;
-        if (!rx.tsc || !read || !write || !tx)
-            return reject(req, "missing_tsc");
-        if (rx.tsc > read || read > write || write > tx)
-            return reject(req, "reversed_timestamps");
-        uint64_t elapsed = tx - rx.tsc;
-        uint64_t adapter = sent.before.pass - arrival.before.pass;
-        uint64_t turns = sent.before.turn - arrival.before.turn;
-        uint64_t mine = (req.flags & 1) ? req.app.turn_ticks : 0;
-        if (adapter > elapsed || turns > elapsed - adapter || mine > turns)
-            return reject(req, "inconsistent_elapsed_time");
+    void record(const Request& req, const Bounds& write, const Frame& tx) {
+        const auto& rx = req.rx;
+        if (!rx.tsc || !tx.tsc)
+            return reject(req.event, "missing_tsc");
+        if (rx.tsc > tx.tsc)
+            return reject(req.event, "reversed_timestamps");
+        uint64_t elapsed = tx.tsc - rx.tsc;
+        uint64_t adapter = tx.at.pass - rx.at.pass;
+        uint64_t app = tx.at.app - rx.at.app;
+        uint64_t rest = tx.at.unassigned - rx.at.unassigned;
+        if (adapter + app + rest != elapsed || write.left < rx.at.unassigned || write.right > tx.at.unassigned)
+            return reject(req.event, "inconsistent_elapsed_time");
+        long double mine = 0;
+        if (req.batch.turns) {
+            // Prefixes clip both ends, including a TX inside a nested send.
+            uint64_t overlap = std::min(req.batch.end, tx.at.app) - std::max(req.batch.begin, rx.at.app);
+            mine = static_cast<long double>(overlap) / req.batch.turns;
+            ++estimated;
+        } else
+            reason_row(req.event, "turn_unassigned", "untimed_turn");
+        ++assigned;
+        rx_tx += elapsed;
         pass += adapter;
         own += mine;
-        other += turns - mine;
-        residual += elapsed - adapter - turns;
-        ++assigned;
-        timed_turns += req.flags & 1;
-        rx_read += read - rx.tsc;
-        read_write += write - read;
-        write_tx += tx - write;
+        other += app - mine;
+        residual += rest;
+        before += write.left - rx.at.unassigned;
+        ambiguous += write.right - write.left;
+        after += tx.at.unassigned - write.right;
+        quiet += tx.at.quiet - write.quiet;
         if (!h.tsc0)
             return;
-        if (!rx.frame.stamp) {
+        if (!rx.stamp.valid) {
             ++missing;
-            return reason_row(req, "card_unassigned", "missing_rx_stamp");
+            return reason_row(req.event, "card_unassigned", "missing_rx_stamp");
         }
         // A frame needed by the first counted request may precede the first anchor.
         long double lag = (static_cast<long double>(rx.tsc) - h.tsc0)
-            - (static_cast<long double>(rx.frame.stamp) - h.card0)
+            - (static_cast<long double>(rx.stamp.raw) - h.card0)
                 * (h.tsc1 - h.tsc0) / (h.card1 - h.card0);
         if (lag < 0) {
             ++invalid;
-            return reason_row(req, "card_unassigned", "stamp_after_rx");
+            return reason_row(req.event, "card_unassigned", "stamp_after_rx");
         }
         ++valid;
         card_rx += lag;
     }
 
-    void mean(long double ticks, uint64_t n, long double units = 1e9L) const {
+    void mean(long double ticks, uint64_t n, long double units = 1e6L) const {
         cout << ',';
         if (n)
             cout << ticks * units / h.hz / n;
@@ -142,21 +246,31 @@ struct Results {
     }
 
     void summary() const {
-        if (assigned + unassigned != counted)
+        if (assigned + unassigned != counts[SB_REQUEST])
             errx(1, "incomplete request accounting");
-        cout << "summary,,,," << h.start_ns << ',' << h.stop_ns << ',' << counted << ','
+        cout << "summary,,,," << h.start_ns << ',' << h.stop_ns << ',' << counts[SB_REQUEST] << ','
              << assigned << ',' << unassigned << ',' << (h.tsc0 ? "present" : "absent")
              << ',' << valid << ',' << missing << ',' << invalid << std::fixed << std::setprecision(3);
-        mean(card_rx, valid);
-        mean(rx_read, assigned);
-        mean(read_write, assigned);
-        mean(write_tx, assigned);
+        mean(card_rx, valid, 1e9L);
+        mean(rx_tx, assigned, 1e9L);
+        uint64_t active = h.last - h.first;
         cout << ',' << h.empty_rx << ',' << h.empty_tx << ',' << h.rx_acks << ',' << h.tx_acks
-             << ',' << passes << ',' << timed_turns;
-        mean(pass, assigned, 1e6L);
-        mean(own, timed_turns, 1e6L);
-        mean(other, assigned, 1e6L);
-        mean(residual, assigned, 1e6L);
+             << ',' << h.count << ',' << 8 * h.count << ',' << active << ',' << 8 * active
+             << ',' << counts[SB_RX] << ',' << counts[SB_TX] << ',' << rx_frames << ',' << tx_frames;
+        for (int kind = SB_OPEN; kind <= SB_SKIP; ++kind)
+            if (kind != SB_REQUEST)
+                cout << ',' << counts[kind];
+        uint64_t marks = counts[SB_PASS] + counts[SB_END] + counts[SB_QUIET] + counts[SB_RESUME];
+        cout << ',' << marks << ',' << h.unlogged_rx << ',' << marks + counts[SB_RX] + counts[SB_TX] + h.unlogged_rx
+             << ',' << estimated;
+        mean(pass, assigned);
+        mean(own, estimated);
+        mean(other, assigned);
+        mean(residual, assigned);
+        mean(before, assigned);
+        mean(after, assigned);
+        mean(ambiguous, assigned);
+        mean(quiet, assigned);
         cout << '\n' << std::flush;
         if (!cout)
             errx(1, "cannot write CSV");
@@ -166,83 +280,105 @@ struct Results {
 struct Sequence {
     bool syn = false;
     uint32_t base = 0;
-    uint64_t tsc = 0, bytes = 0, delivered = 0, previous = 0;
-    struct Stamp { uint64_t begin, card; };
-    std::vector<Stamp> burst;
-    struct Range { uint64_t end; const char* reason; };
-    std::multimap<uint64_t, Range> uncertain;
+    uint64_t high = 0, bytes = 0, retired = 0, tsc = 0, delivered = 0, previous = 0;
+    // Disjoint fragments above the contiguous prefix, plus the current burst
+    // during inspection so identical copies can be distinguished from retries.
+    struct Piece { uint64_t end, tsc; Stamp stamp; };
+    std::map<uint64_t, Piece> pieces;
+    std::map<uint64_t, uint64_t> uncertain;
 
-    // Unwrap around the high-water mark. Only a new suffix advances the stream.
-    int64_t offset(const sb_event& e, uint64_t high) const {
-        return int32_t(ntohl(e.frame.seq) + bool(e.flags & 0x02) - base - uint32_t(high));
+    void rewind() {
+        pieces.clear();
+        high = bytes = retired = tsc = 0;
     }
 
-    uint64_t advance(const sb_event& e, uint64_t high) const {
-        return std::max<int64_t>(0, offset(e, high) + e.length);
+    void overlap(uint64_t begin, uint64_t end) {
+        // A repeat cannot change bytes already returned by read.
+        begin = std::max(begin, delivered);
+        if (begin >= end)
+            return;
+        // Retain the union of ambiguous bytes, even after repeated retries.
+        auto it = uncertain.lower_bound(begin);
+        if (it != uncertain.begin() && std::prev(it)->second >= begin)
+            --it;
+        while (it != uncertain.end() && it->first <= end) {
+            begin = std::min(begin, it->first);
+            end = std::max(end, it->second);
+            it = uncertain.erase(it);
+        }
+        uncertain.emplace_hint(it, begin, end);
     }
 
-    const char* check(const sb_event& e) {
-        bool rx = e.kind == SB_RX;
-        if (e.flags & 0x02) {
-            if (syn || bool(e.flags & 0x10) == rx)
+    const char* accept(const sb_frame& f, const Frame& frame, bool rx, bool inspect) {
+        if (inspect && (f.flags & 0x02)) {
+            if (syn || bool(f.flags & 0x10) == rx)
                 return rx ? "ambiguous_syn" : "ambiguous_syn_ack";
             syn = true;
-            base = ntohl(e.frame.seq) + 1;
+            base = ntohl(f.seq) + 1;
         }
         if (!syn)
             return rx ? "missing_syn" : "missing_syn_ack";
-        if (e.tsc < tsc)
+        if (frame.tsc < tsc)
             return rx ? "rx_time_reversal" : "tx_time_reversal";
-        if (e.tsc != tsc)
-            burst.clear();
-        tsc = e.tsc;
-        int64_t delta = offset(e, bytes);
-        if (delta == INT32_MIN || (delta < 0 && uint64_t(-delta) > bytes))
+        // Unwrap around the high-water mark, even while a gap holds up delivery.
+        int64_t delta = int32_t(ntohl(f.seq) + bool(f.flags & 0x02) - base - uint32_t(high));
+        if (delta == INT32_MIN || (delta < 0 && uint64_t(-delta) > high))
             return rx ? "unalignable_rx" : "unalignable_tx";
-        uint64_t begin = bytes + delta, end = begin + e.length;
-        if (begin > bytes)
-            uncertain.emplace(bytes, Range{begin, rx ? "rx_hole" : "tx_hole"});
-        if (begin < bytes) {
-            // A repeat cannot change bytes already returned by read. For the rest,
-            // compare against the original card stamps in this same host burst.
-            uint64_t lo = std::max(begin, delivered), hi = std::min(end, bytes);
-            const char* why = rx ? "rx_retry_or_overlap" : "tx_retry_or_overlap";
-            for (auto it = burst.rbegin(); it != burst.rend() && lo < hi; ++it) {
-                if (it->begin >= hi)
-                    continue;
-                if (it->card != e.frame.stamp)
-                    uncertain.emplace(std::max(lo, it->begin), Range{hi, why});
-                hi = it->begin;
-            }
-            if (lo < hi)
-                uncertain.emplace(lo, Range{hi, why});
+        uint64_t begin = high + delta, end = begin + f.length;
+        high = std::max(high, end);
+        if (frame.tsc != tsc || !inspect) {
+            retired = bytes;
+            pieces.erase(pieces.begin(), pieces.lower_bound(retired));
+            tsc = frame.tsc;
         }
-        if (end > bytes) {
-            if (burst.empty() || burst.back().card != e.frame.stamp)
-                burst.push_back({std::max(bytes, begin), e.frame.stamp});
+        if (!inspect && begin == bytes && pieces.empty()) {
             bytes = end;
+            return nullptr;
         }
+        if (begin < retired) {
+            if (inspect)
+                overlap(begin, std::min(end, retired));
+            begin = retired;
+        }
+        auto it = pieces.lower_bound(begin);
+        if (it != pieces.begin() && std::prev(it)->second.end > begin)
+            --it;
+        while (begin < end) {
+            if (it == pieces.end() || it->first > begin) {
+                uint64_t stop = it == pieces.end() ? end : std::min(end, it->first);
+                pieces.emplace_hint(it, begin, Piece{stop, frame.tsc, frame.stamp});
+                begin = stop;
+            } else {
+                const auto& p = it->second;
+                if (inspect && (p.tsc != frame.tsc || p.stamp.valid != frame.stamp.valid
+                                || (p.stamp.valid && p.stamp.raw != frame.stamp.raw)))
+                    overlap(begin, std::min(end, p.end));
+                begin = p.end;
+                ++it;
+            }
+        }
+        // The filling burst times the whole newly contiguous prefix.
+        for (it = pieces.lower_bound(bytes); it != pieces.end() && it->first == bytes; ++it)
+            bytes = it->second.end;
         return nullptr;
     }
 
-    // Replay in request order. A retry may touch any byte, including an interior byte.
-    const char* issue(uint64_t end) {
-        while (!uncertain.empty() && uncertain.begin()->second.end <= previous)
+    bool ambiguous(uint64_t end) {
+        while (!uncertain.empty() && uncertain.begin()->second <= previous)
             uncertain.erase(uncertain.begin());
         previous = end;
-        auto it = uncertain.begin();
-        return it != uncertain.end() && it->first < end ? it->second.reason : nullptr;
+        return !uncertain.empty() && uncertain.begin()->first < end;
     }
 };
 
-// Stream ends are exclusive. Keep the covering entry for other requests in the same span.
+// Ends are exclusive. Several requests can share the same covering span.
 template <typename Point>
 struct Stream {
     struct Span { uint64_t end; Point point; };
     std::deque<Span> spans;
     uint64_t end = 0;
 
-    void add(Point point, uint64_t size, uint64_t first) {
+    void add(uint64_t size, uint64_t first, const Point& point) {
         if (size > UINT64_MAX - end)
             errx(1, "stream offset overflow");
         end += size;
@@ -258,148 +394,159 @@ struct Stream {
 };
 
 struct Flow {
-    uint64_t server = 0;
+    uint16_t server = 0;
     bool opened = false;
     const char* error = nullptr;
     Sequence inbound, outbound;
-    uint64_t last_request = 0, last_reply = 0, written = 0;
-    uint64_t first_request = 0;
-
-    // Validate the entire flow before assigning anything, including late retransmissions.
-    const char* inspect(const sb_event& e, bool counted) {
-        if (is_frame(e)) {
-            bool rx = e.kind == SB_RX;
-            uint64_t local = rx ? wire_endpoint(e.frame.dst, e.dport) : wire_endpoint(e.frame.src, e.sport);
-            if (server && server != local)
-                return "ambiguous_server";
-            server = local;
-            return (rx ? inbound : outbound).check(e);
-        }
-        if (e.kind == SB_OPEN) {
-            if (opened)
-                return "ambiguous_peer_reuse";
-            opened = true;
-            if (!inbound.syn || !outbound.syn)
-                return inbound.syn ? "missing_syn_ack" : "missing_syn";
-            if (e.dport && e.dport != uint16_t(server))
-                return "server_port_mismatch";
-        } else if (e.kind == SB_READ || e.kind == SB_WRITE) {
-            auto& total = e.kind == SB_READ ? inbound.delivered : written;
-            if (e.app.end > UINT64_MAX - total)
-                errx(1, "stream offset overflow");
-            total += e.app.end;
-        } else if (e.kind == SB_REQUEST) {
-            if (e.app.end <= last_request)
-                return "ambiguous_request_end";
-            last_request = e.app.end;
-            if (counted && !first_request)
-                first_request = e.app.end;
-            if (e.app.reply != UINT64_MAX) {
-                if (e.app.reply <= last_reply)
-                    return "ambiguous_reply_end";
-                last_reply = e.app.reply;
-            }
-        }
-        return nullptr;
-    }
-
-    Stream<Frame> rx, tx;
-    Stream<uint64_t> reads, writes;
-    struct Request { const sb_event* req; Frame rx; uint64_t read; };
+    uint64_t request = 0, reply = 0, first_request = 0, written = 0, tx_end = 0, tx_high = 0;
+    Stream<Frame> rx;
+    Stream<uint64_t> reads;
+    Stream<Bounds> writes;
     std::deque<Request> pending;
 
-    void join(const sb_event& e, bool counted, Prefix before, Results& results) {
-        if (e.kind == SB_RX)
-            return rx.add({&e, before}, inbound.advance(e, rx.end), first_request);
-        if (e.kind == SB_READ)
-            return reads.add(e.tsc, e.app.end, first_request);
-        if (e.kind == SB_REQUEST) {
-            auto rx_issue = inbound.issue(e.app.end);
-            auto tx_issue = e.app.reply == UINT64_MAX ? nullptr : outbound.issue(e.app.reply);
-            if (!counted)
-                return;
-            auto frame = rx.at(e.app.end);
-            auto read = reads.at(e.app.end);
-            if (e.app.reply == UINT64_MAX)
-                return results.reject(e, "incomplete_reply");
-            if (rx_issue || tx_issue)
-                return results.reject(e, rx_issue ? rx_issue : tx_issue);
-            if (!frame || !read)
-                return results.reject(e, frame ? "missing_read" : "missing_rx");
-            if (e.app.reply > written || e.app.reply > outbound.bytes)
-                return results.reject(e, e.app.reply > written ? "missing_write_at_end" : "missing_tx_at_end");
-            if (e.app.reply <= writes.end || e.app.reply <= tx.end)
-                return results.reject(e, "reply_before_request");
-            pending.push_back({&e, *frame, *read});
+    void rewind() {
+        tx_end = outbound.bytes;
+        tx_high = outbound.high;
+        inbound.rewind();
+        outbound.rewind();
+        request = 0;
+    }
+
+    void frame(const sb_frame& f, const Frame& point, bool incoming, bool inspect, Results& results) {
+        if (inspect && server && server != f.local_port) {
+            error = "ambiguous_server";
             return;
         }
-        // An inline TX may be appended before the WRITE recording that call's entry TSC.
-        uint64_t target = pending.empty() ? 0 : pending.front().req->app.reply;
-        if (e.kind == SB_WRITE)
-            writes.add(e.tsc, e.app.end, target);
-        else if (e.kind == SB_TX)
-            tx.add({&e, before}, outbound.advance(e, tx.end), target);
-        else
+        server = f.local_port;
+        auto& seq = incoming ? inbound : outbound;
+        error = seq.accept(f, point, incoming, inspect);
+        if (inspect || error)
             return;
-        while (!pending.empty()) {
-            auto p = pending.front();
-            uint64_t end = p.req->app.reply;
-            auto write = writes.at(end);
-            auto frame = tx.at(end);
-            if (!write || !frame)
-                break;
-            results.record(*p.req, p.rx, p.read, *write, *frame);
+        if (incoming)
+            return rx.add(seq.bytes - rx.end, first_request, point);
+        while (!pending.empty() && pending.front().reply <= seq.bytes) {
+            const auto& p = pending.front();
+            if (auto write = writes.at(p.reply))
+                results.record(p, *write, point);
+            else
+                results.reject(p.event, "reversed_timestamps");
             pending.pop_front();
         }
     }
+
+    // Validate the entire lifetime before assigning anything, including late retries.
+    void inspect(const Record& e, bool counted) {
+        if (e.kind() == SB_OPEN) {
+            if (opened)
+                error = "ambiguous_peer_reuse";
+            else if (!inbound.syn || !outbound.syn)
+                error = inbound.syn ? "missing_syn_ack" : "missing_syn";
+            opened = true;
+        } else if (e.kind() == SB_READ || e.kind() == SB_WRITE) {
+            auto& total = e.kind() == SB_READ ? inbound.delivered : written;
+            if ((e.tag >> 24) > UINT64_MAX - total)
+                errx(1, "stream offset overflow");
+            total += e.tag >> 24;
+        } else if (e.kind() == SB_REQUEST) {
+            uint16_t delta = e.tag >> 24;
+            if (!delta)
+                error = "ambiguous_request_end";
+            request += delta;
+            if (counted && !first_request)
+                first_request = request;
+        }
+    }
+
+    void join(const Record& e, bool counted, Timeline& timeline, Results& results) {
+        if (e.kind() == SB_READ)
+            return reads.add(e.tag >> 24, first_request, e.word);
+        if (e.kind() == SB_WRITE) {
+            uint64_t target = pending.empty() ? 0 : pending.front().reply;
+            // A single write can cover several replies, including an inline TX.
+            return writes.add(e.tag >> 24, target, target ? timeline.write(e) : Bounds{});
+        }
+        if (e.kind() != SB_REQUEST)
+            return;
+        request += uint16_t(e.tag >> 24);
+        uint16_t delta = e.tag >> 40;
+        reply += delta;
+        bool rx_issue = inbound.ambiguous(request);
+        bool tx_issue = delta && outbound.ambiguous(reply);
+        if (!counted)
+            return;
+        auto frame = rx.at(request);
+        auto read = reads.at(request);
+        if (!delta)
+            return results.reject(e, "incomplete_reply");
+        if (rx_issue || tx_issue)
+            return results.reject(e, rx_issue ? "rx_retry_or_overlap" : "tx_retry_or_overlap");
+        if (!frame)
+            return results.reject(e, inbound.high > inbound.bytes ? "rx_hole" : "missing_rx");
+        if (!read || *read < frame->word)
+            return results.reject(e, read ? "reversed_timestamps" : "missing_read");
+        if (reply > written)
+            return results.reject(e, "missing_write_at_end");
+        if (reply > tx_end)
+            return results.reject(e, tx_high > tx_end ? "tx_hole" : "missing_tx_at_end");
+        if (reply <= writes.end || reply <= outbound.bytes)
+            return results.reject(e, "reply_before_request");
+        pending.push_back({e, reply, *frame, timeline.batch});
+    }
 };
 
-static void join(const sb_header& h) {
-    Results results{h, reinterpret_cast<const sb_event*>(&h + 1)};
+static void join(const Trace& trace) {
+    const auto& h = trace.h;
+    Results results{h};
     std::unordered_map<uint64_t, Flow> peers;
     for (bool inspect : {true, false}) {
-        std::unordered_map<int, Flow*> sockets;
-        Timeline timeline;
-        if (!inspect)
-            cout << "row,event,fd,reason,start_ns,stop_ns,counted,assigned,unassigned,card_clock,"
-                    "valid_stamps,missing_stamps,invalid_stamps,mean_card_to_rx_ns,mean_rx_to_read_ns,"
-                    "mean_read_to_write_ns,mean_write_to_tx_ns,empty_rx,empty_tx,rx_acks,tx_acks,"
-                    "passes,timed_turns,mean_pass_us,mean_own_turn_us,mean_other_turn_us,mean_unassigned_us\n";
-        for (uint64_t i = 0; i < h.count; ++i) {
-            const auto& e = results.events[i];
-            bool counted = i >= h.first && i < h.last;
-            bool request = counted && e.kind == SB_REQUEST;
+        std::unordered_map<uint16_t, Flow*> sockets;
+        Timeline timeline{trace};
+        if (!inspect) {
+            cout << columns << '\n';
+            for (auto& peer : peers)
+                peer.second.rewind();
+        }
+        for (uint64_t i = 0; i < h.count;) {
+            auto e = trace.at(i);
+            i = e.next;
+            bool counted = e.word >= h.first && e.word < h.last;
+            bool request = counted && e.kind() == SB_REQUEST;
             if (inspect && counted) {
-                results.counted += request;
-                results.passes += e.kind == SB_PASS;
+                ++results.counts[e.kind()];
+                if (e.burst())
+                    (e.kind() == SB_RX ? results.rx_frames : results.tx_frames) += e.frames();
             }
-            Prefix before;
-            if (!inspect) {
-                before = timeline.replay(results.events, i, h.count);
-                if (request && !(e.flags & 1))
-                    results.reason_row(e, "turn_unassigned", "untimed_turn");
+            if (!inspect && e.timed())
+                timeline.clock(e);
+            if (e.burst()) {
+                bool incoming = e.kind() == SB_RX;
+                for (uint64_t j = e.word + 2; j < e.next; j += incoming ? 3 : 2) {
+                    sb_frame f;
+                    std::memcpy(&f, trace.words + j, sizeof(f));
+                    if (!f.length && (!(f.flags & 0x02) || !inspect))
+                        continue;
+                    auto& flow = peers[endpoint(ntohl(f.peer), ntohs(f.port))];
+                    if (flow.error || (!inspect && (!flow.first_request || (incoming && e.word >= h.last))))
+                        continue;
+                    Stamp stamp{incoming ? trace.words[j + 2] : 0, incoming && bool(f.reserved & 1)};
+                    flow.frame(f, {e.word, e.tsc, stamp, timeline.now}, incoming, inspect, results);
+                }
+                continue;
             }
-            if (e.kind == SB_PASS)
+            if (e.timed() || e.kind() == SB_SKIP)
                 continue;
             Flow* flow;
-            if (is_frame(e)) {
-                if (!e.length && (!(e.flags & 0x02) || !inspect))
-                    continue;
-                flow = &peers[e.kind == SB_RX ? wire_endpoint(e.frame.src, e.sport)
-                                              : wire_endpoint(e.frame.dst, e.dport)];
-            } else if (e.kind == SB_OPEN) {
-                flow = &peers[endpoint(e.app.address, e.sport)];
-                auto& socket = sockets[e.app.fd];
+            if (e.kind() == SB_OPEN) {
+                flow = &peers[endpoint(trace.words[e.word + 1], e.tag >> 24)];
+                auto& socket = sockets[e.fd()];
                 if (inspect && socket)
                     socket->error = flow->error = "ambiguous_fd_reuse";
                 socket = flow;
-            } else if (e.kind == SB_CLOSE) {
-                sockets.erase(e.app.fd);
+            } else if (e.kind() == SB_CLOSE) {
+                sockets.erase(e.fd());
                 continue;
             } else {
-                if (e.kind < SB_READ || e.kind > SB_REQUEST || (e.kind != SB_REQUEST && !e.app.end))
-                    errx(1, "invalid event at index %lu", i);
-                auto it = sockets.find(e.app.fd);
+                auto it = sockets.find(e.fd());
                 if (it == sockets.end()) {
                     if (request && !inspect)
                         results.reject(e, "missing_open");
@@ -409,13 +556,15 @@ static void join(const sb_header& h) {
             }
             if (inspect) {
                 if (!flow->error)
-                    flow->error = flow->inspect(e, counted);
+                    flow->inspect(e, counted);
             } else if (flow->error) {
                 if (request)
                     results.reject(e, flow->error);
-            } else if (flow->first_request && (i < h.last || e.kind == SB_WRITE || e.kind == SB_TX))
-                flow->join(e, counted, before, results);
+            } else if (flow->first_request && (e.word < h.last || e.kind() == SB_WRITE))
+                flow->join(e, counted, timeline, results);
         }
+        if (!inspect && timeline.service)
+            errx(1, "unfinished pass at end of trace");
     }
     results.summary();
 }
@@ -435,16 +584,16 @@ int main(int argc, char** argv) {
     close(fd);
     const auto& h = *static_cast<const sb_header*>(data);
     uint64_t bytes = st.st_size - sizeof(h);
-    if (h.magic != SB_MAGIC || bytes % sizeof(sb_event) || h.count != bytes / sizeof(sb_event)
+    if (h.magic != SB_MAGIC || bytes % sizeof(uint64_t) || h.count != bytes / sizeof(uint64_t)
         || h.first > h.last || h.last > h.count || !h.hz || h.stop_ns < h.start_ns)
-        errx(1, "invalid header, event count or counted window");
+        errx(1, "invalid header, word count or counted window");
     if ((h.tsc0 || h.card0 || h.tsc1 || h.card1)
         && (!h.tsc0 || !h.card0 || h.tsc1 <= h.tsc0 || h.card1 <= h.card0))
         errx(1, "invalid clock anchors");
     if (!std::freopen(argv[2], "w", stdout))
         err(1, "%s", argv[2]);
     std::ios::sync_with_stdio(false);
-    join(h);
+    join({h, reinterpret_cast<const uint64_t*>(&h + 1)});
     if (std::fclose(stdout))
         err(1, "%s", argv[2]);
     munmap(data, st.st_size);

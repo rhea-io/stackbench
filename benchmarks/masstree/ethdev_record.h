@@ -4,50 +4,44 @@
 
 #include <stdint.h>
 
-enum { SB_RX = 1, SB_TX, SB_OPEN, SB_CLOSE, SB_READ, SB_WRITE, SB_REQUEST, SB_PASS };
+#define SB_MAGIC UINT64_C(0x5342455448440003)
+#define SB_FIRST (UINT64_C(1) << 32)
 
-// Native x86-64 layout (40 bytes). RX/TX addresses, ports and seq retain wire byte order.
-struct sb_event {
-    uint64_t tsc;  // RX burst or accepted TX burst for frames
-    uint8_t kind, flags;  // TCP flags for frames, bit 0 marks a valid REQUEST turn duration
-    // Frame length counts payload bytes, possibly aggregated. OPEN ports are peer and server (0 if unknown).
-    uint16_t sport, dport, length;
-    union {
-        struct {
-            uint64_t stamp;  // raw card ticks, 0 if absent
-            uint32_t src, dst, seq;
-        } frame;
-        struct {
-            int32_t fd;
-            union {
-                uint32_t address;     // OPEN peer IPv4
-                uint32_t turn_ticks;  // REQUEST from final READ or buffered turn start through serialization
-            };
-            // READ/WRITE use end for the positive byte count of this call.
-            // REQUEST stores absolute exclusive stream ends including the handshake, tsc at serialization end.
-            // PASS stores the first frame's event index in end, tsc at adapter exit.
-            uint64_t end, reply;
-        } app;
-    };
+enum {
+    SB_RX = 1, SB_TX, SB_OPEN, SB_CLOSE, SB_READ, SB_WRITE, SB_REQUEST,
+    SB_PASS, SB_END, SB_QUIET, SB_RESUME, SB_SKIP
 };
 
-#define SB_MAGIC UINT64_C(0x5342455448440002)
+// A burst starts with kind | count << 8 | optional SB_FIRST, then a full TSC.
+// Peer IPv4, sequence and both ports retain wire order. Each RX frame is
+// followed by a raw card tick word, valid when reserved bit 0 is set.
+struct sb_frame {
+    uint32_t peer, seq;
+    uint16_t port, length;
+    uint8_t flags, reserved;
+    uint16_t local_port;
+};
 
 struct sb_header {
-    // count includes warmup. The counted window spans event indices [first, last).
+    // count includes warmup. The counted window spans word offsets [first, last).
     uint64_t magic, count, first, last;
     uint64_t hz, start_ns, stop_ns;  // TSC frequency and UTC nanoseconds
     uint64_t tsc0, card0, tsc1, card1;  // bracketed anchors in native ticks, zero without a card clock
     uint64_t empty_rx, empty_tx, rx_acks, tx_acks;  // counted window only
+    uint64_t unlogged_rx;  // RX clocks without a recorded frame in the counted window
 };
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+extern uint64_t *sb_next, *sb_limit;
 int sb_record_start(void);
 int sb_record_finish(void);
-// Append REQUEST before handling. Serialization updates its reply from UINT64_MAX to the response end.
+void sb_record_pass(uint64_t *first, uint64_t tsc);
+void sb_record_wait_begin(void);
+void sb_record_wait_end(int ready);
+// REQUEST deltas include the handshake. A zero reply delta means incomplete.
 void sb_record_request(int fd, uint64_t end);
 void sb_record_reply(int fd, uint64_t buffered);
 void sb_record_window(uint64_t served);

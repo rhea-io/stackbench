@@ -6,20 +6,14 @@
 // for a separate diagnostic. Without either recorder the hooks are empty and mtd.cc preserves always_assert's
 // __LINE__ so the machine code stays as it was.
 //
-// A turn of tcp_threadfunc serves one request. Its entry S begins with the turn's own read: at that call's clock,
-// which the port keeps, or at a clock read here if the turn found its request in the buffer. It lasts until the next
-// entry. A turn that serves nobody has an entry too, or its time would count for the request before it.
+// With MASSTREE_LATENCY_RECORD, a turn of tcp_threadfunc serves one request. Its entry S begins at the read clock
+// kept by the port, or at a clock read here if the request was buffered. It lasts until the next entry. A turn
+// that serves nobody has an entry too, or its time would count for the request before it.
 #pragma once
 
 #if defined(STACKBENCH_ETHDEV_RECORD)
 #include "ethdev_record.h"
-#include <x86intrin.h>
-
-extern "C" {
-extern sb_event* sb_next;
-extern uint64_t sb_turn_begin;
-}
-#define RECORD_TURN(c) sb_turn_begin = sb_next && (c)->check(0) ? __rdtsc() : 0
+#define RECORD_TURN(c)
 #define RECORD_FIELD
 #define RECORD_OPENED(connection)
 #define RECORD_CLOSED(connection)

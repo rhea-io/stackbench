@@ -12,13 +12,10 @@
 #include <rte_mbuf_dyn.h>
 #include <rte_tcp.h>
 
-extern "C" {
-extern struct sb_event *sb_next, *sb_limit;
-extern uint64_t sb_rx_acks, sb_tx_acks;
-}
+extern "C" uint64_t sb_rx_acks, sb_tx_acks, sb_unlogged_rx;
 
-static sb_event* tx_end;
-// Pure ACKs have no event slot. Keep their offered indices until the PMD returns.
+// Keep offered indices so we can trim both lists without touching accepted mbufs.
+static uint16_t tx_frame_index[UINT16_MAX], tx_frame_count;
 static uint16_t tx_ack_index[UINT16_MAX], tx_ack_count;
 static uint16_t capture_port = RTE_MAX_ETHPORTS;
 static int stamp_offset;
@@ -68,12 +65,23 @@ static inline Header header(const rte_mbuf* m, uint32_t offset) {
     return h;
 }
 
+static_assert(sizeof(sb_frame) == 2 * sizeof(uint64_t), "ethdev frame size");
+
+static constexpr int burst_words(uint8_t kind, uint16_t frames) {
+    return 2 + frames * (kind == SB_RX ? 3 : 2);
+}
+
+static inline void publish(uint8_t kind, uint16_t frames, uint64_t tsc) {
+    sb_next[0] = kind | (uint64_t(frames) << 8);
+    sb_next[1] = tsc;
+    sb_next += burst_words(kind, frames);
+}
+
 template <uint8_t kind>
-static sb_event* capture(uint16_t port, rte_mbuf** pkts, uint16_t count, uint64_t tsc) {
+static uint16_t capture(uint16_t port, rte_mbuf** pkts, uint16_t count) {
     if (capture_port != port)
         select_port(port);
-    sb_event* out = sb_next;
-    uint16_t acks = 0;
+    uint16_t frames = 0, acks = 0;
     for (uint16_t i = 0; i < count; ++i) {
         const rte_mbuf* m = pkts[i];
         bool stamped = kind == SB_RX && (m->ol_flags & stamp_mask);
@@ -113,43 +121,58 @@ static sb_event* capture(uint16_t port, rte_mbuf** pkts, uint16_t count, uint64_
             }
             continue;
         }
-        if (out == sb_limit)
+        if (sb_limit - sb_next < burst_words(kind, frames + 1))
             errx(1, "ethdev: event buffer full");
 
-        // TX borrows the TSC slot for the original burst index until PMD acceptance.
-        out->tsc = kind == SB_RX ? tsc : i;
-        out->kind = kind;
-        out->flags = tcp.tcp_flags;
-        memcpy(&out->sport, &tcp.src_port, 2 * sizeof(uint16_t));
-        out->length = length;
-        out->frame.stamp = stamped ? *RTE_MBUF_DYNFIELD(m, stamp_offset, const rte_mbuf_timestamp_t*) : 0;
-        memcpy(&out->frame.src, &ip.src_addr, 2 * sizeof(uint32_t));
-        out->frame.seq = tcp.sent_seq;
-        ++out;
+        uint64_t* out = sb_next + burst_words(kind, frames);
+        sb_frame frame = {
+            kind == SB_RX ? ip.src_addr : ip.dst_addr, tcp.sent_seq,
+            kind == SB_RX ? tcp.src_port : tcp.dst_port, length,
+            tcp.tcp_flags, uint8_t(stamped), kind == SB_RX ? tcp.dst_port : tcp.src_port
+        };
+        memcpy(out, &frame, sizeof(frame));
+        if (kind == SB_RX) {
+            if (stamped)
+                memcpy(out + 2, RTE_MBUF_DYNFIELD(m, stamp_offset, const rte_mbuf_timestamp_t*), sizeof(uint64_t));
+            else
+                out[2] = 0;
+        } else
+            tx_frame_index[frames] = i;
+        ++frames;
     }
     if (kind == SB_TX)
         tx_ack_count = acks;
     else
         sb_rx_acks += acks;
-    return out;
+    return frames;
 }
 
 extern "C" void sb_eth_rx(uint16_t port, rte_mbuf** pkts, uint16_t count) {
-    if (sb_next && count)
-        sb_next = capture<SB_RX>(port, pkts, count, rte_rdtsc());
+    if (!sb_next || !count)
+        return;
+    // Sample at PMD return, before we can tell whether this burst is all ACKs.
+    uint64_t tsc = rte_rdtsc();
+    uint16_t frames = capture<SB_RX>(port, pkts, count);
+    if (frames)
+        publish(SB_RX, frames, tsc);
+    else
+        ++sb_unlogged_rx;
 }
 
 extern "C" void sb_eth_tx(uint16_t port, rte_mbuf** pkts, uint16_t count) {
     if (sb_next && count)
-        tx_end = capture<SB_TX>(port, pkts, count, 0);
+        tx_frame_count = capture<SB_TX>(port, pkts, count);
 }
 
 extern "C" void sb_eth_sent(uint16_t count) {
     if (!sb_next || !count)
         return;
-    uint64_t tsc = rte_rdtsc();
-    while (sb_next != tx_end && sb_next->tsc < count)
-        (sb_next++)->tsc = tsc;
+    if (tx_frame_count && tx_frame_index[0] < count) {
+        uint64_t tsc = rte_rdtsc();
+        while (tx_frame_index[tx_frame_count - 1] >= count)
+            --tx_frame_count;
+        publish(SB_TX, tx_frame_count, tsc);
+    }
     while (tx_ack_count && tx_ack_index[tx_ack_count - 1] >= count)
         --tx_ack_count;
     sb_tx_acks += tx_ack_count;
