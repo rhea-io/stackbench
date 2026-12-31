@@ -5,7 +5,7 @@
  #endif
  
 +#ifdef STACKBENCH_ETHDEV_RECORD
-+extern struct sb_event *sb_next;
++extern uint64_t *sb_next;
 +extern uint64_t sb_empty_rx, sb_empty_tx;
 +void sb_eth_rx(uint16_t port, struct rte_mbuf **pkts, uint16_t count);
 +void sb_eth_tx(uint16_t port, struct rte_mbuf **pkts, uint16_t count);
