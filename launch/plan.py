@@ -5,6 +5,8 @@ Reads one version-1 JSON plan request on stdin, delegates cell configuration to 
 recorder wrapper for launch-record packages), and prints a generic version-1 plan JSON on stdout
 with tasks, host requirements, and lifecycle hooks.
 """
+from array import array
+import fcntl
 import glob
 import importlib
 import json
@@ -12,6 +14,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -29,6 +33,8 @@ DEFAULT_PREFIX = 24
 DEFAULT_MTU = 1500
 PROC_SYS_PREFIX = "/proc/sys/"
 UINT32_MAX = (1 << 32) - 1
+SIOCSHWTSTAMP = 0x89B0
+SIOCGHWTSTAMP = 0x89B1
 RECORD_KEYS = {"delay_ms", "duration_ms"}
 DEFAULT_TOOLS = dict(ip="ip", ethtool="ethtool", modprobe="modprobe", insmod="insmod", rmmod="rmmod")
 
@@ -340,7 +346,14 @@ def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, re
             argv=_helper_argv("cleanup-leftovers", dict(patterns=leftovers)),
             privileged=True,
         ))
-    # Teardown runs in reverse order of setup (leftovers -> files -> dummy -> nic -> modules).
+    if recorder and cell["stack"] == "linux" and legacy["app"].get("record") not in (None, False):
+        # The child restores early after the recording window. Keep independent rollback for SIGKILL.
+        hwtstamp = dict(interface=legacy["nic"]["interface"], state=str(workdir / ".stackbench-hwtstamp-state.json"))
+        setup_tasks.append(_oneshot("save-hwtstamp", _helper_argv("save-hwtstamp", hwtstamp), setup_cpus))
+        postprocess.append(dict(
+            name="restore-hwtstamp", argv=_helper_argv("restore-hwtstamp", hwtstamp), privileged=True,
+        ))
+    # Teardown runs in reverse order of setup.
     postprocess.reverse()
 
     privileged_daemon = cell["stack"] != "linux" or cell["app"] == "spdk" or recorder
@@ -427,6 +440,34 @@ def _helper_cleanup_modules(payload):
 def _save_state(path, saved):
     with open(path, "x") as state:
         json.dump(saved, state)
+
+
+def _hwtstamp(interface, config=None):
+    """Get or set Linux hwtstamp_config as [flags, tx_type, rx_filter]."""
+    buffer = array("i", [0, 0, 0] if config is None else config)
+    ifreq = struct.pack("16sP16x", interface.encode(), buffer.buffer_info()[0])
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        fcntl.ioctl(sock.fileno(), SIOCGHWTSTAMP if config is None else SIOCSHWTSTAMP, ifreq)
+    return buffer.tolist()
+
+
+def _helper_save_hwtstamp(payload):
+    _save_state(payload["state"], _hwtstamp(payload["interface"]))
+
+
+def _helper_restore_hwtstamp(payload):
+    state_path, iface = Path(payload["state"]), payload["interface"]
+    try:
+        saved = json.loads(state_path.read_text())
+    except FileNotFoundError:
+        return
+    require(type(saved) is list and len(saved) == 3 and all(type(n) is int and -2**31 <= n < 2**31 for n in saved),
+            f"{state_path}: invalid hwtstamp config {saved!r}")
+    if _hwtstamp(iface) != saved:
+        _hwtstamp(iface, saved)
+        after = _hwtstamp(iface)
+        require(after == saved, f"{iface}: hwtstamp config {after} after restoring {saved}")
+    state_path.unlink()
 
 
 def _helper_setup_nic(payload):
@@ -565,6 +606,8 @@ def _helper_cleanup_leftovers(payload):
 _HELPERS = {
     "setup-modules": _helper_setup_modules,
     "cleanup-modules": _helper_cleanup_modules,
+    "save-hwtstamp": _helper_save_hwtstamp,
+    "restore-hwtstamp": _helper_restore_hwtstamp,
     "setup-nic": _helper_setup_nic,
     "cleanup-nic": _helper_cleanup_nic,
     "setup-dummy": _helper_setup_dummy,
