@@ -217,6 +217,7 @@ impl<'a> Record<'a> {
         refuse_if!(threshold == 0 || too_far(threshold, nominal, nominal),
             "invalid Linux stop threshold {threshold} cycles for a TSC of {hz} Hz");
         h[H_STOP_THRESHOLD.0] = threshold;
+        h[UTC_AT..UTC_AT + 3].copy_from_slice(&m[14..17]);
         h[H_CARD_HZ.0] = 1_000_000_000;
         h[H_WINDOW_END.0] = end;
         h[H_PLACE_END.0] = f.len() as u64;
@@ -814,7 +815,7 @@ const L_SOFTIRQ: u64 = 3; // in a thread's time
 const L_RESCHED: u64 = 4; // reschedule IPI, outside the generic IRQ count
 const L_IDLE: u64 = 5;
 const L_COUNTERS_WORDS: usize = 8243;
-const L_MARKS_WORDS: usize = 14;
+const L_MARKS_WORDS: usize = 17;
 const L_STOP_THRESHOLD: Field = Field(13, 0, 64);
 const L_RING_WORDS: usize = 32;
 const L_TID: Field = Field(0, 0, 32);
@@ -2356,6 +2357,11 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: Opti
     row("mean_ns", groups.map(|g| format!("{:.3}", g.total as f64 / g.count as f64 * ns)));
     for (name, value) in ["p50_ns", "p99_ns", "p99.9_ns"].iter().zip(quantiles) {
         row(name, [format!("{:.3}", value as f64 * ns), String::new(), String::new()]);
+    }
+    let utc = &record.header[UTC_AT..UTC_AT + 3];
+    refuse_if!(utc[0] == 0 || utc[0] > utc[1] || utc[1] >= utc[2], "invalid UTC window {utc:?}");
+    for (name, value) in ["active_start_unix_ns", "counted_start_unix_ns", "counted_end_unix_ns"].iter().zip(utc) {
+        row(name, [value.to_string(), String::new(), String::new()]);
     }
     let whole = ["execution", "queueing", "sync", "preemption", "queueing.batching", "queueing.system"];
     let fine = PARTS[..PARTS.len() - 1].iter();

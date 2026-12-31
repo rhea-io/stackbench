@@ -213,8 +213,26 @@ static unsigned long long now(clockid_t id)
 {
 	struct timespec t;
 	if (clock_gettime(id, &t))
-		err(1, "clock_gettime(%s)", id == CLOCK_MONOTONIC ? "CLOCK_MONOTONIC" : "PHC");
+		err(1, "clock_gettime(%s)", id == CLOCK_MONOTONIC ? "CLOCK_MONOTONIC" :
+		    id == CLOCK_REALTIME ? "CLOCK_REALTIME" : "PHC");
 	return t.tv_sec * 1000000000ULL + t.tv_nsec;
+}
+
+static __u64 unix_ns(__u64 edge)
+{
+	__u64 best = ULLONG_MAX, utc = 0;
+	for (int i = 0; i < 4; i++) {
+		__u64 before = now(CLOCK_MONOTONIC);
+		__u64 realtime = now(CLOCK_REALTIME);
+		__u64 width = now(CLOCK_MONOTONIC) - before;
+		if (width < best) {
+			best = width;
+			utc = realtime - (before + width / 2 - edge);
+		}
+	}
+	if (best > 10000)
+		errx(1, "CLOCK_REALTIME bracket %llu ns exceeds 10 us", best);
+	return utc;
 }
 
 static struct lr_clock tightest(clockid_t id)
@@ -302,6 +320,7 @@ static int close_marks(__u64 t)
 		return 0;
 	}
 	window.end = now(CLOCK_MONOTONIC);
+	window.counted_end_unix_ns = unix_ns(window.end);
 	if (load(&marks[INVALID_ADMISSION]))
 		errx(1, "invalid send admission");
 	window.requests = load(&marks[REQUESTS]);
@@ -451,10 +470,17 @@ int main(int argc, char **argv)
 		__u64 t = now(CLOCK_MONOTONIC);
 		if (marks && !window.begin && load(&marks[REQUESTS]) >= after)
 			window.begin = t + delay;
-		if (window.begin && t >= window.begin + length && close_marks(t)) {
-			if (faccessat(thread, "stat", F_OK, 0))
-				err(1, "%s/stat at window end", path);
-			break;
+		if (window.begin && t >= window.begin) {
+			if (!window.active_start_unix_ns)
+				window.active_start_unix_ns = unix_ns(window.begin);
+			__u64 counted = window.begin + 1000000000;
+			if (!window.counted_start_unix_ns && t >= counted)
+				window.counted_start_unix_ns = unix_ns(counted);
+			if (t >= window.begin + length && close_marks(t)) {
+				if (faccessat(thread, "stat", F_OK, 0))
+					err(1, "%s/stat at window end", path);
+				break;
+			}
 		}
 		if (t - last >= 50000000) {
 			if (faccessat(thread, "stat", F_OK, 0)) {

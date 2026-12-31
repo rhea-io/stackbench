@@ -143,10 +143,11 @@ struct lr_clock {
  * A before ready, B after end: one block per file, absolute path, NUL, then raw text to the block end.
  * M (one lr_marks before C): begin, end (CLOCK_MONOTONIC ns, score from begin + 1 s), requests since startup
  * excluding handshakes, made S/R/X, emptied S/R/X, K count, P count, total recursion misses, W count,
- * W threshold in TSC cycles. */
+ * W threshold in TSC cycles, then begin, begin + 1 s and end in Unix ns. */
 struct lr_marks {
 	unsigned long long begin, end, requests, made[3], emptied[3];
 	unsigned long long clocks, pairs, recursion_misses, stops, stop_threshold;
+	unsigned long long active_start_unix_ns, counted_start_unix_ns, counted_end_unix_ns;
 };
 
 struct lr_counters {
