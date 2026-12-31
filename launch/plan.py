@@ -355,6 +355,8 @@ def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, re
         for key in ("ring_losses", "retransmits")
         if key in launched
     ]
+    if cell["stack"] == "linux":
+        pre_post.append(dict(name="retransmits", argv=_helper_argv("linux-retransmits", {}), privileged=False))
     return dict(
         version=1,
         tasks=[*setup_tasks, *process_tasks],
@@ -510,6 +512,15 @@ def _helper_wait_exec(payload):
         time.sleep(0.05)
 
 
+def _helper_linux_retransmits(_payload):
+    path = Path("/proc/net/snmp")
+    rows = [line.split() for line in path.read_text(encoding="ascii").splitlines() if line.startswith("Tcp:")]
+    require(len(rows) == 2 and len(rows[0]) == len(rows[1]), f"{path}: missing or malformed Tcp rows")
+    value = dict(zip(*rows)).get("RetransSegs", "")
+    require(value.isdecimal(), f"{path}: missing or invalid Tcp RetransSegs")
+    print(value)
+
+
 def _helper_cleanup_leftovers(payload):
     for pattern in payload["patterns"]:
         for match in glob.glob(pattern):
@@ -533,6 +544,7 @@ _HELPERS = {
     "setup-files": _helper_setup_files,
     "restore-files": _helper_restore_files,
     "wait-exec": _helper_wait_exec,
+    "linux-retransmits": _helper_linux_retransmits,
     "cleanup-leftovers": _helper_cleanup_leftovers,
 }
 
