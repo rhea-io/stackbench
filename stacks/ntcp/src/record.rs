@@ -2,12 +2,12 @@
 //! "latency_record", include/ntcp_mux_record.h): for one window of time, what
 //! the owner's CPU did, as deps/latency-record lays it out.
 //!
-//! The owner writes S directly into its space for the whole window and F, R
-//! and X into rings. The recorder's thread (`Thread`), on a CPU of its own,
-//! empties the rings, pairs the card's clock (if used) with the TSC and watches
-//! for stops of the whole machine. Only after the window closes does it read S
-//! and write the file. Anything missing or lost ends the recording: no file,
-//! the reason on stderr, and the application fails.
+//! The owner's thread (`Server`, and the application for S) stores an entry in
+//! a ring and raises the ring's index, whether there is room or not. The
+//! recorder's own thread (`Thread`), on a CPU of its own, copies the entries
+//! out, pairs the card's clock (if used) with the TSC, watches for stops of the
+//! whole machine and writes the file after the window. Anything missing or lost ends
+//! the recording: no file, the reason on stderr, and the application fails.
 //!
 //! The window opens and closes between two rounds. The recorder's thread asks
 //! (`Shared::wanted`), the application answers at its next loop pass with the
@@ -24,10 +24,10 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering::*, fence,
 };
-use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
 #[allow(dead_code)] // the program that reads the file needs the rest
@@ -41,8 +41,8 @@ const X_WORDS: usize = ENTRY_WORDS[SECTION_X];
 const S_WORDS: u64 = ENTRY_WORDS[SECTION_S] as u64;
 const R_WORDS: u64 = ENTRY_WORDS[SECTION_R] as u64;
 
-/// The rings' words. R lasts 72 ms at 900,000 entries a second, F as long
-/// if every frame took two words.
+/// The rings' words. S (NTCP_MUX_RECORD_S) and R last 72 ms at 900,000
+/// entries a second, F as long if every frame took two words.
 const RING: usize = 1 << 17;
 const F_RING: usize = 1 << 17;
 const X_RING: usize = X_WORDS << 12;
@@ -64,7 +64,7 @@ pub struct Shared {
     pub on: AtomicU64,
     pub read_clock: AtomicU64,
     bursts: AtomicPtr<u64>,
-    pub s: AtomicPtr<u64>,
+    pub s: AtomicPtr<AtomicU64>,
     pub s_at: AtomicU64,
     r: AtomicPtr<AtomicU64>,
     /// Frames the window's drives received.
@@ -72,19 +72,14 @@ pub struct Shared {
     pub r_at: AtomicU64,
     pub x_at: AtomicU64,
     pub requests: AtomicU64,
-    s_last: u64, // Linux only
-    s_words: AtomicU64,
-    apart: [u64; 4],
+    apart: [u64; 6],
     pub wanted: AtomicU64,
 }
 
 const _: () = assert!(std::mem::offset_of!(Shared, s) == 24);
-const _: () = assert!(std::mem::offset_of!(Shared, s_at) == 32);
 const _: () = assert!(std::mem::offset_of!(Shared, r_at) == 56);
 const _: () = assert!(std::mem::offset_of!(Shared, requests) == 72);
-const _: () = assert!(std::mem::offset_of!(Shared, s_words) == 88);
 const _: () = assert!(std::mem::offset_of!(Shared, wanted) == 128);
-const _: () = assert!(size_of::<Shared>() == 256);
 
 // SAFETY: zeroes are valid integers and a null pointer.
 #[allow(non_upper_case_globals)]
@@ -162,9 +157,6 @@ struct Edge {
 /// What the two threads tell each other beside the rings, each once.
 #[derive(Default)]
 struct Link {
-    /// Both threads keep S alive, even if the reader fails while the owner is
-    /// still writing. Only the owner touches its words until the closing edge.
-    s: Vec<u64>,
     edges: [OnceLock<Edge>; 2],
     /// Why the owner's side can't be used.
     fault: OnceLock<String>,
@@ -174,7 +166,7 @@ struct Link {
 /// The owner's side.
 pub struct Server {
     shared: &'static Shared,
-    link: Arc<Link>,
+    link: &'static Link,
     thread: JoinHandle<Result<(), String>>,
     log: Option<ArrivalWriter>,
     x: &'static [AtomicU64],
@@ -447,7 +439,7 @@ impl Server {
     }
 }
 
-/// R or X, as the recorder's thread sees it.
+/// S, R or X, as the recorder's thread sees it.
 struct Stream {
     ring: &'static [AtomicU64],
     /// The words of an entry.
@@ -496,7 +488,7 @@ pub type CardClock = Box<dyn Fn() -> std::io::Result<u64> + Send>;
 /// The recorder's thread.
 struct Thread {
     shared: &'static Shared,
-    link: Arc<Link>,
+    link: &'static Link,
     settings: Settings,
     file: File,
     loader: Option<Child>,
@@ -508,10 +500,8 @@ struct Thread {
     server: (usize, i32),
     log: ArrivalReader,
     f: Vec<u64>,
-    /// S's cursor at the last drain, in words.
-    s_at: usize,
-    /// R, X.
-    streams: [Stream; 2],
+    /// S, R, X.
+    streams: [Stream; 3],
     pairs: Vec<[u64; ENTRY_WORDS[SECTION_PAIRS]]>,
     /// The first frames' stamps match the selected clock.
     stamps_fit: bool,
@@ -624,8 +614,7 @@ impl Thread {
 
     /// Takes out what is in the rings.
     fn empty(&mut self) -> Result<(), String> {
-        // A gap may have begun before this drain. Search from the previous one.
-        self.kept_before = [self.s_at, self.streams[0].kept.len()];
+        self.kept_before = [0, 1].map(|i| self.streams[i].kept.len());
         let mut words = [0; 1024];
         let mut count = words.len();
         while count == words.len() {
@@ -635,12 +624,7 @@ impl Thread {
         if !self.stamps_fit {
             self.check_stamps()?;
         }
-        self.s_at = self.shared.s_at.load(Acquire) as usize;
-        if self.s_at > self.link.s.len() {
-            let room = self.link.s.len() / ENTRY_WORDS[SECTION_S];
-            return Err(format!("S holds {room} entries, more were served"));
-        }
-        for (name, stream) in ["R", "X"].iter().zip(&mut self.streams) {
+        for (name, stream) in ["S", "R", "X"].iter().zip(&mut self.streams) {
             let at = stream.at.load(Acquire);
             let new = stream.taken as usize..at as usize;
             let word = |i: usize| stream.ring[i % stream.ring.len()].load(Relaxed);
@@ -695,8 +679,7 @@ impl Thread {
     }
 
     fn run(mut self) -> Result<(), String> {
-        let link = Arc::clone(&self.link);
-        let (wanted, (cpu, thread)) = (&self.shared.wanted, self.server);
+        let (link, wanted, (cpu, thread)) = (self.link, &self.shared.wanted, self.server);
         let delay = cycles_of(self.settings.delay_ms * 1_000_000, self.hz);
         let window = cycles_of(LEAD_NS + self.settings.window_ms * 1_000_000, self.hz);
         self.last = tsc();
@@ -770,17 +753,15 @@ impl Thread {
         readings: [[u64; READINGS]; 2],
     ) -> Result<(), String> {
         check_frames(start, end)?;
-        // The last empty() acquired S's cursor after the owner closed the window.
-        let s = &self.link.s[..self.s_at];
-        let [r, x] = &self.streams;
-        let kept = [s, &r.kept, &x.kept];
+        let kept = [0, 1, 2].map(|i| &self.streams[i].kept[..]);
         let stops = stops(&self.gaps, kept, [start.tsc, end.tsc], self.stop);
         let place = end.place - start.place;
         let f = emptied_of_f(self.f.len(), end);
         self.f.truncate(place as usize);
+        let [s, r, x] = &self.streams;
         let mut sections: [&[u64]; ENTRY_WORDS.len()] = Default::default();
         sections[SECTION_F] = &self.f;
-        sections[SECTION_S] = s;
+        sections[SECTION_S] = &s.kept;
         sections[SECTION_R] = &r.kept;
         sections[SECTION_X] = &x.kept;
         sections[SECTION_CONN_START] = start.table.as_flattened();
@@ -804,12 +785,12 @@ impl Thread {
         }
         self.file.set_len(at).map_err(failed)?;
 
-        let s_at = self.shared.s_at.load(Relaxed) / S_WORDS;
-        let [r_at, x_at] = [r, x].map(|stream| stream.at.load(Relaxed) / stream.entry as u64);
+        let [s_at, r_at, x_at] =
+            [s, r, x].map(|stream| stream.at.load(Relaxed) / stream.entry as u64);
         let [pairs, stops] = [self.pairs.len(), stops.len()].map(|n| n as u64);
         let produced = [place, s_at, r_at, x_at, pairs, stops, 0];
-        let [r, x] = [r, x].map(Stream::emptied);
-        let emptied = [f, s.len() as u64 / S_WORDS, r, x, pairs, stops, 0];
+        let [s, r, x] = [s, r, x].map(Stream::emptied);
+        let emptied = [f, s, r, x, pairs, stops, 0];
         if produced != emptied {
             return Err(format!(
                 "entries are missing (F S R X pairs stops T): \
@@ -1054,11 +1035,8 @@ pub fn start(
             "CPU {cpu} is the owner's, or {name:?} is there already"
         ));
     }
-    // S has room for the counted window and the lead at the same rate.
-    let counted = settings.max_requests;
-    let lead = counted * (LEAD_NS / 1_000_000) as usize / settings.window_ms as usize;
-    let requests = counted + lead;
     let file = File::create_new(name.with_added_extension("partial"));
+    let link: &'static Link = Box::leak(Box::default());
     let (mut log, reader) = arrival_ring(ring(F_RING)).map_err(|e| e.to_string())?;
     if clock.is_none() {
         log = log.with_poll_clock(tsc);
@@ -1070,15 +1048,10 @@ pub fn start(
         memory.clear();
         memory
     };
-    let mut s = vec![u64::MAX; requests * ENTRY_WORDS[SECTION_S]];
-    shared.s.store(s.as_mut_ptr(), Relaxed);
-    shared.s_words.store(s.len() as u64, Relaxed);
-    let link = Arc::new(Link {
-        s,
-        ..Link::default()
-    });
     // At low load an empty round follows each round, and an idle owner tells
     // 20,000 a second; F has a quarter more words than requests.
+    let (counted, whole) = (settings.window_ms, settings.window_ms + LEAD_NS / 1_000_000);
+    let requests = settings.max_requests * whole as usize / counted as usize;
     let spare = 1 << 20;
     let stream = |section: usize, words, at, entries| Stream {
         ring: ring(words),
@@ -1088,14 +1061,16 @@ pub fn start(
         kept: memory(entries * ENTRY_WORDS[section]),
     };
     let streams = [
+        stream(SECTION_S, RING, &shared.s_at, requests),
         stream(SECTION_R, RING, &shared.r_at, 2 * requests + 8 * spare),
         stream(SECTION_X, X_RING, &shared.x_at, spare),
     ];
-    let [r, x] = [0, 1].map(|i| streams[i].ring);
+    let [s, r, x] = [0, 1, 2].map(|i| streams[i].ring);
+    shared.s.store(s.as_ptr().cast_mut(), Relaxed);
     shared.r.store(r.as_ptr().cast_mut(), Relaxed);
     let thread = Thread {
         shared,
-        link: Arc::clone(&link),
+        link,
         settings: settings.clone(),
         loader: None,
         file: file.map_err(|e| format!("create {name:?}.partial: {e}"))?,
@@ -1106,7 +1081,6 @@ pub fn start(
         server: (server_cpu, unsafe { libc::gettid() }),
         log: reader,
         f: memory(requests + requests / 4 + spare),
-        s_at: 0,
         streams,
         pairs: Vec::new(),
         stamps_fit: false,

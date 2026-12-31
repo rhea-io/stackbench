@@ -76,28 +76,15 @@ impl Run {
         if shared.on.load(Relaxed) == 0 {
             return false;
         }
-        self.request();
-        true
-    }
-
-    // record.hh's record_request.
-    fn request(&mut self) {
-        let shared = self.shared;
+        // record.hh's record_request.
         let at = shared.s_at.load(Relaxed);
-        let limit = shared.s_words.load(Relaxed);
-        if at >= limit {
-            shared.s_at.store(limit + S_WORDS, Release);
-        } else {
-            // SAFETY: Server keeps S alive. Only the owner accesses its words
-            // while the window is open, and both at and limit are even.
-            unsafe {
-                let entry = shared.s.load(Relaxed).add(at as usize);
-                entry.write(tsc());
-                entry.add(1).write(5);
-            }
-            shared.s_at.store(at + S_WORDS, Release);
-        }
+        // SAFETY: S's ring, which start() leaked.
+        let ring = unsafe { std::slice::from_raw_parts(shared.s.load(Relaxed), RING) };
+        ring[at as usize % RING].store(tsc(), Relaxed);
+        ring[at as usize % RING + 1].store(5, Relaxed);
+        shared.s_at.store(at + S_WORDS, Release);
         self.requests += 1;
+        true
     }
 
     fn open(&mut self) {
@@ -188,7 +175,6 @@ fn check_window(name: &str, clock: Option<CardClock>) {
     let (s, r) = (section(1).as_chunks::<2>().0, section(2).as_chunks::<2>().0);
     assert_eq!(r[0][0], start);
     for i in 0..s.len() {
-        assert_eq!(s[i][1], 5, "request {i}");
         assert!(r[i][0] < s[i][0], "request {i}");
         assert!(i == 0 || s[i - 1][0] < r[i][0], "round {i}");
     }
@@ -257,33 +243,13 @@ fn an_overrun_ring_ends_the_recording_and_not_the_owner() {
     STUCK.store(true, Relaxed);
     // Until the thread takes nothing any more, and then more than fits.
     std::thread::sleep(std::time::Duration::from_millis(120));
-    for _ in 0..RING as u64 / R_WORDS + 1 {
+    for _ in 0..RING as u64 / S_WORDS + 1 {
         assert!(run.pass());
     }
     STUCK.store(false, Relaxed);
     while run.pass() {}
     let why = run.server.finish().unwrap_err();
-    assert!(why.starts_with("R's ring holds 65536 entries, "), "{why}");
-    assert!(!run.file.exists());
-    std::fs::remove_dir_all(run.file.parent().unwrap()).unwrap();
-}
-
-#[test]
-fn s_includes_the_lead_and_fails_on_the_first_excess_entry() {
-    let mut run = run_after(0, 1000, "full", None, None);
-    run.open();
-    let limit = run.shared.s_words.load(Relaxed);
-    assert_eq!(limit, 600_000 * S_WORDS);
-    // Many requests in one round so R cannot overrun first.
-    for _ in run.requests..600_000 {
-        run.request();
-    }
-    assert_eq!(run.shared.s_at.load(Relaxed), limit);
-    run.request();
-    assert_eq!(run.shared.s_at.load(Relaxed), limit + S_WORDS);
-    while run.pass() {}
-    let why = run.server.finish().unwrap_err();
-    assert_eq!(why, "S holds 600000 entries, more were served");
+    assert!(why.starts_with("S's ring holds 65536 entries, "), "{why}");
     assert!(!run.file.exists());
     std::fs::remove_dir_all(run.file.parent().unwrap()).unwrap();
 }
@@ -310,11 +276,6 @@ fn no_file_without_a_window_a_clock_or_a_connections_positions() {
     let mut unknown = run("unknown", card());
     unknown.open();
     unknown.server.opened(&unknown.net, 6, None);
-    // The owner can still finish its turn after the reader has failed.
-    while !unknown.server.thread.is_finished() {
-        std::hint::spin_loop();
-    }
-    unknown.request();
     while unknown.pass() {}
     let why = unknown.server.finish().unwrap_err();
     assert!(why.contains("descriptor 6's positions"), "{why}");

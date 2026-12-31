@@ -5,10 +5,10 @@
  * The recorder keeps, for one window of time, what the server's CPU did: the
  * frames with data ntcp accepted (F), the requests the application served (S),
  * the rounds that received (R) and rare events (X). The entries' bits are those
- * of deps/latency-record. The owner writes S into its space for the whole
- * window and F, R and X into rings. A thread on a CPU of its own empties the
- * rings. It reads S and writes the file only after the window has closed.
- * An overrun of any of them means there is no file.
+ * of deps/latency-record. The owner's thread writes them into rings that a
+ * thread on a CPU of its own empties; that thread writes the file once the
+ * window has closed. The owner never looks whether there is room: the thread
+ * sees an overrun by the index, and then there is no file.
  *
  * It is switched on by the configuration's key "latency_record". Without it
  * nothing here is ever nonzero, and every call but ntcp_mux_record_finish does
@@ -16,7 +16,8 @@
  *
  * The application writes S itself, in line, and tells the port the rest. Every
  * field but `wanted` belongs to the one owner's thread; the recorder's thread
- * reads the positions.
+ * reads the positions. An entry is what stands in registers and memory anyway:
+ * the marks convert, compare and count nothing.
  */
 #ifndef NTCP_MUX_RECORD_H
 #define NTCP_MUX_RECORD_H
@@ -32,19 +33,19 @@ struct ntcp_mux_record {
     uint64_t read_clock;   /* the TSC at which this turn's first read call began, or at which a round inside a read
                               ended; 0: this turn has read nothing. A round's start and the entry for the turn clear it */
     const uint64_t *bursts; /* ntcp's counts: [0] bursts to the driver, [8] those of them that it refused whole */
-    uint64_t *s;           /* s_words words on ntcp, a ring on Linux */
-    uint64_t s_at;         /* words stored, or s_words + 2 on ntcp overflow */
+    uint64_t *s;           /* NTCP_MUX_RECORD_S words */
+    uint64_t s_at;         /* words of S stored, raised after each entry */
     uint64_t *r;           /* the port's, as are the next three */
     uint64_t received;
     uint64_t r_at, x_at;
     uint64_t requests;     /* served so far, handshakes not counted, as of the owner's last loop pass */
     uint64_t s_last;       /* on Linux: the full TSC of the last S entry */
-    uint64_t s_words;      /* on ntcp: space for whole two-word entries, including the lead */
+    uint64_t s_words;      /* on ntcp: zero for the ring, otherwise the capacity in words */
     /* The recorder's thread asks for the window here: `on` follows at the owner's next loop pass. */
     uint64_t wanted __attribute__((aligned(128)));
 } __attribute__((aligned(128)));
 
-#define NTCP_MUX_RECORD_S (1u << 17) /* Linux's ring holds half this many one-word entries */
+#define NTCP_MUX_RECORD_S (1u << 17) /* words of S's ring, a power of two; an entry has two, on Linux one */
 
 extern struct ntcp_mux_record ntcp_mux_record;
 
