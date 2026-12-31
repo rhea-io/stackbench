@@ -1,6 +1,7 @@
 """bin/stackbench-launch (launch): the input's schema, the CPU split, what each cell prints and writes."""
 import contextlib
 import ctypes
+import errno
 import importlib
 import io
 import json
@@ -636,6 +637,7 @@ class PlanTest(Host):
         scratch_root.mkdir()
 
         def no_hwtstamp(result):
+            self.assertNotIn("SB_HWTSTAMP_STATE", result["tasks"][-1]["env"])
             self.assertNotIn("save-hwtstamp", [t["name"] for t in result["tasks"]])
             self.assertNotIn("restore-hwtstamp", [h["name"] for h in result["hooks"]["postprocess"]])
 
@@ -701,6 +703,8 @@ class PlanTest(Host):
         self.assertEqual(self.helper_payload(restore), ("restore-hwtstamp", payload))
         state = Path(payload["state"])
         self.assertEqual((payload["interface"], state.parent), ("eno1", self.dir))
+        self.assertTrue(state.is_absolute())
+        self.assertEqual(active["tasks"][-1]["env"]["SB_HWTSTAMP_STATE"], str(state))
         args = json.dumps(payload)
         original = [1, 2, 12]
         current = original.copy()
@@ -731,6 +735,46 @@ class PlanTest(Host):
             self.assertEqual(plan.run_helper("restore-hwtstamp", args), 0)
         self.assertEqual(current, original)
         self.assertFalse(state.exists())
+
+    def test_hwtstamp_unsupported_probe_skips_snapshot(self):
+        state = self.dir / "state"
+        payload = dict(interface="eno1", state=str(state))
+        for code in (errno.EOPNOTSUPP, errno.ERANGE, errno.EINVAL):
+            with self.subTest(code=code), mock.patch("socket.socket"), \
+                    mock.patch("fcntl.ioctl", side_effect=OSError(code, os.strerror(code))) as ioctl:
+                plan._helper_save_hwtstamp(payload)
+                self.assertFalse(state.exists())
+                plan._helper_restore_hwtstamp(payload)
+                ioctl.assert_called_once_with(mock.ANY, plan.SIOCGHWTSTAMP, mock.ANY)
+
+        state.write_text("[0, 0, 0]")
+        with mock.patch("socket.socket"), mock.patch("fcntl.ioctl", side_effect=OSError(errno.EINVAL, "probe")), \
+                self.assertRaises(FileExistsError):
+            plan._helper_save_hwtstamp(payload)
+        self.assertEqual(state.read_text(), "[0, 0, 0]")
+
+    def test_hwtstamp_probe_hard_errors(self):
+        state = self.dir / "state"
+        payload = dict(interface="eno1", state=str(state))
+        for code in (errno.EIO, errno.EPERM):
+            with self.subTest(code=code), mock.patch("socket.socket"), \
+                    mock.patch("fcntl.ioctl", side_effect=OSError(code, os.strerror(code))), self.assertRaises(OSError):
+                plan._helper_save_hwtstamp(payload)
+        with mock.patch("socket.socket", side_effect=OSError(errno.EINVAL, "socket")), self.assertRaises(OSError):
+            plan._helper_save_hwtstamp(payload)
+        self.assertFalse(state.exists())
+
+    def test_hwtstamp_restore_never_ignores_unsupported_ioctl(self):
+        state = self.dir / "state"
+        state.write_text("[0, 0, 1]")
+        payload = dict(interface="eno1", state=str(state))
+        # GET reports zeros, so restore must SET and read back the saved filter.
+        for step in range(3):
+            calls = [0] * step + [OSError(errno.EOPNOTSUPP, "restore")]
+            with self.subTest(step=step), mock.patch("socket.socket"), mock.patch("fcntl.ioctl", side_effect=calls), \
+                    self.assertRaises(OSError):
+                plan._helper_restore_hwtstamp(payload)
+            self.assertEqual(state.read_text(), "[0, 0, 1]")
 
     def test_version_1_ignores_unknown_fields_and_reads_nic_prefix_and_role_peers(self):
         result = self.run_plan("mtcp", cpus=[1], extra_ignored={"k": 1},

@@ -28,7 +28,7 @@ if str(TESTS_ROOT) not in sys.path:
     sys.path.append(str(TESTS_ROOT))
 
 from selftest.latency_record_sim import (  # noqa: E402
-    CARD_HZ, MS, PARTS, TSC_HZ, US, Frame, Loader, Record, Server, Setup, card_clock, spaced, steady)
+    CARD_HZ, FLAG_SOFTWARE_POLL, MS, PARTS, TSC_HZ, US, Frame, Loader, Record, Server, Setup, card_clock, spaced, steady)
 
 NS = 1e9 / TSC_HZ
 INVALID = 3
@@ -666,12 +666,15 @@ def longest_round_ns(o: Outcome) -> float:
     return max(work.values()) * NS
 
 
-def by_hand(arrivals: list[int], turns: list[int], rounds: list[tuple[int, int, int]], stops: list[tuple[int, int]] = []) -> Record:
+def by_hand(arrivals: list[int], turns: list[int], rounds: list[tuple[int, int, int]], stops: list[tuple[int, int]] = [],
+            *, software_poll: bool = False) -> Record:
     """By hand, a cycle and a tick are 1 ns, and all times count from the begin of the window of 2,000 us. Request i is the
     only one of connection i. Rounds: begin, frames taken, whether answers left at the begin."""
     ghz, start, place, n = 1_000_000_000, 7 << 40, 500, len(arrivals)
+    if software_poll:
+        start -= 120000  # the low TSC word wraps 120 us into the window
     def word(t: int) -> int:
-        return (start + t) & 0xFFFFFFFF
+        return (start + t + (0 if software_poll else 5)) & 0xFFFFFFFF  # the card's clock is 5 ahead
     def flushes(t: int) -> int:
         return sum(left for begin, _, left in rounds if begin <= t)
     def table(octets: int) -> list[list[int]]:
@@ -679,11 +682,14 @@ def by_hand(arrivals: list[int], turns: list[int], rounds: list[tuple[int, int, 
     r = [[start + t, place + sum(frames for _, frames, _ in rounds[:i]), taken, flushes(t)] for i, (t, taken, _) in enumerate(rounds)]
     header = {"version": 6, "tsc_hz": ghz, "card_hz": ghz, "start": start, "end": start + 2_000_000, "count_from": start, "flags": 6,
               "max_data": 1448, "stop_threshold": 20_000, "place_start": place, "place_end": place + n}
+    if software_poll:
+        header['flags'] |= FLAG_SOFTWARE_POLL
+        header['card_hz'] = 0
     return Record(
         header, [[0, n], [0, 0], [0, 0], [0, n], [0, n], [0, 1]], [0] * 7,
-        f=[word(t) + 5 | 1 + i << 32 | 1024 << 48 for i, t in enumerate(arrivals)],  # the card's clock is 5 ahead
+        f=[word(t) | 1 + i << 32 | 1024 << 48 for i, t in enumerate(arrivals)],
         s=[[start + t, 3 + i, flushes(t), 24, 0] for i, t in enumerate(turns)], r=r, conn_start=table(0), conn_end=table(24),
-        pairs=[[start + t, start + t + 5, start + t] for t in (-1000, 1_000_000, 2_001_000)],
+        pairs=[] if software_poll else [[start + t, start + t + 5, start + t] for t in (-1000, 1_000_000, 2_001_000)],
         stops=[(start + a, start + b) for a, b in stops],
         reading_times=[start, start + 2_000_000], readings=[[0, 0] for _ in range(18)] + [[0, 2_000_000]])
 
@@ -707,12 +713,13 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
                admission: str = 'full', gro: bool = True, reschedule: tuple[int, int] | None = None, res_count: int = 1,
                threshold: int = 200_000, gaps: tuple[tuple[int, int], ...] = (), clipped: bool = False,
                full_time: bool = False, freeing: tuple[int, int] | None = None, receive: str = '',
-               syn_words: int | None = None, mixed_edges: bool = False) -> bytes:
+               syn_words: int | None = None, mixed_edges: bool = False, software_poll: bool = False) -> bytes:
     # One unit = 10 us, 20,000 TSC cycles, 10,002 card ticks. The low words wrap during the file.
     def tsc(t: int) -> int:
         return (8 << 40) + 20000 * t
     def mono(t: int) -> int:
-        return 10**15 + 10000 * t
+        # In software mode the low word wraps inside A's receive, after its capture.
+        return ((1 << 50) - 60000 if software_poll else 10**15) + 10000 * t
     def card(t: int) -> int:
         return (9 << 40) + 10002 * t + 4000000
     def block(tag: str, data: bytes) -> bytes:
@@ -733,15 +740,17 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
         f.extend([65535 << 32, client[fd] | 0x4508 << 16 | slots[fd] << 32, addresses[fd]])
     def opened(fd: int, at: int) -> None:
         x.extend([5 | fd << 32 | client[fd] << 48, tsc(at), 0, len(s), len(r), addresses[fd], 0x4508, 7])
-    def frame(fd: int, at: int, merged: bool = False, octets: int = 24) -> None:
-        stamp, start, slot = card(at) & 0xffffffff, seq[fd], slots[fd]
+    def stamp(at: int, capture: int) -> int:
+        return (mono(capture) if software_poll else card(at)) & 0xffffffff
+    def frame(fd: int, at: int, merged: bool = False, octets: int = 24, capture: int | None = None) -> None:
+        ticks, start, slot = stamp(at, at + 2 if capture is None else capture), seq[fd], slots[fd]
         seq[fd] += 27 if not start else 48 if merged else octets
         if not start or merged:
-            f.extend([stamp | 65535 << 32 | (seq[fd] - start) << 48,
+            f.extend([ticks | 65535 << 32 | (seq[fd] - start) << 48,
                       first[fd] + start | slot << 32 | bool(start) << 48 | merged << 50,
                       first[fd] + seq[fd] | (24 << 32 | 2 << 48 if merged else 0)])
         else:
-            f.append(stamp | slot << 32 | ((first[fd] + seq[fd]) & 65535) << 48)
+            f.append(ticks | slot << 32 | ((first[fd] + seq[fd]) & 65535) << 48)
     def piece(a: int, b: int, source: int) -> None:
         pieces.append((mono(a), mono(b), source, len(f) if source & 1 and source != 5 else 77 if source == 2 else 0))
     def turn(fd: int, at: int, keep: bool = False) -> None:
@@ -785,25 +794,25 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     single(3, -40, 19)
     if mixed_edges:  # move seven TIMER rounds here, one to the end
         piece(-2, 1, 3 | rx | timer | 6 << 18 | 6 << 25)
-    frame(3, 0)  # A
+    frame(3, 0, capture=5)  # A
     piece(4, 10, 1 | rx)
     piece(-15, 10, 5)
     turn(3, 12)
     if reordered:
         # C jumps over B, then B fills the gap. Both long entries give the same highest end.
         b = first[4] + seq[4]
-        for at, start in [(-1, b + 24), (16, b)]:
-            f.extend([card(at) & 0xffffffff | 65535 << 32 | 24 << 48, start | slots[4] << 32, b + 48])
+        for at, capture, start in [(-1, 21, b + 24), (16, 22, b)]:
+            f.extend([stamp(at, capture) | 65535 << 32 | 24 << 48, start | slots[4] << 32, b + 48])
     else:
-        frame(4, -1)  # B arrived before A, processed in a later interrupt
-        frame(4, {'tail': 29, 'middle': 27}.get(receive, 16))  # C
+        frame(4, -1, capture=21)  # B arrived before A, processed in a later interrupt
+        frame(4, {'tail': 29, 'middle': 27}.get(receive, 16), capture=22)  # C
     keep_h = admission in ('growth', 'close')
     if not receive:  # otherwise G and H come in a separate interrupt below
         if gro:
-            frame(5, 19, True)  # G, H: H's arrival is only bounded
+            frame(5, 19, True, capture=22)  # G, H: H's arrival is only bounded
         else:
-            frame(5, 18)
-            frame(5, 19, octets=25 if keep_h else 24)  # one byte past H keeps its reply
+            frame(5, 18, capture=26)
+            frame(5, 19, octets=25 if keep_h else 24, capture=28)  # one byte past H keeps its reply
     piece(23, 25, 1)  # an interrupt nested in the receive, already seeing the new F position
     begin = {'tail': 12, 'middle': 16}.get(receive, 20)
     if mixed_edges:
@@ -919,7 +928,8 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
     raw = snapshots('A', 0)
     for t in pairs:
         raw += words('K', tsc(t) - 5, mono(t), tsc(t) + 5)
-        raw += words('P', tsc(t) - 22, card(t), tsc(t) + 22)
+        if not software_poll:
+            raw += words('P', tsc(t) - 22, card(t), tsc(t) + 22)
     raw += words('F', *f[:2]) + words('X', *x) + words('S', *s) + words('R', *r) + words('F', *f[2:])
     raw += block('T', b''.join(struct.pack('<QQII', *p) for p in pieces)) + snapshots('B', 1)
     counts = [len(s), len(r), len(x)//8]
@@ -928,8 +938,9 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
         gaps += ((stop[0] * 20000, stop[1] * 20000),)
     for begin, end in gaps:
         raw += words('W', tsc(0) + begin, tsc(0) + end)
-    raw += words('M', mono(-100001), mono(50006), len(s)-len(seq)-reuse, *counts, *counts, len(pairs), len(pairs), missed, len(gaps),
-                 threshold, *LINUX_UTC)
+    raw += words('M', mono(-100001), mono(50006), len(s)-len(seq)-reuse, *counts, *counts, len(pairs),
+                 0 if software_poll else len(pairs), missed, len(gaps), threshold, *LINUX_UTC,
+                 *([FLAG_SOFTWARE_POLL] if software_poll else []))
     c = [0] * 8243
     c[:4] = [4321 | 7 << 32, 2117 | 80 << 32, mono(-100100), mono(50010)]
     c[4] = c[35] = len(pieces)
@@ -987,25 +998,63 @@ class TruthTest(Program):
         done, table, rows = run_program(self.program, record, 0, self.path)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(hashlib.sha256(table.read_bytes()).hexdigest(),
-                         "bd3146242e8b1391ce73b59956c29d97746c6542197cd09dab515bcd5c1d9ffb")
+                         "82c651f28d598e030f1670e10f3c9941c5edebefdee38821ff332114b412c669")
         self.assertEqual(hashlib.sha256(rows.read_bytes()).hexdigest(),
                          "f3c753060d758698d3d1a8f1e464e52f64a3143dd3c72cf40adf3f8bcb2e2c08")
 
+    def test_ntcp_software_poll(self) -> None:
+        # A deferred frame keeps its 90 us capture. The other is captured during the round, exactly at low-word wrap.
+        r = by_hand([90000, 120000], [140000, 150000], [(0, 0, 0), (100000, 2, 0), (180000, 0, 1)], software_poll=True)
+        start = r.header['start']
+        self.assertEqual([word & 0xffffffff for word in r.f], [(1 << 32) - 30000, 0])
+        # Only the deferred request sees the interrupt from 95 to 98 us. K still times it in the absence of P.
+        ns = 10**15
+        loader = Loader([(ns + 95000, ns + 98000, 1)],
+                        [(start + t - 20, ns + t, start + t + 20) for t in (-1000, 1000000, 2001000)], ns - 500, ns + 2000500)
+        table, rows = self.rows(r, 0, loader.to_bytes())
+        self.assertEqual(table['check.taken_clock_pair_half_width_max_ns'], '20')
+        for row, capture, expected in zip(rows, (90, 120), ([20, 10, 0, 20, 30, 0, 0, 0, 7, 0, 0, 3, 0],
+                                                           [20, 30, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), strict=True):
+            self.assertEqual([int(row[k]) - start for k in ('arrival', 'round', 'handed_over')], [capture * 1000, 100000, 180000])
+            parts = [float(row[k]) for k in PARTS]
+            self.assertEqual(parts, [t * 1000 for t in expected])
+            self.assertEqual(sum(parts), (180 - capture) * 1000)
+
+    def test_linux_software_poll(self) -> None:
+        # K maps 10,000 ns to 20,000 cycles. A's capture at 5 cuts its receive at 4..10 and leaves no pre-poll time.
+        # B was on the wire before A but captured later, so all eight units of that receive interrupt A.
+        table, rows = self.rows(linux_file(software_poll=True, gro=False), 0)
+        self.assertEqual(table['check.taken_clock_pair_half_width_max_ns'], '2.5')
+        # The third handshake now counts as a warmup, captured exactly at M.begin.
+        self.assertEqual([int(row['arrival']) - (8 << 40) for row in rows[:7]],
+                         [t * 20000 for t in (-100001, -38, 5, 21, 22, 26, 28)])
+        self.assertEqual([int(rows[2][k]) - (8 << 40) for k in ('round', 'handed_over')], [80000, 760000])
+        self.check_linux_parts(rows[2], [t * 20000 for t in (5, 10, 0, 0, 0, 0, 0, 4, 0, 0, 0, 6, 0, 8)])
+
     def test_utc_windows(self) -> None:
-        record = by_hand([60000], [140000], [(0, 0, 0), (100000, 1, 0), (180000, 0, 1)])
-        record.header['count_from'] += 12_346
         ntcp_utc = (1_700_000_000_123_456_789, 1_700_000_000_123_469_135, 1_700_000_000_125_456_789)
         names = ('active_start_unix_ns', 'counted_start_unix_ns', 'counted_end_unix_ns')
-        for source, raw, utc in [('ntcp', record.to_bytes(), ntcp_utc), ('linux', linux_file(), LINUX_UTC)]:
-            with self.subTest(source):
+        nic = {'check.clock_pairs', 'check.clock_pair_half_width_max_ns', 'check.clock_pair_off_its_neighbours_max_ns',
+               'check.card_clock_off_nominal_ppm'}
+        cases = []
+        for mode in ('nic_hw', 'software_poll'):
+            software = mode == 'software_poll'
+            record = by_hand([60000], [140000], [(0, 0, 0), (100000, 1, 0), (180000, 0, 1)], software_poll=software)
+            record.header['count_from'] += 12_346
+            linux = linux_file(software_poll=software)
+            cases.extend([('ntcp', mode, record.to_bytes(), ntcp_utc), ('linux', mode, linux, LINUX_UTC)])
+        for source, mode, raw, utc in cases:
+            with self.subTest(source, mode=mode):
                 done, table, _ = run_program(self.program, raw, 0, self.path)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 with table.open() as f:
-                    rows = [row for row in csv.reader(f) if row[0].endswith('_unix_ns')]
-                self.assertCountEqual(rows, [[name, str(ns), '', ''] for name, ns in zip(names, utc)])
+                    rows = list(csv.reader(f))
+                self.assertCountEqual([r for r in rows if r[0].endswith('_unix_ns')], [[n, str(t), '', ''] for n, t in zip(names, utc)])
+                self.assertEqual([r for r in rows if r[0] == 'evidence.arrival'], [['evidence.arrival', mode, '', '']])
+                self.assertEqual(nic.intersection(r[0] for r in rows), nic if mode == 'nic_hw' else set())
             active, start, end = utc
             for bad in [(0, start, end), (start + 1, start, end), (active, start, start), (active, start, start - 1)]:
-                with self.subTest(source, utc=bad):
+                with self.subTest(source, mode=mode, utc=bad):
                     data = raw.replace(struct.pack('<3Q', *utc), struct.pack('<3Q', *bad))
                     done, table, rows_path = run_program(self.program, data, 0, self.path)
                     self.assertEqual(done.returncode, INVALID, done.stderr)
@@ -2030,11 +2079,50 @@ class DamageTest(Program):
         assert server.rec is not None
         return copy.deepcopy(server.rec), server.unaligned()
 
-    def refused(self, record: Record, unaligned: int, reason: str, raw: bytes | None = None, taken: bytes | None = None) -> None:
+    def refused(self, record: Record | bytes, unaligned: int, reason: str, raw: bytes | None = None, taken: bytes | None = None) -> None:
         done, table, requests = run_program(self.program, record, unaligned, self.path, raw, taken)
         self.assertEqual(done.returncode, INVALID, done.stderr or "it was accepted")
         self.assertRegex(done.stderr, "INVALID FILE: .*(" + reason + ")")
         self.assertFalse(table.exists() or requests.exists(), "a table was written")
+
+    def test_ntcp_poll_refusals(self) -> None:
+        rounds = [(0, 0, 0), (100000, 1, 0), (180000, 0, 1)]
+        hw = by_hand([60000], [140000], rounds)
+        sw = by_hand([120000], [140000], rounds, software_poll=True)
+        sw.pairs, hw.pairs = hw.pairs, []
+        self.refused(hw, 0, '0 clock pairs')  # missing P alone must never select software mode
+        self.refused(sw, 0, 'software_poll with card clock pairs')
+        sw.pairs = []
+        sw.header['card_hz'] = hw.header['card_hz']
+        self.refused(sw, 0, "software_poll with a card's clock")
+        sw.header['card_hz'] = 0
+        sw.miscounted[4][0] = 1
+        self.refused(sw, 0, '0 clock pair entries')
+        sw.miscounted[4][0] = 0
+        for delta, reason in [(1, 'arrived after the end of the round'), (1 << 31, 'ambiguous software_poll stamp')]:
+            sw.f[0] = sw.f[0] & ~0xffffffff | (sw.s[0][0] + delta) & 0xffffffff
+            self.refused(sw, 0, reason)
+
+    def test_linux_poll_refusals(self) -> None:
+        hw, sw = linux_file(), linux_file(software_poll=True)
+        def marks(raw: bytes, size: int, *flags: int) -> bytes:
+            m = raw.index(struct.pack('<II', ord('M'), size))
+            base = raw[m+8:m+8+M_BYTES]
+            return (raw[:m+4] + struct.pack('<I', M_BYTES + 8 * len(flags)) + base
+                    + struct.pack(f'<{len(flags)}Q', *flags) + raw[m+8+size:])
+        self.refused(marks(sw, M_BYTES + 8), 0, '0 clock pairs')
+        self.refused(marks(hw, M_BYTES, FLAG_SOFTWARE_POLL), 0, 'software_poll with card clock pairs')
+        for flag in (0, 9):
+            self.refused(marks(sw, M_BYTES + 8, flag), 0, 'unknown flags .* in Linux M block')
+        self.refused(marks(sw, M_BYTES + 8, FLAG_SOFTWARE_POLL, 0), 0, 'M block')
+        p_count = sw.index(struct.pack('<II', ord('M'), M_BYTES + 8)) + 8 + 10 * 8
+        self.refused(sw[:p_count] + struct.pack('<Q', 1) + sw[p_count+8:], 0, 'incomplete S/R/X/K/P')
+        # Move A's stamp from 10 us before wrap to one ns outside either end of its receive.
+        before = struct.pack('<IH', (1 << 32) - 10000, 0xab80)
+        early = struct.pack('<IH', (1 << 32) - 20001, 0xab80)
+        after = struct.pack('<IH', 40001, 0xab80)
+        self.refused(sw.replace(before, early, 1), 0, 'before the start of the receive')
+        self.refused(sw.replace(before, after, 1), 0, 'arrived after the end of the round')
 
     def test_flush_totals_and_partial_bursts(self) -> None:
         r = by_hand([60000], [140000], [(0, 0, 0), (100000, 1, 0), (180000, 0, 1)])

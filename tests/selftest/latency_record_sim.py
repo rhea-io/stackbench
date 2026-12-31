@@ -25,6 +25,7 @@ CARD_HZ = 156_250_000
 US = TSC_HZ // 1_000_000
 MS = 1000 * US
 MAX_FRAME_DATA = 1448
+FLAG_SOFTWARE_POLL = 8  # ntcp H_FLAGS or the optional 18th word of Linux M
 
 PARTS = ("execution.receive", "execution.own_turn", "queueing.earlier_requests", "queueing.batching.later_requests",
          "queueing.batching.answer_waits", "queueing.frames_without_data", "queueing.system.freeing", "queueing.system.other",
