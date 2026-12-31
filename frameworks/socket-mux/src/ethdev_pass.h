@@ -6,11 +6,10 @@
 #include <x86intrin.h>
 
 /* The single owner advances the recorder cursor as it processes frames. */
-struct sb_event;
-extern struct sb_event *sb_next;
-void sb_record_pass(const struct sb_event *first, uint64_t tsc);
+extern uint64_t *sb_next;
+void sb_record_pass(uint64_t *first, uint64_t tsc);
 
-static inline void record_ethdev_pass(const struct sb_event *first)
+static inline void record_ethdev_pass(uint64_t *first)
 {
     if (sb_next != first && sb_next) sb_record_pass(first, __rdtsc());
 }

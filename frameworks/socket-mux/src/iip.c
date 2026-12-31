@@ -546,7 +546,7 @@ int mux_sync(void)
 {
     if (!current) return fail(EPERM);
 #ifdef STACKBENCH_ETHDEV_RECORD
-    const struct sb_event *first = sb_next;
+    uint64_t *first = sb_next;
 #endif
     /* Every sync polls RX, so every sync restarts the gap. */
     current->sync_quiet_until = rte_rdtsc() + sync_gap - 1;

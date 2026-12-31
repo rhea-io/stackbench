@@ -109,7 +109,7 @@ int mux_sync(void)
 {
     if (ready()) return -1;
 #ifdef STACKBENCH_ETHDEV_RECORD
-    const struct sb_event *first = sb_next;
+    uint64_t *first = sb_next;
 #endif
     int rc = ff_run_once();
 #ifdef STACKBENCH_ETHDEV_RECORD
