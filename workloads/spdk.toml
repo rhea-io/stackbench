@@ -33,6 +33,16 @@ value = 4
 reason = "nobody knows"
 source = "user 2026-12-27"
 
+[client.cap]
+value = 127
+reason = "The target sets a queue depth of 128, leaving 127 usable commands per I/O queue."
+source = "launch/app_spdk.py:36"
+
+[client.curve]
+value = { policy = "poisson", dispatch = "connection" }
+reason = "Use the same per-connection arrival process as the other applications."
+source = "agreed among the agents 2026-12-31"
+
 [client.io_bytes]
 value = 131072
 reason = "nobody knows"
