@@ -7,53 +7,74 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-RX, TX, OPEN, CLOSE, READ, WRITE, REQUEST, PASS = range(1, 9)
+RX, TX, OPEN, CLOSE, READ, WRITE, REQUEST, PASS, END, QUIET, RESUME = range(1, 12)
 
 
-def frame(tsc, kind, seq, length, stamp=0, flags=0x10):
-    sport, dport, src, dst = (40000, 2117, 1, 2) if kind == RX else (2117, 40000, 2, 1)
-    return pack("@QBBHHHQIII4x", tsc, kind, flags, htons(sport), htons(dport), length, stamp,
-                htonl(src), htonl(dst), htonl(seq))
+def burst(kind, tsc, *frames, first=False, flags=0x10):
+    data = pack("@QQ", kind | (len(frames) << 8) | (first << 32), tsc)
+    for seq, length, stamp in frames:
+        data += pack("@IIHHBBH", htonl(1), htonl(seq), htons(40000), length,
+                     flags, bool(stamp), htons(2117))
+        if kind == RX:
+            data += pack("@Q", stamp)
+    return data
 
 
-def app(tsc, kind, end=0, reply=0, turn_ticks=None):
-    port, address = (40000, 1) if kind == OPEN else (0, turn_ticks or 0)
-    return pack("@QBBHHHiIQQ", tsc, kind, turn_ticks is not None, port, 0, 0,
-                0 if kind == PASS else 7, address, end, reply)
+def mark(kind, tsc):
+    return pack("@Q", kind | (tsc << 8))
+
+
+def app(kind, n=0, reply=0):
+    return pack("@Q", kind | (7 << 8) | (n << 24) | (reply << 40))
 
 
 _, join = sys.argv
-events = [
-    frame(10, RX, 100, 0, flags=0x02), frame(20, TX, 500, 0, flags=0x12), app(30, OPEN),
-    # The handshake contributes four request bytes and eight reply bytes before the window.
-    frame(40, RX, 101, 4, 465), app(50, READ, 4), app(60, WRITE, 8), frame(70, TX, 501, 8),
-    frame(140, RX, 105, 30, 515), app(150, PASS, 7), app(160, READ, 30),
-    app(180, REQUEST, 14, 24, turn_ticks=20),
-    app(194, REQUEST, 24, 40, turn_ticks=12),  # Buffered turn starts at 182 without another READ.
-    app(196, REQUEST, 34, 56),
-    # The pass inside send takes another request, transmits three replies and continues past TX.
-    frame(220, RX, 135, 10, 550), frame(260, TX, 509, 48), app(265, PASS, 13),
-    app(200, WRITE, 48),  # WRITE is appended only after send returns.
-    frame(270, RX, 105, 30, 580),  # A late duplicate of bytes already delivered.
-    app(275, READ, 10),
-    app(277, REQUEST, 44, 72, turn_ticks=2), app(280, WRITE, 16), app(290, CLOSE),
-]
-# At 2 GHz, card tick 515 maps to TSC 130, five ns before RX.
-header = pack("@15Q", 0x5342455448440002, len(events), 7, len(events), 2_000_000_000,
-              1000, 1100, 100, 500, 300, 600, 11, 22, 33, 44)
+warmup = b"".join([
+    burst(RX, 10, (100, 0, 450), first=True, flags=0x02),
+    burst(TX, 20, (500, 0, 0), flags=0x12), mark(PASS, 24),
+    app(OPEN, 40000), pack("@Q", 1), mark(END, 26),
+    # The handshake contributes four request bytes and eight reply bytes to the first deltas.
+    burst(RX, 40, (101, 4, 465), first=True), mark(PASS, 50), app(READ, 4),
+    app(WRITE, 8), burst(TX, 70, (501, 8, 0)), mark(END, 80),
+])
+active = b"".join([
+    # Request ends 14, 24, 34, 44 and reply ends 24, 40, 56, 72.
+    burst(RX, 140, (105, 10, 509), (115, 20, 515), first=True), mark(PASS, 200),
+    app(READ, 30), app(REQUEST, 14, 24), app(REQUEST, 10, 16),
+    # send reserves WRITE before a nested pass and the first inline TX.
+    app(WRITE, 32),
+    # A late duplicate of bytes already read precedes the fourth request.
+    burst(RX, 260, (105, 30, 565), (135, 10, 575), first=True), mark(PASS, 320),
+    burst(TX, 380, (509, 16, 0)), mark(QUIET, 440),
+    burst(TX, 620, (525, 16, 0), first=True), mark(PASS, 680),
+    app(REQUEST, 10, 16), mark(END, 800),  # Buffered since the first READ.
+    mark(RESUME, 860), app(WRITE, 16), mark(QUIET, 980),
+    burst(TX, 1160, (541, 16, 0), first=True), mark(PASS, 1220),
+    app(READ, 10), app(REQUEST, 10, 16), app(WRITE, 16), mark(END, 1280),
+])
+count = (len(warmup) + len(active)) // 8
+header = pack("@16Q", 0x5342455448440003, count, len(warmup) // 8, count, 2_000_000_000,
+              1000, 1600, 100, 500, 1300, 1100, 11, 22, 33, 44, 5)
 with TemporaryDirectory() as tmp:
     trace, table = Path(tmp) / "trace", Path(tmp) / "table.csv"
-    trace.write_bytes(header + b"".join(events))
+    trace.write_bytes(header + warmup + active)
     subprocess.run([join, trace, table], check=True)
     output = table.read_text()
 
+# At 2 GHz the three card lags are 11, 5, 5 ns. RX to TX in ns by request:
+#   pass + own + other + unassigned = elapsed
+#     60 +  30 +    30 +          0 = 120  (shared batch clipped at inline TX)
+#     60 +  45 +    45 +         90 = 240  (90 after WRITE)
+#     90 +  60 +    90 +        270 = 510  (120 before, 60 around, 90 after WRITE)
 assert output == (
     "row,event,fd,reason,start_ns,stop_ns,counted,assigned,unassigned,card_clock,"
-    "valid_stamps,missing_stamps,invalid_stamps,mean_card_to_rx_ns,mean_rx_to_read_ns,"
-    "mean_read_to_write_ns,mean_write_to_tx_ns,empty_rx,empty_tx,rx_acks,tx_acks,passes,"
-    "timed_turns,mean_pass_us,mean_own_turn_us,mean_other_turn_us,mean_unassigned_us\n"
-    "turn_unassigned,12,7,untimed_turn,,,,,,,,,,,,,,,,,,,,,,,\n"
-    "unassigned,19,7,missing_tx_at_end,,,,,,,,,,,,,,,,,,,,,,,\n"
-    "summary,,,,1000,1100,4,3,1,present,3,0,0,5.000,10.000,20.000,30.000,"
-    "11,22,33,44,2,2,0.025,0.008,0.011,0.019\n"
+    "valid_stamps,missing_stamps,invalid_stamps,mean_card_to_rx_ns,mean_rx_to_tx_ns,"
+    "empty_rx,empty_tx,rx_acks,tx_acks,words,bytes,active_words,active_bytes,"
+    "rx_bursts,tx_bursts,rx_frames,tx_frames,opens,closes,reads,writes,passes,ends,quiets,resumes,skips,"
+    "mark_clocks,unlogged_rx,hot_clocks,estimated_turns,mean_pass_us,mean_estimated_own_turn_us,"
+    "mean_estimated_other_turn_us,mean_unassigned_us,mean_unassigned_before_write_us,"
+    "mean_unassigned_after_write_us,mean_unassigned_write_ambiguous_us,mean_awaiting_tx_quiet_us\n"
+    "unassigned,69,7,missing_tx_at_end,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,\n"
+    "summary,,,,1000,1600,4,3,1,present,3,0,0,7.000,290.000,11,22,33,44,72,576,46,368,"
+    "2,3,4,3,0,0,2,3,4,2,2,1,0,9,5,19,3,0.070,0.045,0.055,0.120,0.040,0.060,0.020,0.060\n"
 ), output
