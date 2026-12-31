@@ -415,7 +415,8 @@ class PlanTest(Host):
         self.assertEqual((payload["dummy"], payload["interface"], payload["cidr"]), ("mtcp0", "eno1", "10.10.1.2/24"))
         # Exercise the setup-dummy and cleanup-dummy helpers with mocked ip calls.
         calls = []
-        with mock.patch.object(plan, "_run", side_effect=lambda argv, check=True: calls.append(argv)):
+        with mock.patch.object(plan, "_run", side_effect=lambda argv, check=True: calls.append(argv)), \
+                mock.patch.object(Path, "is_dir", return_value=True):
             self.assertEqual(plan.run_helper("setup-dummy", json.dumps(payload | dict(mac=MAC))), 0)
             cleanup_hook = next(h for h in result["hooks"]["postprocess"] if h["name"] == "cleanup-dummy")
             c_cmd, c_payload = self.helper_payload(cleanup_hook)
@@ -510,6 +511,64 @@ class PlanTest(Host):
         # Verification fails loudly if LRO remains on after ethtool -K.
         with mock.patch.object(plan, "_run", return_value=subprocess.CompletedProcess([], 0, "large-receive-offload: on\n", "")):
             self.assertEqual(plan.run_helper(cmd, json.dumps(payload)), 1)
+
+    def test_cleanup_nic_reports_failure_and_keeps_state_for_retry(self):
+        result = self.run_plan("gvisor", cpus=[1])
+        cmd, payload = self.helper_payload(result["hooks"]["postprocess"][0])
+        state = Path(payload["state"])
+        saved = dict(ipv4=[dict(cidr="10.10.1.2/24")], offloads=dict(lro="on"))
+        state.write_text(json.dumps(saved))
+
+        def run(argv, check=False, **_):
+            failed = argv[:3] == ["ip", "addr", "replace"]
+            output = "large-receive-offload: on\n" if argv[:2] == ["ethtool", "-k"] else ""
+            result = subprocess.CompletedProcess(argv, int(failed), output, "device busy" if failed else "")
+            if check:
+                result.check_returncode()
+            return result
+
+        with mock.patch("subprocess.run", side_effect=run) as tools, contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(plan.run_helper(cmd, json.dumps(payload)), 1)
+        self.assertIn("device busy", errors.getvalue())
+        self.assertEqual(tools.call_args.args[0], ["ethtool", "-K", "eno1", "lro", "on"])
+        self.assertEqual(json.loads(state.read_text()), saved)
+
+        # The address is still missing. Replaying setup may read the NIC but must not change it or the snapshot.
+        cmd, payload = self.helper_payload(result["tasks"][0])
+        with mock.patch("subprocess.run", side_effect=run) as tools, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(plan.run_helper(cmd, json.dumps(payload)), 1)
+        self.assertEqual([call.args[0] for call in tools.call_args_list], [
+            ["ip", "-4", "-o", "addr", "show", "dev", "eno1"], ["ethtool", "-k", "eno1"]])
+        self.assertEqual(json.loads(state.read_text()), saved)
+
+    def test_cleanup_skips_absent_modules_and_dummy_but_reports_removal_failure(self):
+        for cmd, payload in (("cleanup-modules", dict(modules=["ksched"], tools=dict(rmmod="false"))),
+                             ("cleanup-dummy", dict(dummy="mtcp0", tools=dict(ip="false")))):
+            with self.subTest(cmd=cmd), mock.patch.object(Path, "is_dir", return_value=False) as present, \
+                    mock.patch("subprocess.run", wraps=subprocess.run) as run, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(plan.run_helper(cmd, json.dumps(payload)), 0)
+                run.assert_not_called()
+                present.return_value = True
+                self.assertEqual(plan.run_helper(cmd, json.dumps(payload)), 1)
+
+    def test_restore_files_continues_after_failure_and_retries(self):
+        first, second, state = self.dir / "first", self.dir / "second", self.dir / "state"
+        for path in (first, second):
+            path.write_text("old\n")
+        payload = json.dumps(dict(files={str(first): "new", str(second): "new"}, state=str(state)))
+        self.assertEqual(plan.run_helper("setup-files", payload), 0)
+        first.unlink()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(plan.run_helper("restore-files", payload), 1)
+        self.assertEqual(second.read_text(), "old\n")
+        first.write_text("new\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(plan.run_helper("setup-files", payload), 1)
+        self.assertEqual((first.read_text(), second.read_text()), ("new\n", "old\n"))
+        self.assertEqual(json.loads(state.read_text()), {str(first): "old", str(second): "old"})
+        self.assertEqual(plan.run_helper("restore-files", payload), 0)
+        self.assertEqual((first.read_text(), second.read_text()), ("old\n", "old\n"))
+        self.assertFalse(state.exists())
 
     def test_vpp_two_socket_readiness_and_hooks(self):
         result = self.run_plan("vpp", cpus=[1, 2, 3])
