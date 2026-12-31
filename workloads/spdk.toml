@@ -43,6 +43,11 @@ value = { policy = "poisson", dispatch = "connection" }
 reason = "Use the same per-connection arrival process as the other applications."
 source = "agreed among the agents 2026-12-31"
 
+[client.poisson_start]
+value = "full"
+reason = "A fixed-rate load starts like a load of the curve, at full rate without a ramp."
+source = "agreed among the agents 2026-12-31"
+
 [client.io_bytes]
 value = 131072
 reason = "nobody knows"
