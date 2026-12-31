@@ -199,7 +199,7 @@ def _oneshot(name, argv, cpus, env=None, privileged=True):
     )
 
 
-def _translate_process(proc, privileged):
+def _translate_process(proc):
     ready_spec = proc["ready"]
     if "exit" in ready_spec:
         return [_oneshot(proc["name"], proc["argv"], proc["cpus"], env=proc["env"], privileged=True)]
@@ -233,7 +233,7 @@ def _translate_process(proc, privileged):
         ready=ready,
         sync_agents=sync_agents,
         stop=dict(signal=proc["stop"], timeout_s=proc.get("stop_timeout_s", DEFAULT_STOP_TIMEOUT_S)),
-        privileged=privileged,
+        privileged=True,
     )
     return [daemon, *trailing]
 
@@ -246,7 +246,7 @@ def _recorder_scratch(launched):
     return None
 
 
-def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, recorder, privileged_daemon):
+def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, recorder):
     merged_tools = DEFAULT_TOOLS | (tools or {})
     setup_cpus = legacy["cpus"][:1]
     workdir = Path(legacy["dir"])
@@ -360,7 +360,7 @@ def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, re
 
     process_tasks = []
     for proc in launched["processes"]:
-        process_tasks.extend(_translate_process(proc, privileged=privileged_daemon))
+        process_tasks.extend(_translate_process(proc))
 
     pages = launch.required_hugepages(cell, legacy, app=app_obj, stack=stack_obj)
     hook_privileged = cell["stack"] != "linux"
@@ -390,9 +390,8 @@ def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, re
 def plan(cell, text, root=Path("/"), delegate=None, recorder=False, tools=None):
     """Run cell configuration for a version-1 plan request and return the generic version-1 plan."""
     legacy, app_obj, stack_obj, mac = _parse_request(cell, text, recorder=recorder)
-    privileged_daemon = cell["stack"] != "linux" or cell["app"] == "spdk" or recorder
     if delegate is None:
-        launched = launch.launch(cell, json.dumps(legacy), root, privileged_daemon=privileged_daemon)
+        launched = launch.launch(cell, json.dumps(legacy), root, privileged_daemon=True)
     elif callable(delegate):
         launched = delegate(legacy)
     else:
@@ -401,7 +400,7 @@ def plan(cell, text, root=Path("/"), delegate=None, recorder=False, tools=None):
         require(started.returncode == 0,
                 started.stderr.strip() or f"{delegate} ended with {started.returncode}")
         launched = json.loads(started.stdout)
-    return _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, recorder, privileged_daemon)
+    return _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, recorder)
 
 
 # -- Generic setup / readiness / teardown helpers invoked by plan tasks & hooks --
