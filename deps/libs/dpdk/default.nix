@@ -6,7 +6,6 @@
 , dpdk_option ? ""
 , sanitizer ? ""
 , compiler ? "gcc"
-, latency_trace ? false
 }:
 let
   profilingOption = if profiling then "ON" else "OFF";
@@ -42,8 +41,7 @@ let
   machineOption = builtins.match ".*-D(cpu_instruction_set|machine)=([^ ]+).*" dpdk_option;
   machine = if machineOption == null then "native" else builtins.elemAt machineOption 1;
 in
-assert pkgs.lib.assertMsg (!latency_trace || legacy) "DPDK latency tracing requires version 25.07";
-selectedStdenv.mkDerivation ({
+selectedStdenv.mkDerivation {
   name = "dpdk";
   src = {
     "25.07" = pkgs.fetchFromGitHub {
@@ -68,7 +66,7 @@ selectedStdenv.mkDerivation ({
       ./patches/vfio-user-map-capacity.patch
       ./patches/mlx5-rx-mempool-range.patch
       ./patches/mlx5-stats-fail-loud.patch
-    ] ++ pkgs.lib.optional latency_trace ./patches/stackbench-latency-trace.patch else [
+    ] else [
       ./patches/mlx5-stats-fail-loud.patch
       ./patches/virtio-packed-tx.patch
       ./patches/packed-indirect-id.patch
@@ -120,42 +118,9 @@ selectedStdenv.mkDerivation ({
     stackbenchBuild = record;
     # What the DPDK gate (tests/provenance/dpdk-gate.nix) checks beside the patches.
     stackbenchDpdk = { inherit version machine; buildtype = mesonBuildType; };
-  } // pkgs.lib.optionalAttrs legacy {
-    # The latency tracer's userspace unit test (trace/test_stackbench_trace.c, which #includes
-    # stackbench_trace.c against a mock of the DPDK API it uses): no NIC, no DPDK build.
-    tests.trace = pkgs.stdenv.mkDerivation {
-      name = "dpdk-stackbench-trace-test";
-      src = pkgs.lib.fileset.toSource {
-        root = ./trace;
-        fileset = ./trace;
-      };
-      hardeningDisable = [ "all" ];
-      dontConfigure = true;
-      buildPhase = ''
-        runHook preBuild
-        $CC -std=gnu11 -UNDEBUG -Wall -Wextra -Werror -I. test_stackbench_trace.c -o test_stackbench_trace
-        runHook postBuild
-      '';
-      doCheck = true;
-      checkPhase = ''
-        runHook preCheck
-        ./test_stackbench_trace > test.log 2>&1 || { cat test.log; exit 1; }
-        cat test.log
-        grep -q '^PASS: all stackbench_trace unit tests succeeded$' test.log
-        runHook postCheck
-      '';
-      installPhase = ''
-        install -Dm644 test.log $out/share/stackbench_trace_test.log
-      '';
-    };
   };
 
   installPhase = ''
     meson install -C $(pwd)/build
   '';
-} // pkgs.lib.optionalAttrs (legacy && latency_trace) {
-  postPatch = ''
-    install -m 644 ${./trace/stackbench_trace.h} lib/ethdev/stackbench_trace.h
-    install -m 644 ${./trace/stackbench_trace.c} lib/ethdev/stackbench_trace.c
-  '';
-})
+}
