@@ -2,12 +2,12 @@
 //! "latency_record", include/ntcp_mux_record.h): for one window of time, what
 //! the owner's CPU did, as deps/latency-record lays it out.
 //!
-//! The owner's thread (`Server`, and the application for S) stores an entry in
-//! a ring and raises the ring's index, whether there is room or not. The
-//! recorder's own thread (`Thread`), on a CPU of its own, copies the entries
-//! out, pairs the card's clock (if used) with the TSC, watches for stops of the
-//! whole machine and writes the file after the window. Anything missing or lost ends
-//! the recording: no file, the reason on stderr, and the application fails.
+//! The owner appends F, S, R and X to separate buffers for the whole window.
+//! The recorder's thread (`Thread`), on a CPU of its own, pairs the card's
+//! clock (if used) with the TSC and watches for stops of the whole machine.
+//! It reads the buffers and their positions only after the closing edge.
+//! Anything missing or lost ends the recording: no file, the reason on stderr,
+//! and the application fails.
 //!
 //! The window opens and closes between two rounds. The recorder's thread asks
 //! (`Shared::wanted`), the application answers at its next loop pass with the
@@ -16,7 +16,7 @@
 
 use crate::engine::Engine;
 use crate::owner::{cycles_of, tsc};
-use ntcp_native::{Arrival, ArrivalReader, ArrivalWriter, ConnId, arrival_ring, decode};
+use ntcp_native::{Arrival, ArrivalWriter, ConnId, arrival_ring, decode};
 use serde_json::Value;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -24,10 +24,8 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
-use std::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering::*, fence,
-};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
 #[allow(dead_code)] // the program that reads the file needs the rest
@@ -41,13 +39,6 @@ const X_WORDS: usize = ENTRY_WORDS[SECTION_X];
 const S_WORDS: u64 = ENTRY_WORDS[SECTION_S] as u64;
 const R_WORDS: u64 = ENTRY_WORDS[SECTION_R] as u64;
 
-/// The rings' words. S (NTCP_MUX_RECORD_S) and R last 72 ms at 900,000
-/// entries a second, F as long if every frame took two words.
-const RING: usize = 1 << 17;
-const F_RING: usize = 1 << 17;
-const X_RING: usize = X_WORDS << 12;
-
-const EMPTY_NS: u64 = 100_000;
 const PAIR_NS: u64 = 50_000_000;
 const PAIR_TRIES: usize = 16;
 /// The window begins this long before its requests count, and `window_ms` later
@@ -64,7 +55,7 @@ pub struct Shared {
     pub on: AtomicU64,
     pub read_clock: AtomicU64,
     bursts: AtomicPtr<u64>,
-    pub s: AtomicPtr<AtomicU64>,
+    pub s: AtomicPtr<u64>,
     pub s_at: AtomicU64,
     r: AtomicPtr<AtomicU64>,
     /// Frames the window's drives received.
@@ -72,14 +63,19 @@ pub struct Shared {
     pub r_at: AtomicU64,
     pub x_at: AtomicU64,
     pub requests: AtomicU64,
-    apart: [u64; 6],
+    s_last: u64, // Linux only
+    s_words: AtomicU64,
+    apart: [u64; 4],
     pub wanted: AtomicU64,
 }
 
 const _: () = assert!(std::mem::offset_of!(Shared, s) == 24);
+const _: () = assert!(std::mem::offset_of!(Shared, s_at) == 32);
 const _: () = assert!(std::mem::offset_of!(Shared, r_at) == 56);
 const _: () = assert!(std::mem::offset_of!(Shared, requests) == 72);
+const _: () = assert!(std::mem::offset_of!(Shared, s_words) == 88);
 const _: () = assert!(std::mem::offset_of!(Shared, wanted) == 128);
+const _: () = assert!(size_of::<Shared>() == 256);
 
 // SAFETY: zeroes are valid integers and a null pointer.
 #[allow(non_upper_case_globals)]
@@ -154,9 +150,14 @@ struct Edge {
     table: Vec<[u64; ENTRY_WORDS[SECTION_CONN_START]]>,
 }
 
-/// What the two threads tell each other beside the rings, each once.
+/// Storage shared by the owner and the recorder.
 #[derive(Default)]
 struct Link {
+    /// Both threads keep these alive even if the recorder fails early. Only
+    /// the owner touches their words until it publishes the closing edge.
+    s: Vec<u64>,
+    r: Vec<AtomicU64>,
+    x: Vec<AtomicU64>,
     edges: [OnceLock<Edge>; 2],
     /// Why the owner's side can't be used.
     fault: OnceLock<String>,
@@ -166,10 +167,9 @@ struct Link {
 /// The owner's side.
 pub struct Server {
     shared: &'static Shared,
-    link: &'static Link,
+    link: Arc<Link>,
     thread: JoinHandle<Result<(), String>>,
     log: Option<ArrivalWriter>,
-    x: &'static [AtomicU64],
     /// A round with more frames than this has its entry at once, any other goes
     /// through `quiet_round`: 0 in the window, all but its edges.
     quiet: usize,
@@ -209,11 +209,16 @@ impl Server {
     fn tell(&self, now: u64, place: u64, received: usize) {
         let shared = self.shared;
         let at = shared.r_at.load(Relaxed);
+        let limit = self.link.r.len() as u64;
+        if at >= limit {
+            shared.r_at.store(limit + R_WORDS, Release);
+            return;
+        }
         let flushes = self.flushes();
-        // SAFETY: start() leaked R's ring of RING words, a power of two. An
-        // entry has two, and the second one's parts are aligned.
+        // SAFETY: start() gave R whole two-word entries. Both at and limit
+        // are even and the second word's parts are aligned.
         unsafe {
-            let entry = shared.r.load(Relaxed).add(at as usize % RING);
+            let entry = shared.r.load(Relaxed).add(at as usize);
             (*entry).store(now, Relaxed);
             (*entry.cast::<AtomicU32>().add(2)).store(place as u32, Relaxed);
             (*entry.cast::<AtomicU16>().add(6)).store(received as u16, Relaxed);
@@ -250,9 +255,10 @@ impl Server {
 
     /// The TSC of R's last entry.
     fn last_round(&self) -> u64 {
-        let at = self.shared.r_at.load(Relaxed) - R_WORDS;
-        // SAFETY: as in `tell`.
-        unsafe { &*self.shared.r.load(Relaxed).add(at as usize % RING) }.load(Relaxed)
+        let r = &self.link.r;
+        // After an overrun the cursor stays one entry past the buffer.
+        let end = (self.rounds() as usize).min(r.len());
+        r[end - R_WORDS as usize].load(Relaxed)
     }
 
     /// How often staged frames went to the driver, which ntcp counts.
@@ -303,6 +309,8 @@ impl Server {
         } else if let Err(e) = net.set_arrival_log(None) {
             // Only now: ntcp shows output it holds back in a drive.
             self.fail(format!("ntcp doesn't give the arrival log back: {e}"));
+        } else if net.arrival_counts().dropped != edge.counters[COUNTER_DROPPED] {
+            self.fail("F overflowed in the final drive before log removal".into());
         }
         let edges = &self.link.edges;
         edges[usize::from(!opened)].set(edge).expect("one window");
@@ -329,8 +337,12 @@ impl Server {
             (X_C, c),
         ]);
         words[X_KIND.0] = what;
-        let first = at as usize % X_RING;
-        for (stored, word) in self.x[first..].iter().zip(words) {
+        let x = &self.link.x;
+        if at >= x.len() as u64 {
+            shared.x_at.store((x.len() + X_WORDS) as u64, Release);
+            return;
+        }
+        for (stored, word) in x[at as usize..].iter().zip(words) {
             stored.store(word, Relaxed);
         }
         shared.x_at.store(at + X_WORDS as u64, Release);
@@ -439,47 +451,27 @@ impl Server {
     }
 }
 
-/// S, R or X, as the recorder's thread sees it.
-struct Stream {
-    ring: &'static [AtomicU64],
-    /// The words of an entry.
-    entry: usize,
-    /// The words the owner has stored.
-    at: &'static AtomicU64,
-    taken: u64,
-    kept: Vec<u64>,
+/// A full section fits. Its overflow sentinel is one entry past the end.
+fn prefix<'a, T>(name: &str, words: &'a [T], at: u64, entry: usize) -> Result<&'a [T], String> {
+    if at > words.len() as u64 || !at.is_multiple_of(entry as u64) {
+        let room = words.len() / entry;
+        return Err(format!("{name} holds {room} entries, cursor at word {at}"));
+    }
+    Ok(&words[..at as usize])
 }
 
-impl Stream {
-    /// The entries that were copied out.
-    fn emptied(&self) -> u64 {
-        (self.kept.len() / self.entry) as u64
-    }
-}
-
-/// Appends `words` to a copy past the cache: a copy that goes through it pushes
-/// what the owner needs out of the L3 they share. `start` has touched the
-/// copy's pages, or the kernel would zero them here, through the cache too.
-fn keep(kept: &mut Vec<u64>, words: impl ExactSizeIterator<Item = u64>) {
-    use core::arch::x86_64::{_mm_sfence, _mm_stream_si64};
-    let len = kept.len() + words.len();
-    kept.reserve(words.len());
-    for (place, word) in kept.spare_capacity_mut().iter_mut().zip(words) {
-        // SAFETY: the place is the copy's, and nobody looks at it before the
-        // fence.
-        unsafe { _mm_stream_si64(place.as_mut_ptr().cast(), word as i64) };
-    }
-    // SAFETY: the loop stored every word up to `len`.
-    unsafe {
-        _mm_sfence();
-        kept.set_len(len);
-    }
-}
-
-/// F's words of the window among `kept`, all that were copied out: without
-/// those that came after its end. One too few or too many shows.
-fn emptied_of_f(kept: usize, end: &Edge) -> u64 {
-    (kept as u64).wrapping_sub(end.last - end.place)
+/// The log stays installed for one more drive after the closing switch.
+fn frames<'a>(words: &'a [AtomicU64], start: &Edge, end: &Edge) -> Result<&'a [AtomicU64], String> {
+    let all = prefix("F", words, end.last, 1)?;
+    all.get(start.place as usize..end.place as usize)
+        .ok_or_else(|| {
+            format!(
+                "F has {} words, window {}..{}",
+                all.len(),
+                start.place,
+                end.place
+            )
+        })
 }
 
 /// Reads the card's clock, whose low 32 bits stamp the frames.
@@ -488,7 +480,7 @@ pub type CardClock = Box<dyn Fn() -> std::io::Result<u64> + Send>;
 /// The recorder's thread.
 struct Thread {
     shared: &'static Shared,
-    link: &'static Link,
+    link: Arc<Link>,
     settings: Settings,
     file: File,
     loader: Option<Child>,
@@ -498,18 +490,11 @@ struct Thread {
     mtu: u16,
     /// The owner's CPU and thread.
     server: (usize, i32),
-    log: ArrivalReader,
-    f: Vec<u64>,
-    /// S, R, X.
-    streams: [Stream; 3],
+    f: &'static [AtomicU64],
     pairs: Vec<[u64; ENTRY_WORDS[SECTION_PAIRS]]>,
-    /// The first frames' stamps match the selected clock.
-    stamps_fit: bool,
-    gaps: Vec<Gap>,
-    kept_before: [usize; 2],
+    gaps: Vec<[u64; 2]>,
     stop: u64,
     last: u64,
-    next_empty: u64,
     next_pair: u64,
 }
 
@@ -527,7 +512,7 @@ impl Thread {
     fn tick(&mut self) {
         let now = tsc();
         if now - self.last >= self.stop {
-            self.gaps.push(([self.last, now], self.kept_before));
+            self.gaps.push([self.last, now]);
         }
         self.last = now;
     }
@@ -589,18 +574,15 @@ impl Thread {
             .map_err(|e| format!("UTC at TSC {edge}: {e}"))
     }
 
-    /// Check the newest stamp once, when the first frames arrive.
-    fn check_stamps(&mut self) -> Result<(), String> {
-        let Some(stamp) = newest_stamp(&self.f) else {
+    /// Check the last frame against the sample taken at close, before scanning F.
+    fn check_stamps(&self, f: &[u64], start: u64, closed: u64) -> Result<(), String> {
+        let Some(stamp) = newest_stamp(f) else {
             return Ok(());
         };
-        let (clock, now, second) = if self.clock.is_some() {
-            self.pair()?;
-            let card = PAIR_CARD.get(&self.pairs[self.pairs.len() - 1]);
-            ("the card's clock", card, self.card_hz(self.last))
+        let (clock, now, second) = if let Some(pair) = self.pairs.last() {
+            ("the card's clock", PAIR_CARD.get(pair), self.card_hz(start))
         } else {
-            // A poll may have followed `last` while we drained F.
-            ("the TSC", tsc(), self.hz)
+            ("the TSC", closed, self.hz)
         };
         if !just_before(stamp, now, second) {
             return Err(format!(
@@ -608,41 +590,6 @@ impl Thread {
                  at {second} a second"
             ));
         }
-        self.stamps_fit = true;
-        Ok(())
-    }
-
-    /// Takes out what is in the rings.
-    fn empty(&mut self) -> Result<(), String> {
-        self.kept_before = [0, 1].map(|i| self.streams[i].kept.len());
-        let mut words = [0; 1024];
-        let mut count = words.len();
-        while count == words.len() {
-            count = self.log.read(&mut words);
-            keep(&mut self.f, words[..count].iter().copied());
-        }
-        if !self.stamps_fit {
-            self.check_stamps()?;
-        }
-        for (name, stream) in ["S", "R", "X"].iter().zip(&mut self.streams) {
-            let at = stream.at.load(Acquire);
-            let new = stream.taken as usize..at as usize;
-            let word = |i: usize| stream.ring[i % stream.ring.len()].load(Relaxed);
-            keep(&mut stream.kept, new.map(word));
-            // The owner doesn't wait: what it stored meanwhile, and the entry
-            // it is storing now, may lie over what was copied.
-            fence(Acquire);
-            let words = stream.entry as u64;
-            let waited = (stream.at.load(Relaxed) - stream.taken) / words;
-            let room = stream.ring.len() as u64 / words;
-            if waited >= room {
-                return Err(format!(
-                    "{name}'s ring holds {room} entries, {waited} waited"
-                ));
-            }
-            stream.taken = at;
-        }
-        self.next_empty = self.last + cycles_of(EMPTY_NS, self.hz);
         Ok(())
     }
 
@@ -668,9 +615,6 @@ impl Thread {
             if self.clock.is_some() && self.last >= self.next_pair {
                 self.pair()?;
             }
-            if self.last >= self.next_empty {
-                self.empty()?;
-            }
             // Many looks at the clock for each at what the owner writes.
             for _ in 0..64 {
                 self.tick();
@@ -679,7 +623,8 @@ impl Thread {
     }
 
     fn run(mut self) -> Result<(), String> {
-        let (link, wanted, (cpu, thread)) = (self.link, &self.shared.wanted, self.server);
+        let link = Arc::clone(&self.link);
+        let (wanted, (cpu, thread)) = (&self.shared.wanted, self.server);
         let delay = cycles_of(self.settings.delay_ms * 1_000_000, self.hz);
         let window = cycles_of(LEAD_NS + self.settings.window_ms * 1_000_000, self.hz);
         self.last = tsc();
@@ -718,7 +663,6 @@ impl Thread {
         wanted.store(0, Release);
         let end = self.until(|_| link.edges[1].get())?;
         let counted_end = self.utc(end.tsc)?;
-        self.empty()?;
         self.pair()?;
 
         let second_begins = tsc();
@@ -744,7 +688,7 @@ impl Thread {
 
     /// Writes the file, which gets its name only if nothing is missing.
     fn write(
-        mut self,
+        self,
         start: &Edge,
         end: &Edge,
         count_from: u64,
@@ -753,17 +697,25 @@ impl Thread {
         readings: [[u64; READINGS]; 2],
     ) -> Result<(), String> {
         check_frames(start, end)?;
-        let kept = [0, 1, 2].map(|i| &self.streams[i].kept[..]);
-        let stops = stops(&self.gaps, kept, [start.tsc, end.tsc], self.stop);
-        let place = end.place - start.place;
-        let f = emptied_of_f(self.f.len(), end);
-        self.f.truncate(place as usize);
-        let [s, r, x] = &self.streams;
+        let shared = self.shared;
+        let [s_at, r_at, x_at] =
+            [&shared.s_at, &shared.r_at, &shared.x_at].map(|at| at.load(Acquire));
+        let s = prefix("S", &self.link.s, s_at, S_WORDS as usize)?;
+        let r = prefix("R", &self.link.r, r_at, R_WORDS as usize)?;
+        let x = prefix("X", &self.link.x, x_at, X_WORDS)?;
+        let f = frames(self.f, start, end)?;
+        // SAFETY: the owner's closing edge synchronized with run() after all
+        // writes and log removal. AtomicU64 has u64's size and alignment here.
+        let [f, r, x] = [f, r, x].map(|words| unsafe {
+            std::slice::from_raw_parts(words.as_ptr().cast::<u64>(), words.len())
+        });
+        self.check_stamps(f, start.tsc, end.tsc)?;
+        let stops = stops(&self.gaps, [s, r, x], [start.tsc, end.tsc], self.stop);
         let mut sections: [&[u64]; ENTRY_WORDS.len()] = Default::default();
-        sections[SECTION_F] = &self.f;
-        sections[SECTION_S] = &s.kept;
-        sections[SECTION_R] = &r.kept;
-        sections[SECTION_X] = &x.kept;
+        sections[SECTION_F] = f;
+        sections[SECTION_S] = s;
+        sections[SECTION_R] = r;
+        sections[SECTION_X] = x;
         sections[SECTION_CONN_START] = start.table.as_flattened();
         sections[SECTION_CONN_END] = end.table.as_flattened();
         sections[SECTION_PAIRS] = self.pairs.as_flattened();
@@ -785,12 +737,26 @@ impl Thread {
         }
         self.file.set_len(at).map_err(failed)?;
 
-        let [s_at, r_at, x_at] =
-            [s, r, x].map(|stream| stream.at.load(Relaxed) / stream.entry as u64);
         let [pairs, stops] = [self.pairs.len(), stops.len()].map(|n| n as u64);
-        let produced = [place, s_at, r_at, x_at, pairs, stops, 0];
-        let [s, r, x] = [s, r, x].map(Stream::emptied);
-        let emptied = [f, s, r, x, pairs, stops, 0];
+        let place = end.place - start.place;
+        let produced = [
+            place,
+            s_at / S_WORDS,
+            r_at / R_WORDS,
+            x_at / X_WORDS as u64,
+            pairs,
+            stops,
+            0,
+        ];
+        let emptied = [
+            f.len() as u64,
+            s.len() as u64 / S_WORDS,
+            r.len() as u64 / R_WORDS,
+            (x.len() / X_WORDS) as u64,
+            pairs,
+            stops,
+            0,
+        ];
         if produced != emptied {
             return Err(format!(
                 "entries are missing (F S R X pairs stops T): \
@@ -889,41 +855,41 @@ fn newest_stamp(mut words: &[u64]) -> Option<u32> {
     newest
 }
 
-/// STOP_NS or more between two looks at the recorder's clock, with S's and R's
-/// words kept before.
-type Gap = ([u64; 2], [usize; 2]);
-
 /// The stops of `least` cycles or more of the whole machine in the window.
 /// In a gap the recorder's CPU alone may have stood still. The owner's ran
 /// where it read a clock, so a gap's longest stretch without such a read
 /// counts. `kept`: S, R, X.
-fn stops(gaps: &[Gap], kept: [&[u64]; 3], window: [u64; 2], least: u64) -> Vec<[u64; 2]> {
+fn stops(gaps: &[[u64; 2]], kept: [&[u64]; 3], window: [u64; 2], least: u64) -> Vec<[u64; 2]> {
+    // Each stream is in TSC order. Find its first read in this gap without
+    // scanning the window from the beginning for every gap.
+    fn inside<const N: usize>(
+        words: &[[u64; N]],
+        field: Field,
+        begin: u64,
+        end: u64,
+    ) -> impl Iterator<Item = u64> + '_ {
+        let first = words.partition_point(|row| field.get(row) <= begin);
+        words[first..]
+            .iter()
+            .map(move |row| field.get(row))
+            .take_while(move |&t| t < end)
+    }
+    let [s, r, x] = kept;
     let mut stops = Vec::new();
-    for &([begin, end], before) in gaps {
+    for &[begin, end] in gaps {
         let (begin, end) = (begin.max(window[0]), end.min(window[1]));
         if begin >= end || end - begin < least {
             continue;
         }
-        let length = (end - begin) as i64;
-        let mut reads = vec![0, length];
-        for (words, before) in kept.iter().zip(before) {
-            // REQUEST_TSC and ROUND_TSC, from shortly before the gap on.
-            let times = words[before..].chunks(S_WORDS as usize);
-            let times = times.map(|entry| entry[0].wrapping_sub(begin) as i64);
-            reads.extend(times.take_while(|t| *t < length).filter(|t| *t > 0));
-        }
-        let rare = kept[2].chunks(X_WORDS);
-        let times = rare.map(|x| X_TSC.get(x).wrapping_sub(begin) as i64);
-        reads.extend(times.filter(|t| (1..length).contains(t)));
+        let mut reads = vec![begin, end];
+        reads.extend(inside(s.as_chunks::<2>().0, REQUEST_TSC, begin, end));
+        reads.extend(inside(r.as_chunks::<2>().0, ROUND_TSC, begin, end));
+        reads.extend(inside(x.as_chunks::<X_WORDS>().0, X_TSC, begin, end));
         reads.sort_unstable();
         let stretches = reads.windows(2).map(|w| (w[1] - w[0], w[0]));
         let (longest, from) = stretches.max().expect("the gap's two ends");
-        if longest as u64 >= least {
-            let from = begin + from as u64;
-            stops.push(entry(&[
-                (STOP_BEGIN, from),
-                (STOP_END, from + longest as u64),
-            ]));
+        if longest >= least {
+            stops.push(entry(&[(STOP_BEGIN, from), (STOP_END, from + longest)]));
         }
     }
     let (gaps, count) = (gaps.len(), stops.len());
@@ -1013,9 +979,9 @@ fn readings(proc: &str, cpu: usize, thread: i32) -> Result<[u64; READINGS], Stri
     Ok(rows)
 }
 
-fn ring(words: usize) -> &'static [AtomicU64] {
-    let words = (0..words).map(|_| AtomicU64::new(u64::MAX));
-    words.collect::<Vec<_>>().leak()
+/// Nonzero initialization faults in every page on the owner's socket.
+fn memory(words: usize) -> Vec<AtomicU64> {
+    (0..words).map(|_| AtomicU64::new(u64::MAX)).collect()
 }
 
 /// Starts the recorder for the calling thread's owner, which runs on
@@ -1035,60 +1001,46 @@ pub fn start(
             "CPU {cpu} is the owner's, or {name:?} is there already"
         ));
     }
-    let file = File::create_new(name.with_added_extension("partial"));
-    let link: &'static Link = Box::leak(Box::default());
-    let (mut log, reader) = arrival_ring(ring(F_RING)).map_err(|e| e.to_string())?;
+    // Include the lead at the same rate as the counted window.
+    let counted = settings.window_ms as usize;
+    let whole = counted + (LEAD_NS / 1_000_000) as usize;
+    let requests = settings.max_requests * whole / counted;
+    let file = File::create_new(name.with_added_extension("partial"))
+        .map_err(|e| format!("create {name:?}.partial: {e}"))?;
+    // At low load an empty round follows each round, and an idle owner tells
+    // 20,000 a second. F needs a power of two and lives for the process.
+    let spare = requests.min(1 << 20).max(20 * whole);
+    let f = memory((requests + requests / 4 + spare).next_power_of_two()).leak();
+    let (mut log, _) = arrival_ring(f).map_err(|e| e.to_string())?;
     if clock.is_none() {
         log = log.with_poll_clock(tsc);
     }
-    // Written once, so that the pages are there, and not with zeroes, which
-    // the allocator may promise instead.
-    let memory = |words| {
-        let mut memory = vec![u64::MAX; words];
-        memory.clear();
-        memory
-    };
-    // At low load an empty round follows each round, and an idle owner tells
-    // 20,000 a second; F has a quarter more words than requests.
-    let (counted, whole) = (settings.window_ms, settings.window_ms + LEAD_NS / 1_000_000);
-    let requests = settings.max_requests * whole as usize / counted as usize;
-    let spare = 1 << 20;
-    let stream = |section: usize, words, at, entries| Stream {
-        ring: ring(words),
-        entry: ENTRY_WORDS[section],
-        at,
-        taken: 0,
-        kept: memory(entries * ENTRY_WORDS[section]),
-    };
-    let streams = [
-        stream(SECTION_S, RING, &shared.s_at, requests),
-        stream(SECTION_R, RING, &shared.r_at, 2 * requests + 8 * spare),
-        stream(SECTION_X, X_RING, &shared.x_at, spare),
-    ];
-    let [s, r, x] = [0, 1, 2].map(|i| streams[i].ring);
-    shared.s.store(s.as_ptr().cast_mut(), Relaxed);
-    shared.r.store(r.as_ptr().cast_mut(), Relaxed);
+    let mut s = vec![u64::MAX; requests * ENTRY_WORDS[SECTION_S]];
+    shared.s.store(s.as_mut_ptr(), Relaxed);
+    shared.s_words.store(s.len() as u64, Relaxed);
+    let link = Arc::new(Link {
+        s,
+        r: memory((2 * requests + 8 * spare) * ENTRY_WORDS[SECTION_R]),
+        x: memory(spare * X_WORDS),
+        ..Link::default()
+    });
+    shared.r.store(link.r.as_ptr().cast_mut(), Relaxed);
     let thread = Thread {
         shared,
-        link,
+        link: Arc::clone(&link),
         settings: settings.clone(),
         loader: None,
-        file: file.map_err(|e| format!("create {name:?}.partial: {e}"))?,
+        file,
         clock,
         hz,
         mtu,
         // SAFETY: a plain system call.
         server: (server_cpu, unsafe { libc::gettid() }),
-        log: reader,
-        f: memory(requests + requests / 4 + spare),
-        streams,
+        f,
         pairs: Vec::new(),
-        stamps_fit: false,
         gaps: Vec::new(),
-        kept_before: [0; 2],
         stop: cycles_of(STOP_NS, hz),
         last: 0,
-        next_empty: 0,
         next_pair: 0,
     };
     let run = move || {
@@ -1104,7 +1056,6 @@ pub fn start(
         link,
         thread: thread.spawn(run).map_err(|e| e.to_string())?,
         log: Some(log),
-        x,
         quiet: usize::MAX,
         empty_at: (0, 0),
         beat: cycles_of(STOP_NS, hz) / 2,

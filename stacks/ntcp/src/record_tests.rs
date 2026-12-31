@@ -11,17 +11,19 @@ struct Run {
     server: Server,
     shared: &'static Shared,
     net: Network<Wire>,
+    peer: UnixDatagram,
     file: PathBuf,
     requests: u64,
 }
 
 fn run(name: &str, clock: CardClock) -> Run {
-    run_after(60, 60, name, Some(clock), None)
+    run_after(60, 60, 600, name, Some(clock), None)
 }
 
 fn run_after(
     delay: u64,
     window: u64,
+    max_requests: u64,
     name: &str,
     clock: Option<CardClock>,
     loader: Option<&str>,
@@ -34,7 +36,7 @@ fn run_after(
     let cpu = unsafe { libc::sched_getcpu() } as usize;
     let text = format!(
         r#"{{"file": {file:?}, "cpu": {cpu}, "after_requests": 1000, "delay_ms": {delay}, "window_ms": {window},
-            "max_requests": 300000}}"#
+            "max_requests": {max_requests}}}"#
     );
     let mut given: Value = serde_json::from_str(&text).unwrap();
     if let Some(body) = loader {
@@ -49,17 +51,23 @@ fn run_after(
     let shared: &'static Shared = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
     let hz = crate::owner::tsc_hz();
     let server = start(&settings, shared, clock, usize::from(cpu == 0), hz, 1500).unwrap();
-    let wire = Wire(UnixDatagram::pair().unwrap().0);
-    let mut config = NetworkConfig::new("198.18.0.1".parse().unwrap(), 1500, 0);
-    config.tcp.max_buffer_bytes = config.buffer_budget(1, &wire).unwrap();
-    let net = Network::new(config, wire, [7; 32], 0).unwrap();
+    let (wire, peer) = UnixDatagram::pair().unwrap();
     Run {
         server,
         shared,
-        net,
+        net: network(1, wire),
+        peer,
         file,
         requests: 0,
     }
+}
+
+fn network(host: u8, socket: UnixDatagram) -> Network<Wire> {
+    socket.set_nonblocking(true).unwrap();
+    let wire = Wire(socket);
+    let mut config = NetworkConfig::new([198, 18, 0, host].into(), 1500, 0);
+    config.tcp.max_buffer_bytes = config.buffer_budget(1, &wire).unwrap();
+    Network::new(config, wire, [7; 32], 0).unwrap()
 }
 
 impl Run {
@@ -76,15 +84,28 @@ impl Run {
         if shared.on.load(Relaxed) == 0 {
             return false;
         }
-        // record.hh's record_request.
-        let at = shared.s_at.load(Relaxed);
-        // SAFETY: S's ring, which start() leaked.
-        let ring = unsafe { std::slice::from_raw_parts(shared.s.load(Relaxed), RING) };
-        ring[at as usize % RING].store(tsc(), Relaxed);
-        ring[at as usize % RING + 1].store(5, Relaxed);
-        shared.s_at.store(at + S_WORDS, Release);
-        self.requests += 1;
+        self.request();
         true
+    }
+
+    // record.hh's record_request.
+    fn request(&mut self) {
+        let shared = self.shared;
+        let at = shared.s_at.load(Relaxed);
+        let limit = shared.s_words.load(Relaxed);
+        if at >= limit {
+            shared.s_at.store(limit + S_WORDS, Release);
+        } else {
+            // SAFETY: Server keeps S alive. Only the owner accesses its words
+            // while the window is open, and both at and limit are even.
+            unsafe {
+                let entry = shared.s.load(Relaxed).add(at as usize);
+                entry.write(tsc());
+                entry.add(1).write(5);
+            }
+            shared.s_at.store(at + S_WORDS, Release);
+        }
+        self.requests += 1;
     }
 
     fn open(&mut self) {
@@ -107,17 +128,19 @@ fn a_window_becomes_a_file_with_nothing_missing() {
 
 fn check_window(name: &str, clock: Option<CardClock>) {
     let software = clock.is_none();
-    let mut run = run_after(0, 400, name, clock, None);
+    let mut run = run_after(0, 400, 300_000, name, clock, None);
     run.open();
-    // At most a request in 2 us, so that the thread has 130 ms to come back
-    // from another; many times what the ring holds.
+    let empty = tsc();
+    run.server
+        .rare(&run.net, KIND_EMPTY_TURN | TURN_FD.put(5), empty, [0; 3]);
+    // At most one request in 2 us, within the budget even with the lead.
     while run.pass() {
         let last = std::time::Instant::now();
         while last.elapsed().as_nanos() < 2000 {
             std::hint::spin_loop();
         }
     }
-    assert!(run.requests > RING as u64 / S_WORDS, "{}", run.requests);
+    assert!(run.requests > 65_536, "{}", run.requests);
     run.server.finish().unwrap();
     let data = std::fs::read(&run.file).unwrap();
     let words: Vec<u64> = data
@@ -148,6 +171,10 @@ fn check_window(name: &str, clock: Option<CardClock>) {
     assert_eq!([0, 1, 6].map(count), [0, run.requests, 0]);
     // A round for each request.
     assert_eq!(count(2), run.requests);
+    // The empty turn came after one request and one round.
+    assert_eq!(count(3), 1);
+    let x = words[41] as usize / 8;
+    assert_eq!(words[x..x + 8], [4 | 5 << 32, empty, 0, 1, 1, 0, 0, 0]);
     let pairs = count(4);
     assert_eq!(words[51], pairs);
     if software {
@@ -175,12 +202,51 @@ fn check_window(name: &str, clock: Option<CardClock>) {
     let (s, r) = (section(1).as_chunks::<2>().0, section(2).as_chunks::<2>().0);
     assert_eq!(r[0][0], start);
     for i in 0..s.len() {
+        assert_eq!(s[i][1], 5, "request {i}");
         assert!(r[i][0] < s[i][0], "request {i}");
         assert!(i == 0 || s[i - 1][0] < r[i][0], "round {i}");
     }
     // The readings lie around the window.
     assert!(words[89] <= start && words[90] >= end);
     assert!((0..19).all(|row| words[92 + 2 * row] <= words[93 + 2 * row]));
+    std::fs::remove_dir_all(run.file.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_tcp_payload_reaches_the_frame_section() {
+    let mut run = run_after(0, 100, 1000, "frames", None, None);
+    let mut client = network(2, run.peer.try_clone().unwrap());
+    let listener = run.net.listen(7000, 1).unwrap();
+    let id = client.connect("198.18.0.1:7000".parse().unwrap()).unwrap();
+    let budget = ntcp_native::WorkBudget::new(8, 8, 8, 8);
+    for _ in 0..2 {
+        let _ = client.drive(0, budget).unwrap();
+        let _ = run.net.drive(0, budget).unwrap();
+    }
+    run.net.accept(listener).unwrap();
+    run.open();
+    let sent = client.try_write(id, b"hello", Default::default()).unwrap();
+    assert_eq!(sent.accepted, 5);
+    assert_eq!(client.drive(0, budget).unwrap().transmitted, 1);
+    // Poll the queued frame in the last round before the closing switch.
+    while run.shared.wanted.load(Acquire) != 0 {
+        std::thread::yield_now();
+    }
+    let now = tsc();
+    let place = run.server.round_begins(&run.net);
+    let received = run.net.drive(0, budget).unwrap().received;
+    run.server.round(&mut run.net, now, place, received);
+    assert!(!run.pass());
+    run.server.finish().unwrap();
+    let data = std::fs::read(&run.file).unwrap();
+    let (bytes, _) = data.as_chunks();
+    let words: Vec<_> = bytes.iter().copied().map(u64::from_le_bytes).collect();
+    assert_eq!(words[10..12], [0, 1]);
+    let n = words[33];
+    assert_eq!(words[64..67], [n; 3]);
+    let f = &words[words[32] as usize / 8..][..n as usize];
+    assert_eq!(decode(f).unwrap().1, f.len());
+    assert!(just_before(newest_stamp(f).unwrap(), words[5], words[2]));
     std::fs::remove_dir_all(run.file.parent().unwrap()).unwrap();
 }
 
@@ -199,7 +265,7 @@ fn the_window_needs_the_loaders_ready_success_and_file() {
         ("missing", "ready", "exit 0", false, false),
     ] {
         let script = format!("trap '{on_term}; exit 0' TERM\necho {ready}\nwhile :; do :; done");
-        let mut run = run_after(100, 400, name, Some(card()), Some(&script));
+        let mut run = run_after(100, 400, 2000, name, Some(card()), Some(&script));
         let reached = std::time::Instant::now();
         run.shared.requests.store(1000, Relaxed);
         while !run.server.thread.is_finished() {
@@ -228,36 +294,47 @@ fn the_window_needs_the_loaders_ready_success_and_file() {
 }
 
 #[test]
-fn an_overrun_ring_ends_the_recording_and_not_the_owner() {
-    static STUCK: AtomicBool = AtomicBool::new(false);
-    let mut run = run(
-        "overrun",
-        Box::new(|| {
-            while STUCK.load(Relaxed) {
-                std::hint::spin_loop();
+fn the_owner_can_keep_running_after_a_full_section_but_no_file_is_written() {
+    for name in ["S", "R", "X"] {
+        let mut run = run_after(0, 100, 1000, name, None, None);
+        run.open();
+        let shared = run.shared;
+        // At 10,000 requests/s the lead adds 10,000 entries.
+        assert_eq!(shared.s_words.load(Relaxed), 11_000 * S_WORDS);
+        let (cursor, limit, width) = match name {
+            "S" => (&shared.s_at, run.server.link.s.len(), S_WORDS),
+            "R" => (&shared.r_at, run.server.link.r.len(), R_WORDS),
+            _ => (&shared.x_at, run.server.link.x.len(), X_WORDS as u64),
+        };
+        let limit = limit as u64;
+        cursor.store(limit - width, Relaxed);
+        for expected in [limit, limit + width, limit + width] {
+            match name {
+                "S" => run.request(),
+                "R" => run.server.round(&mut run.net, tsc(), 0, 1),
+                _ => run.server.rare(&run.net, KIND_FREEING, tsc(), [0; 3]),
             }
-            Ok(tsc())
-        }),
-    );
-    run.open();
-    STUCK.store(true, Relaxed);
-    // Until the thread takes nothing any more, and then more than fits.
-    std::thread::sleep(std::time::Duration::from_millis(120));
-    for _ in 0..RING as u64 / S_WORDS + 1 {
-        assert!(run.pass());
+            assert_eq!(cursor.load(Relaxed), expected);
+        }
+        if name == "R" {
+            // Empty rounds can still consult the most recent real entry.
+            assert_ne!(run.server.last_round(), u64::MAX);
+        }
+        while shared.wanted.load(Acquire) != 0 {
+            std::thread::yield_now();
+        }
+        assert!(!run.pass());
+        let why = run.server.finish().unwrap_err();
+        assert!(why.starts_with(&format!("{name} holds ")), "{why}");
+        assert!(!run.file.exists());
+        std::fs::remove_dir_all(run.file.parent().unwrap()).unwrap();
     }
-    STUCK.store(false, Relaxed);
-    while run.pass() {}
-    let why = run.server.finish().unwrap_err();
-    assert!(why.starts_with("S's ring holds 65536 entries, "), "{why}");
-    assert!(!run.file.exists());
-    std::fs::remove_dir_all(run.file.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn no_file_without_a_window_a_clock_or_a_connections_positions() {
     // One request short of the 1000 that the recording waits for.
-    let stopped = run_after(0, 60, "stopped", Some(card()), None);
+    let stopped = run_after(0, 60, 600, "stopped", Some(card()), None);
     stopped.shared.requests.store(999, Relaxed);
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert_eq!(stopped.shared.wanted.load(Relaxed), 0);
@@ -276,6 +353,11 @@ fn no_file_without_a_window_a_clock_or_a_connections_positions() {
     let mut unknown = run("unknown", card());
     unknown.open();
     unknown.server.opened(&unknown.net, 6, None);
+    // The owner can still finish its turn after the reader has failed.
+    while !unknown.server.thread.is_finished() {
+        std::hint::spin_loop();
+    }
+    unknown.request();
     while unknown.pass() {}
     let why = unknown.server.finish().unwrap_err();
     assert!(why.contains("descriptor 6's positions"), "{why}");
@@ -298,9 +380,7 @@ fn empty_rounds_flushes_and_calls_are_told_as_the_format_says() {
         .store(bursts.as_ptr().cast_mut().cast(), Relaxed);
     let last = |server: &Server| {
         let at = server.rounds() - 2;
-        // SAFETY: R's ring, which start() leaked.
-        let ring = unsafe { std::slice::from_raw_parts(shared.r.load(Relaxed), RING) };
-        [0, 1].map(|i| ring[at as usize % RING + i].load(Relaxed))
+        [0, 1].map(|i| server.link.r[at as usize + i].load(Relaxed))
     };
     let (before, now) = (server.rounds(), tsc());
     server.round(net, now, 0, 0);
@@ -327,8 +407,8 @@ fn empty_rounds_flushes_and_calls_are_told_as_the_format_says() {
     server.round(net, now + server.beat + 4, 0x5_1234_5678, 300);
     assert_eq!(last(server)[1], 8 << 48 | 300 << 32 | 0x1234_5678);
     let x = |back: u64| {
-        let at = (shared.x_at.load(Relaxed) - back * X_WORDS as u64) as usize % X_RING;
-        server.x[at..][..X_WORDS]
+        let at = (shared.x_at.load(Relaxed) - back * X_WORDS as u64) as usize;
+        server.link.x[at..][..X_WORDS]
             .iter()
             .map(|w| w.load(Relaxed))
             .collect::<Vec<_>>()
@@ -367,27 +447,30 @@ fn the_newest_stamp_is_the_last_frames_and_not_held_outputs() {
 #[test]
 fn a_gap_is_the_machines_only_where_the_owner_read_no_clock() {
     let begin = (7 << 32) - 1000;
-    let gap = |kept| [([begin, begin + 100_000], kept)];
+    let gap = [[begin, begin + 100_000]];
     let window = [begin - 5000, begin + 500_000];
-    let stops = |gaps: &[Gap], s: &[u64], r: &[u64], x: &[u64]| {
+    let stops = |gaps: &[[u64; 2]], s: &[u64], r: &[u64], x: &[u64]| {
         let entries = |at: &[u64]| at.iter().flat_map(|t| [begin + t, 0]).collect::<Vec<_>>();
         super::stops(gaps, [&entries(s), &entries(r), x], window, 40_000)
     };
     let whole = vec![[begin, begin + 100_000]];
-    assert_eq!(stops(&gap([0, 0]), &[], &[], &[]), whole);
+    assert_eq!(stops(&gap, &[], &[], &[]), whole);
     // Entries before the gap and after it are no reads in it.
-    assert_eq!(
-        stops(&gap([0, 2]), &[200_000], &[50_000, 100_001], &[]),
-        whole
-    );
+    assert_eq!(stops(&gap, &[200_000], &[0, 100_001], &[]), whole);
     // Reads near its ends leave the stop between them, any in the middle none.
-    let ends = stops(&gap([0, 0]), &[300], &[99_000], &[]);
+    let ends = stops(&gap, &[300], &[99_000], &[]);
     assert_eq!(ends, [[begin + 300, begin + 99_000]]);
-    assert!(stops(&gap([0, 0]), &[35_000], &[70_000], &[]).is_empty());
+    assert!(stops(&gap, &[35_000], &[70_000], &[]).is_empty());
     let x = [3, begin + 61_000, 0, 0, 0, 0, 0, 0];
-    assert!(stops(&gap([0, 0]), &[30_000], &[], &x).is_empty());
+    assert!(stops(&gap, &[30_000], &[], &x).is_empty());
+    // Skip reads before each gap, including reads between the two gaps.
+    let gaps = [gap[0], [begin + 200_000, begin + 300_000]];
+    assert_eq!(
+        stops(&gaps, &[30_000, 150_000, 201_000], &[299_000], &x),
+        [[begin + 201_000, begin + 299_000]]
+    );
     // Outside the window.
-    let early = [([begin - 90_000, begin - 6000], [0, 0])];
+    let early = [[begin - 90_000, begin - 6000]];
     assert!(stops(&early, &[], &[], &[]).is_empty());
 }
 
@@ -397,10 +480,10 @@ fn only_the_part_of_a_gap_inside_the_window_can_be_a_stop() {
     let (start, end) = (wrap - 60_000, wrap + 60_000);
     let (early, late) = (start - 200_000, end + 200_000);
     let gap = |begin, finish, rounds: &[u64]| {
-        let gaps = [([begin, finish], [0, 0])];
+        let gaps = [[begin, finish]];
         stops(&gaps, [&[], rounds, &[]], [start, end], 100_000)
     };
-    // A stale tick before the first round, or a late one after the final drain.
+    // A stale tick before the first round, or a late one after close.
     assert!(gap(early, start + 99_999, &[start, 0]).is_empty());
     assert!(gap(end - 99_999, late, &[]).is_empty());
     assert!(gap(early, start - 1, &[]).is_empty());
@@ -491,7 +574,7 @@ fn a_window_of_nothing_is_refused() {
 fn the_ticks_stop_of_both_cpus_goes_unnamed_and_the_firmwares_doesnt() {
     // At 1 GHz.
     let named = |ns: u64| {
-        let gap = [([5000, 5000 + ns], [0, 0])];
+        let gap = [[5000, 5000 + ns]];
         super::stops(
             &gap,
             [&[]; 3],
@@ -542,68 +625,15 @@ fn a_frame_without_a_stamp_ends_the_recording_as_a_dropped_entry_does() {
 }
 
 #[test]
-fn the_copy_has_every_word_of_batches_of_any_length() {
-    // Without room at first, as if more came than `max_requests`. The batches
-    // begin and end anywhere in a line.
-    let (mut kept, mut want) = (Vec::new(), Vec::new());
-    for count in 0..70 {
-        let batch: Vec<u64> = (0..count).map(|i| count << 32 | i).collect();
-        want.extend_from_slice(&batch);
-        keep(&mut kept, batch.into_iter());
-        assert_eq!(kept, want);
-    }
-}
-
-#[test]
-fn another_cpu_sees_the_copy_as_soon_as_it_hears_of_it() {
-    const WORDS: u64 = 2000;
-    static TOLD: AtomicU64 = AtomicU64::new(0);
-    static SEEN: AtomicU64 = AtomicU64::new(0);
-    let mut kept = vec![0; WORDS as usize];
-    kept.clear();
-    let first = kept.as_ptr() as usize;
-    let other = std::thread::spawn(move || {
-        let late = |word: &u64| {
-            while TOLD.load(Acquire) != *word {
-                std::hint::spin_loop();
-            }
-            let place = (first as *const u64).wrapping_add(*word as usize - 1);
-            // SAFETY: the copy has room for all and outlives this thread.
-            let there = unsafe { place.read_volatile() };
-            SEEN.store(*word, Release);
-            there != *word
-        };
-        (1..=WORDS).filter(late).count()
-    });
-    for word in 1..=WORDS {
-        keep(&mut kept, std::iter::once(word));
-        TOLD.store(word, Release);
-        // Another store would push an unfenced one out.
-        while SEEN.load(Acquire) != word {
-            std::hint::spin_loop();
-        }
-    }
-    assert_eq!(other.join().unwrap(), 0, "words told of and not there");
-}
-
-#[test]
-fn emptied_is_what_was_kept_and_not_what_should_have_been() {
-    static AT: AtomicU64 = AtomicU64::new(3);
-    let stream = |words| Stream {
-        ring: &[],
-        entry: X_WORDS,
-        at: &AT,
-        taken: 3,
-        kept: vec![0; words],
-    };
-    assert_eq!(
-        [3 * X_WORDS, 2 * X_WORDS].map(|n| stream(n).emptied()),
-        [3, 2]
-    );
-    // The window has 100 words of F, 4 more came in the round after it.
-    let end = edge(100, 104);
-    assert_eq!(
-        [104, 103, 105].map(|kept| emptied_of_f(kept, &end)),
-        [100, 99, 101]
-    );
+fn only_whole_entries_up_to_the_end_of_a_section_can_be_read() {
+    let words = [1, 2, 3, 4];
+    assert_eq!(prefix("S", &words, 4, 2).unwrap(), words);
+    assert!(prefix("S", &words, 3, 2).is_err());
+    assert!(prefix("S", &words, 6, 2).is_err());
+    // Four more F words arrived in the round after the switch.
+    let f = memory(104);
+    let start = edge(0, 0);
+    assert_eq!(frames(&f, &start, &edge(100, 104)).unwrap().len(), 100);
+    assert!(frames(&f, &start, &edge(100, 99)).is_err());
+    assert!(frames(&f, &start, &edge(100, 105)).is_err());
 }
