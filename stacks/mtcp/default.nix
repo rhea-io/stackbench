@@ -12,7 +12,6 @@ let
     , build_type ? "Release"
     , compiler ? "gcc"
     , local_dev ? false
-    , latency_trace ? false
     }:
     let
       fixedArgs = if fixed then "-DNETSTACKBENCH_FIXED=ON" else "-DNETSTACKBENCH_FIXED=OFF";

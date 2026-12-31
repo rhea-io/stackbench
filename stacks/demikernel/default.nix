@@ -5,7 +5,6 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
-    , latency_trace ? false
     , fixed ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])

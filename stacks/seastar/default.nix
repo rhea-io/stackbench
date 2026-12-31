@@ -6,7 +6,6 @@ let
     , profiling ? false
     , sanitizer ? ""
     , privateAllocator ? false
-    , latency_trace ? false
     , fixed ? false
     }:
       assert pkgs.lib.assertMsg
@@ -19,7 +18,6 @@ let
         "Seastar: supported sanitizer is address (upstream also enables UBSan)";
       let
         stdenv = libs.selectStdenv { inherit compiler profiling sanitizer build_type; };
-        # latency_trace has no part here: DPDK's trace patch is for 25.07.
         dpdk = libs.makeDPDK { version = "26.03"; inherit compiler profiling sanitizer build_type; };
       in
       stdenv.mkDerivation (finalAttrs: {

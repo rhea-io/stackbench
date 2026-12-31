@@ -8,7 +8,6 @@ let
     , build_type ? "RelWithDebInfo"
     , compiler ? "gcc"
     , local_dev ? false
-    , latency_trace ? false
     , fixed ? false
     }:
     let

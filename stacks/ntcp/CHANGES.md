@@ -10,7 +10,7 @@ The ntcp server [requests TCP segmentation offload (TSO)](src/dpdk.rs#L311-L313)
 | I1 | Build the C shim and DPDK with Clang as well as GCC | ✓ | [b1aae1b](https://github.com/rhea-io/stackbench/commit/b1aae1ba6) |
 | I2 | Link ntcp's own static DPDK 26.03 and the SFC driver's `libatomic` | ✓ | [79f3eb0](https://github.com/rhea-io/stackbench/commit/79f3eb00594a68c0368e17a39bfc89008b154d8c) |
 | I3 | Report failed or unavailable `mlx5` loss counters | ✓ | [6975cc1](https://github.com/rhea-io/stackbench/commit/6975cc1a256b5c17d1ed88cc1431f8af2839b7c5), [2e703ff](https://github.com/rhea-io/stackbench/commit/2e703ff94f02220436ba0a32ba838d1d4dfcf246) |
-| I4 | Trace packet timing in DPDK on request | Optional | [5c94b89](https://github.com/rhea-io/stackbench/commit/5c94b8980ea3794a2e75a0e3cc5b8b631f53a876), [2b5c3f3](https://github.com/rhea-io/stackbench/commit/2b5c3f328dc16a0bc0c2ac906c5fa95a9ceec17c) |
+| I4 | Leave hardware receive timestamps off by default | ✓ | [2b5c3f3](https://github.com/rhea-io/stackbench/commit/2b5c3f328dc16a0bc0c2ac906c5fa95a9ceec17c) |
 | I5 | Record Masstree request latency on the DPDK port | Optional | [0ff42be](https://github.com/rhea-io/stackbench/commit/0ff42be4c403d148542cc232d7512dccf1b983aa), [1c8c860](https://github.com/rhea-io/stackbench/commit/1c8c860565b8598708aa0fb798ba54d22401e923) |
 
 ## Integration
@@ -22,7 +22,7 @@ The ntcp server [requests TCP segmentation offload (TSO)](src/dpdk.rs#L311-L313)
 - **Commit** — [b1aae1b](https://github.com/rhea-io/stackbench/commit/b1aae1ba6)
 
 ### I2 · Link ntcp's own static DPDK 26.03 and the SFC driver's `libatomic`
-- **Build** — The shim and `dpdk_echo` ([5cf6eed](https://github.com/rhea-io/stackbench/commit/5cf6eed616d61dbe1605a690e1fc3b5a11e9a46f)) link a separate static DPDK 26.03 built from ntcp's Nixpkgs recipe. We use StackBench's `rdma-core` because the `mlx5` driver must match the library in the application. Only I3 and the optional I4 apply patches from our shared DPDK directory.
+- **Build** — The shim and `dpdk_echo` ([5cf6eed](https://github.com/rhea-io/stackbench/commit/5cf6eed616d61dbe1605a690e1fc3b5a11e9a46f)) link a separate static DPDK 26.03 built from ntcp's Nixpkgs recipe. We use StackBench's `rdma-core` because the `mlx5` driver must match the library in the application. I3 is the only patch from our shared DPDK directory.
 - **Linker** — The SFC driver's 128-bit atomic operations need `libatomic`. We adjust its Meson check and add `-latomic` to `libdpdk.pc` when needed because `rustc` links with `-nodefaultlibs`.
 - **Commit** — [79f3eb0](https://github.com/rhea-io/stackbench/commit/79f3eb00594a68c0368e17a39bfc89008b154d8c)
 
@@ -31,14 +31,13 @@ The ntcp server [requests TCP segmentation offload (TSO)](src/dpdk.rs#L311-L313)
 - **Change** — All ntcp builds apply `mlx5-stats-fail-loud.patch`. If the driver cannot read `out_of_buffer`, it returns an error instead of a cached `imissed` count. Without a DevX queue counter the port still starts, and ntcp reports `rx_missed` as `null` with the reason.
 - **Commits** — [6975cc1](https://github.com/rhea-io/stackbench/commit/6975cc1a256b5c17d1ed88cc1431f8af2839b7c5) (failed reads), [2e703ff](https://github.com/rhea-io/stackbench/commit/2e703ff94f02220436ba0a32ba838d1d4dfcf246) (missing counter)
 
-### I4 · Trace packet timing in DPDK on request
-- **Default** — We leave hardware receive timestamps off because they disable completion queue compression on `mlx5`.
-- **Trace build** — `latency_trace` adds `stackbench-latency-trace.patch` and the tracer to DPDK's `ethdev` library to time packet reception and transmission.
-- **Commits** — [5c94b89](https://github.com/rhea-io/stackbench/commit/5c94b8980ea3794a2e75a0e3cc5b8b631f53a876) (tracer), [2b5c3f3](https://github.com/rhea-io/stackbench/commit/2b5c3f328dc16a0bc0c2ac906c5fa95a9ceec17c) (timestamps off by default)
+### I4 · Leave hardware receive timestamps off by default
+- **Reason** — Hardware receive timestamps disable completion queue compression on `mlx5`.
+- **Commit** — [2b5c3f3](https://github.com/rhea-io/stackbench/commit/2b5c3f328dc16a0bc0c2ac906c5fa95a9ceec17c)
 
 ### I5 · Record Masstree request latency on the DPDK port
 - **Reason** — To measure where a request spends time inside the server, we match packet arrivals to Masstree's request marks ([8e905c4](https://github.com/rhea-io/stackbench/commit/8e905c48403b6a8d7c5ee3b97201a2024d68b4df)).
-- **Build** — The default shim omits the recorder. `launch-record.masstree.ntcp` passes `latency_record` through `socket-mux` ([6f84d98](https://github.com/rhea-io/stackbench/commit/6f84d98a72b6b34a0d881ae2ea49f141d214ca9b)) to enable the shim's `latency-record` feature and ntcp's arrival log. It leaves the DPDK trace patch in I4 off.
+- **Build** — The default shim omits the recorder. `launch-record.masstree.ntcp` passes `latency_record` through `socket-mux` ([6f84d98](https://github.com/rhea-io/stackbench/commit/6f84d98a72b6b34a0d881ae2ea49f141d214ca9b)) to enable the shim's `latency-record` feature and ntcp's arrival log.
 - **Run** — The [launcher](https://github.com/rhea-io/stackbench/commit/4b05389a8) requires one server thread. Recording requires `arrival_stamps=true`. With `record=null` we can turn stamps on or off to measure their cost without writing a recording.
 - **Window** — We [clip stops to the recording window and finish short writes](https://github.com/rhea-io/stackbench/commit/d826808df) to exclude setup time and store complete sections. The recorder [counts the entries it stores](https://github.com/rhea-io/stackbench/commit/247a35a32) so it needs no duplicate counters.
 - **Commits** — [0ff42be](https://github.com/rhea-io/stackbench/commit/0ff42be4c403d148542cc232d7512dccf1b983aa) (shim), [1c8c860](https://github.com/rhea-io/stackbench/commit/1c8c860565b8598708aa0fb798ba54d22401e923) (launcher)

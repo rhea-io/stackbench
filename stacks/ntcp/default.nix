@@ -11,7 +11,6 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
-    , latency_trace ? false
       # The loopback link ("io": "loopback-pair") of the tests. Without it the
       # archive compiles no Network on that link's backends beside DPDK's.
     , rx_poll_window ? false
@@ -75,8 +74,7 @@ let
               # port without its DevX q-counter starts with out_of_buffer (imissed) unmeasured
               # (rte_pmd_mlx5_out_of_buffer_measured, which ntcp-io-dpdk's shim asks).
               ../../deps/libs/dpdk/patches/mlx5-stats-fail-loud.patch
-            ]
-              ++ pkgs.lib.optional latency_trace ../../deps/libs/dpdk/patches/stackbench-latency-trace.patch;
+            ];
             # As ntcp's flake: net/sfc's 128-bit atomics need libatomic, which
             # libdpdk.pc must name for links without the C driver's implicit
             # libraries (rustc's -nodefaultlibs).
@@ -89,9 +87,6 @@ let
                   "    ext_deps += libatomic_dep" \
                   "    ext_deps += libatomic_dep
                   pkgconfig_extra_libs += '-latomic'"
-            '' + pkgs.lib.optionalString latency_trace ''
-              install -m 644 ${../../deps/libs/dpdk/trace/stackbench_trace.h} lib/ethdev/stackbench_trace.h
-              install -m 644 ${../../deps/libs/dpdk/trace/stackbench_trace.c} lib/ethdev/stackbench_trace.c
             '';
           });
 

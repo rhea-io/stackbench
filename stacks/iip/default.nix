@@ -6,7 +6,6 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
-    , latency_trace ? false
     , fixed ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
@@ -19,7 +18,6 @@ let
         "iip: sanitizer builds are not supported";
       let
         stdenv = libs.selectStdenv { inherit build_type compiler profiling sanitizer; };
-        # Keep latency_trace in socket-mux. The shared DPDK trace patch requires 25.07.
         dpdk = libs.makeDPDK {
           version = "26.03";
           inherit build_type compiler profiling sanitizer;
