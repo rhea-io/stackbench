@@ -16,9 +16,10 @@ def frame(tsc, kind, seq, length, stamp=0, flags=0x10):
                 htonl(src), htonl(dst), htonl(seq))
 
 
-def app(tsc, kind, end=0, reply=0, flags=0):
-    port, peer = (40000, 1) if kind == OPEN else (0, 0)
-    return pack("@QBBHHHiIQQ", tsc, kind, flags, port, 0, 0, 0 if kind == PASS else 7, peer, end, reply)
+def app(tsc, kind, end=0, reply=0, turn_ticks=None):
+    port, address = (40000, 1) if kind == OPEN else (0, turn_ticks or 0)
+    return pack("@QBBHHHiIQQ", tsc, kind, turn_ticks is not None, port, 0, 0,
+                0 if kind == PASS else 7, address, end, reply)
 
 
 _, join = sys.argv
@@ -26,17 +27,19 @@ events = [
     frame(10, RX, 100, 0, flags=0x02), frame(20, TX, 500, 0, flags=0x12), app(30, OPEN),
     # The handshake contributes four request bytes and eight reply bytes before the window.
     frame(40, RX, 101, 4, 465), app(50, READ, 4), app(60, WRITE, 8), frame(70, TX, 501, 8),
-    frame(140, RX, 105, 20, 515), app(150, PASS, 7), app(160, READ, 20),
-    app(180, REQUEST, 14, 24, flags=1), app(190, REQUEST, 24, 40),
-    # The pass inside send takes another request, transmits both replies and continues past TX.
-    frame(220, RX, 125, 10, 550), frame(260, TX, 509, 32), app(265, PASS, 12),
-    app(200, WRITE, 32),  # WRITE is appended only after send returns.
-    frame(270, RX, 105, 20, 580),  # A late duplicate of bytes already delivered.
+    frame(140, RX, 105, 30, 515), app(150, PASS, 7), app(160, READ, 30),
+    app(180, REQUEST, 14, 24, turn_ticks=20),
+    app(194, REQUEST, 24, 40, turn_ticks=12),  # Buffered turn starts at 182 without another READ.
+    app(196, REQUEST, 34, 56),
+    # The pass inside send takes another request, transmits three replies and continues past TX.
+    frame(220, RX, 135, 10, 550), frame(260, TX, 509, 48), app(265, PASS, 13),
+    app(200, WRITE, 48),  # WRITE is appended only after send returns.
+    frame(270, RX, 105, 30, 580),  # A late duplicate of bytes already delivered.
     app(275, READ, 10),
-    app(277, REQUEST, 34, 56), app(280, WRITE, 16), app(290, CLOSE),
+    app(277, REQUEST, 44, 72, turn_ticks=2), app(280, WRITE, 16), app(290, CLOSE),
 ]
 # At 2 GHz, card tick 515 maps to TSC 130, five ns before RX.
-header = pack("@15Q", 0x5342455448440001, len(events), 7, len(events), 2_000_000_000,
+header = pack("@15Q", 0x5342455448440002, len(events), 7, len(events), 2_000_000_000,
               1000, 1100, 100, 500, 300, 600, 11, 22, 33, 44)
 with TemporaryDirectory() as tmp:
     trace, table = Path(tmp) / "trace", Path(tmp) / "table.csv"
@@ -49,7 +52,8 @@ assert output == (
     "valid_stamps,missing_stamps,invalid_stamps,mean_card_to_rx_ns,mean_rx_to_read_ns,"
     "mean_read_to_write_ns,mean_write_to_tx_ns,empty_rx,empty_tx,rx_acks,tx_acks,passes,"
     "timed_turns,mean_pass_us,mean_own_turn_us,mean_other_turn_us,mean_unassigned_us\n"
-    "unassigned,18,7,missing_tx_at_end,,,,,,,,,,,,,,,,,,,,,,,\n"
-    "summary,,,,1000,1100,3,2,1,present,2,0,0,5.000,10.000,20.000,30.000,"
-    "11,22,33,44,2,1,0.025,0.005,0.005,0.025\n"
+    "turn_unassigned,12,7,untimed_turn,,,,,,,,,,,,,,,,,,,,,,,\n"
+    "unassigned,19,7,missing_tx_at_end,,,,,,,,,,,,,,,,,,,,,,,\n"
+    "summary,,,,1000,1100,4,3,1,present,3,0,0,5.000,10.000,20.000,30.000,"
+    "11,22,33,44,2,2,0.025,0.008,0.011,0.019\n"
 ), output
