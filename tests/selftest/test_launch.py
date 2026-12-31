@@ -1,5 +1,6 @@
 """bin/stackbench-launch (launch): the input's schema, the CPU split, what each cell prints and writes."""
 import contextlib
+import ctypes
 import importlib
 import io
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -632,6 +634,11 @@ class PlanTest(Host):
             import record as rec_ntcp
         scratch_root = self.tmp / "plan-scratch"
         scratch_root.mkdir()
+
+        def no_hwtstamp(result):
+            self.assertNotIn("save-hwtstamp", [t["name"] for t in result["tasks"]])
+            self.assertNotIn("restore-hwtstamp", [h["name"] for h in result["hooks"]["postprocess"]])
+
         for on, module in (("linux", rec_linux), ("ntcp", rec_ntcp)):
             paths = {} if on == "linux" else dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
 
@@ -652,6 +659,8 @@ class PlanTest(Host):
             with self.subTest(on=on, mode="silent"):
                 before = set(scratch_root.iterdir())
                 silent = self.run_plan(on, delegate=run_delegate, recorder=True, options={})
+                no_hwtstamp(silent)
+                no_hwtstamp(self.run_plan(on, delegate=run_delegate, recorder=True, options=dict(record=False)))
                 self.assertEqual(silent["tasks"][-1]["stop"], dict(signal="SIGINT", timeout_s=10))
                 self.assertEqual(set(scratch_root.iterdir()), before)
             with self.subTest(on=on, mode="recording"):
@@ -669,8 +678,11 @@ class PlanTest(Host):
                 self.assertEqual(c_cmd, "cleanup-leftovers")
                 self.assertIn(str(raw), c_payload["patterns"])
                 if on == "ntcp":
+                    no_hwtstamp(active)
                     self.assertEqual([h["name"] for h in active["hooks"]["ApplicationReady"]],
                                      ["ring_losses", "retransmits"])
+                else:
+                    self.check_hwtstamp_recovery(active)
             # plan.py strictly rejects legacy recorder fields and arrival_stamps.
             for bad_opts in (
                 dict(record=dict(dir="/var/tmp/x", delay_ms=0, window_ms=500, max_requests=100, interruptions=True)),
@@ -678,6 +690,47 @@ class PlanTest(Host):
             ):
                 with self.subTest(on=on, bad_opts=bad_opts), self.assertRaises(StackError):
                     self.run_plan(on, delegate=run_delegate, recorder=True, options=bad_opts)
+
+    def check_hwtstamp_recovery(self, active):
+        save = active["tasks"][0]
+        restore, = [h for h in active["hooks"]["postprocess"] if h["name"] == "restore-hwtstamp"]
+        self.assertEqual((save["name"], save["completion"], save["privileged"]), ("save-hwtstamp", "oneshot", True))
+        self.assertTrue(restore["privileged"])
+        cmd, payload = self.helper_payload(save)
+        self.assertEqual(cmd, "save-hwtstamp")
+        self.assertEqual(self.helper_payload(restore), ("restore-hwtstamp", payload))
+        state = Path(payload["state"])
+        self.assertEqual((payload["interface"], state.parent), ("eno1", self.dir))
+        args = json.dumps(payload)
+        original = [1, 2, 12]
+        current = original.copy()
+        apply_set = False
+
+        def ioctl(fd, request, ifreq):
+            name, address = struct.unpack_from("16sP", ifreq)
+            self.assertEqual(name.rstrip(b"\0"), b"eno1")
+            config = (ctypes.c_int * 3).from_address(address)
+            if request == plan.SIOCGHWTSTAMP:
+                config[:] = current
+            else:
+                self.assertEqual(request, plan.SIOCSHWTSTAMP)
+                self.assertEqual(config[:], original)
+                if apply_set:
+                    current[:] = config[:]
+            return 0
+
+        with mock.patch("socket.socket"), mock.patch("fcntl.ioctl", side_effect=ioctl):
+            self.assertEqual(plan.run_helper(cmd, args), 0)
+            current[2] = 1  # Reader killed with HWTSTAMP_FILTER_ALL still enabled.
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(plan.run_helper(cmd, args), 1)
+                # SET succeeds but the NIC still reports the changed filter.
+                self.assertEqual(plan.run_helper("restore-hwtstamp", args), 1)
+            self.assertEqual(json.loads(state.read_text()), original)
+            apply_set = True
+            self.assertEqual(plan.run_helper("restore-hwtstamp", args), 0)
+        self.assertEqual(current, original)
+        self.assertFalse(state.exists())
 
     def test_version_1_ignores_unknown_fields_and_reads_nic_prefix_and_role_peers(self):
         result = self.run_plan("mtcp", cpus=[1], extra_ignored={"k": 1},
