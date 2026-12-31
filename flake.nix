@@ -320,10 +320,14 @@
             fixedPrograms = (tree (inputs // { fixed = true; }) build_type).lib;
             measuredPrograms = lib.mapAttrs (app: variants: variants // lib.genAttrs fixedNames
               (name: fixedPrograms.${app}.${lib.removeSuffix "-fixed" name})) { inherit masstree memcached h2o spdk knot; };
+            launchPrograms = measuredPrograms // {
+              masstree = measuredPrograms.masstree // lib.genAttrs [ "fstack" "iip" ]
+                (backend: masstree.makeMasstree { inherit backend; ethdev_record = true; });
+            };
             # Layout k of an application on a stack: what takes a package that its launcher names (the application, the
             # stack's daemon, DPDK) to the same package with its functions shifted (deps/libs/layouts).
             layoutFor = programs: app: stack: number: libs.layouts.layout number tablePrograms.${app} programs.${app}.${stack};
-            layout = layoutFor measuredPrograms;
+            layout = layoutFor launchPrograms;
             # Each of them of the twin set (stacksFor's symbols): every layer of the server (the
             # application, socket-mux or libevent-mux, stack-executor, the stack's library and
             # daemons, DPDK with its mlx5 PMD, masstree's jemalloc, SPDK, Knot's core, Rust and Go
@@ -343,8 +347,8 @@
             benchmarks-symbols = lib.mapAttrs (app: program: lib.genAttrs tableStacks (stack:
               let
                 backend = lib.removeSuffix "-fixed" stack;
-                measured = measuredPrograms.${app}.${stack};
-                debug = symbolsTree.lib.measuredPrograms.${app}.${stack}.overrideAttrs (final: old: {
+                measured = launchPrograms.${app}.${stack};
+                debug = symbolsTree.lib.launchPrograms.${app}.${stack}.overrideAttrs (final: old: {
                   postFixup = (old.postFixup or "") + ''
                     elf=$out/bin/.${program}-wrapped
                     [ -e $elf ] || elf=$out/bin/${program}
@@ -766,7 +770,7 @@
             benchmarks-symbols-of = pkgs.lib.genAttrs tableStacks (stack: pkgs.linkFarm "benchmarks-symbols-${stack}"
               (pkgs.lib.concatMapAttrs
                 (app: twins: {
-                  "${app}/measured" = measuredPrograms.${app}.${stack};
+                  "${app}/measured" = launchPrograms.${app}.${stack};
                   "${app}/twin" = twins.${stack};
                   "${app}/text-identity" = twins.${stack}.tests.text-identity;
                 })
@@ -783,7 +787,7 @@
             manticore = import ./benchmarks/manticore { inherit pkgs libs evalsync socket-mux build_type; };
             clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux build_type; };
 
-            launch = import ./launch { inherit pkgs evalsync layout workloads fixedNames; benchmarks = measuredPrograms; };
+            launch = import ./launch { inherit pkgs evalsync layout workloads fixedNames; benchmarks = launchPrograms; };
             launch-record = import ./launch/record { inherit pkgs evalsync masstree workloads layoutFor shiftedProgram; };
 
             # Live test framework (NixOS guest, host tools, self-tests); xylem built
@@ -886,7 +890,7 @@
             inherit launch launch-record;
 
             lib = {
-              inherit measuredPrograms stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot haproxy;
+              inherit measuredPrograms launchPrograms stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot haproxy;
             };
           };
 
