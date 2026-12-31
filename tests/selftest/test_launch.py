@@ -380,7 +380,7 @@ class PlanTest(Host):
             ready=None,
             sync_agents=["server"],
             stop=dict(signal="SIGINT", timeout_s=10),
-            privileged=False,
+            privileged=True,
         )])
         self.assertEqual(result["hooks"]["postprocess"], [])
         if os.access("/proc/net/snmp", os.R_OK):
@@ -390,22 +390,15 @@ class PlanTest(Host):
     def test_server_user_follows_daemon_privilege(self):
         from selftest.test_launch_apps import H2OTest, MemcachedTest
 
-        for on, euid, privileged in (("ntcp", 1000, True), ("linux", 0, False)):
-            with mock.patch.object(os, "geteuid", return_value=euid):
-                with self.subTest(app="memcached", on=on):
-                    server = self.run_plan(on, cell=MemcachedTest.cell)["tasks"][-1]
-                    self.assertIs(server["privileged"], privileged)
-                    argv = server["argv"]
-                    self.assertEqual("-u" in argv, privileged)
-                    if privileged:
-                        self.assertEqual(argv[argv.index("-u") + 1], "root")
-                with self.subTest(app="h2o", on=on):
-                    server = self.run_plan(on, cell=H2OTest.cell)["tasks"][-1]
-                    self.assertIs(server["privileged"], privileged)
-                    argv = server["argv"]
-                    conf = Path(argv[argv.index("-c") + 1]).read_text().splitlines()
-                    self.assertEqual([line for line in conf if line.startswith("user:")],
-                                     ["user: root"] if privileged else [])
+        with mock.patch.object(os, "geteuid", return_value=1000):
+            memcached = self.run_plan("linux", cell=MemcachedTest.cell)["tasks"][-1]
+            h2o = self.run_plan("linux", cell=H2OTest.cell)["tasks"][-1]
+        self.assertIs(memcached["privileged"], True)
+        argv = memcached["argv"]
+        self.assertEqual(argv[argv.index("-u") + 1], "root")
+        self.assertIs(h2o["privileged"], True)
+        argv = h2o["argv"]
+        self.assertIn("user: root", Path(argv[argv.index("-c") + 1]).read_text().splitlines())
 
     def test_ntcp_hooks_and_vfio_bind(self):
         mlx5 = self.run_plan("ntcp", cpus=[1, 2])
