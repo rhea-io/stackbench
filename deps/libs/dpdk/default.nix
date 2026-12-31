@@ -4,6 +4,7 @@
 , profiling ? false
 , build_type ? "RelWithDebInfo"
 , dpdk_option ? ""
+, ethdev_record ? false
 , sanitizer ? ""
 , compiler ? "gcc"
 }:
@@ -72,7 +73,7 @@ selectedStdenv.mkDerivation {
       ./patches/packed-indirect-id.patch
       ./patches/vfio-user-map-capacity-26.03.patch
       ./patches/mlx5-rx-mempool-range-26.03.patch
-    ];
+    ] ++ pkgs.lib.optional ethdev_record ./patches/masstree-ethdev.patch;
 
   # disable all hardening and enable native binary for performance benchmarking
   NIX_ENFORCE_NO_NATIVE = 0;

@@ -1,0 +1,48 @@
+--- a/lib/ethdev/rte_ethdev.h
++++ b/lib/ethdev/rte_ethdev.h
+@@ -6230,6 +6230,14 @@
+ extern "C" {
+ #endif
+ 
++#ifdef STACKBENCH_ETHDEV_RECORD
++extern struct sb_event *sb_next;
++extern uint64_t sb_empty_rx, sb_empty_tx;
++void sb_eth_rx(uint16_t port, struct rte_mbuf **pkts, uint16_t count);
++void sb_eth_tx(uint16_t port, struct rte_mbuf **pkts, uint16_t count);
++void sb_eth_sent(uint16_t count);
++#endif
++
+ /**
+  * @internal
+  * Helper routine for rte_eth_rx_burst().
+@@ -6377,6 +6385,12 @@
+ #endif
+ 
+ 	nb_rx = p->rx_pkt_burst(qd, rx_pkts, nb_pkts);
++#ifdef STACKBENCH_ETHDEV_RECORD
++	if (unlikely(nb_rx))
++		sb_eth_rx(port_id, rx_pkts, nb_rx);
++	else if (sb_next)
++		++sb_empty_rx;
++#endif
+ 
+ 	rte_mbuf_history_mark_bulk(rx_pkts, nb_rx, RTE_MBUF_HISTORY_OP_RX);
+ 
+@@ -6735,7 +6749,17 @@
+ 	uint16_t requested_pkts = nb_pkts;
+ 	rte_mbuf_history_mark_bulk(tx_pkts, nb_pkts, RTE_MBUF_HISTORY_OP_TX);
+ 
++#ifdef STACKBENCH_ETHDEV_RECORD
++	if (requested_pkts)
++		sb_eth_tx(port_id, tx_pkts, requested_pkts);
++#endif
+ 	nb_pkts = p->tx_pkt_burst(qd, tx_pkts, nb_pkts);
++#ifdef STACKBENCH_ETHDEV_RECORD
++	if (nb_pkts)
++		sb_eth_sent(nb_pkts);
++	else if (requested_pkts && sb_next)
++		++sb_empty_tx;
++#endif
+ 
+ 	if (requested_pkts > nb_pkts)
+ 		rte_mbuf_history_mark_bulk(tx_pkts + nb_pkts,
