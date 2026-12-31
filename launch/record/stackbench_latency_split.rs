@@ -661,6 +661,8 @@ struct Taken {
     switches: u32, // from the server to another thread
     rounds: Vec<(usize, i64)>, // F's place and the TSC at each Linux receive's end
     net_rx: Vec<i64>,
+    mixed_net_rx_pieces: u32,
+    mixed_net_rx_cycles: i64,
 }
 
 /// Octets of the stream up to `end` came with `frame`, and could be read once `taken` was in. NONE: they have no entry,
@@ -795,6 +797,7 @@ struct Split<'a> {
     shares_frame: u32,
     waited: u32,
     missing_octets: u32,
+    answer_wait_freeing: u128,
 }
 
 // ---- Who else had the server's CPU ----
@@ -874,6 +877,7 @@ impl Taken {
         refuse_if!(L_RESCHEDULE_TRACED.get(c) != 1, "missing reschedule probes");
         let (mut reschedules, mut reschedule_end, mut last_exit) = (0u64, 0, 0);
         let (mut rounds, mut net_rx, mut place, mut counts) = (Vec::new(), Vec::new(), 0, [0u64; 4]);
+        let (mut mixed_net_rx_pieces, mut mixed_net_rx_cycles) = (0, 0);
         let mut hint = 0;
         let mut at = |ns| clocks.tsc_at(ns, &mut hint);
         let (from, to) = (at(L_FROM.get(c)), at(L_TO.get(c)));
@@ -897,15 +901,25 @@ impl Taken {
             refuse_if!(end < begin, "piece {i} of the loader ends before it begins");
             let mut piece = Cut { begin: at(begin), end: at(end), kind: if kind == L_IDLE { ASLEEP } else { TAKEN } };
             if record.linux && matches!(kind, L_INTERRUPT | L_SOFTIRQ) {
-                let (rx, timer) = (entry[2] & (1 << 11) != 0, entry[2] & (1 << 9) != 0);
+                let mask = (entry[2] >> 8) & 0x3ff;
+                let (rx, timer) = (mask & (1 << 3) != 0, mask & (1 << 1) != 0);
+                let vectors = mask.count_ones();
                 let last = (entry[2] >> 32) as usize;
                 counts[0] += (kind == L_INTERRUPT) as u64;
                 let repeats = (entry[2] >> 18) & 127;
                 counts[1] += timer as u64 + repeats % 10;
                 counts[2] += rx as u64 + repeats / 10;
-                counts[3] += ((entry[2] >> 8) & 0x3ff).count_ones() as u64 + ((entry[2] >> 25) & 127);
+                counts[3] += vectors as u64 + ((entry[2] >> 25) & 127);
                 if rx || timer { piece.kind = IRQ_SYSTEM }
                 if rx {
+                    if vectors > 1 {
+                        // Raw T piece durations include nested time. We cannot split them between vectors.
+                        let overlap = piece.end.min(record.window.end) - piece.begin.max(record.count_from);
+                        if overlap > 0 {
+                            mixed_net_rx_pieces += 1;
+                            mixed_net_rx_cycles += overlap;
+                        }
+                    }
                     net_rx.push(piece.end);
                     if last != place {
                         refuse_if!(last < place || last > record.f.len(), "incomplete F at piece {i}");
@@ -940,7 +954,7 @@ impl Taken {
                 refuse!("entries/kernel interrupts {}/{} softirqs {}/{} {vectors}", counts[0], kernel[0], counts[3], kernel[3]);
             }
         }
-        Taken { pieces, clocks, interrupts, softirqs, switches, rounds, net_rx }
+        Taken { pieces, clocks, interrupts, softirqs, switches, rounds, net_rx, mixed_net_rx_pieces, mixed_net_rx_cycles }
     }
 }
 
@@ -1960,6 +1974,7 @@ struct Life {
     during_round: bool,
     over_frames: bool,
     waited: bool, // behind its write
+    answer_wait_freeing: u64, // cycles of freeing that overlap this request's wait, already in batching.answer_waits
     total: u64,
     parts: [i64; PARTS.len()], // 1/1024 cycles
 }
@@ -2238,6 +2253,7 @@ impl Split<'_> {
             during_round: under_way.is_some(),
             over_frames: own.len() > 1 || special.is_some_and(|s| s.before_window),
             waited: handed != written,
+            answer_wait_freeing: (left.by[FREE] - now.by[FREE]) as u64,
             total: (end - arrival) as u64,
             parts,
         }
@@ -2284,13 +2300,16 @@ impl Split<'_> {
             }
             let life = self.split(request, p, self.handed_piece[i] as usize, &now);
             let counted = life.arrival >= self.record.count_from;
-            if first {
-                if counted { self.totals.push(life.total) } else { self.before_count += 1 }
+            if first && counted {
+                self.totals.push(life.total);
                 self.during_round += life.during_round as u32;
                 self.over_frames += life.over_frames as u32;
                 self.shares_frame += (self.request_frame[request] & SHARES_FRAME != 0) as u32;
                 self.waited += life.waited as u32;
                 self.missing_octets += (life.complete > life.arrival) as u32;
+                self.answer_wait_freeing += life.answer_wait_freeing as u128;
+            } else if first {
+                self.before_count += 1;
             }
             for group in groups.iter_mut().filter(|group| counted && group.range.contains(&life.total)) {
                 group.count += 1;
@@ -2400,6 +2419,7 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: Opti
         ("requests_that_arrived_during_a_round", split.during_round as f64),
         ("requests_with_octets_missing_in_front", split.missing_octets as f64),
         ("requests_whose_answer_waited_after_its_write", split.waited as f64),
+        ("answer_wait_freeing_ns_per_request", split.answer_wait_freeing as f64 * ns / groups[0].count as f64),
         ("answers_held", split.held_answers as f64),
         ("entries_with_a_flush", split.flush_bits as f64),
         ("flushes_counted", counted(COUNTER_FLUSHES)),
@@ -2437,6 +2457,10 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: Opti
             ("clock_pair_half_width_max_ns", taken.clocks.tolerance * ns),
         ] {
             row(&format!("check.taken_{name}"), [general(value), String::new(), String::new()]);
+        }
+        if record.linux {
+            row("check.mixed_net_rx_pieces", [general(taken.mixed_net_rx_pieces as f64), String::new(), String::new()]);
+            row("check.mixed_net_rx_ns", [general(taken.mixed_net_rx_cycles as f64 * ns), String::new(), String::new()]);
         }
     }
     if record.linux {
