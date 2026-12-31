@@ -407,11 +407,26 @@ def _helper_setup_modules(payload):
         _run([cmd, mod, *params])
 
 
+def _cleanup_commands(commands):
+    errors = []
+    for argv in commands:
+        try:
+            _run(argv)
+        except subprocess.CalledProcessError as error:
+            errors.append(f"{' '.join(argv)} exited with {error.returncode}: {(error.stderr or '').strip()}")
+        except OSError as error:
+            errors.append(f"{' '.join(argv)}: {error}")
+    require(not errors, "\n".join(errors))
+
+
 def _helper_cleanup_modules(payload):
     rmmod = payload["tools"]["rmmod"]
-    for name in payload["modules"]:
-        if Path(f"/sys/module/{name}").is_dir():
-            _run([rmmod, name], check=False)
+    _cleanup_commands([rmmod, name] for name in payload["modules"] if Path(f"/sys/module/{name}").is_dir())
+
+
+def _save_state(path, saved):
+    with open(path, "x") as state:
+        json.dump(saved, state)
 
 
 def _helper_setup_nic(payload):
@@ -436,7 +451,7 @@ def _helper_setup_nic(payload):
             match = re.search(rf"^{re.escape(feature)}:\s*(\S+)", features, re.M)
             if match and match.group(1) == "on":
                 saved["offloads"][offload] = "on"
-    Path(payload["state"]).write_text(json.dumps(saved))
+    _save_state(payload["state"], saved)
     if payload["flush_ipv4"]:
         _run([tools["ip"], "-4", "addr", "flush", "dev", iface])
         _run([tools["ip"], "link", "set", iface, "up"])
@@ -456,14 +471,16 @@ def _helper_cleanup_nic(payload):
         return
     saved = json.loads(state_path.read_text())
     iface, tools = payload["interface"], payload["tools"]
+    commands = []
     for entry in saved.get("ipv4", []):
         argv = [tools["ip"], "addr", "replace", entry["cidr"]]
         if "brd" in entry:
             argv += ["brd", entry["brd"]]
         argv += ["dev", iface]
-        _run(argv, check=False)
+        commands.append(argv)
     for offload, value in saved.get("offloads", {}).items():
-        _run([tools["ethtool"], "-K", iface, offload, value], check=False)
+        commands.append([tools["ethtool"], "-K", iface, offload, value])
+    _cleanup_commands(commands)
     state_path.unlink(missing_ok=True)
 
 
@@ -479,26 +496,33 @@ def _helper_setup_dummy(payload):
 
 
 def _helper_cleanup_dummy(payload):
-    _run([payload["tools"]["ip"], "link", "del", payload["dummy"]], check=False)
+    dummy = payload["dummy"]
+    if Path(f"/sys/class/net/{dummy}").is_dir():
+        _cleanup_commands([[payload["tools"]["ip"], "link", "del", dummy]])
 
 
 def _helper_setup_files(payload):
-    saved = {}
-    for path_str, value in payload["files"].items():
-        path = Path(path_str)
-        if path.is_file():
-            saved[path_str] = path.read_text().strip()
-        path.write_text(f"{value}\n")
-    Path(payload["state"]).write_text(json.dumps(saved))
+    saved = {path: Path(path).read_text().strip() for path in payload["files"]}
+    _save_state(payload["state"], saved)
+    for path, value in payload["files"].items():
+        Path(path).write_text(f"{value}\n")
 
 
 def _helper_restore_files(payload):
     state_path = Path(payload["state"])
-    saved = json.loads(state_path.read_text()) if state_path.is_file() else {}
-    for path_str, fallback in payload["files"].items():
+    if not state_path.is_file():
+        return
+    saved = json.loads(state_path.read_text())
+    errors = []
+    for path_str in payload["files"]:
         path = Path(path_str)
-        if path.exists():
-            path.write_text(f"{saved.get(path_str, fallback)}\n")
+        try:
+            require(path_str in saved, "missing saved value")
+            require(path.exists(), "missing restore target")
+            path.write_text(f"{saved[path_str]}\n")
+        except (StackError, OSError) as error:
+            errors.append(f"{path}: {error}")
+    require(not errors, "\n".join(errors))
     state_path.unlink(missing_ok=True)
 
 
@@ -522,16 +546,20 @@ def _helper_linux_retransmits(_payload):
 
 
 def _helper_cleanup_leftovers(payload):
+    errors = []
     for pattern in payload["patterns"]:
         for match in glob.glob(pattern):
             path = Path(match)
-            if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                try:
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
                     os.unlink(path)
-                except FileNotFoundError:
-                    pass
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                errors.append(f"{path}: {error}")
+    require(not errors, "\n".join(errors))
 
 
 _HELPERS = {
