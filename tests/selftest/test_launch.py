@@ -387,6 +387,26 @@ class PlanTest(Host):
             argv = result["hooks"]["ApplicationReady"][1]["argv"]
             self.assertRegex(subprocess.check_output(argv, text=True, timeout=10), r"^[0-9]+$")
 
+    def test_server_user_follows_daemon_privilege(self):
+        from selftest.test_launch_apps import H2OTest, MemcachedTest
+
+        for on, euid, privileged in (("ntcp", 1000, True), ("linux", 0, False)):
+            with mock.patch.object(os, "geteuid", return_value=euid):
+                with self.subTest(app="memcached", on=on):
+                    server = self.run_plan(on, cell=MemcachedTest.cell)["tasks"][-1]
+                    self.assertIs(server["privileged"], privileged)
+                    argv = server["argv"]
+                    self.assertEqual("-u" in argv, privileged)
+                    if privileged:
+                        self.assertEqual(argv[argv.index("-u") + 1], "root")
+                with self.subTest(app="h2o", on=on):
+                    server = self.run_plan(on, cell=H2OTest.cell)["tasks"][-1]
+                    self.assertIs(server["privileged"], privileged)
+                    argv = server["argv"]
+                    conf = Path(argv[argv.index("-c") + 1]).read_text().splitlines()
+                    self.assertEqual([line for line in conf if line.startswith("user:")],
+                                     ["user: root"] if privileged else [])
+
     def test_ntcp_hooks_and_vfio_bind(self):
         mlx5 = self.run_plan("ntcp", cpus=[1, 2])
         self.assertEqual(mlx5["host"], dict(vfio_bind=False, hugepages={"1G": 0, "2M": 4096}, sysctls={}))
