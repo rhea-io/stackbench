@@ -28,6 +28,7 @@ import ipaddress
 import json
 from pathlib import Path
 import sys
+from uuid import uuid4
 
 import stacks
 from stacks import native, require
@@ -187,6 +188,9 @@ def launch(cell, text, root=Path("/")):
     given["fixed"] = cell.get("fixed", False)
     roles = split(name, given["cpus"], given["app"]["threads"], stack.housekeeping)
     cpus, nic = roles["application"], given["nic"]
+    if "ethdev_analyse" in cell:
+        require(len(cpus) == 1, "ethdev recording needs one thread")
+        scratch = Path("/var/tmp") / f"stackbench-record-{uuid4()}"
     require(not stack.app_pins or app.binds or len(cpus) == 1, f"{app.name} can't bind its threads to CPUs on {name}: it "
             f"serves with 1 thread there, on the process's own CPU, not {len(cpus)}")
     require(name not in stacks.DPDK or nic["driver"] in stacks.NICS,
@@ -225,6 +229,15 @@ def launch(cell, text, root=Path("/")):
                  process(app.name, argv, configured.env, cpus, app.ready(stack.ready(given, configured)), app.stop)]
     if name in stacks.DPDK:
         processes = [started | dict(env=EAL_ENVIRONMENT | started["env"]) for started in processes]
+    if "ethdev_analyse" in cell:
+        host.pop("anon_huge_pages")  # The runner only knows the wrapper's PID.
+        server = processes[-1]
+        recording = str(scratch / "latency.rec")
+        server["env"]["SB_ETHDEV_FILE"] = recording
+        server["argv"][:0] = [sys.executable, "-IB", cell["ethdev_analyse"], f"{cell['variant']}/bin/ethdev-join",
+                              recording, str(Path(given["dir"]) / "latency.csv"), ""]
+        server["stop_timeout_s"] = 300  # Write and join up to 6 GiB after SIGINT.
+        leftovers.append(str(scratch))  # Also clean up after SIGKILL in the plan's postprocess hook.
     return host | (dict(leftovers=leftovers) if leftovers else {}) | dict(processes=processes)
 
 

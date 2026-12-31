@@ -7,14 +7,14 @@ let
   ceilDiv = a: b: (a + b - 1) / b;
   uint32Max = 4294967295;
 
-  makeQuery = { app, backend, fixed ? false, workload, recorder ? null, defaultDelayMs ? null }:
+  makeQuery = { app, backend, fixed ? false, workload, recorder ? null, defaultDelayMs ? null, ethdevRecord ? false }:
     let
       stackMeta = meta.stacks.${backend};
       recordMeta = if recorder == null then null else meta.record.${backend};
       appBinds = !(builtins.elem app [ "memcached" "knot" ]);
       stackAppPins = builtins.elem backend [ "linux" "rdma" ];
       allowedThreads =
-        if recorder != null then [ 1 ]
+        if recorder != null || ethdevRecord then [ 1 ]
         else if stackAppPins && !appBinds then [ 1 ]
         else stackMeta.owners;
 
