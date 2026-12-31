@@ -34,7 +34,7 @@ pub const H_MAGIC: Field = Field(0, 0, 64);
 pub const H_VERSION: Field = Field(1, 0, 32);
 pub const H_HEADER_BYTES: Field = Field(1, 32, 32);
 pub const H_TSC_HZ: Field = Field(2, 0, 64);
-pub const H_CARD_HZ: Field = Field(3, 0, 64);
+pub const H_CARD_HZ: Field = Field(3, 0, 64); // zero for software polling
 pub const H_WINDOW_START: Field = Field(4, 0, 64); // both the start of a round; the first is the first R entry's
 pub const H_WINDOW_END: Field = Field(5, 0, 64);
 pub const H_FLAGS: Field = Field(6, 0, 32);
@@ -46,6 +46,8 @@ pub const H_PLACE_END: Field = Field(9, 0, 64);
 // a file of its own, which stackbench-linux-record writes.
 pub const FLAG_COUNTS: u64 = 2; // the words from COUNTS_AT on are filled in
 pub const FLAG_READINGS: u64 = 4; // the words from H_SERVER_CPU on are filled in
+// F begins at software capture. No NIC clock pairs. Linux stores this flag in the optional 18th word of M.
+pub const FLAG_SOFTWARE_POLL: u64 = 8;
 
 // Counters: two words each, at the window's start and at its end.
 pub const COUNTERS_AT: usize = 10;
@@ -104,7 +106,7 @@ pub const ENTRY_WORDS: [usize; 9] = [1, 2, 2, 8, 5, 5, 3, 2, 3];
 
 // F, frames with data and held answers, as ntcp's arrival log writes them. A short entry is one word; a long one has
 // F_LONG for the slot and F_LONG_WORDS words.
-pub const F_STAMP: Field = Field(0, 0, 32); // the card's clock at the arrival
+pub const F_STAMP: Field = Field(0, 0, 32); // NIC clock, or at software capture: ntcp TSC / Linux monotonic ns
 pub const F_SLOT: Field = Field(0, 32, 16); // the connection, as ntcp counts it
 pub const F_END: Field = Field(0, 48, 16); // of the sequence number after the last octet
 pub const F_LONG: u64 = 0xffff;
