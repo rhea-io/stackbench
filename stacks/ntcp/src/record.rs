@@ -553,6 +553,38 @@ impl Thread {
         Ok(())
     }
 
+    /// Unix nanoseconds at `edge`. Take the tightest CLOCK_REALTIME reading
+    /// to have happened midway between its two TSC reads.
+    fn utc(&mut self, edge: u64) -> Result<u64, String> {
+        let mut best = (u64::MAX, 0, 0);
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        for _ in 0..4 {
+            self.tick();
+            let before = tsc_fenced();
+            // SAFETY: a valid timespec to write.
+            let result = unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+            let after = tsc_fenced();
+            if result != 0 {
+                let e = std::io::Error::last_os_error();
+                return Err(format!("CLOCK_REALTIME: {e}"));
+            }
+            if after - before < best.0 {
+                let ns = i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec);
+                best = (after - before, before.midpoint(after), ns);
+            }
+        }
+        let (width, middle, ns) = best;
+        if width > cycles_of(10_000, self.hz) {
+            return Err(format!("CLOCK_REALTIME took over 10 us ({width} cycles)"));
+        }
+        let delta = i128::from(edge) - i128::from(middle);
+        u64::try_from(ns + delta * 1_000_000_000 / i128::from(self.hz))
+            .map_err(|e| format!("UTC at TSC {edge}: {e}"))
+    }
+
     /// Once, at the first frames: the newest stamp must be of the card's clock.
     fn check_stamps(&mut self) -> Result<(), String> {
         let Some(stamp) = newest_stamp(&self.f) else {
@@ -669,9 +701,14 @@ impl Thread {
         self.last = first_done;
         wanted.store(1, Release);
         let start = self.until(|_| link.edges[0].get())?;
+        let active_start = self.utc(start.tsc)?;
+        let count_from = start.tsc + cycles_of(LEAD_NS, self.hz);
+        self.until(|now| (now >= count_from).then_some(()))?;
+        let counted_start = self.utc(count_from)?;
         self.until(|now| (now >= start.tsc + window).then_some(()))?;
         wanted.store(0, Release);
         let end = self.until(|_| link.edges[1].get())?;
+        let counted_end = self.utc(end.tsc)?;
         self.empty()?;
         self.pair()?;
 
@@ -686,7 +723,14 @@ impl Thread {
                 return Err(format!("loader: {status}, {taken:?} present: {present}"));
             }
         }
-        self.write(start, end, [first_done, second_begins], [first, second])
+        self.write(
+            start,
+            end,
+            count_from,
+            [active_start, counted_start, counted_end],
+            [first_done, second_begins],
+            [first, second],
+        )
     }
 
     /// Writes the file, which gets its name only if nothing is missing.
@@ -694,6 +738,8 @@ impl Thread {
         mut self,
         start: &Edge,
         end: &Edge,
+        count_from: u64,
+        utc: [u64; 3],
         read_at: [u64; 2],
         readings: [[u64; READINGS]; 2],
     ) -> Result<(), String> {
@@ -763,7 +809,7 @@ impl Thread {
             (H_SERVER_THREAD, self.server.1 as u64),
             (H_READ_BEFORE, read_at[0]),
             (H_READ_AFTER, read_at[1]),
-            (H_COUNT_FROM, start.tsc + cycles_of(LEAD_NS, self.hz)),
+            (H_COUNT_FROM, count_from),
         ]);
         header[SECTIONS_AT..][..3 * rows.len()].copy_from_slice(rows.as_flattened());
         beside(&mut header[COUNTERS_AT..], [start.counters, end.counters]);
@@ -771,6 +817,7 @@ impl Thread {
         let written = [f, s, r, x, pairs, stops, t];
         beside(&mut header[COUNTS_AT..], [produced, emptied, written]);
         beside(&mut header[READINGS_AT..], readings);
+        header[UTC_AT..][..utc.len()].copy_from_slice(&utc);
         self.file.write_all_at(bytes(&header), 0).map_err(failed)?;
         let name = &self.settings.file;
         std::fs::rename(name.with_added_extension("partial"), name).map_err(failed)
