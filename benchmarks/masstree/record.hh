@@ -2,16 +2,34 @@
 // Copyright (c) 2025-2026 Minhu Wang
 //
 // mtd's part of the latency recorder on ntcp (stacks/ntcp/include/ntcp_mux_record.h), with MASSTREE_LATENCY_RECORD
-// defined, which only makeMasstree { latency_record = true; } does. In every other build the hooks below are empty,
-// and mtd.cc has them on lines that were there before: always_assert's __LINE__ and so the machine code stay as they
-// were.
+// defined, which only makeMasstree { latency_record = true; } does. STACKBENCH_ETHDEV_RECORD uses the same hooks
+// for a separate diagnostic. Without either recorder the hooks are empty and mtd.cc preserves always_assert's
+// __LINE__ so the machine code stays as it was.
 //
 // A turn of tcp_threadfunc serves one request. Its entry S begins with the turn's own read: at that call's clock,
 // which the port keeps, or at a clock read here if the turn found its request in the buffer. It lasts until the next
 // entry. A turn that serves nobody has an entry too, or its time would count for the request before it.
 #pragma once
 
-#if !defined(MASSTREE_LATENCY_RECORD)
+#if defined(STACKBENCH_ETHDEV_RECORD)
+#include "ethdev_record.h"
+
+extern "C" {
+extern sb_event* sb_next;
+extern const sb_event* sb_turn_begin;
+}
+#define RECORD_TURN() sb_turn_begin = sb_next
+#define RECORD_FIELD
+#define RECORD_OPENED(connection)
+#define RECORD_CLOSED(connection)
+#define RECORD_WINDOW(connections, requests) sb_record_window(requests)
+#define RECORD_HANDSHAKE(connection)
+#define RECORD_REQUEST(connection) sb_record_request((connection)->fd, (connection)->xposition())
+#define RECORD_NOTHING(connection, before)
+#define RECORD_BEFORE_FLUSH(connection)
+#define RECORD_FINISH(status) ((status) | sb_record_finish())
+#elif !defined(MASSTREE_LATENCY_RECORD)
+#define RECORD_TURN()
 #define RECORD_FIELD
 #define RECORD_OPENED(connection)
 #define RECORD_CLOSED(connection)
@@ -22,6 +40,8 @@
 #define RECORD_BEFORE_FLUSH(connection)
 #define RECORD_FINISH(status) (status)
 #else
+#define RECORD_TURN()
+#line 25
 
 #include <latency_record.h>
 #include <ntcp_mux_record.h>
@@ -156,7 +176,9 @@ __attribute__((always_inline)) static inline void record_window(const M& connect
 
 #endif
 
-#ifdef MASSTREE_RECORD_LINUX
+#if defined(STACKBENCH_ETHDEV_RECORD)
+#define RECORD_REPLY(connection) sb_record_reply((connection)->fd, (connection)->kvout->n);
+#elif defined(MASSTREE_RECORD_LINUX)
 #define RECORD_REPLY(connection) if ((connection)->kvout->reply_ends) (connection)->kvout->record_reply();
 #else
 #define RECORD_REPLY(connection)

@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025-2026 Minhu Wang
+#include "ethdev_record.h"
+#include <err.h>
+#include <string.h>
+#ifndef ALLOW_EXPERIMENTAL_API
+#define ALLOW_EXPERIMENTAL_API // rte_eth_read_clock
+#endif
+#include <rte_cycles.h>
+#include <rte_ethdev.h>
+#include <rte_ip4.h>
+#include <rte_mbuf_dyn.h>
+#include <rte_tcp.h>
+
+extern "C" {
+extern struct sb_event *sb_next, *sb_limit;
+extern uint64_t sb_rx_acks, sb_tx_acks;
+}
+
+static sb_event* tx_end;
+// Pure ACKs have no event slot. Keep their offered indices until the PMD returns.
+static uint16_t tx_ack_index[UINT16_MAX], tx_ack_count;
+static uint16_t capture_port = RTE_MAX_ETHPORTS;
+static int stamp_offset;
+static uint64_t stamp_mask;
+static bool saw_stamp;
+
+static void select_port(uint16_t port) {
+    if (capture_port != RTE_MAX_ETHPORTS)
+        errx(1, "ethdev: multiple capture ports %u and %u", capture_port, port);
+    capture_port = port;
+    stamp_offset = rte_mbuf_dynfield_lookup(RTE_MBUF_DYNFIELD_TIMESTAMP_NAME, nullptr);
+    int bit = rte_mbuf_dynflag_lookup(RTE_MBUF_DYNFLAG_RX_TIMESTAMP_NAME, nullptr);
+    if (stamp_offset >= 0 && bit >= 0)
+        stamp_mask = UINT64_C(1) << bit;
+}
+
+extern "C" void sb_eth_clock(uint64_t* tsc, uint64_t* card) {
+    *tsc = *card = 0;
+    if (!stamp_mask)
+        return;
+    uint64_t best = UINT64_MAX;
+    for (int i = 0; i < 8; ++i) {
+        uint64_t ticks, before = rte_rdtsc_precise();
+        int rc = rte_eth_read_clock(capture_port, &ticks);
+        uint64_t span = rte_rdtsc_precise() - before;
+        if (rc) {
+            if (saw_stamp)
+                errx(1, "ethdev: rte_eth_read_clock(%u) failed after timestamped RX (%d)", capture_port, rc);
+            return;
+        }
+        if (span < best) {
+            best = span;
+            *tsc = before + span / 2;
+            *card = ticks;
+        }
+    }
+}
+
+template <typename Header>
+static inline Header header(const rte_mbuf* m, uint32_t offset) {
+    Header scratch, h;
+    const void* p = rte_pktmbuf_read(m, offset, sizeof(h), &scratch);
+    if (!p)
+        errx(1, "ethdev: truncated header at byte %u", offset);
+    // An unaligned load from the packet or split-header scratch, inlined by field.
+    memcpy(&h, p, sizeof(h));
+    return h;
+}
+
+template <uint8_t kind>
+static sb_event* capture(uint16_t port, rte_mbuf** pkts, uint16_t count, uint64_t tsc) {
+    if (capture_port != port)
+        select_port(port);
+    sb_event* out = sb_next;
+    uint16_t acks = 0;
+    for (uint16_t i = 0; i < count; ++i) {
+        const rte_mbuf* m = pkts[i];
+        bool stamped = kind == SB_RX && (m->ol_flags & stamp_mask);
+        if (stamped)
+            saw_stamp = true;
+        uint16_t type = header<rte_ether_hdr>(m, 0).ether_type;
+        uint32_t l2 = sizeof(rte_ether_hdr);
+        while (type == rte_cpu_to_be_16(RTE_ETHER_TYPE_VLAN) || type == rte_cpu_to_be_16(RTE_ETHER_TYPE_QINQ)) {
+            type = header<rte_vlan_hdr>(m, l2).eth_proto;
+            l2 += sizeof(rte_vlan_hdr);
+        }
+        if (type != rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4))
+            continue;
+        auto ip = header<rte_ipv4_hdr>(m, l2);
+        if (ip.next_proto_id != IPPROTO_TCP)
+            continue;
+        if (ip.fragment_offset & rte_cpu_to_be_16(RTE_IPV4_HDR_MF_FLAG | RTE_IPV4_HDR_OFFSET_MASK))
+            errx(1, "ethdev: fragmented IPv4/TCP packet");
+
+        // A segmentation offload header need not describe the full byte range.
+        uint32_t available = rte_pktmbuf_pkt_len(m) - l2;
+        uint32_t total = m->ol_flags & (kind == SB_TX ? RTE_MBUF_F_TX_TCP_SEG : RTE_MBUF_F_RX_LRO)
+            ? available : rte_be_to_cpu_16(ip.total_length);
+        uint32_t ihl = rte_ipv4_hdr_len(&ip);
+        if (ip.version != 4 || ihl < sizeof(ip) || total < ihl + sizeof(rte_tcp_hdr) || total > available)
+            errx(1, "ethdev: invalid IPv4 header or length");
+        auto tcp = header<rte_tcp_hdr>(m, l2 + ihl);
+        uint32_t thl = (tcp.data_off >> 4) * 4;
+        if (thl < sizeof(tcp) || ihl + thl > total || total - ihl - thl > UINT16_MAX)
+            errx(1, "ethdev: invalid TCP header or unrepresentable payload length");
+        uint16_t length = total - ihl - thl;
+        if (!length && !(tcp.tcp_flags & RTE_TCP_SYN_FLAG)) {
+            if (tcp.tcp_flags == RTE_TCP_ACK_FLAG) {
+                if (kind == SB_TX)
+                    tx_ack_index[acks] = i;
+                ++acks;
+            }
+            continue;
+        }
+        if (out == sb_limit)
+            errx(1, "ethdev: event buffer full");
+
+        // TX borrows the TSC slot for the original burst index until PMD acceptance.
+        out->tsc = kind == SB_RX ? tsc : i;
+        out->kind = kind;
+        out->flags = tcp.tcp_flags;
+        memcpy(&out->sport, &tcp.src_port, 2 * sizeof(uint16_t));
+        out->length = length;
+        out->frame.stamp = stamped ? *RTE_MBUF_DYNFIELD(m, stamp_offset, const rte_mbuf_timestamp_t*) : 0;
+        memcpy(&out->frame.src, &ip.src_addr, 2 * sizeof(uint32_t));
+        out->frame.seq = tcp.sent_seq;
+        ++out;
+    }
+    if (kind == SB_TX)
+        tx_ack_count = acks;
+    else
+        sb_rx_acks += acks;
+    return out;
+}
+
+extern "C" void sb_eth_rx(uint16_t port, rte_mbuf** pkts, uint16_t count) {
+    if (sb_next && count)
+        sb_next = capture<SB_RX>(port, pkts, count, rte_rdtsc());
+}
+
+extern "C" void sb_eth_tx(uint16_t port, rte_mbuf** pkts, uint16_t count) {
+    if (sb_next && count)
+        tx_end = capture<SB_TX>(port, pkts, count, 0);
+}
+
+extern "C" void sb_eth_sent(uint16_t count) {
+    if (!sb_next || !count)
+        return;
+    uint64_t tsc = rte_rdtsc();
+    while (sb_next != tx_end && sb_next->tsc < count)
+        (sb_next++)->tsc = tsc;
+    while (tx_ack_count && tx_ack_index[tx_ack_count - 1] >= count)
+        --tx_ack_count;
+    sb_tx_acks += tx_ack_count;
+}

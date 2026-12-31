@@ -27,13 +27,15 @@ let
     , compiler ? libs.compiler
     , ntcp_rx_poll_window ? false
     , latency_record ? false
+    , ethdev_record ? false
     , local_dev ? false
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
       recordArgs = pkgs.lib.optionalString latency_record " -DLATENCY_RECORD=${../../deps/latency-record}"
-        + pkgs.lib.optionalString (latency_record && backend == "linux") " -DNTCP_RECORD_INCLUDE=${../../stacks/ntcp/include}";
+        + pkgs.lib.optionalString (latency_record && backend == "linux") " -DNTCP_RECORD_INCLUDE=${../../stacks/ntcp/include}"
+        + pkgs.lib.optionalString ethdev_record " -DSTACKBENCH_ETHDEV_RECORD=ON";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       record = libs.buildType.follows {
         checked = !profiling;
@@ -49,7 +51,7 @@ let
       jemalloc' = makeJemalloc { stdenv = selectedStdenv; inherit build_type; };
 
       socketMuxPkg = socket-mux.makeSocketMux ({
-        inherit tracepoint sanitizer build_type backend compiler profiling local_dev;
+        inherit tracepoint sanitizer build_type backend compiler profiling local_dev ethdev_record;
         # Masstree links jemalloc; keep Seastar's allocator private to Seastar
         # and its adapter (as Knot, HAProxy, ClickHouse and Manticore do).
         seastarPrivateAllocator = backend == "seastar"
@@ -93,7 +95,7 @@ let
 
       # The stack's runtime libraries and DPDK, which the guest needs beside mtd.
       passthru = {
-        inherit backend custom_dpdk;
+        inherit backend custom_dpdk ethdev_record;
         inherit (socketMuxPkg) backendLibs;
         stackbenchBuild = record;
         stackbenchVariantBuild = libs.buildType.variant {

@@ -994,6 +994,17 @@ main(int argc, char *argv[])
       fprintf(stderr, "positive --threads and a valid --port are required\n");
       return EXIT_FAILURE;
   }
+#ifdef STACKBENCH_ETHDEV_RECORD
+  if (tcpthreads != 1) {
+      fprintf(stderr, "ethdev recording requires --threads 1\n");
+      return EXIT_FAILURE;
+  }
+#endif
+#if defined(SOCKET_MUX_USE_COMPLETION)
+#line 994
+#else
+#line 912
+#endif
   if (logging && !(capabilities & MUX_WORKER_BLOCKING_CALLS)) {
       fprintf(stderr, "selected socket-mux execution backend requires --no-log (or -n)\n");
       return EXIT_FAILURE;
@@ -1598,6 +1609,17 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
 
     prepare_thread(ti);
 
+#ifdef STACKBENCH_ETHDEV_RECORD
+    if (sb_record_start()) {
+        fprintf(stderr, "failed to start ethdev recording\n");
+        _Exit(EXIT_FAILURE);
+    }
+#endif
+#if defined(SOCKET_MUX_USE_COMPLETION)
+#line 1598
+#else
+#line 1474
+#endif
     int listen_fd = mux_socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) { network_error("socket"); exit(EXIT_FAILURE); }
     listen_addr.sin_family = AF_INET;
@@ -1789,7 +1811,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                 sloop.add(c->fd, c);
             } else if (c) {
                 // Should not block as suggested by epoll
-                uint64_t xposition = c->xposition();
+                uint64_t xposition = c->xposition(); RECORD_TURN();
                 int received = c->try_receive();
                 if (received == 0) { RECORD_NOTHING(c, xposition);
                     continue;
