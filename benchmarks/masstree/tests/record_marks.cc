@@ -7,6 +7,7 @@
 #include "record.hh"
 
 #include <map>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +23,10 @@
 
 // The port's side.
 struct ntcp_mux_record ntcp_mux_record;
-static uint64_t ring[NTCP_MUX_RECORD_S];
+static_assert(offsetof(struct ntcp_mux_record, s_words) == 88);
+static_assert(offsetof(struct ntcp_mux_record, wanted) == 128 && sizeof(ntcp_mux_record) == 256);
+static constexpr unsigned capacity = NTCP_MUX_RECORD_S + 2;
+static uint64_t requests[capacity + 2]; // a guard entry after the last slot
 static uint64_t bursts[9]; // ntcp's counts
 struct rare { uint64_t what, tsc, a, served; };
 static std::vector<rare> rares;
@@ -58,7 +62,8 @@ struct connection {
 
 static void reset() {
     memset(&ntcp_mux_record, 0, sizeof(ntcp_mux_record));
-    ntcp_mux_record.s = ring;
+    ntcp_mux_record.s = requests;
+    ntcp_mux_record.s_words = capacity;
     ntcp_mux_record.on = ntcp_mux_record.wanted = 1;
     ntcp_mux_record.bursts = bursts;
     bursts[0] = bursts[8] = 0;
@@ -66,7 +71,7 @@ static void reset() {
     rows.clear();
 }
 
-static const uint64_t* last() { return ring + (ntcp_mux_record.s_at - 2) % NTCP_MUX_RECORD_S; }
+static const uint64_t* last() { return requests + ntcp_mux_record.s_at - 2; }
 static unsigned part(int i) { return uint16_t(last()[1] >> 16 * i); } // fd, flushes, end, left
 
 static void the_clock_is_the_turns_own_read_or_the_tsc() {
@@ -111,15 +116,25 @@ static void every_entry_has_the_count_of_flushes() {
     CHECK(rares.size() == 1 && rares[0].what == (4 | uint64_t(5) << 32) && rares[0].a == 0x1000A);
 }
 
-static void the_index_goes_on_when_the_ring_is_full() {
+static void requests_cross_the_old_ring_and_stop_at_capacity() {
     reset();
     connection c;
+    requests[capacity] = 11;
+    requests[capacity + 1] = 12;
+    ntcp_mux_record.read_clock = 123;
     for (unsigned i = 0; i < NTCP_MUX_RECORD_S / 2; ++i)
         RECORD_REQUEST(&c);
-    CHECK(last() == ring + NTCP_MUX_RECORD_S - 2);
     c.position = 777;
+    c.left = 3;
+    RECORD_HANDSHAKE(&c);
+    CHECK(ntcp_mux_record.s_at == capacity && last() == requests + NTCP_MUX_RECORD_S);
+    CHECK(part(2) == 777 && part(3) == 0);
+    CHECK(requests[0] == 123 && requests[1] == 5);
     RECORD_REQUEST(&c);
-    CHECK(ntcp_mux_record.s_at == NTCP_MUX_RECORD_S + 2 && last() == ring && part(2) == 777 && uint16_t(ring[3] >> 32) == 0);
+    CHECK(ntcp_mux_record.s_at == capacity + 2);
+    RECORD_HANDSHAKE(&c);
+    CHECK(ntcp_mux_record.s_at == capacity + 2 && requests[capacity] == 11 && requests[capacity + 1] == 12);
+    CHECK(requests[0] == 123 && requests[1] == 5);
 }
 
 static void a_turn_that_serves_nobody_has_an_entry() {
@@ -216,7 +231,7 @@ int main() {
     the_clock_is_the_turns_own_read_or_the_tsc();
     an_entry_says_what_is_left_but_a_handshakes_doesnt();
     every_entry_has_the_count_of_flushes();
-    the_index_goes_on_when_the_ring_is_full();
+    requests_cross_the_old_ring_and_stop_at_capacity();
     a_turn_that_serves_nobody_has_an_entry();
     kept_answers_that_leave_before_a_read_have_an_entry();
     the_window_switches_between_rounds_and_lists_every_connection();

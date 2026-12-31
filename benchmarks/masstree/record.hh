@@ -62,12 +62,15 @@ __attribute__((always_inline)) static inline void record_request(C* c, bool hand
         | SBL_PUT(SBL_S_KEPT, left != 0) | SBL_PUT(SBL_S_END, end);
     __atomic_store_n(&r.s_at, at + 1, __ATOMIC_RELEASE);
 #else
-    auto* entry = reinterpret_cast<sbl_request*>(r.s + at % NTCP_MUX_RECORD_S);
-    entry->tsc = now;
-    entry->fd = c->fd;
-    entry->flushes = record_flushes();
-    entry->end = end;
-    entry->left = left;
+    // Both positions are even. Leave an overrun visible until the reader sees it.
+    if (__builtin_expect(r.s_words && at >= r.s_words, 0)) {
+        __atomic_store_n(&r.s_at, r.s_words + 2, __ATOMIC_RELEASE);
+        return;
+    }
+    const sbl_request entry{now, uint16_t(c->fd), uint16_t(record_flushes()), uint16_t(end), uint16_t(left)};
+    static_assert(sizeof(entry) == 2 * sizeof(uint64_t));
+    const uint64_t offset = r.s_words ? at : at % NTCP_MUX_RECORD_S;
+    __builtin_memcpy(r.s + offset, &entry, sizeof(entry));
     __atomic_store_n(&r.s_at, at + 2, __ATOMIC_RELEASE);
 #endif
 }
