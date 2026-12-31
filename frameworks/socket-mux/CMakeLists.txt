@@ -14,7 +14,6 @@ set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for n
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 option(TRACEPOINT "compile lttng tracepoint" OFF)
 option(PROFILING "whether compile binary for profiling" OFF)
-option(MUX_LATENCY_TRACE "Enable compile-time latency breakdown flight recorder" OFF)
 
 if (BACKEND STREQUAL "vpp")
     find_package(VPPCom REQUIRED)
@@ -44,9 +43,6 @@ if (BACKEND STREQUAL "ntcp")
     find_package(NtcpMux REQUIRED)
     add_library(PkgConfig::DPDK INTERFACE IMPORTED)
 elseif (BACKEND STREQUAL "rdma")
-    if (MUX_LATENCY_TRACE)
-        message(FATAL_ERROR "the rdma backend has no latency trace")
-    endif()
     # Verbs only, no DPDK.
     find_package(RdmaMux REQUIRED)
     add_library(PkgConfig::DPDK INTERFACE IMPORTED)

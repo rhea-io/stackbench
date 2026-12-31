@@ -1,6 +1,5 @@
 #if defined(USE_CALADAN)
 #include "socket_mux.h"
-#include "mux_trace.h"
 #include "stack_exec_backend.h"
 #include "caladan_events.h"
 #include "caladan_status.h"
@@ -70,9 +69,6 @@ struct worker_context {
     poll_trigger_t wake;
     _Atomic(struct handle *) changed; /* pushed by ready_set, taken by the worker */
     struct handle *waiting; /* its own thread would wait now; only compared */
-#ifdef MUX_LATENCY_TRACE
-    struct mux_trace_worker *trace;
-#endif
 };
 /* Only membership in a runtime kthread is pthread-local, never ownership. A
  * worker with its own TLS block holds it there between the executor's attach
@@ -94,14 +90,6 @@ static struct worker_context *context(void)
     if (!mux_caladan_in_runtime()) return NULL;
     return (void *)(uintptr_t)get_uthread_specific();
 }
-#ifdef MUX_LATENCY_TRACE
-/* The latency tracer's worker of the calling uthread, for the application's framing hooks. */
-struct mux_trace_worker *mux_caladan_trace_worker(void)
-{
-    struct worker_context *w = context();
-    return w ? w->trace : NULL;
-}
-#endif
 void *mux_caladan_execution_worker(void)
 {
     struct worker_context *w = context();
@@ -305,10 +293,6 @@ int mux_socket_release(int fd, struct mux_socket_transfer **out)
     if (h->regs) return fail(EBUSY);
     callbacks(h, false); /* TCP lock joins all callbacks before owner detaches. */
     changed_take(context()); /* and this takes <h> off the owner's list */
-#ifdef MUX_LATENCY_TRACE
-    struct worker_context *w = context();
-    if (w && w->trace) mux_trace_on_close(w->trace, fd);
-#endif
     detach(h);
     *out = (struct mux_socket_transfer *)h;
     return 0;
@@ -322,16 +306,6 @@ int mux_socket_acquire(struct mux_socket_transfer *token)
     if (attach(h) < 0) return -1;
     atomic_store_explicit(&h->ready, 0, memory_order_relaxed);
     callbacks(h, true); /* Installation snapshots current readiness. */
-#ifdef MUX_LATENCY_TRACE
-    struct worker_context *w = context();
-    if (w && w->trace && h->c && h->accepted) {
-        struct netaddr rem = tcp_remote_addr(h->c);
-        struct netaddr loc = tcp_local_addr(h->c);
-        preempt_disable();
-        mux_trace_on_accept_ip4(w->trace, -1, h->fd, rem.ip, rem.port, loc.ip, loc.port);
-        preempt_enable();
-    }
-#endif
     return h->fd;
 }
 int mux_socket_discard(struct mux_socket_transfer *token)
@@ -392,11 +366,6 @@ int mux_thread_init(struct caladan_thread_initializer *init)
 #ifdef STACKBENCH_USEFUL_CPU
     atomic_fetch_add(&useful_workers, 1);
 #endif
-#ifdef MUX_LATENCY_TRACE
-    preempt_disable();
-    w->trace = mux_trace_worker_init(w->index, "caladan");
-    preempt_enable();
-#endif
     return 0;
 }
 int mux_caladan_worker_fini(void)
@@ -408,12 +377,6 @@ int mux_caladan_worker_fini(void)
 #endif
     while (w->handles)
         if (mux_close(w->handles->fd)) return -1;
-#ifdef MUX_LATENCY_TRACE
-    preempt_disable();
-    mux_trace_worker_fini(w->trace);
-    preempt_enable();
-    w->trace = NULL;
-#endif
     poll_disarm(&w->wake);
     set_uthread_specific(0);
     worker_free(w->slots);
@@ -488,10 +451,6 @@ int mux_close(int fd)
             if (*p) unregister(p);
         }
     detach(h);
-#ifdef MUX_LATENCY_TRACE
-    struct worker_context *w = context();
-    if (w && w->trace) mux_trace_on_close(w->trace, fd);
-#endif
     worker_free(h);
     return 0;
 }
@@ -525,14 +484,6 @@ int mux_bind(int fd, const struct sockaddr *addr, socklen_t len)
     int ret = tcp_reserve_port(&local, h->reuseport, &h->token);
     if (ret) return result(ret);
     h->local = get_netaddr(h->token);
-#ifdef MUX_LATENCY_TRACE
-    struct worker_context *w = context();
-    if (w && w->trace) {
-        preempt_disable();
-        mux_trace_on_bind_ip4(w->trace, fd, h->local.ip, h->local.port);
-        preempt_enable();
-    }
-#endif
     return 0;
 }
 int mux_connect(int fd, const struct sockaddr *addr, socklen_t len)
@@ -584,16 +535,6 @@ int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
     c->accepted = true;
     tcp_set_nonblocking(c->c, true);
     callbacks(c, true);
-#ifdef MUX_LATENCY_TRACE
-    struct worker_context *w = context();
-    if (w && w->trace) {
-        struct netaddr rem = tcp_remote_addr(c->c);
-        struct netaddr loc = tcp_local_addr(c->c);
-        preempt_disable();
-        mux_trace_on_accept_ip4(w->trace, fd, c->fd, rem.ip, rem.port, loc.ip, loc.port);
-        preempt_enable();
-    }
-#endif
     if (addr) address_out(tcp_remote_addr(c->c), addr, len);
     return c->fd;
 }
@@ -721,22 +662,12 @@ static ssize_t vector_io(int fd, const struct iovec *iov, size_t count, int flag
      * and this one's, and received if it last did RUNTIME_WATCHDOG_US ago. */
     struct worker_context *w = h->owner;
     if (w->waiting && w->waiting != h) thread_yield_due();
-#ifdef MUX_LATENCY_TRACE
-    struct mux_trace_worker *tw = w->trace;
-    uint64_t t_enter = (tw && !(flags & MSG_PEEK)) ? mux_trace_rdtsc() : 0;
-#endif
     ssize_t rc = result(write ? tcp_writev2(h->c, iov, (int)count, true) :
                         tcp_readv2(h->c, iov, (int)count, !!(flags & MSG_PEEK), true));
     /* It would wait now for room, or for more to read. */
     bool waits = (write && rc < (ssize_t)total) ||
                  !(atomic_load_explicit(&h->ready, memory_order_relaxed) & POLLIN);
     w->waiting = waits ? h : NULL;
-#ifdef MUX_LATENCY_TRACE
-    if (tw && rc > 0 && !(flags & MSG_PEEK)) {
-        if (write) mux_trace_on_send(tw, fd, rc, t_enter);
-        else mux_trace_on_recv(tw, fd, rc, t_enter);
-    }
-#endif
     return rc;
 }
 ssize_t mux_readv(int fd, const struct iovec *iov, int count)
@@ -862,14 +793,6 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
             if (r == last) break;
         }
         if (n || timeout == 0 || (timeout > 0 && microtime() >= deadline)) {
-#ifdef MUX_LATENCY_TRACE
-            if (w->trace) {
-                if (timeout == 0)
-                    mux_trace_on_epoll_poll_ret(w->trace, n);
-                else if (n > 0)
-                    mux_trace_on_epoll_ret(w->trace, n);
-            }
-#endif
 #ifdef STACKBENCH_USEFUL_CPU
             useful_cpu_poll_done(n);
 #endif
@@ -877,10 +800,6 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
         }
         /* Armed for the worker's entire lifetime: events between the snapshot
          * and this wait remain queued. No TCP call holds the waiter lock. */
-#ifdef MUX_LATENCY_TRACE
-        if (w->trace)
-            mux_trace_idle_enter(w->trace);
-#endif
         bool timed = timeout > 0;
         if (timed) {
             timer_init(&timer, timeout_wake, (unsigned long)w);
@@ -888,10 +807,6 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
         }
         poll_wait(&w->waiter);
         if (timed) timer_cancel(&timer); /* joins expiry races */
-#ifdef MUX_LATENCY_TRACE
-        if (w->trace)
-            mux_trace_idle_exit(w->trace);
-#endif
     }
 }
 #endif

@@ -1,9 +1,5 @@
 #if defined(USE_DEMIKERNEL)
 #include "socket_mux.h"
-#ifdef MUX_LATENCY_TRACE
-#include <netinet/in.h>
-#include "mux_trace.h"
-#endif
 #include <demi/libos.h>
 #include <demi/sga.h>
 #include <demi/wait.h>
@@ -75,9 +71,6 @@ static struct {
 } epolls[EP_COUNT];
 static atomic_int phase;
 static _Thread_local int is_owner, worker, worker_used;
-#ifdef MUX_LATENCY_TRACE
-static _Thread_local struct mux_trace_worker *mux_trace_tls = NULL;
-#endif
 static unsigned admitted; /* Includes accept reservations and unreturned children. */
 static int fail(int e) { errno = e; return -1; }
 static int result(int e) { return e ? fail(e) : 0; }
@@ -306,9 +299,6 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER *init)
     if (owner()) return -1;
     if (worker_used) return fail(EALREADY);
     worker = worker_used = 1;
-#ifdef MUX_LATENCY_TRACE
-    mux_trace_tls = mux_trace_worker_init((uint32_t)init->index, "demikernel");
-#endif
     return 0;
 }
 static int close_native(int fd)
@@ -367,10 +357,6 @@ int mux_demikernel_worker_fini(void)
     for (int i = 0; i < EP_COUNT; ++i) if (epolls[i].used) return fail(EBUSY);
     /* Process-terminal handoff, not an in-process destructor: leave native
      * tasks, tokens and buffers alive until process/VM exit. */
-#ifdef MUX_LATENCY_TRACE
-    mux_trace_worker_fini(mux_trace_tls);
-    mux_trace_tls = NULL;
-#endif
     worker = 0;
     return 0;
 }
@@ -600,13 +586,7 @@ int mux_bind(int fd, const struct sockaddr *addr, socklen_t len)
     if (address(addr, len) || !lookup(fd)) return -1;
     /* Cold-path progress: close acceptance alone does not release a route. */
     if (mux_sync() || !lookup(fd)) return -1;
-#ifdef MUX_LATENCY_TRACE
-    int rc = result(demi_bind(fd, addr, len));
-    if (rc == 0 && mux_trace_tls) mux_trace_on_bind(mux_trace_tls, fd, addr, len);
-    return rc;
-#else
     return result(demi_bind(fd, addr, len));
-#endif
 }
 int mux_listen(int fd, int backlog)
 {
@@ -653,25 +633,6 @@ int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
     if (addr && result(native_name(child, addr, len, 1))) return -1;
     s->accepted = -1;
     sync_epoll(fd);
-#ifdef MUX_LATENCY_TRACE
-    if (mux_trace_tls) {
-        struct sockaddr_storage peer_ss, local_ss;
-        socklen_t peer_len = sizeof(peer_ss), local_len = sizeof(local_ss);
-        const struct sockaddr *peer_p = addr;
-        socklen_t p_len = (addr && len) ? *len : 0;
-        if (!peer_p || p_len < (socklen_t)sizeof(struct sockaddr_in)) {
-            if (native_name(child, (struct sockaddr *)&peer_ss, &peer_len, 1) == 0) {
-                peer_p = (const struct sockaddr *)&peer_ss;
-                p_len = peer_len;
-            }
-        }
-        const struct sockaddr *local_p = NULL;
-        if (native_name(child, (struct sockaddr *)&local_ss, &local_len, 0) == 0) {
-            local_p = (const struct sockaddr *)&local_ss;
-        }
-        mux_trace_on_accept(mux_trace_tls, fd, child, peer_p, p_len, local_p, local_len);
-    }
-#endif
     return child;
 }
 static int getname(int fd, struct sockaddr *addr, socklen_t *len, int peer)
@@ -695,9 +656,6 @@ int mux_close(int fd)
         return 0;
     }
     struct socket_state *s = lookup(fd); if (!s) return -1;
-#ifdef MUX_LATENCY_TRACE
-    if (mux_trace_tls) mux_trace_on_close(mux_trace_tls, fd);
-#endif
     return close_socket(fd);
 }
 int mux_shutdown(int fd, int how)
@@ -862,9 +820,6 @@ static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int 
     ssize_t total = vectors(iov, count);
     if (total < 0) return -1;
     struct socket_state *s = lookup(fd); if (!s) return -1;
-#ifdef MUX_LATENCY_TRACE
-    uint64_t t_enter = (mux_trace_tls && !(flags & MSG_PEEK)) ? mux_trace_rdtsc() : 0;
-#endif
     if (s->terminal) return io_error(s, sending);
     if (sending && s->wr_shut) return fail(EPIPE);
     if (!s->connected) return fail(s->connect.pending ? EAGAIN : ENOTCONN);
@@ -928,12 +883,6 @@ static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int 
             sync_epoll(fd);
         }
     }
-#ifdef MUX_LATENCY_TRACE
-    if (mux_trace_tls && n > 0 && !(flags & MSG_PEEK)) {
-        if (sending) mux_trace_on_send(mux_trace_tls, fd, (ssize_t)n, t_enter);
-        else mux_trace_on_recv(mux_trace_tls, fd, (ssize_t)n, t_enter);
-    }
-#endif
     return n;
 }
 ssize_t mux_recv(int fd, void *buf, size_t n, int flags)
@@ -1042,13 +991,6 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int count, int timeout)
     uint64_t start = now_ms();
     do {
         if (arm_epoll(ep) || mux_sync()) {
-#ifdef MUX_LATENCY_TRACE
-            if (mux_trace_tls && timeout != 0) {
-                int saved = errno;
-                mux_trace_idle_exit(mux_trace_tls);
-                errno = saved;
-            }
-#endif
             return -1;
         }
         int n = epolls[ep].ready_count;
@@ -1066,19 +1008,10 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int count, int timeout)
                 epolls[ep].cursor = (idx + 1) % n;
             }
             if (found) {
-#ifdef MUX_LATENCY_TRACE
-                if (mux_trace_tls) mux_trace_on_epoll_poll_ret(mux_trace_tls, found);
-#endif
                 return found;
             }
         }
-#ifdef MUX_LATENCY_TRACE
-        if (mux_trace_tls) mux_trace_on_epoll_poll_ret(mux_trace_tls, 0);
-#endif
     } while (timeout < 0 || now_ms() - start < (uint64_t)timeout);
-#ifdef MUX_LATENCY_TRACE
-    if (mux_trace_tls && timeout != 0) mux_trace_idle_exit(mux_trace_tls);
-#endif
     return 0;
 }
 int mux_listen_postprocess(int fd) { return lookup(fd) ? 0 : -1; }

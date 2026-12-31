@@ -64,14 +64,6 @@ if (TRACEPOINT)
     )
 endif()
 
-if (MUX_LATENCY_TRACE)
-    target_sources(socket_mux PRIVATE mux_trace.c)
-    # Public: an application's framing hooks (socket_mux.h) exist only in a traced build.
-    target_compile_definitions(socket_mux PUBLIC
-        MUX_LATENCY_TRACE=1
-    )
-endif()
-
 target_compile_options(socket_mux PRIVATE -Werror=return-type)
 target_compile_options(socket_mux PUBLIC ${SANITIZER_FLAGS})
 

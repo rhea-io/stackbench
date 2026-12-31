@@ -273,17 +273,6 @@ if(BACKEND STREQUAL "gvisor")
     endforeach()
 endif()
 
-if(MUX_LATENCY_TRACE)
-    # mux_trace_test.c #includes ../src/mux_trace.c to reach its static helpers.
-    add_executable(mux_trace_test mux_trace_test.c)
-    target_compile_definitions(mux_trace_test PRIVATE MUX_LATENCY_TRACE=1)
-    target_compile_options(mux_trace_test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-    target_include_directories(mux_trace_test PRIVATE ../src)
-    add_test(NAME mux_trace_test COMMAND mux_trace_test)
-    set_tests_properties(mux_trace_test PROPERTIES TIMEOUT 30
-        PASS_REGULAR_EXPRESSION "mux_trace_test: all cases passed")
-endif()
-
 if(BACKEND STREQUAL "seastar" AND DPDK_SOURCE)
     # One NVMe/TCP PDU through the adapter onto an in-process port
     # (DPDK_SOURCE: the DPDK tree, for the driver headers DPDK doesn't

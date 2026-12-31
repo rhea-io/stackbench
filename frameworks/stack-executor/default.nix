@@ -21,7 +21,6 @@ let
     , sanitizer ? ""
     , compiler ? libs.compiler
     , seastarPrivateAllocator ? false
-    , latency_trace ? false
       # -fPIC archives, for consumers that link a PIE with another compiler
       # than this one (Manticore's clang searchd on GCC-built backends).
     , pic ? false
@@ -35,7 +34,7 @@ let
         seastarLib = seastar.makeSeastar (fixes // {
           inherit profiling sanitizer build_type compiler;
           privateAllocator = seastarPrivateAllocator;
-        } // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; });
+        });
         stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
         record = libs.buildType.follows {
           checked = !profiling;
@@ -48,8 +47,7 @@ let
           ++ pkgs.lib.optional (backend == "iip")
           (
             assert iip != null;
-            (iip.makeIIP ({ inherit profiling sanitizer build_type compiler; }
-              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })).dpdk
+            (iip.makeIIP { inherit profiling sanitizer build_type compiler; }).dpdk
           )
           ++ pkgs.lib.optional (backend == "fstack")
           (
@@ -59,8 +57,7 @@ let
           ++ pkgs.lib.optional (backend == "demikernel")
           (
             assert demikernel != null;
-            (demikernel.makeDemikernel (fixes // { inherit profiling sanitizer build_type compiler; }
-              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })).dpdk
+            (demikernel.makeDemikernel (fixes // { inherit profiling sanitizer build_type compiler; })).dpdk
           );
         # Per-worker TLS blocks on Caladan (tests/worker_tls_*.c), with this
         # configuration's toolchain:
