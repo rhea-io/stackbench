@@ -104,9 +104,7 @@ void free_kvout(kvout* kv) {
     if (kv->buf)
         free(kv->buf);
     kv->buf = 0;
-#if defined(MASSTREE_TRACE_FRAMES)
-    free(kv->trace_ends);
-#endif
+#line 91
     free(kv);
 }
 
@@ -135,6 +133,7 @@ int kvflush(kvout* kv) {
     }
     kv->state = FLOW_URING_STATE::FLOW_URING_STATE_SUBMIT;
     return 0;
+#line 125
 #else
 // Other backends keep bd68defc's line numbers (see mtd.cc).
 #line 109
@@ -180,32 +179,20 @@ int kvflush(kvout* kv) {
             return -1;
         }
         sent += cc;
-#if defined(MASSTREE_TRACE_FRAMES)
-        kv->trace_tx += cc;
-#endif
+#line 154
     }
     kv->n = 0;
-#if defined(MASSTREE_TRACE_FRAMES)
-    for (unsigned i = 0; i < kv->trace_nends; ++i)
-        mux_trace_response_end(kv->fd, kv->trace_ends[i]);
-    kv->trace_nends = 0;
-#endif
+#line 161
     return sent;
 #endif
 
 }
 
-#if defined(MASSTREE_TRACE_FRAMES)
-void kvout_response_end(kvout* kv) {
-    if (kv->trace_nends == kv->trace_capacity) {
-        kv->trace_capacity = kv->trace_capacity ? 2 * kv->trace_capacity : 64;
-        kv->trace_ends = (uint64_t*) realloc(kv->trace_ends, kv->trace_capacity * sizeof(uint64_t));
-        always_assert(kv->trace_ends);
-    }
-    kv->trace_ends[kv->trace_nends++] = kv->trace_tx + kv->n;
-}
+#if defined(SOCKET_MUX_USE_COMPLETION)
+#line 187
+#else
+#line 176
 #endif
-
 // API
 void kvout::grow(unsigned want) {
     if (fd >= 0)

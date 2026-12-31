@@ -31,12 +31,7 @@ enum FLOW_URING_STATE {
 };
 #endif
 
-// A latency-traced build tells socket-mux's tracer where each request and response ends
-// (mux_trace_request_end/response_end). The completion build's flushes complete out of line: not framed.
-#if defined(MUX_LATENCY_TRACE) && !defined(SOCKET_MUX_USE_COMPLETION)
-#define MASSTREE_TRACE_FRAMES 1
-#endif
-
+#line 40
 struct kvout {
     int fd;
     char* buf;
@@ -73,16 +68,12 @@ struct kvout {
     int sent;
     // The buffer the send in flight reads when buf outgrew it meanwhile: freed at its completion.
     char* retired;
+#line 59
 #else
 // Other backends keep bd68defc's line numbers (see mtd.cc).
 #line 52
     bool failed;  // a flush failed, perhaps after a part of buf: nothing may follow it
-#endif
-#if defined(MASSTREE_TRACE_FRAMES)
-    uint64_t trace_tx; // bytes sent since the connection began: the TX stream offset
-    uint64_t* trace_ends; // TX stream offsets after the answers in buf: marked once they are sent
-    unsigned trace_nends;
-    unsigned trace_capacity; // allocated size of trace_ends
+#line 59
 #endif
 
     inline void append(char c);
@@ -106,9 +97,10 @@ void kvout_reset(kvout* kv);
 void free_kvout(kvout* kv);
 int kvwrite(kvout* kv, const void* buf, unsigned int n);
 int kvflush(kvout* kv);
-#if defined(MASSTREE_TRACE_FRAMES)
-// An answer ends at buf's end: the flush that sends its last byte tells the tracer.
-void kvout_response_end(kvout* kv);
+#if defined(SOCKET_MUX_USE_COMPLETION)
+#line 88
+#else
+#line 78
 #endif
 
 inline void kvout::append(char c) {

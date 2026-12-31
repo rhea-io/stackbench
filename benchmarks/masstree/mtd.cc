@@ -91,8 +91,8 @@ static inline constexpr T* owner_of( M *ptr, const M T::*member ) {
     // Fixed-file slots per owner: the most connections one owner can hold open at once.
     constexpr int FIXED_FILES = 8192;
 #else
-// Other backends keep bd68defc's line numbers wherever completion-only code changed size (each
-// #line in an #else): always_assert's __LINE__ and ix's debug info carry them into the binary.
+// always_assert's __LINE__ and IX's debug info carry line numbers into the binary. Shared code
+// keeps each build's numbering, including bd68defc's for backends without completions.
 #line 91
 #endif
 
@@ -1802,10 +1802,12 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                         network_error("request receive");
                     goto closed;
                 }
-#if defined(MASSTREE_TRACE_FRAMES)
-                mux_trace_request_end(c->fd, c->xposition());
-#endif
 
+#if defined(SOCKET_MUX_USE_COMPLETION)
+#line 1806
+#else
+#line 1670
+#endif
                 if (!c->is_handshake_done()) { RECORD_HANDSHAKE(c);
                     if (!request.is_a() || request.size() < 2 || !request[1].is_i() || request[1].as_i() != Cmd_Handshake) {
                         fprintf(stderr, "failed handshake\n");
@@ -1813,8 +1815,10 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                     }
                     int ret = handshake(request, *ti);
                     msgpack::unparse(*c->kvout, request); RECORD_REPLY(c)
-#if defined(MASSTREE_TRACE_FRAMES)
-                    kvout_response_end(c->kvout);
+#if defined(SOCKET_MUX_USE_COMPLETION)
+#line 1816
+#else
+#line 1680
 #endif
                     kvflush(c->kvout);
                     if (ret < 0) {
@@ -1849,8 +1853,10 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
 
                 msgpack::unparse(*c->kvout, request); RECORD_REPLY(c)
                 request.clear();
-#if defined(MASSTREE_TRACE_FRAMES)
-                kvout_response_end(c->kvout);
+#if defined(SOCKET_MUX_USE_COMPLETION)
+#line 1852
+#else
+#line 1716
 #endif
                 if (likely(ret >= 0)) {
 #if defined(SOCKET_MUX_USE_COMPLETION)
