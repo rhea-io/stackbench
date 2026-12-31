@@ -968,11 +968,6 @@
         legacyPackages = {
           inherit (release) stacks frameworks tests benchmarks benchmarks-symbols benchmarks-symbols-of launch launch-record;
 
-          tools = {
-            # The in-kernel latency tracer's patch series for Ubuntu's Noble kernel, as a plain store path.
-            latency-trace-kernel-patches = builtins.path { path = ./tests/trace/kernel; name = "latency-trace-kernel-patches"; };
-          };
-
           # nix build .#buildTypes.relwithdebinfo.benchmarks.h2o.ntcp
           buildTypes = trees;
           inherit machines clang;
