@@ -37,7 +37,7 @@ Every byte was compared, and every segment with the highest edge of the client's
 ### F1 · Start with huge pages on a Mellanox card
 - **Problem:** with huge pages Seastar doesn't start on a Mellanox card (`mlx5`): it ends with "Cannot map DMA". Without them it copies every packet.
 - **Reason:** `dpdk.cc:1862` maps the huge pages through VFIO, a part of Linux that hands a card to a program, and the program ends if that fails. The `mlx5` driver doesn't use VFIO; it wants the memory registered with DPDK and with itself.
-- **Change:** register the thread's memory and its receive buffers before the card's queues are set up. A packet then takes two entries and two buffers to send, one for its headers and one for its data, so there are twice as many of both.
+- **Change:** register the thread's memory and its receive buffers before the card's queues are set up. On `mlx5` with huge pages, double the TX descriptors from 1,024 to 2,048 and the TX buffers from 2,048 to 4,096 for zero-copy packets with separate header and data fragments. This can leave extra room for single-fragment packets such as standalone ACKs during SPDK writes.
 - **Test:** [`stackbench_mlx5_test`](tests/unit/stackbench_mlx5_test.cc) starts Seastar on DPDK's real memory pools and a simulated `mlx5` card.
 
   | | Without the fix | With the fix |
@@ -193,8 +193,8 @@ Every byte was compared, and every segment with the highest edge of the client's
 - **Commit:** [6d2c16a](https://github.com/rhea-io/stackbench/commit/6d2c16a00)
 
 ### I3 · Start on the chosen network card, with our queue size and MTU
-- **Reason:** the authors' code waits for its worker threads before it starts them, takes every network card it finds, refuses a card that checks only some of the checksums, ignores the MTU, and gives the card queues of 512 packets. Every stack here gets 1,024 each way.
-- **Change:** start the workers first, add the options `--dpdk-allow` (the one card to use) and `--mtu`, let Seastar check the checksums itself if the card doesn't check them all, and use queues of 1,024 with 2,048 buffers each. An MTU above 2,026 is refused: a packet with its 22 bytes of Ethernet framing must fit one receive buffer of 2,048 bytes.
+- **Reason:** the authors' code waits for its worker threads before it starts them, takes every network card it finds, refuses a card that checks only some of the checksums, ignores the MTU, and gives each queue 512 descriptors.
+- **Change:** start the workers first, add the options `--dpdk-allow` (the one card to use) and `--mtu`, let Seastar check the checksums itself if the card doesn't check them all, and set the default to 1,024 descriptors and 2,048 buffers per queue in each direction. F1 doubles only the TX counts on `mlx5` with huge pages. An MTU above 2,026 is refused because a packet with its 22 bytes of Ethernet framing must fit one receive buffer of 2,048 bytes.
 - **Commit:** [93e8b64](https://github.com/rhea-io/stackbench/commit/93e8b6494)
 
 ### I4 · Use the application's own limit for waiting connections
