@@ -1,21 +1,21 @@
 [shared.port]
 value = 53
-reason = "nobody knows"
-source = "nobody knows"
+reason = "53 is the standard TCP port for DNS."
+source = "RFC 1035 section 4.2.2"
 
 [shared.connections]
 value = 256
-reason = "nobody knows"
+reason = "We chose 256 users so one stalled connection ties up less than 0.5% of the closed-loop request slots."
 source = "user 2026-12-27"
 
 [client.protocol]
 value = "dns"
-reason = "nobody knows"
-source = "nobody knows"
+reason = "Knot answers DNS queries over TCP."
+source = "launch/app_knot.py"
 
 [client.in_flight]
 value = 1
-reason = "nobody knows"
+reason = "Each user sends the next request only after receiving the previous reply."
 source = "user 2026-12-27"
 
 [client.cap]
@@ -25,18 +25,18 @@ source = "user 2026-12-27"
 
 [client.curve]
 value = { policy = "poisson", dispatch = "connection" }
-reason = "nobody knows"
+reason = "Poisson arrivals on each connection make requests independent of replies."
 source = "user 2026-12-27"
 
 [client.poisson_start]
 value = "full"
-reason = "nobody knows"
-source = "nobody knows"
+reason = "Start the fixed-rate load at its target rate without a ramp, as on the latency curve."
+source = "Rhea bc8e9c34 spec/flake.nix:345"
 
 [shared.zone]
 value = "bench.test."
-reason = "nobody knows"
-source = "nobody knows"
+reason = "Any valid zone name works if the query pattern and generated zone agree."
+source = "launch/knot_names.py"
 
 [shared.pattern]
 value = "h{key}.bench.test."
@@ -45,18 +45,18 @@ source = "technical limit"
 
 [shared.names]
 value = 1000000
-reason = "nobody knows"
+reason = "Scatter lookups across 1,000,000 names. Each answer is small so the network stack does a large share of the work."
 source = "user 2026-12-27"
 
 [client.key_strategy]
 value = "random"
-reason = "nobody knows"
+reason = "Pick names at random to scatter lookups across the zone."
 source = "user 2026-12-27"
 
 [client.recursion_desired]
 value = false
-reason = "nobody knows"
-source = "nobody knows"
+reason = "Knot is authoritative for the generated zone, so queries need no recursion."
+source = "launch/knot_names.py"
 
 [client.nxdomain]
 value = "error"
@@ -65,7 +65,7 @@ source = "technical limit"
 
 [fixed.qtype]
 value = "A"
-reason = "nobody knows"
+reason = "The zone generator gives each queried name one IPv4 address in an A record."
 source = "default Xylem 52831205"
 
 [fixed.verify]

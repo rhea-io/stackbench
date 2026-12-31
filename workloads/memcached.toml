@@ -1,21 +1,21 @@
 [shared.port]
 value = 11211
-reason = "nobody knows"
+reason = "This is memcached's default TCP port."
 source = "default memcached 1.6.39"
 
 [shared.connections]
 value = 256
-reason = "nobody knows"
+reason = "We chose 256 users so one stalled connection ties up less than 0.5% of the closed-loop request slots."
 source = "user 2026-12-27"
 
 [client.protocol]
 value = "memcached-ascii"
-reason = "nobody knows"
-source = "nobody knows"
+reason = "memcached detects the client's ASCII protocol from the first command."
+source = "tests/benchmarks/memcached/guest.py and benchmarks/memcached/memcached.c"
 
 [client.in_flight]
 value = 1
-reason = "nobody knows"
+reason = "Each user sends the next request only after receiving the previous reply."
 source = "user 2026-12-27"
 
 [client.cap]
@@ -25,13 +25,13 @@ source = "user 2026-12-27"
 
 [client.curve]
 value = { policy = "poisson", dispatch = "connection" }
-reason = "nobody knows"
+reason = "Poisson arrivals on each connection make requests independent of replies."
 source = "user 2026-12-27"
 
 [client.poisson_start]
 value = "full"
-reason = "nobody knows"
-source = "nobody knows"
+reason = "Start the fixed-rate load at its target rate without a ramp, as on the latency curve."
+source = "Rhea bc8e9c34 spec/flake.nix:345"
 
 [client.keys]
 value = 1000000
@@ -45,22 +45,22 @@ source = "user 2026-12-27"
 
 [client.value_size]
 value = 64
-reason = "nobody knows"
+reason = "Use 64-byte values as in the Demikernel and TAS papers."
 source = "user 2026-12-27"
 
 [client.mix]
 value = { get = 0.95, set = 0.05 }
-reason = "nobody knows"
+reason = "Match YCSB workload B with 95% GETs and 5% SETs."
 source = "user 2026-12-27"
 
 [client.prefix]
 value = "key:"
-reason = "nobody knows"
-source = "nobody knows"
+reason = "Preload, GET and SET must use the same key prefix."
+source = "tests/benchmarks/memcached/memcached_client.py load_key"
 
 [client.key_strategy]
 value = "random"
-reason = "nobody knows"
+reason = "Make all keys equally likely because YCSB's hot keys would bring the memcached working set back into the CPU cache."
 source = "user 2026-12-27"
 
 [server.memory_mb]
@@ -75,12 +75,12 @@ source = "technical limit"
 
 [fixed.flags]
 value = 0
-reason = "nobody knows"
+reason = "The client stores no metadata in the item's flags."
 source = "default Xylem 52831205"
 
 [fixed.expiration]
 value = 0
-reason = "nobody knows"
+reason = "Keys must stay valid throughout the run. Zero disables expiration."
 source = "default Xylem 52831205"
 
 [fixed.preload]

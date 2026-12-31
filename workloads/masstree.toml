@@ -1,21 +1,21 @@
 [shared.port]
 value = 2117
-reason = "nobody knows"
+reason = "This is mtd's default TCP port."
 source = "default mtd 92593a96"
 
 [shared.connections]
 value = 256
-reason = "nobody knows"
+reason = "We chose 256 users so one stalled connection ties up less than 0.5% of the closed-loop request slots."
 source = "user 2026-12-27"
 
 [client.protocol]
 value = "masstree"
-reason = "nobody knows"
+reason = "mtd expects requests in Masstree's MessagePack protocol."
 source = "default mtd 92593a96"
 
 [client.in_flight]
 value = 1
-reason = "nobody knows"
+reason = "Each user sends the next request only after receiving the previous reply."
 source = "user 2026-12-27"
 
 [client.cap]
@@ -25,13 +25,13 @@ source = "user 2026-12-27"
 
 [client.curve]
 value = { policy = "poisson", dispatch = "connection" }
-reason = "nobody knows"
+reason = "Poisson arrivals on each connection make requests independent of replies."
 source = "user 2026-12-27"
 
 [client.poisson_start]
 value = "full"
-reason = "nobody knows"
-source = "nobody knows"
+reason = "Start the fixed-rate load at its target rate without a ramp, as on the latency curve."
+source = "Rhea bc8e9c34 spec/flake.nix:345"
 
 [client.keys]
 value = 100000
@@ -45,17 +45,17 @@ source = "user 2026-12-27"
 
 [client.value_size]
 value = 64
-reason = "nobody knows"
+reason = "Use 64-byte values as in the Demikernel and TAS papers."
 source = "user 2026-12-27"
 
 [client.mix]
 value = { get = 0.95, set = 0.05 }
-reason = "nobody knows"
+reason = "Match YCSB workload B with 95% GETs and 5% SETs."
 source = "user 2026-12-27"
 
 [client.key_strategy]
 value = "random"
-reason = "nobody knows"
+reason = "Use the same uniform key distribution as memcached, where YCSB's hot keys would bring the working set back into the CPU cache."
 source = "user 2026-12-27"
 
 [server.logging]
@@ -65,7 +65,7 @@ source = "technical limit"
 
 [fixed.prefix]
 value = "key:"
-reason = "nobody knows"
+reason = "Preload, GET and SET must use the same key prefix."
 source = "default Rhea worker 4c9879d7"
 
 [fixed.preload]

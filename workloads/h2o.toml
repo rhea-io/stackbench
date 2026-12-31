@@ -1,21 +1,21 @@
 [shared.port]
 value = 18080
-reason = "nobody knows"
-source = "nobody knows"
+reason = "Any available TCP port works if the client and server agree."
+source = "launch/h2o_server.py"
 
 [shared.connections]
 value = 256
-reason = "nobody knows"
+reason = "We chose 256 users so one stalled connection ties up less than 0.5% of the closed-loop request slots."
 source = "user 2026-12-27"
 
 [client.protocol]
 value = "http"
-reason = "nobody knows"
-source = "nobody knows"
+reason = "H2O serves static files over HTTP/1.1."
+source = "launch/h2o_server.py"
 
 [client.in_flight]
 value = 1
-reason = "nobody knows"
+reason = "Each user sends the next request only after receiving the previous reply."
 source = "user 2026-12-27"
 
 [client.cap]
@@ -25,32 +25,32 @@ source = "user 2026-12-27"
 
 [client.curve]
 value = { policy = "poisson", dispatch = "connection" }
-reason = "nobody knows"
+reason = "Poisson arrivals on each connection make requests independent of replies."
 source = "user 2026-12-27"
 
 [client.poisson_start]
 value = "full"
-reason = "nobody knows"
-source = "nobody knows"
+reason = "Start the fixed-rate load at its target rate without a ramp, as on the latency curve."
+source = "Rhea bc8e9c34 spec/flake.nix:345"
 
 [shared.path]
 value = "/small"
-reason = "nobody knows"
+reason = "Request one file repeatedly to measure how fast H2O sends the same content."
 source = "user 2026-12-27"
 
 [client.method]
 value = "GET"
-reason = "nobody knows"
-source = "nobody knows"
+reason = "GET tells H2O to send the file contents."
+source = "benchmarks/h2o/lib/handler/file.c"
 
 [server.body_bytes]
 value = 64
-reason = "nobody knows"
+reason = "A 64-byte file keeps the reply small so the network stack does a large share of the work."
 source = "user 2026-12-27"
 
 [fixed.keep_alive]
 value = true
-reason = "nobody knows"
+reason = "Reuse each TCP connection for successive requests."
 source = "default Xylem 52831205"
 
 [fixed.verify]

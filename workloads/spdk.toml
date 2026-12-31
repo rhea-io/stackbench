@@ -1,11 +1,11 @@
 [shared.port]
 value = 4420
-reason = "nobody knows"
-source = "nobody knows"
+reason = "Use the same port as SPDK's NVMe/TCP listener example."
+source = "benchmarks/spdk/upstream/doc/nvmf.md:322"
 
 [shared.connections]
 value = 16
-reason = "nobody knows"
+reason = "We chose 16 connections to carry large transfers in parallel."
 source = "user 2026-12-27"
 
 [shared.subnqn]
@@ -20,17 +20,17 @@ source = "technical limit"
 
 [shared.blocks]
 value = 262144
-reason = "nobody knows"
-source = "nobody knows"
+reason = "With 4 KiB blocks, 262144 blocks give the client a 1 GiB namespace."
+source = "tests/benchmarks/spdk/host.py:36-38"
 
 [client.protocol]
 value = "nvme-tcp"
-reason = "nobody knows"
-source = "nobody knows"
+reason = "The SPDK target accepts NVMe commands over TCP."
+source = "launch/spdk_server.py:66-67"
 
 [client.in_flight]
 value = 4
-reason = "nobody knows"
+reason = "We chose four outstanding requests per connection, giving 64 in flight across the 16 connections in the closed loop."
 source = "user 2026-12-27"
 
 [client.cap]
@@ -40,8 +40,8 @@ source = "launch/app_spdk.py:36"
 
 [client.curve]
 value = { policy = "poisson", dispatch = "connection" }
-reason = "Use the same per-connection arrival process as the other applications."
-source = "agreed among the agents 2026-12-31"
+reason = "Poisson arrivals on each connection make requests independent of replies."
+source = "user 2026-12-27"
 
 [client.poisson_start]
 value = "full"
@@ -50,42 +50,42 @@ source = "agreed among the agents 2026-12-31"
 
 [client.io_bytes]
 value = 131072
-reason = "nobody knows"
+reason = "Move 128 KiB per request so each read or write transfers a large amount of data."
 source = "user 2026-12-27"
 
 [client.read_percent]
 value = 50
-reason = "nobody knows"
+reason = "Make half the requests reads and half writes to move equal amounts of data in both directions."
 source = "user 2026-12-27"
 
 [client.access]
 value = "sequential"
-reason = "nobody knows"
+reason = "Read and write consecutive blocks to move large amounts of data through the namespace."
 source = "user 2026-12-27"
 
 [client.lba_start]
 value = 0
-reason = "nobody knows"
-source = "nobody knows"
+reason = "Start at the first logical block so the client can use the whole namespace."
+source = "tests/benchmarks/spdk/guest.py:383-385"
 
 [server.bdev]
 value = "null"
-reason = "nobody knows"
+reason = "The null device lets us measure data transfers in both directions without measuring a disk."
 source = "user 2026-12-27"
 
 [server.block_size]
 value = 4096
-reason = "nobody knows"
-source = "nobody knows"
+reason = "Use the SPDK benchmark's 4 KiB logical blocks so each 128 KiB request spans 32 blocks."
+source = "tests/benchmarks/spdk/host.py:36-38"
 
 [server.in_capsule_data_size]
 value = 4096
-reason = "nobody knows"
+reason = "SPDK allows up to 4 KiB of data in the command capsule, so the client sends 128 KiB write data separately."
 source = "default SPDK 23.05"
 
 [server.c2h_success]
 value = true
-reason = "nobody knows"
+reason = "SPDK can signal a successful read in the last data PDU and skip a separate response."
 source = "default SPDK 23.05"
 
 [fixed.verify]
