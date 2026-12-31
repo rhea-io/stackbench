@@ -33,8 +33,8 @@ static bool is_frame(const sb_event& e) {
 struct Prefix { uint64_t pass = 0, turn = 0; };
 struct Frame { const sb_event* event; Prefix before; };
 
-// Only adapter passes and uninterrupted read-to-serialization turns are timed.
-// WRITE and buffered REQUEST timestamps need not follow the order of the file.
+// Only adapter passes and uninterrupted application turns are timed.
+// WRITE and untimed REQUEST timestamps need not follow the order of the file.
 struct Timeline {
     Prefix done;
     uint64_t first = UINT64_MAX, last_tsc = 0;
@@ -66,10 +66,9 @@ struct Timeline {
             done.pass += e.tsc - events[first].tsc;
             first = UINT64_MAX;
         } else {
-            if (!i || events[i - 1].kind != SB_READ || events[i - 1].app.fd != e.app.fd
-                || events[i - 1].tsc < last_tsc || events[i - 1].tsc > e.tsc)
+            if (e.app.turn_ticks > e.tsc - last_tsc)
                 errx(1, "invalid timed turn at index %lu", i);
-            done.turn += e.tsc - events[i - 1].tsc;
+            done.turn += e.app.turn_ticks;
         }
         last_tsc = e.tsc;
         return at;
@@ -84,11 +83,14 @@ struct Results {
     long double card_rx = 0, rx_read = 0, read_write = 0, write_tx = 0;
     long double pass = 0, own = 0, other = 0, residual = 0;
 
-    void reject(const sb_event& req, const char* reason, bool card_only = false) {
-        if (!card_only)
-            ++unassigned;
-        cout << (card_only ? "card_unassigned," : "unassigned,") << &req - events
-             << ',' << req.app.fd << ',' << reason << ",,,,,,,,,,,,," ",,,,,,,,,,\n";
+    void reason_row(const sb_event& req, const char* row, const char* reason) const {
+        cout << row << ',' << &req - events << ',' << req.app.fd << ',' << reason
+             << ",,,,,,,,,,,,," ",,,,,,,,,,\n";
+    }
+
+    void reject(const sb_event& req, const char* reason) {
+        ++unassigned;
+        reason_row(req, "unassigned", reason);
     }
 
     void record(const sb_event& req, const Frame& arrival, uint64_t read, uint64_t write, const Frame& sent) {
@@ -101,7 +103,7 @@ struct Results {
         uint64_t elapsed = tx - rx.tsc;
         uint64_t adapter = sent.before.pass - arrival.before.pass;
         uint64_t turns = sent.before.turn - arrival.before.turn;
-        uint64_t mine = (req.flags & 1) ? req.tsc - (&req)[-1].tsc : 0;
+        uint64_t mine = (req.flags & 1) ? req.app.turn_ticks : 0;
         if (adapter > elapsed || turns > elapsed - adapter || mine > turns)
             return reject(req, "inconsistent_elapsed_time");
         pass += adapter;
@@ -109,6 +111,7 @@ struct Results {
         other += turns - mine;
         residual += elapsed - adapter - turns;
         ++assigned;
+        timed_turns += req.flags & 1;
         rx_read += read - rx.tsc;
         read_write += write - read;
         write_tx += tx - write;
@@ -116,7 +119,7 @@ struct Results {
             return;
         if (!rx.frame.stamp) {
             ++missing;
-            return reject(req, "missing_rx_stamp", true);
+            return reason_row(req, "card_unassigned", "missing_rx_stamp");
         }
         // A frame needed by the first counted request may precede the first anchor.
         long double lag = (static_cast<long double>(rx.tsc) - h.tsc0)
@@ -124,7 +127,7 @@ struct Results {
                 * (h.tsc1 - h.tsc0) / (h.card1 - h.card0);
         if (lag < 0) {
             ++invalid;
-            return reject(req, "stamp_after_rx", true);
+            return reason_row(req, "card_unassigned", "stamp_after_rx");
         }
         ++valid;
         card_rx += lag;
@@ -151,7 +154,7 @@ struct Results {
         cout << ',' << h.empty_rx << ',' << h.empty_tx << ',' << h.rx_acks << ',' << h.tx_acks
              << ',' << passes << ',' << timed_turns;
         mean(pass, assigned, 1e6L);
-        mean(own, assigned, 1e6L);
+        mean(own, timed_turns, 1e6L);
         mean(other, assigned, 1e6L);
         mean(residual, assigned, 1e6L);
         cout << '\n' << std::flush;
@@ -369,11 +372,13 @@ static void join(const sb_header& h) {
             if (inspect && counted) {
                 results.counted += request;
                 results.passes += e.kind == SB_PASS;
-                results.timed_turns += request && (e.flags & 1);
             }
             Prefix before;
-            if (!inspect)
+            if (!inspect) {
                 before = timeline.replay(results.events, i, h.count);
+                if (request && !(e.flags & 1))
+                    results.reason_row(e, "turn_unassigned", "untimed_turn");
+            }
             if (e.kind == SB_PASS)
                 continue;
             Flow* flow;

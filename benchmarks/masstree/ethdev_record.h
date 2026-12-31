@@ -9,7 +9,7 @@ enum { SB_RX = 1, SB_TX, SB_OPEN, SB_CLOSE, SB_READ, SB_WRITE, SB_REQUEST, SB_PA
 // Native x86-64 layout (40 bytes). RX/TX addresses, ports and seq retain wire byte order.
 struct sb_event {
     uint64_t tsc;  // RX burst or accepted TX burst for frames
-    uint8_t kind, flags;  // TCP flags for frames, bit 0 for a REQUEST timed from its own READ
+    uint8_t kind, flags;  // TCP flags for frames, bit 0 marks a valid REQUEST turn duration
     // Frame length counts payload bytes, possibly aggregated. OPEN ports are peer and server (0 if unknown).
     uint16_t sport, dport, length;
     union {
@@ -19,16 +19,19 @@ struct sb_event {
         } frame;
         struct {
             int32_t fd;
-            uint32_t address;  // OPEN peer IPv4
+            union {
+                uint32_t address;     // OPEN peer IPv4
+                uint32_t turn_ticks;  // REQUEST from final READ or buffered turn start through serialization
+            };
             // READ/WRITE use end for the positive byte count of this call.
-            // REQUEST stores absolute exclusive stream ends including the handshake, tsc at reply serialization.
+            // REQUEST stores absolute exclusive stream ends including the handshake, tsc at serialization end.
             // PASS stores the first frame's event index in end, tsc at adapter exit.
             uint64_t end, reply;
         } app;
     };
 };
 
-#define SB_MAGIC UINT64_C(0x5342455448440001)
+#define SB_MAGIC UINT64_C(0x5342455448440002)
 
 struct sb_header {
     // count includes warmup. The counted window spans event indices [first, last).

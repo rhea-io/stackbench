@@ -13,7 +13,7 @@
 
 extern "C" {
 struct sb_event *sb_next, *sb_limit;
-const sb_event* sb_turn_begin;
+uint64_t sb_turn_begin;
 uint64_t sb_empty_rx, sb_empty_tx, sb_rx_acks, sb_tx_acks;
 void sb_eth_clock(uint64_t*, uint64_t*);
 int __real_mux_accept(int, sockaddr*, socklen_t*);
@@ -128,7 +128,7 @@ static inline sb_event* append(uint64_t tsc, uint8_t kind, int fd, uint64_t end 
     *e = {}; // A rejected TX burst may have staged a frame here.
     e->tsc = tsc;
     e->kind = kind;
-    e->app = {fd, 0, end, 0};
+    e->app = {fd, {0}, end, 0};
     return e;
 }
 
@@ -160,7 +160,7 @@ extern "C" int __wrap_mux_close(int fd) {
 extern "C" ssize_t __wrap_mux_recv(int fd, void* buf, size_t size, int flags) {
     ssize_t n = __real_mux_recv(fd, buf, size, flags);
     if (sb_next && n > 0 && !(flags & MSG_PEEK))
-        append(rte_rdtsc(), SB_READ, fd, n);
+        sb_turn_begin = append(rte_rdtsc(), SB_READ, fd, n)->tsc;
     return n;
 }
 
@@ -194,10 +194,11 @@ extern "C" void sb_record_reply(int fd, uint64_t buffered) {
     if (sb_event* request = s.pending) {
         request->tsc = rte_rdtsc();
         request->app.reply = s.sent + buffered;
-        // The final read must belong to this turn and nothing may intervene through serialization.
-        if (request > sb_turn_begin && sb_next == request + 1
-            && request[-1].kind == SB_READ && request[-1].app.fd == fd)
+        uint64_t ticks = request->tsc - sb_turn_begin;
+        if (sb_turn_begin && sb_next == request + 1 && ticks <= UINT32_MAX) {
+            request->app.turn_ticks = static_cast<uint32_t>(ticks);
             request->flags = 1;
+        }
         s.pending = nullptr;
     }
 }

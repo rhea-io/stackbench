@@ -13,12 +13,13 @@
 
 #if defined(STACKBENCH_ETHDEV_RECORD)
 #include "ethdev_record.h"
+#include <x86intrin.h>
 
 extern "C" {
 extern sb_event* sb_next;
-extern const sb_event* sb_turn_begin;
+extern uint64_t sb_turn_begin;
 }
-#define RECORD_TURN() sb_turn_begin = sb_next
+#define RECORD_TURN(c) sb_turn_begin = sb_next && (c)->check(0) ? __rdtsc() : 0
 #define RECORD_FIELD
 #define RECORD_OPENED(connection)
 #define RECORD_CLOSED(connection)
@@ -29,7 +30,7 @@ extern const sb_event* sb_turn_begin;
 #define RECORD_BEFORE_FLUSH(connection)
 #define RECORD_FINISH(status) ((status) | sb_record_finish())
 #elif !defined(MASSTREE_LATENCY_RECORD)
-#define RECORD_TURN()
+#define RECORD_TURN(c)
 #define RECORD_FIELD
 #define RECORD_OPENED(connection)
 #define RECORD_CLOSED(connection)
@@ -40,7 +41,7 @@ extern const sb_event* sb_turn_begin;
 #define RECORD_BEFORE_FLUSH(connection)
 #define RECORD_FINISH(status) (status)
 #else
-#define RECORD_TURN()
+#define RECORD_TURN(c)
 #line 25
 
 #include <latency_record.h>
