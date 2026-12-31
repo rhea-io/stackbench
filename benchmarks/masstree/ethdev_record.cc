@@ -129,7 +129,6 @@ static inline uint64_t* reserve() {
 }
 
 static enum { idle, application, ended, quiet } batch;
-static uint64_t* wait_start;
 
 extern "C" void sb_record_pass(uint64_t* first, uint64_t tsc) {
     *first |= SB_FIRST;
@@ -143,7 +142,6 @@ extern "C" void sb_record_wait_begin() {
         *reserve() = SB_END | (rte_rdtsc() << 8);
         batch = ended;
     }
-    wait_start = sb_next;
 }
 
 extern "C" void sb_record_wait_end(int ready) {
@@ -152,8 +150,6 @@ extern "C" void sb_record_wait_end(int ready) {
     if (ready) {
         *reserve() = SB_RESUME | (rte_rdtsc() << 8);
         batch = application;
-    } else if (sb_next != wait_start) {
-        batch = idle;
     } else if (batch != quiet) {
         if (batch == ended) // The first empty wait began at this exact tick.
             sb_next[-1] = (sb_next[-1] & ~UINT64_C(0xff)) | SB_QUIET;
@@ -184,8 +180,6 @@ extern "C" int __wrap_mux_close(int fd) {
 }
 
 static inline uint64_t io_word(uint8_t kind, int fd, uint64_t n) {
-    if (n > (UINT64_MAX >> 24))
-        errx(1, "ethdev: I/O byte count too large on fd %d", fd);
     return kind | (checked_fd(fd) << 8) | (n << 24);
 }
 

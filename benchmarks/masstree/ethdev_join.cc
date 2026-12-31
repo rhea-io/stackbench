@@ -128,6 +128,9 @@ struct Timeline {
             if (service != (e.kind() == SB_PASS))
                 errx(1, "invalid pass at word %lu", e.word);
             service = false;
+            // IIP can finish a TX-only pass and keep spinning in the same wait.
+            if (!open && e.kind() == SB_PASS && e.next < trace.h.count && trace.at(e.next).first())
+                return;
             if (!open)
                 batch = measure(e);
             open = true;
@@ -165,12 +168,12 @@ struct Request { Record event; uint64_t reply; Frame rx; Batch batch; };
 
 static constexpr std::string_view columns =
     "row,event,fd,reason,start_ns,stop_ns,counted,assigned,unassigned,card_clock,"
-    "valid_stamps,missing_stamps,invalid_stamps,mean_card_to_rx_ns,mean_rx_to_tx_ns,"
+    "valid_stamps,missing_stamps,invalid_stamps,mean_fitted_card_to_rx_ns,mean_rx_to_tx_ns,"
     "empty_rx,empty_tx,rx_acks,tx_acks,words,bytes,active_words,active_bytes,"
     "rx_bursts,tx_bursts,rx_frames,tx_frames,opens,closes,reads,writes,passes,ends,quiets,resumes,skips,"
     "mark_clocks,unlogged_rx,hot_clocks,estimated_turns,mean_pass_us,mean_estimated_own_turn_us,"
-    "mean_estimated_other_turn_us,mean_unassigned_us,mean_unassigned_before_write_us,"
-    "mean_unassigned_after_write_us,mean_unassigned_write_ambiguous_us,mean_awaiting_tx_quiet_us";
+    "mean_estimated_other_turn_us,mean_unassigned_us,mean_unassigned_before_write_lower_bound_us,"
+    "mean_unassigned_after_write_lower_bound_us,mean_unassigned_write_ambiguous_us,mean_awaiting_tx_quiet_us";
 
 struct Results {
     const sb_header& h;
@@ -379,8 +382,6 @@ struct Stream {
     uint64_t end = 0;
 
     void add(uint64_t size, uint64_t first, const Point& point) {
-        if (size > UINT64_MAX - end)
-            errx(1, "stream offset overflow");
         end += size;
         if (size && first && end >= first)
             spans.push_back({end, point});
@@ -444,8 +445,6 @@ struct Flow {
             opened = true;
         } else if (e.kind() == SB_READ || e.kind() == SB_WRITE) {
             auto& total = e.kind() == SB_READ ? inbound.delivered : written;
-            if ((e.tag >> 24) > UINT64_MAX - total)
-                errx(1, "stream offset overflow");
             total += e.tag >> 24;
         } else if (e.kind() == SB_REQUEST) {
             uint16_t delta = e.tag >> 24;
