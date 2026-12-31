@@ -5,7 +5,7 @@
 // it. What the application's C++ writes stands in latency_record.h too; a test compares the two.
 //
 // Little-endian 64-bit words: the header, then sections of fixed-size entries, each starting at a multiple of ALIGN
-// bytes. Times are TSC cycles unless a name says "card".
+// bytes. Times are TSC cycles unless a name says "card" or "UTC".
 
 /// Bits of an entry: its word, the lowest bit, the number of bits.
 #[derive(Clone, Copy)]
@@ -98,6 +98,8 @@ pub const READING_SWITCHES: usize = 16; // status: nonvoluntary_ctxt_switches
 pub const READING_WAIT: usize = 17; // schedstat, ns: waited on the run queue
 pub const READING_ON_CPU: usize = 18; // schedstat, ns: ran
 pub const READINGS: usize = READING_ON_CPU + 1;
+// ntcp: active_start_unix_ns, counted_start_unix_ns, counted_end_unix_ns, each a u64 in nanoseconds since the Unix epoch.
+pub const UTC_AT: usize = READINGS_AT + 2 * READINGS;
 pub const ENTRY_WORDS: [usize; 9] = [1, 2, 2, 8, 5, 5, 3, 2, 3];
 
 // F, frames with data and held answers, as ntcp's arrival log writes them. A short entry is one word; a long one has
