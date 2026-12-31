@@ -84,7 +84,6 @@ static uint16_t *rss_core_buckets = NULL;
 
 static struct rte_mempool *mempool_alloc(void);
 static int reta_setup(void);
-static int reta_mlx5_resize(void);
 static rte_spinlock_t initlock = RTE_SPINLOCK_INITIALIZER;
 
 int network_init(unsigned n_threads)
@@ -159,11 +158,9 @@ int network_init(unsigned n_threads)
   }
 
 
-  /* workaround for mlx5. */
-  if (config.fp_autoscale) {
-    if (reta_mlx5_resize() != 0) {
-      goto error_exit;
-    }
+  if (config.fp_autoscale && eth_devinfo.reta_size < 128) {
+    fprintf(stderr, "net: RSS redirection table is small (%u), this results in"
+        " bad load balancing when scaling down\n", eth_devinfo.reta_size);
   }
 
 #if RTE_VER_YEAR < 18
@@ -472,30 +469,4 @@ error_exit:
   rte_free(rss_core_buckets);
   rte_free(rss_reta);
   return -1;
-}
-
-/* The mlx5 driver by default picks reta size = number of queues. Which is not
- * enough for scaling up and down with balanced load. But when updating the reta
- * with a larger size, the mlx5 driver resizes the reta.
- */
-static int reta_mlx5_resize(void)
-{
-  /* the mlx5 PMD's names (DPDK drivers/common/mlx5/mlx5_common.h): a PCI
-   * device's, and a sub-function's on the auxiliary bus */
-  if (!strcmp(eth_devinfo.driver_name, "mlx5_pci") ||
-      !strcmp(eth_devinfo.driver_name, "mlx5_auxiliary")) {
-    /* for mlx5 we can increase the size with a call to
-     * rte_eth_dev_rss_reta_update with the target size, so just up the
-     * reta_sizeo in devinfo so that the reta_setup() call increases it.
-     */
-    eth_devinfo.reta_size = 512;
-  }
-
-  /* warn if reta is too small */
-  if (eth_devinfo.reta_size < 128) {
-    fprintf(stderr, "net: RSS redirection table is small (%u), this results in"
-        " bad load balancing when scaling down\n", eth_devinfo.reta_size);
-  }
-
-  return 0;
 }
