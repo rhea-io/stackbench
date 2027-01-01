@@ -156,7 +156,8 @@ class Dependencies(unittest.TestCase):
                            f"{self.twin}/lib/./{self.name}", self.name):
                 with self.subTest(target=target), self.assertRaisesRegex(ValueError, "debug dependency"):
                     read(target, good)
-            for bad in ('{"f": 4, "f": 4}', '{"f": true}', '{"f": 0}', '{"f": 4.0}', '{"": 4}', '[]', '{}'):
+            self.assertEqual(read(library, '{"f": 0}'), {library: {"f": 0}})
+            for bad in ('{"f": 4, "f": 4}', '{"f": true}', '{"f": 4.0}', '{"": 4}', '[]', '{}'):
                 with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "jemallocUnreachable"):
                     read(library, bad)
             given["program"] = "other"
@@ -919,7 +920,8 @@ class FunctionClaims(unittest.TestCase):
     def test_unreachable_requires_unique_line_free_c_function(self):
         unit = self.clang_unit((10, 20, 40, 50, 60))
         elf = self.Elf([unit])
-        for name, size in (("unknown", 10), ("middle", 9), ("first", 10)):
+        self.assertEqual(list(identity["unreachable_ranges"]([(30, 0, "empty")], {"empty": 0})), [])
+        for name, size in (("unknown", 10), ("middle", 0), ("middle", 9), ("first", 10)):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "jemallocUnreachable"):
                 identity["coverage"](elf, unreachable={name: size})
         for extra in ((30, 10, "middle"), (60, 10, "middle"), (30, 0, "alias"), (29, 2, "overlap")):
