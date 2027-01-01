@@ -588,6 +588,7 @@ def _helper_wait_exec(payload):
 
 
 def _helper_linux_retransmits(_payload):
+    # Linux counts the whole network namespace, so a few retransmits may all come from management connections.
     path = Path("/proc/net/snmp")
     rows = [line.split() for line in path.read_text(encoding="ascii").splitlines() if line.startswith("Tcp:")]
     require(len(rows) == 2 and len(rows[0]) == len(rows[1]), f"{path}: missing or malformed Tcp rows")
