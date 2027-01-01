@@ -43,9 +43,9 @@ int main() {
     auto check = [&](const char* name, double mean, double median, double tail) {
         const char* row = strstr(csv, name);
         assert(row);
-        double a, b, c;
-        assert(sscanf(row + strlen(name), "%lf,%lf,%lf", &a, &b, &c) == 3);
-        assert(a == mean && b == median && c == tail);
+        double a, b, c, d, e;
+        assert(sscanf(row + strlen(name), "%lf,%lf,%lf,%lf,%lf", &a, &b, &c, &d, &e) == 5);
+        assert(a == mean && b == median && c == median && d == tail && e == tail);
     };
     check("\npoll,", -5, -5, -5);
     check("\nqueue,", 17.5, 5, 30);
@@ -54,19 +54,19 @@ int main() {
     check("\nserver,", 30, 30, 30);
     t.sent.back().length++; // Excess TX during drain invalidates both earlier matches.
     report();
-    assert(strstr(csv, "\nserver,NA,NA,NA,2,0,2,1.000000000,0,2,"));
+    assert(strstr(csv, "\nserver,NA,NA,NA,NA,NA,2,0,2,1.000000000,0,2,"));
     t.sent.back().length--;
     t.frames.back().length++; // An excess RX byte after the window invalidates both requests.
     report();
-    assert(strstr(csv, "\nserver,NA,NA,NA,2,0,2,1.000000000,2,0,"));
+    assert(strstr(csv, "\nserver,NA,NA,NA,NA,NA,2,0,2,1.000000000,2,0,"));
     t.frames.back().length--;
     t.frames[3].nic = 0;
     report();
-    assert(strstr(csv, "\nserver,NA,NA,NA,2,0,2,1.000000000,2,0,"));
+    assert(strstr(csv, "\nserver,NA,NA,NA,NA,NA,2,0,2,1.000000000,2,0,"));
     t.frames[3].nic = base + 25;
     t.peers.push_back(t.peers.front()); // Same tuple accepted again.
     report();
-    assert(strstr(csv, "\nserver,NA,NA,NA,2,0,2,1.000000000,2,2,"));
+    assert(strstr(csv, "\nserver,NA,NA,NA,NA,NA,2,0,2,1.000000000,2,2,"));
 
     // Flipping the peer IP's high bit XORs the hash with the first RSS key word.
     constexpr uint32_t other = ip ^ 0x80000000, rss2 = rss ^ 0x6d5a56da;
@@ -77,8 +77,11 @@ int main() {
     t.sent = {{ip, 2794, 8}, {other, 2794, 12}, {other, 2794, 3}};
     t.tx = {{161, 1}, {179, 2}, {230, 3}};
     report(); // Only the second peer is short a byte during drain.
-    check("\nsend,", 0, 0, 0);
-    assert(strstr(csv, ",2,1,1,0.500000000,0,1,"));
+    assert(strstr(csv, "\nsend,0.000000,NA,0.000000,0.000000,NA,2,1,1,0.500000000,0,1,"));
+    t.requests.insert(t.requests.begin(), {150, 5, 150, 0, 4}); // Two matches bound the median.
+    report();
+    assert(strstr(csv, "\nsend,5.500000,0.000000,11.000000,11.000000,NA,3,2,1,0.333333333,0,1,"));
+    t.requests.erase(t.requests.begin());
     t.sent.back().length++;
     report();
     check("\nsend,", 5.5, 0, 11);
@@ -90,7 +93,7 @@ int main() {
     for (auto& pkt : t.frames)
         pkt.rss = 1;
     report();
-    assert(strstr(csv, "\nserver,NA,NA,NA,2,0,2,1.000000000,2,0,"));
+    assert(strstr(csv, "\nserver,NA,NA,NA,NA,NA,2,0,2,1.000000000,2,0,"));
     t.key = key;
 
     // No TCP timestamps: SYN, padded ACK, 27-byte handshake, 19-byte GET.
@@ -107,5 +110,5 @@ int main() {
     t.rx.push_back({200, 6});
     t.requests.push_back({220, 65, 0, 0, 0});
     report();
-    assert(strstr(csv, "\nserver,NA,NA,NA,1,0,1,1.000000000,1,0,"));
+    assert(strstr(csv, "\nserver,NA,NA,NA,NA,NA,1,0,1,1.000000000,1,0,"));
 }

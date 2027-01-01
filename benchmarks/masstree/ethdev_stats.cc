@@ -157,22 +157,35 @@ void report(const Trace& t, const Packets& packets, FILE* csv) {
                     f.received, f.parsed, f.accepted, f.serialized, f.rx_no_stamp);
         }
     }
-    fputs("phase,mean_ns,p50_ns,p99_ns,requests,matched,unmatched,unmatched_fraction,missing_rx,missing_tx,note\n", csv);
+    fputs("phase,mean_ns,p50_lower_ns,p50_upper_ns,p99_lower_ns,p99_upper_ns,"
+          "requests,matched,unmatched,unmatched_fraction,missing_rx,missing_tx,note\n", csv);
     auto row = [&](const char* phase, std::vector<double>& v, const char* note = "") {
-        size_t n = v.size();
+        size_t n = v.size(), unmatched = requests - n;
         fprintf(csv, "%s,", phase);
-        if (n) {
-            long double mean = std::accumulate(v.begin(), v.end(), 0.L) / n;
-            auto median = v.begin() + (n - 1) / 2, tail = v.begin() + (99 * n - 1) / 100;
-            std::nth_element(v.begin(), median, v.end());
-            double p50 = *median;
-            std::nth_element(median, tail, v.end());
-            fprintf(csv, "%.6Lf,%.6f,%.6f,", mean, p50, *tail);
-        } else
-            fputs("NA,NA,NA,", csv);
-        fprintf(csv, "%zu,%zu,%zu,", requests, n, requests - n);
+        if (n)
+            fprintf(csv, "%.6Lf,", std::accumulate(v.begin(), v.end(), 0.L) / n);
+        else
+            fputs("NA,", csv);
+        size_t previous = 0;
+        auto bound = [&](size_t rank) {
+            if (!rank || rank > n) {
+                fputs("NA,", csv);
+                return;
+            }
+            auto pos = v.begin() + (rank - 1);
+            if (rank != previous)
+                std::nth_element(v.begin(), pos, v.end());
+            fprintf(csv, "%.6f,", *pos);
+            previous = rank;
+        };
+        // Place all unmatched requests before or after the matches at each 1-based rank.
+        for (size_t k : {requests - requests / 2, requests - requests / 100}) {
+            bound(k > unmatched ? k - unmatched : 0);
+            bound(k);
+        }
+        fprintf(csv, "%zu,%zu,%zu,", requests, n, unmatched);
         if (requests)
-            fprintf(csv, "%.9f", double(requests - n) / requests);
+            fprintf(csv, "%.9f", double(unmatched) / requests);
         else
             fputs("NA", csv);
         fprintf(csv, ",%zu,%zu,%s\n", missing_rx, missing_tx, note);
