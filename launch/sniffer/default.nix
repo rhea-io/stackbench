@@ -30,9 +30,11 @@ let
     if started.returncode:
         sys.exit(started.returncode)
     cell = json.loads(started.stdout)
-    argv = ["${sniffer}/bin/stackbench-nic-sniffer", given["nic"]["pci"], given["nic"]["interface"]]
-    # first: a runner takes the last process for the application
-    cell["processes"].insert(0, process("nic-sniffer", argv, {}, [spare], dict(log="sniffing "), SIGTERM))
+    argv = ["${sniffer}/bin/stackbench-nic-sniffer", given["nic"]["pci"], given["nic"]["interface"], given["port"]]
+    env = dict(SB_SNIFF=f"{given['dir']}/sniff.bin")
+    # first: a runner takes the last process for the application. It writes up to 4 GiB after SIGTERM.
+    cell["processes"].insert(0, process("nic-sniffer", argv, env, [spare], dict(log="sniffing "), SIGTERM)
+                             | dict(stop_timeout_s=120))
     print(json.dumps(cell, indent=1))
   '';
   planScript = ''

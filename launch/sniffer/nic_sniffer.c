@@ -1,9 +1,13 @@
 /* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
  *
- * stackbench-nic-sniffer PCI-ADDRESS INTERFACE: has the NIC copy every frame the port receives and sends (mlx5's
+ * stackbench-nic-sniffer PCI-ADDRESS INTERFACE PORT: has the NIC copy every frame the port receives and sends (mlx5's
  * sniffer flow tables) to a queue of this process, which polls it on the CPU it was started on and keeps a record per
- * copy in memory. SIGTERM ends it with a summary on stdout; the records themselves go nowhere. A diagnostic. */
+ * copy in memory. PORT is the TCP port the server listens on. SIGTERM ends it with a summary on stdout. A diagnostic.
+ *
+ * It shares PCIe and the last-level cache with the server: a copy costs a cache line for its slot and one for its CQE,
+ * the rest of the frame stays in the NIC if that has a null MR, and the records bypass the caches. */
 #define _GNU_SOURCE
+#include <emmintrin.h>
 #include <errno.h>
 #include <infiniband/verbs.h>
 #include <inttypes.h>
@@ -18,18 +22,26 @@
 
 enum {
     PORT = 1,     /* each port of the NIC is a PCI function of its own */
-    SLOTS = 4096, /* 2.8 ms of frames at 1.45 M/s */
-    KEPT = 128,   /* bytes of a frame that reach memory */
+    SLOTS = 2048, /* 1.4 ms of frames at 1.45 M/s */
+    KEPT = 64,    /* bytes of a frame that reach memory: Ethernet, IPv4 and TCP without options are 54 */
+    HUGE_PAGE = 2 << 20,
     FRAME = 2048, /* the longest frame a slot takes: the NIC drops a longer one, it doesn't cut it */
 };
 #define RECORDS (UINT64_C(1) << 28) /* 4 GiB: 75 s of 3.5 M frames/s */
 
-enum direction { RECEIVED, SENT, OTHER, DIRECTIONS }; /* to our MAC, from it, neither (broadcasts) */
-
+/* A frame, in the order of the copies' completions. A frame that isn't TCP of the server's port has OTHER, length and
+ * sequence 0, its EtherType as client_port and the first byte of its destination MAC as client (0xff: broadcast, 0x33:
+ * IPv6 multicast, 0x01: other multicast), which tells whether the server's queue got it too. */
 struct record {
-    uint64_t stamp; /* the NIC's free-running clock when it completed the copy */
-    uint16_t length, direction, source_port, destination_port;
+    uint64_t stamp : 48;  /* the low bits of the NIC's free-running clock when it completed the copy */
+    uint64_t length : 16; /* of the TCP payload, from the IPv4 and TCP headers */
+    uint32_t sequence;
+    uint16_t client_port;
+    uint8_t client; /* the last byte of the client's IPv4 address */
+    uint8_t flags;
 };
+_Static_assert(sizeof(struct record) == 16, "a cache line holds four");
+enum { SENT = 1 /* from our MAC, else received */, SYN = 2, FIN = 4, OTHER = 8, NEITHER = 16 /* to nor from our MAC */ };
 
 enum { COUNTERS = 4 };
 static const char *const counter_names[COUNTERS] = {"rx_packets_phy", "tx_packets_phy", "rx_discards_phy",
@@ -102,9 +114,33 @@ static uint16_t be16(const uint8_t *bytes) {
     return bytes[0] << 8 | bytes[1];
 }
 
+static struct record describe(const uint8_t *frame, uint64_t stamp, const uint8_t *mac, uint16_t port) {
+    const uint8_t *ip = frame + 14, *tcp = ip + (ip[0] & 15) * 4;
+    int sent = !memcmp(frame + 6, mac, 6);
+    struct record record = {.stamp = stamp, .flags = sent ? SENT : memcmp(frame, mac, 6) ? NEITHER : 0};
+    if (be16(frame + 12) != 0x0800 || ip[9] != IPPROTO_TCP || be16(sent ? tcp : tcp + 2) != port) {
+        record.flags |= OTHER;
+        record.client_port = be16(frame + 12);
+        record.client = frame[0];
+        return record;
+    }
+    record.length = be16(ip + 2) - (ip[0] & 15) * 4 - (tcp[12] >> 4) * 4;
+    record.sequence = (uint32_t)be16(tcp + 4) << 16 | be16(tcp + 6);
+    record.client_port = be16(sent ? tcp + 2 : tcp);
+    record.client = ip[sent ? 19 : 15];
+    record.flags |= (tcp[13] & 2 ? SYN : 0) | (tcp[13] & 1 ? FIN : 0);
+    return record;
+}
+
+/* Four records, a cache line, past the caches. */
+static void stream(struct record *to, const struct record *from) {
+    for (int i = 0; i < 4; i++) _mm_stream_si128((__m128i *)&to[i], _mm_load_si128((const __m128i *)&from[i]));
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     const char *interface = argv[2];
+    const uint16_t server_port = atoi(argv[3]);
     char path[PATH_MAX];
     uint8_t mac[6];
     signal(SIGTERM, stop);
@@ -113,9 +149,10 @@ int main(int argc, char **argv) {
     FILE *address = made(path, fopen(path, "r"));
     if (fscanf(address, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) != 6)
         fail(path, EINVAL);
-    struct record *records = mmap(NULL, RECORDS * sizeof *records, PROT_READ | PROT_WRITE,
-                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
-    if (records == MAP_FAILED) fail("mmap", errno);
+    /* transparent huge pages: mtd needs them too, so the host has them */
+    struct record *records = made("aligned_alloc", aligned_alloc(HUGE_PAGE, RECORDS * sizeof *records));
+    if (madvise(records, RECORDS * sizeof *records, MADV_HUGEPAGE)) fail("madvise MADV_HUGEPAGE", errno);
+    if (madvise(records, RECORDS * sizeof *records, MADV_POPULATE_WRITE)) fail("madvise MADV_POPULATE_WRITE", errno);
 
     struct ibv_device *device = find_device(argv[1]);
     const char *name = ibv_get_device_name(device);
@@ -128,8 +165,9 @@ int main(int argc, char **argv) {
     int no_null_mr = rest ? 0 : errno;
     if (!rest) rest = made("ibv_reg_mr", ibv_reg_mr(pd, junk, sizeof junk, IBV_ACCESS_LOCAL_WRITE));
 
+    /* mlx5 makes it a ring of SLOTS. That is enough: a slot is posted again after its CQE was given back. */
     struct ibv_cq_init_attr_ex cq_attributes = {
-        .cqe = SLOTS, .wc_flags = IBV_WC_EX_WITH_BYTE_LEN | IBV_WC_EX_WITH_COMPLETION_TIMESTAMP};
+        .cqe = SLOTS - 1, .wc_flags = IBV_WC_EX_WITH_COMPLETION_TIMESTAMP};
     struct ibv_cq_ex *cq = made("ibv_create_cq_ex", ibv_create_cq_ex(context, &cq_attributes));
     struct ibv_qp_init_attr qp_attributes = {
         .send_cq = ibv_cq_ex_to_cq(cq), .recv_cq = ibv_cq_ex_to_cq(cq),
@@ -148,7 +186,8 @@ int main(int argc, char **argv) {
     printf("sniffing %s port %d (%s, %s)\n", name, PORT, argv[1], interface);
     fflush(stdout);
 
-    uint64_t copies[DIRECTIONS] = {0}, used = 0, errors = 0, gap = 0, start = now(), last = start;
+    struct record batch[4] __attribute__((aligned(64))) = {0};
+    uint64_t received = 0, sent = 0, used = 0, errors = 0, gap = 0, start = now(), last = start;
     enum ibv_wc_status first_error = IBV_WC_SUCCESS;
     uint32_t first_vendor_error = 0;
     struct ibv_poll_cq_attr poll = {0};
@@ -161,12 +200,11 @@ int main(int argc, char **argv) {
         done("ibv_start_poll", status);
         uint64_t slot = cq->wr_id;
         if (cq->status == IBV_WC_SUCCESS) {
-            const uint8_t *frame = slots[slot], *tcp = frame + 14 + (frame[14] & 15) * 4;
-            int is_tcp = be16(frame + 12) == 0x0800 && frame[23] == IPPROTO_TCP;
-            enum direction direction = !memcmp(frame + 6, mac, 6) ? SENT : !memcmp(frame, mac, 6) ? RECEIVED : OTHER;
-            records[used++] = (struct record){ibv_wc_read_completion_ts(cq), ibv_wc_read_byte_len(cq), direction,
-                                              is_tcp ? be16(tcp) : 0, is_tcp ? be16(tcp + 2) : 0};
-            copies[direction]++;
+            struct record record = describe(slots[slot], ibv_wc_read_completion_ts(cq), mac, server_port);
+            sent += record.flags & SENT;
+            received += !(record.flags & (SENT | NEITHER));
+            batch[used++ % 4] = record;
+            if (used % 4 == 0) stream(&records[used - 4], batch);
         } else if (!errors++) {
             first_error = cq->status;
             first_vendor_error = ibv_wc_read_vendor_err(cq);
@@ -174,11 +212,13 @@ int main(int argc, char **argv) {
         ibv_end_poll(cq);
         post(qp, slot, kept, rest);
     }
+    if (used % 4) stream(&records[used & ~UINT64_C(3)], batch);
+    _mm_sfence();
     read_counters(interface, name, after);
 
     printf("polled for %.3f s\n", (last - start) / 1e9);
-    printf("copies: %" PRIu64 " received, %" PRIu64 " sent, %" PRIu64 " neither to nor from our MAC\n", copies[RECEIVED],
-           copies[SENT], copies[OTHER]);
+    printf("copies: %" PRIu64 " received, %" PRIu64 " sent, %" PRIu64 " neither to nor from our MAC\n", received, sent,
+           used - received - sent);
     printf("CQEs with an error: %" PRIu64 " (first: %s, vendor error 0x%x)\n", errors, ibv_wc_status_str(first_error),
            first_vendor_error);
     printf("largest gap between two polls: %" PRIu64 " ns\n", gap);
