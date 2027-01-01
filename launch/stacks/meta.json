@@ -154,19 +154,24 @@
       "sniffer": true
     },
     "fstack": {
-      "recorder_cpus": 0
+      "recorder_cpus": 1,
+      "sniffer": true
     },
     "iip": {
-      "recorder_cpus": 0
+      "recorder_cpus": 1,
+      "sniffer": true
     },
     "seastar": {
-      "recorder_cpus": 0
+      "recorder_cpus": 1,
+      "sniffer": true
     },
     "ix": {
-      "recorder_cpus": 0
+      "recorder_cpus": 1,
+      "sniffer": true
     },
     "demikernel": {
-      "recorder_cpus": 0
+      "recorder_cpus": 1,
+      "sniffer": true
     },
     "mtcp": {
       "recorder_cpus": 0
