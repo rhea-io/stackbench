@@ -1,6 +1,6 @@
 # Our changes to ntcp
 
-Cargo and the flake pin upstream ntcp at [67dc056](https://github.com/minhuw/ntcp/commit/67dc05612247aac8281a2f7e169874df2c92e5af). Selecting Clang leaves the Rust sources unchanged.
+Cargo and the flake pin upstream ntcp at [77cc76c](https://github.com/minhuw/ntcp/commit/77cc76ceff095471e3923776a50dd6d1b3a80ae8). Selecting Clang leaves the Rust sources unchanged.
 
 The ntcp server [requests TCP segmentation offload (TSO)](src/dpdk.rs#L314-L316) on its DPDK port ([cda9032](https://github.com/rhea-io/stackbench/commit/cda9032d473b78771524168b4861f3bdab2d6390)). It [uses TSO](src/dpdk.rs#L16-L22) only if the NIC supports the required offloads and every queue passes ntcp's check. Rhea's SPDK `tso-off` setting applies only to the client.
 
