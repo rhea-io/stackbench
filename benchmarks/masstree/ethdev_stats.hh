@@ -24,11 +24,18 @@ struct Trace {
     std::vector<Endpoint> peers; // One slot per accept, never reused.
     std::vector<Request> requests;
     uint32_t rx_header = 66; // Ethernet + IPv4 + TCP, 54 without TCP timestamps.
-    std::vector<Frame> frames;
-    std::vector<Burst> rx, tx;
-    std::vector<TxFrame> sent; // Accepted prefix of each TX burst.
 };
 
-void report(const Trace& trace, FILE* csv);
+// Each published burst bounds the immutable prefix of its frame array.
+struct Packets {
+    const Frame* frames;
+    const Burst* rx;
+    size_t nrx;
+    const TxFrame* sent;
+    const Burst* tx;
+    size_t ntx;
+};
+
+void report(const Trace& trace, const Packets& packets, FILE* csv);
 
 } // namespace ethdev

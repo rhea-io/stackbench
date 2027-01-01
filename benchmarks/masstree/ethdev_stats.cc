@@ -36,7 +36,7 @@ struct Flow {
     bool syn = false, rx_valid = true;
 };
 
-void report(const Trace& t, FILE* csv) {
+void report(const Trace& t, const Packets& packets, FILE* csv) {
     if (!t.first.nic || !t.first.tsc || t.last.nic <= t.first.nic || t.last.tsc <= t.first.tsc
         || t.start >= t.stop)
         errx(1, "invalid ethdev clocks or window");
@@ -72,9 +72,10 @@ void report(const Trace& t, FILE* csv) {
         f.scored.push_back({&request});
     }
     size_t frame = 0;
-    for (const Burst& burst : t.rx) {
+    for (size_t i = 0; i < packets.nrx; ++i) {
+        const Burst& burst = packets.rx[i];
         for (; frame < burst.end; ++frame) {
-            const auto& pkt = t.frames[frame];
+            const auto& pkt = packets.frames[frame];
             auto it = hashes.find(pkt.rss);
             if (!pkt.rss || it == hashes.end() || !it->second)
                 continue;
@@ -97,9 +98,10 @@ void report(const Trace& t, FILE* csv) {
         }
     }
     frame = 0;
-    for (const Burst& burst : t.tx) {
+    for (size_t i = 0; i < packets.ntx; ++i) {
+        const Burst& burst = packets.tx[i];
         for (; frame < burst.end; ++frame) {
-            const auto& pkt = t.sent[frame];
+            const auto& pkt = packets.sent[frame];
             if (!pkt.length)
                 continue;
             auto it = endpoints.find(endpoint(pkt));

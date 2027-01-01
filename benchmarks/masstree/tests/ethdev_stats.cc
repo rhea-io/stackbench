@@ -5,7 +5,11 @@
 #include <cstring>
 
 int main() {
-    ethdev::Trace t{};
+    struct Fixture : ethdev::Trace {
+        std::vector<ethdev::Frame> frames;
+        std::vector<ethdev::TxFrame> sent;
+        std::vector<ethdev::Burst> rx, tx;
+    } t{};
     // IPv4/TCP RSS test vector, 66.9.149.187:2794 to 161.142.100.80:1766.
     constexpr uint32_t ip = 0x420995bb, rss = 0x51ccc178;
     t.server = {0xa18e6450, 1766};
@@ -31,7 +35,8 @@ int main() {
     auto report = [&] {
         FILE* out = fmemopen(csv, sizeof(csv), "w");
         assert(out);
-        ethdev::report(t, out);
+        ethdev::report(t, {t.frames.data(), t.rx.data(), t.rx.size(),
+                           t.sent.data(), t.tx.data(), t.tx.size()}, out);
         assert(!fclose(out));
     };
     report();

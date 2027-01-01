@@ -32,8 +32,10 @@ let
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
-      ethdev_record = latency_record && builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" "mtcp" ];
+      ethdev_daemon = builtins.elem backend [ "tas" "vpp" ];
+      ethdev_record = latency_record && (ethdev_daemon || builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" "mtcp" ]);
       recordArgs = if ethdev_record then " -DMASSTREE_RECORD_ETHDEV=ON"
+        + pkgs.lib.optionalString ethdev_daemon " -DMASSTREE_RECORD_DAEMON=ON"
         else pkgs.lib.optionalString latency_record " -DLATENCY_RECORD=${../../deps/latency-record}"
         + pkgs.lib.optionalString (latency_record && backend == "linux") " -DNTCP_RECORD_INCLUDE=${../../stacks/ntcp/include}";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
@@ -77,7 +79,7 @@ let
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
     assert pkgs.lib.assertMsg (!latency_record || ethdev_record || builtins.elem backend [ "linux" "ntcp" ])
-      "latency_record requires linux, ntcp, fstack, iip, seastar, ix, demikernel or mtcp";
+      "latency_record requires linux, ntcp, fstack, iip, seastar, ix, demikernel, mtcp, tas or vpp";
     selectedStdenv.mkDerivation (finalAttrs: {
       pname = "masstree-${backend}" + pkgs.lib.optionalString latency_record "-record";
       version = "0.0.1";

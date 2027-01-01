@@ -17,7 +17,6 @@ extern uint64_t after;
 void start(int owners, int port);
 uint32_t opened(const sockaddr_in& peer);
 void window();
-int calibrate_end();
 int finish(int status);
 
 template <typename C>
@@ -56,8 +55,7 @@ static inline void reply(C* c) {
 #define RECORD_REPLY(connection) ethdev::reply(connection);
 #define RECORD_NOTHING(connection, before)
 #define RECORD_BEFORE_FLUSH(connection)
-// Calibrate after the worker drain while the port is live. F-Stack can still flush TX in global cleanup.
-#define RECORD_FINISH(status) ((status) | ethdev::calibrate_end())
+#define RECORD_FINISH(status) (status)
 #define RECORD_RESULT(status) ethdev::finish(status)
 #else
 #define RECORD_BEFORE_WORKERS(owners, port)
