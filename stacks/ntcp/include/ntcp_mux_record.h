@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 struct ntcp_mux_record {
-    uint64_t on;           /* the window is open */
+    uint64_t on;           /* 0 off, 1 open, 2 ntcp floor second half (no S) */
     uint64_t read_clock;   /* the TSC at which this turn's first read call began, or at which a round inside a read
                               ended; 0: this turn has read nothing. A round's start and the entry for the turn clear it */
     const uint64_t *bursts; /* ntcp's counts: [0] bursts to the driver, [8] those of them that it refused whole */
@@ -44,7 +44,7 @@ struct ntcp_mux_record {
     uint64_t wanted __attribute__((aligned(128)));
 } __attribute__((aligned(128)));
 
-#define NTCP_MUX_RECORD_S (1u << 17) /* words of S's ring, a power of two; an entry has two, on Linux one */
+#define NTCP_MUX_RECORD_S (1u << 17) /* words of S's ring, a power of two; one word per entry in the floor build */
 
 extern struct ntcp_mux_record ntcp_mux_record;
 
@@ -58,7 +58,7 @@ void ntcp_mux_record_closed(int fd, uint64_t served);
 
 /* `wanted` differs from `on`: opens or closes the window, between two rounds. `requests` have been served so far,
  * handshakes not counted.
- * One ntcp_mux_record_row for each open connection follows, with nothing in between. */
+ * One ntcp_mux_record_row for each open connection follows, except at the floor midpoint. */
 void ntcp_mux_record_switch(uint64_t requests);
 void ntcp_mux_record_row(int fd, uint64_t served);
 

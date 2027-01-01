@@ -154,9 +154,22 @@ struct Edge {
     table: Vec<[u64; ENTRY_WORDS[SECTION_CONN_START]]>,
 }
 
+/// The owner changes only S at this point. F, R and X keep running.
+#[derive(Debug)]
+struct Middle {
+    tsc: u64,
+    requests: u64,
+    frames: u64,
+    rounds: u64,
+    s: u64,
+    x: usize,
+}
+
 /// What the two threads tell each other beside the rings, each once.
 #[derive(Default)]
 struct Link {
+    floor: bool,
+    middle: OnceLock<Middle>,
     edges: [OnceLock<Edge>; 2],
     /// Why the owner's side can't be used.
     fault: OnceLock<String>,
@@ -284,11 +297,16 @@ impl Server {
         }
     }
 
-    /// The words of S, R and X so far.
+    /// In B use the loop's existing request count to notice work between empty rounds.
     #[inline(always)]
     fn entries(&self) -> u64 {
         let shared = self.shared;
-        shared.s_at.load(Relaxed) + shared.r_at.load(Relaxed) + shared.x_at.load(Relaxed)
+        let activity = if shared.on.load(Relaxed) == 2 {
+            &shared.requests
+        } else {
+            &shared.s_at
+        };
+        activity.load(Relaxed) + shared.r_at.load(Relaxed) + shared.x_at.load(Relaxed)
     }
 
     /// The first round after a switch began at TSC `now`.
@@ -318,7 +336,8 @@ impl Server {
         }
         let place = net.arrival_position();
         let [s, r, at] = [&shared.s_at, &shared.r_at, &shared.x_at].map(|at| at.load(Relaxed));
-        let (s, r) = (s / S_WORDS, r / R_WORDS);
+        let s = if self.link.floor { s } else { s / S_WORDS };
+        let r = r / R_WORDS;
         let mut words: [u64; X_WORDS] = entry(&[
             (X_TSC, tsc),
             (X_PLACE, place),
@@ -347,6 +366,19 @@ impl Server {
     pub fn switch(&mut self, net: &mut dyn Engine, requests: u64) {
         let shared = self.shared;
         let opening = shared.wanted.load(Acquire);
+        if opening == 2 {
+            let middle = Middle {
+                tsc: tsc(),
+                requests,
+                frames: net.arrival_counts().data_frames,
+                rounds: self.rounds() / R_WORDS,
+                s: shared.s_at.load(Relaxed),
+                x: shared.x_at.load(Relaxed) as usize,
+            };
+            shared.on.store(2, Relaxed);
+            self.link.middle.set(middle).expect("one midpoint");
+            return;
+        }
         if opening != 0
             && let Err(e) = net.set_arrival_log(self.log.take())
         {
@@ -435,6 +467,7 @@ impl Server {
     /// The error: why there is no file.
     pub fn finish(self) -> Result<(), String> {
         self.link.stop.store(true, Release);
+        self.thread.thread().unpark();
         self.thread.join().expect("the recorder's thread")
     }
 }
@@ -557,9 +590,13 @@ impl Thread {
         Ok(())
     }
 
-    /// Unix nanoseconds at `edge`. Take the tightest CLOCK_REALTIME reading
-    /// to have happened midway between its two TSC reads.
-    fn utc(&mut self, edge: u64) -> Result<u64, String> {
+    /// The tightest clock reading happened midway between its two TSC reads.
+    fn edge_ns(&mut self, edge: u64) -> Result<u64, String> {
+        let clock = if self.link.floor {
+            libc::CLOCK_MONOTONIC
+        } else {
+            libc::CLOCK_REALTIME
+        };
         let mut best = (u64::MAX, 0, 0);
         let mut ts = libc::timespec {
             tv_sec: 0,
@@ -569,11 +606,11 @@ impl Thread {
             self.tick();
             let before = tsc_fenced();
             // SAFETY: a valid timespec to write.
-            let result = unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+            let result = unsafe { libc::clock_gettime(clock, &mut ts) };
             let after = tsc_fenced();
             if result != 0 {
                 let e = std::io::Error::last_os_error();
-                return Err(format!("CLOCK_REALTIME: {e}"));
+                return Err(format!("clock_gettime({clock}): {e}"));
             }
             if after - before < best.0 {
                 let ns = i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec);
@@ -582,11 +619,13 @@ impl Thread {
         }
         let (width, middle, ns) = best;
         if width > cycles_of(10_000, self.hz) {
-            return Err(format!("CLOCK_REALTIME took over 10 us ({width} cycles)"));
+            return Err(format!(
+                "clock_gettime({clock}) took over 10 us ({width} cycles)"
+            ));
         }
         let delta = i128::from(edge) - i128::from(middle);
         u64::try_from(ns + delta * 1_000_000_000 / i128::from(self.hz))
-            .map_err(|e| format!("UTC at TSC {edge}: {e}"))
+            .map_err(|e| format!("clock {clock} at TSC {edge}: {e}"))
     }
 
     /// Check the newest stamp once, when the first frames arrive.
@@ -710,14 +749,25 @@ impl Thread {
         self.last = first_done;
         wanted.store(1, Release);
         let start = self.until(|_| link.edges[0].get())?;
-        let active_start = self.utc(start.tsc)?;
-        let count_from = start.tsc + cycles_of(LEAD_NS, self.hz);
+        let active_start = self.edge_ns(start.tsc)?;
+        let count_from = start.tsc
+            + if link.floor {
+                window / 2
+            } else {
+                cycles_of(LEAD_NS, self.hz)
+            };
         self.until(|now| (now >= count_from).then_some(()))?;
-        let counted_start = self.utc(count_from)?;
+        let counted_start = if link.floor {
+            wanted.store(2, Release);
+            let middle = self.until(|_| link.middle.get())?;
+            self.edge_ns(middle.tsc)?
+        } else {
+            self.edge_ns(count_from)?
+        };
         self.until(|now| (now >= start.tsc + window).then_some(()))?;
         wanted.store(0, Release);
         let end = self.until(|_| link.edges[1].get())?;
-        let counted_end = self.utc(end.tsc)?;
+        let counted_end = self.edge_ns(end.tsc)?;
         self.empty()?;
         self.pair()?;
 
@@ -732,14 +782,91 @@ impl Thread {
                 return Err(format!("loader: {status}, {taken:?} present: {present}"));
             }
         }
+        check_frames(start, end)?;
+        let times = [active_start, counted_start, counted_end];
+        if let Some(middle) = link.middle.get() {
+            // Keep the inactive baseline free of file writes, scans and buffer teardown.
+            while !link.stop.load(Acquire) {
+                std::thread::park();
+            }
+            return self.floor(start, middle, end, times);
+        }
         self.write(
             start,
             end,
             count_from,
-            [active_start, counted_start, counted_end],
+            times,
             [first_done, second_begins],
             [first, second],
         )
+    }
+
+    fn floor(&self, start: &Edge, mid: &Middle, end: &Edge, times: [u64; 3]) -> Result<(), String> {
+        let [s, r, x] = &self.streams;
+        let s_end = s.at.load(Relaxed);
+        let produced = [
+            end.place - start.place,
+            s_end,
+            r.at.load(Relaxed) / R_WORDS,
+            x.at.load(Relaxed) / X_WORDS as u64,
+        ];
+        let drained = [
+            emptied_of_f(self.f.len(), end),
+            s.emptied(),
+            r.emptied(),
+            x.emptied(),
+        ];
+        if produced != drained {
+            return Err(format!(
+                "floor F S R X produced {produced:?}, drained {drained:?}"
+            ));
+        }
+        let [begin, switch, close] = times;
+        let first = start.counters[COUNTER_REQUESTS];
+        let last = end.counters[COUNTER_REQUESTS];
+        if !(begin < switch
+            && switch < close
+            && first < mid.requests
+            && mid.requests < last
+            && mid.s >= mid.requests - first
+            && mid.s == s_end)
+        {
+            return Err(format!(
+                "floor invalid edges {times:?}, requests {first} {} {last}, S {} {s_end}",
+                mid.requests, mid.s
+            ));
+        }
+        eprintln!(
+            "NTCP_RECORDER_FLOOR start_ns={begin} switch_ns={switch} end_ns={close} clock=CLOCK_MONOTONIC requests_start={first} requests_switch={} requests_end={last} s_words_switch={} s_words_end={s_end}",
+            mid.requests, mid.s
+        );
+        let (a, b) = x.kept.split_at(mid.x);
+        for (phase, requests, frames, rounds, rare) in [
+            (
+                "A",
+                mid.requests - first,
+                mid.frames - start.counters[COUNTER_DATA_FRAMES],
+                mid.rounds,
+                a,
+            ),
+            (
+                "B",
+                last - mid.requests,
+                end.counters[COUNTER_DATA_FRAMES] - mid.frames,
+                r.emptied() - mid.rounds,
+                b,
+            ),
+        ] {
+            let freeing = rare
+                .chunks_exact(X_WORDS)
+                .filter(|entry| X_KIND.get(entry) == KIND_FREEING)
+                .count();
+            eprintln!(
+                "NTCP_RECORDER_FLOOR phase={phase} requests={requests} f_frames={frames} r_rounds={rounds} freeing={freeing} freeing_per_request={:.9}",
+                freeing as f64 / requests as f64
+            );
+        }
+        Ok(())
     }
 
     /// Writes the file, which gets its name only if nothing is missing.
@@ -752,7 +879,6 @@ impl Thread {
         read_at: [u64; 2],
         readings: [[u64; READINGS]; 2],
     ) -> Result<(), String> {
-        check_frames(start, end)?;
         let kept = [0, 1, 2].map(|i| &self.streams[i].kept[..]);
         let stops = stops(&self.gaps, kept, [start.tsc, end.tsc], self.stop);
         let place = end.place - start.place;
@@ -1028,6 +1154,7 @@ pub fn start(
     server_cpu: usize,
     hz: u64,
     mtu: u16,
+    floor: bool,
 ) -> Result<Server, String> {
     let (cpu, name) = (settings.cpu, &settings.file);
     if cpu == server_cpu || name.exists() {
@@ -1036,7 +1163,10 @@ pub fn start(
         ));
     }
     let file = File::create_new(name.with_added_extension("partial"));
-    let link: &'static Link = Box::leak(Box::default());
+    let link = Box::leak(Box::new(Link {
+        floor,
+        ..Link::default()
+    }));
     let (mut log, reader) = arrival_ring(ring(F_RING)).map_err(|e| e.to_string())?;
     if clock.is_none() {
         log = log.with_poll_clock(tsc);
@@ -1053,17 +1183,27 @@ pub fn start(
     let (counted, whole) = (settings.window_ms, settings.window_ms + LEAD_NS / 1_000_000);
     let requests = settings.max_requests * whole as usize / counted as usize;
     let spare = 1 << 20;
-    let stream = |section: usize, words, at, entries| Stream {
+    let stream = |entry, words, at, entries| Stream {
         ring: ring(words),
-        entry: ENTRY_WORDS[section],
+        entry,
         at,
         taken: 0,
-        kept: memory(entries * ENTRY_WORDS[section]),
+        kept: memory(entries * entry),
     };
     let streams = [
-        stream(SECTION_S, RING, &shared.s_at, requests),
-        stream(SECTION_R, RING, &shared.r_at, 2 * requests + 8 * spare),
-        stream(SECTION_X, X_RING, &shared.x_at, spare),
+        stream(
+            if floor { 1 } else { S_WORDS as usize },
+            RING,
+            &shared.s_at,
+            requests,
+        ),
+        stream(
+            R_WORDS as usize,
+            RING,
+            &shared.r_at,
+            2 * requests + 8 * spare,
+        ),
+        stream(X_WORDS, X_RING, &shared.x_at, spare),
     ];
     let [s, r, x] = [0, 1, 2].map(|i| streams[i].ring);
     shared.s.store(s.as_ptr().cast_mut(), Relaxed);

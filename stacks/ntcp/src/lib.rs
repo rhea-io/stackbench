@@ -1242,6 +1242,7 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
                     cpus[index],
                     owner::tsc_hz(),
                     config.mtu,
+                    true, // Masstree recorder floor, one raw word per request in A
                 )
             }
             _ => Err("it needs \"cpus\", one owner on a DPDK port and a CPU to itself".into()),

@@ -16,7 +16,7 @@ struct Run {
 }
 
 fn run(name: &str, clock: CardClock) -> Run {
-    run_after(60, 60, name, Some(clock), None)
+    run_after(60, 60, name, Some(clock), None, false)
 }
 
 fn run_after(
@@ -25,6 +25,7 @@ fn run_after(
     name: &str,
     clock: Option<CardClock>,
     loader: Option<&str>,
+    floor: bool,
 ) -> Run {
     let dir = std::env::temp_dir().join(format!("record-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -48,7 +49,16 @@ fn run_after(
     // SAFETY: as ntcp_mux_record's.
     let shared: &'static Shared = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
     let hz = crate::owner::tsc_hz();
-    let server = start(&settings, shared, clock, usize::from(cpu == 0), hz, 1500).unwrap();
+    let server = start(
+        &settings,
+        shared,
+        clock,
+        usize::from(cpu == 0),
+        hz,
+        1500,
+        floor,
+    )
+    .unwrap();
     let wire = Wire(UnixDatagram::pair().unwrap().0);
     let mut config = NetworkConfig::new("198.18.0.1".parse().unwrap(), 1500, 0);
     config.tcp.max_buffer_bytes = config.buffer_budget(1, &wire).unwrap();
@@ -76,14 +86,21 @@ impl Run {
         if shared.on.load(Relaxed) == 0 {
             return false;
         }
+        self.requests += 1;
+        if shared.on.load(Relaxed) == 2 {
+            return true;
+        }
         // record.hh's record_request.
         let at = shared.s_at.load(Relaxed);
         // SAFETY: S's ring, which start() leaked.
         let ring = unsafe { std::slice::from_raw_parts(shared.s.load(Relaxed), RING) };
         ring[at as usize % RING].store(tsc(), Relaxed);
-        ring[at as usize % RING + 1].store(5, Relaxed);
-        shared.s_at.store(at + S_WORDS, Release);
-        self.requests += 1;
+        if self.server.link.floor {
+            shared.s_at.store(at + 1, Release);
+        } else {
+            ring[at as usize % RING + 1].store(5, Relaxed);
+            shared.s_at.store(at + S_WORDS, Release);
+        }
         true
     }
 
@@ -105,9 +122,26 @@ fn a_window_becomes_a_file_with_nothing_missing() {
     check_window("poll", None);
 }
 
+#[test]
+fn floor_stops_only_s_at_the_midpoint() {
+    let mut run = run_after(0, 100, "floor", Some(card()), None, true);
+    run.open();
+    while run.pass() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mid = run.server.link.middle.get().unwrap();
+    assert!(mid.requests > 0 && mid.requests < run.requests);
+    assert_eq!(mid.s, mid.requests);
+    assert_eq!(run.shared.s_at.load(Relaxed), mid.s);
+    assert_eq!(run.server.rounds() / R_WORDS, run.requests);
+    run.server.finish().unwrap();
+    assert!(!run.file.exists());
+    std::fs::remove_dir_all(run.file.parent().unwrap()).unwrap();
+}
+
 fn check_window(name: &str, clock: Option<CardClock>) {
     let software = clock.is_none();
-    let mut run = run_after(0, 400, name, clock, None);
+    let mut run = run_after(0, 400, name, clock, None, false);
     run.open();
     // At most a request in 2 us, so that the thread has 130 ms to come back
     // from another; many times what the ring holds.
@@ -199,7 +233,7 @@ fn the_window_needs_the_loaders_ready_success_and_file() {
         ("missing", "ready", "exit 0", false, false),
     ] {
         let script = format!("trap '{on_term}; exit 0' TERM\necho {ready}\nwhile :; do :; done");
-        let mut run = run_after(100, 400, name, Some(card()), Some(&script));
+        let mut run = run_after(100, 400, name, Some(card()), Some(&script), false);
         let reached = std::time::Instant::now();
         run.shared.requests.store(1000, Relaxed);
         while !run.server.thread.is_finished() {
@@ -257,7 +291,7 @@ fn an_overrun_ring_ends_the_recording_and_not_the_owner() {
 #[test]
 fn no_file_without_a_window_a_clock_or_a_connections_positions() {
     // One request short of the 1000 that the recording waits for.
-    let stopped = run_after(0, 60, "stopped", Some(card()), None);
+    let stopped = run_after(0, 60, "stopped", Some(card()), None, false);
     stopped.shared.requests.store(999, Relaxed);
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert_eq!(stopped.shared.wanted.load(Relaxed), 0);
