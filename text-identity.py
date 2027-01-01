@@ -698,7 +698,8 @@ class FunctionLines:
         self.entries, self.expected, self.spans, self.errors = set(), set(), [], []
         self.unreachable, self.cleanups, self.resolvers = set(), {}, {}
         claims, all_sequences, empty, owners, outside = [], [], set(), {}, []
-        ifuncs = {a: (name, size) for a, size, name in functions if a in ifunc_resolvers(elf)}
+        resolver_addresses = ifunc_resolvers(elf)
+        ifuncs = {a: (name, size) for a, size, name in functions if a in resolver_addresses}
         starts = [a for a, _, _ in functions]
         addresses = set(starts)
         ends = {a + size for a, size, _ in functions}
