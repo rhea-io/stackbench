@@ -42,6 +42,11 @@ let
       -DRECORD_BITS=${if app == "spdk" then "29" else "28"} ${../sniffer/nic_sniffer.c} \
       -o $out/bin/stackbench-nic-sniffer -libverbs
   '';
+  # Packs a kept run's files after it, and unpacks them for the reader: nix build .#launch-record.packer
+  packer = pkgs.runCommandCC "stackbench-pack" { buildInputs = [ pkgs.zstd ]; } ''
+    mkdir -p $out/bin
+    $CXX -std=c++20 -O3 -Wall -Wextra -Werror ${./pack.cc} -o $out/bin/stackbench-pack -lzstd
+  '';
   fill = toString workloads.masstree.client.keys;
   defaultDelayMs = workloads.masstree.run.warmup_s * 1000;
   fixedOf = make: lib.concatMapAttrs (backend: _: lib.optionalAttrs (lib.elem backend fixedStacks) {
@@ -91,18 +96,19 @@ let
                 ${fill} ${toString defaultDelayMs} ${../stacks/meta.json}
             '';
           toolsJson = builtins.toJSON (builtins.toJSON launcher.planTools);
+          planner = if ebpf then "plan" else "pack";
           planScript = ''
             #!${pkgs.python3}/bin/python3 -IB
             import json
             from pathlib import Path
             import sys
 
-            sys.path.insert(0, "${launcher.library}")
-            import plan
+            sys.path[:0] = ["${launcher.library}", "${./.}"]
+            import ${planner}
 
-            sys.exit(plan.main(json.loads(${builtins.toJSON (builtins.toJSON cell)}), *sys.argv[1:],
+            sys.exit(${planner}.main(json.loads(${builtins.toJSON (builtins.toJSON cell)}), *sys.argv[1:],
                                delegate=str(Path(__file__).with_name("stackbench-launch")),
-                               recorder=${if ebpf then "\"ebpf\"" else "True"},
+                               ${if ebpf then "recorder=\"ebpf\"" else "packer=\"${packer}/bin/stackbench-pack\""},
                                tools=json.loads(${toolsJson})))
           '';
         in
@@ -133,7 +139,7 @@ let
   sniffed = recorders false benchmarks;
 in
 sniffed // {
-  inherit recordTools;
+  inherit recordTools packer;
   masstree = sniffed.masstree // {
     # Linux's finer view: mtd's own marks and the kernel's events between them.
     linux = sniffed.masstree.linux // {
