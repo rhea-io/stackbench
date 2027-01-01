@@ -928,21 +928,31 @@ static void long_cases(void)
     for (int i = 0; i < 5; ++i) assert(now[i] - calls[i] == 10);
     assert(released(fd));
 
-    /* Many connections send in one round, each on its own credit. */
-    int fds[20];
-    for (int i = 0; i < 20; ++i) fds[i] = buffered(4096);
-    polled = polls;
-    for (int i = 0; i < 20; ++i) {
-        assert(send_next(fds[i], MOST) == MOST && polls == polled);
-        assert(open_pushes(fds[i]) == SEGMENTS);
-    }
-    assert(send_next(fds[0], MSS) == MSS && polls == polled && open_pushes(fds[0]) == SEGMENTS + 1);
-    /* Pending sends on other sockets leave this socket its remaining credit. */
+    /* One socket takes all 704 extras. Fresh sockets still get one push each
+     * until all 960 slots are occupied. */
+    int fds[257];
+    for (int i = 0; i <= 256; ++i) fds[i] = buffered(4096);
     poll_completes_pushes = 0;
-    assert(send_next(fds[1], 100) == 100 && open_pushes(fds[19]) == SEGMENTS);
+    assert(send_next(fds[0], 4096) == (1 + 704) * MSS);
+    ERROR(send_next(fds[0], MSS), EAGAIN);
+    polled = polls;
+    for (int i = 1; i < 256; ++i) assert(send_next(fds[i], MOST) == MSS && polls == polled);
+    assert(allocs == frees + 960);
+    ERROR(send_next(fds[256], MSS), EAGAIN);
+    /* A completion on another socket wakes an already registered writer. */
+    int ep = mux_epoll_create1(0);
+    struct epoll_event ev = {.events = EPOLLOUT, .data.fd = fds[1]};
+    assert(ep >= 0 && !mux_epoll_ctl(ep, EPOLL_CTL_ADD, fds[1], &ev));
+    assert(!mux_epoll_wait(ep, &ev, 1, 0));
+    complete(push_token(fds[0], 0), 0);
+    assert(mux_epoll_wait(ep, &ev, 1, 0) == 1 && ev.events == EPOLLOUT && ev.data.fd == fds[1]);
+    assert(send_next(fds[1], MOST) == MSS && open_pushes(fds[1]) == 2);
+    assert(!mux_close(ep));
     poll_completes_pushes = 1;
     for (int n = allocs - frees; n > 0; n -= BATCH) assert(!mux_sync());
     assert(allocs == frees);
+    for (int i = 20; i <= 256; ++i) assert(!mux_close(fds[i]));
+    assert(!mux_sync());
     /* Completing one socket leaves the other sockets' pushes outstanding. */
     polled = polls;
     for (int i = 0; i < 20; ++i) assert(send_next(fds[i], 7 * MSS - 1) == 7 * MSS - 1 && open_pushes(fds[i]) == 7);
@@ -1073,6 +1083,12 @@ static void random_cases(void)
         unsigned what = (x >> 16) % 16;
         size_t room = native[fd].sndbuf - native[fd].held, len = 1 + (x >> 20) % (what & 1 ? 12 : 900);
         if (what < 8) {
+            /* Each live SGA is a push here. With 24 sockets, only extras can run out. */
+            int extras = allocs - frees;
+            for (int j = 0; j < CONNECTIONS; ++j) extras -= !!native[fds[j]].held;
+            assert(extras >= 0 && extras <= 704);
+            size_t slots = 704 - extras + !native[fd].held;
+            if (room > slots * MSS) room = slots * MSS;
             ssize_t rc = send_next(fd, len);
             if (rc < 0) assert(errno == EAGAIN && !room);
             else {

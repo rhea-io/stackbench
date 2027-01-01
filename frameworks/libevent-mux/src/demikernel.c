@@ -36,6 +36,10 @@
 #define QD_COUNT 4096
 #define QD_END (QD_FIRST + QD_COUNT)
 #define BASE_LIMIT 64
+/* Leave 64 TX descriptors for ACKs and one first push for each of the
+ * workload's 256 connections. Only further pushes share the remainder. */
+#define TX_LIMIT (1024 - 64)
+#define TX_EXTRA_LIMIT (TX_LIMIT - 256)
 /* Most results one poll takes; the rest wait natively for the next one. */
 #define BATCH 256
 struct push {
@@ -66,6 +70,7 @@ struct native_base {
 static struct socket_state sockets[QD_END];
 static struct native_base *bases;
 static unsigned base_count, admitted, reserved;
+static unsigned tx_pending, tx_extra;
 static int high_qd = QD_FIRST, fatal;
 static atomic_int lifecycle; /* 0: virgin, 1: initializing, 2: ready, 3: terminal */
 static pthread_t init_owner;
@@ -149,6 +154,10 @@ static demi_sgarray_t one_segment(demi_sgaseg_t segment)
     sga.sga_numsegs = 1;
     sga.segments[0] = segment;
     return sga;
+}
+static bool tx_slot_available(const struct socket_state *s)
+{
+    return tx_pending < TX_LIMIT && (!s->tx_open || tx_extra < TX_EXTRA_LIMIT);
 }
 static int submit_push(int fd, struct push *p)
 {
@@ -384,6 +393,8 @@ static bool sent(int fd, struct socket_state *s, const demi_qresult_t *qr)
          * segment out of the open set for release. */
         demi_sgaseg_t done = p->segment;
         s->tx_credit += done.data_len_bytes;
+        --tx_pending;
+        if (s->tx_open > 1) --tx_extra;
         *p = s->tx[--s->tx_open];
         s->tx[s->tx_open].segment = done;
         return true;
@@ -577,7 +588,7 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
      * account even for submissions that native room may not reflect yet. */
     for (int driven = 0;; driven = 1) {
         if (!s->tx_open && (rc = demi_tcp_send_room(fd, &s->tx_credit))) return fail(rc);
-        if (s->tx_credit) break;
+        if (s->tx_credit && tx_slot_available(s)) break;
         if (driven) return fail(EAGAIN);
         if (drive()) return -1;
         if (s->error) return fail(s->error);
@@ -605,7 +616,10 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
         if (n) memcpy((char *)p->segment.data_buf_ptr + copied, msg->msg_iov[i].iov_base, n);
         copied += n;
     }
+    /* A retry reuses this slot. An ambiguous submission keeps it. */
     s->tx_single = !s->tx_open;
+    if (s->tx_open) ++tx_extra;
+    ++tx_pending;
     ++s->tx_open;
     rc = submit_push(fd, p);
     if (rc) { terminal(s, rc); return fail(rc); }
@@ -749,7 +763,7 @@ static short readiness(struct socket_state *s)
     if (s->error) return EV_READ | EV_WRITE;
     short events = 0;
     if (s->rx.sga_numsegs || s->eof || s->accepted >= 0) events |= EV_READ;
-    if (s->kind == CONNECTION && (!s->tx_open || s->tx_credit)) events |= EV_WRITE;
+    if (s->kind == CONNECTION && (!s->tx_open || s->tx_credit) && tx_slot_available(s)) events |= EV_WRITE;
     return events;
 }
 static uint64_t now_ns(void)

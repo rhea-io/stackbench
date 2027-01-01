@@ -28,6 +28,11 @@
 #define EP_COUNT 64
 /* Most results one poll takes; the rest wait natively for the next one. */
 #define BATCH 256
+/* Leave 64 of the 1024 TX descriptors for ACKs. Reserve a first push for
+ * each of the workloads' 256 connections before sharing the rest. */
+#define TX_LIMIT (1024 - 64)
+#define TX_EXTRA_LIMIT (TX_LIMIT - 256)
+static unsigned tx_pending, tx_extra;
 struct token { demi_qtoken_t qt; int pending; };
 struct push { struct token token; demi_sgaseg_t tx; };
 struct socket_state {
@@ -82,10 +87,14 @@ static struct socket_state *lookup(int fd)
     return &sockets[fd];
 }
 static int tx_open(const struct socket_state *s) { return s->tx_count || s->tx_uncertain.sgaseg_md; }
+static int tx_available(const struct socket_state *s)
+{
+    return tx_pending < TX_LIMIT && (!tx_open(s) || tx_extra < TX_EXTRA_LIMIT);
+}
 /* Linux tcp_poll: a reset or failed connection is closed both ways, with ERR
  * until its error is reported; HUP needs both directions closed; after
  * SHUT_WR sends fail at once, so OUT. */
-static uint32_t readiness(struct socket_state *s)
+static uint32_t local_readiness(struct socket_state *s)
 {
     uint32_t events = !s->terminal ? 0 : s->reset && !s->error ? EPOLLHUP : EPOLLERR | EPOLLHUP;
     if (s->listener) return events | (s->accepted >= 0 || s->dropped ? EPOLLIN : 0);
@@ -93,6 +102,12 @@ static uint32_t readiness(struct socket_state *s)
     if (s->rx.sga_numsegs || s->eof) events |= EPOLLIN;
     if (s->eof) events |= EPOLLRDHUP | (s->wr_shut ? EPOLLHUP : 0);
     if (s->connected && (s->wr_shut || s->tx_room || !tx_open(s))) events |= EPOLLOUT;
+    return events;
+}
+static uint32_t readiness(struct socket_state *s)
+{
+    uint32_t events = local_readiness(s);
+    if (!s->terminal && !s->wr_shut && !tx_available(s)) events &= ~EPOLLOUT;
     return events;
 }
 static void epoll_ready_add(int ep, int fd)
@@ -136,7 +151,9 @@ static void sync_epoll_one(int ep, int fd)
 {
     struct socket_state *s = &sockets[fd];
     uint32_t interest = epolls[ep].interest[fd].events;
-    uint32_t mask = readiness(s) & (interest | EPOLLERR | EPOLLHUP);
+    /* A completion on another fd can make this one writable. Keep local
+     * candidates here and check shared capacity at level-triggered dispatch. */
+    uint32_t mask = local_readiness(s) & (interest | EPOLLERR | EPOLLHUP);
     if (mask) epoll_ready_add(ep, fd);
     else epoll_ready_del(ep, fd);
     int want_arm = (interest & (EPOLLIN | EPOLLRDHUP)) && !s->closing && !s->terminal &&
@@ -236,6 +253,9 @@ static int submit_push(int fd, demi_sgaseg_t tx)
     demi_sgarray_t sga = one_segment(tx);
     demi_qtoken_t qt;
     s->tx_single = !s->tx_count;
+    /* Even an uncertain submission keeps its slot until proven complete. */
+    ++tx_pending;
+    if (!s->tx_single) ++tx_extra;
     int e = demi_push(&qt, fd, &sga);
     if (e) {
         /* The stack may already have sent it. Never retry or free it. */
@@ -476,6 +496,8 @@ static int pushed(int fd, const demi_qresult_t *qr)
     struct push *p = push_slot(s, qr->qr_qt);
     if (!answers(&p->token, qr, DEMI_OPC_PUSH)) return 0;
     --s->tx_count;
+    --tx_pending;
+    if (tx_open(s)) --tx_extra; /* Any remaining push takes the first slot. */
     s->tx_room += p->tx.data_len_bytes;
     if (qr->qr_opcode == DEMI_OPC_FAILED && qr->qr_ret == EBUSY) {
         /* Only a lone push refused before admission may be retried, even
@@ -783,18 +805,18 @@ static ssize_t send_iov(int fd, const struct iovec *iov, size_t total)
      * It can rise on a partial ACK. Keep each segment charged until we
      * collect its own completion, including across consecutive writes. */
     if (!s->tx_room && !s->tx_count && result(demi_tcp_send_room(fd, &s->tx_room))) return -1;
-    if (!s->tx_room) {
+    if (!s->tx_room || !tx_available(s)) {
         /* A synchronous writer may retry without running the event loop. */
         if (mux_sync()) return -1;
         if (s->terminal) return io_error(s, 1);
-        if (!s->tx_room) return fail(EAGAIN);
+        if (!s->tx_room || !tx_available(s)) return fail(EAGAIN);
     }
     if (total > s->tx_room) total = s->tx_room;
     size_t mss;
     if (result(demi_tcp_mss(fd, &mss))) return -1;
     if (!mss || mss > 65535) return fail(EPROTO);
     size_t done = 0, skip = 0;
-    while (done < total) {
+    while (done < total && tx_available(s)) {
         size_t n = total - done < mss ? total - done : mss;
         demi_sgaseg_t tx;
         if (reserve_push(s) || allocate_tx(&tx, n)) break;
