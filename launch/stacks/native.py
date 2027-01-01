@@ -370,7 +370,7 @@ IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip
                    "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp.h", "inc/lwip/lwip/tcp_impl.h",
                    "inc/lwip/lwipopts.h",
                    "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
-IX_SOURCE = "a34897ee0dd235ae833f6061bec0a32626da38082065b38e7d73fe06274ef4ae"
+IX_SOURCE = "a2b17b26d7dfcddade29ee841e88396e82995d2e1aa5d7476576662282091209"
 # ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
 IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
 
@@ -472,8 +472,8 @@ def ix_tcp(buffer=None):
         # enforced: TCP_LISTEN_BACKLOG is 0 (inc/lwip/lwip/opt.h:1096)
         listen_backlog="listen()'s, then reset",
         native_listen_backlog=None,
-        # dp/core/init.c:353-355: min(the port's RETA size, ETH_MAX_NUM_FG 512, inc/ix/ethfg.h:39) RSS flow groups (512
-        # where it reports 1); the mlx5 VF reports 512. init.c:377: group j on owner j % owners
+        # dp/core/init.c:358-360: min(the port's RETA size, ETH_MAX_NUM_FG 512, inc/ix/ethfg.h:39) RSS flow groups (512
+        # where it reports 1); the mlx5 VF reports 512. init.c:382: group j on owner j % owners
         rss_flow_groups=512,
         rss_group_owner="j % owners",
     )

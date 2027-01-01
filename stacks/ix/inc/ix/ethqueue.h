@@ -119,8 +119,17 @@ struct eth_tx_queue {
 	struct rte_eth_dev_tx_buffer *buffer;
 	int queue_idx;	       /* the queue index number */
 	int dev;
+#ifdef NETSTACKBENCH_FIXED
+	/* Frames the NIC had no room for, oldest first, linked by MBUF_NEXT.
+	 * While there are any, buffer is empty and new frames queue here. */
+	struct rte_mbuf *refused_head;
+	struct rte_mbuf *refused_tail; /* valid only if refused_head is set */
+#endif
 };
 
+#ifdef NETSTACKBENCH_FIXED
+void eth_tx_refused(struct rte_mbuf **unsent, uint16_t count, void *txq);
+#endif
 int eth_tx_xmit(struct eth_tx_queue *tx);
 int eth_send(struct eth_tx_queue *txq, struct rte_mbuf *mbuf);
 

@@ -13,6 +13,7 @@ Authors' version: commit [550bf28](https://github.com/ix-project/ix/tree/550bf28
 | F4 | Place timers without losing one or writing out of bounds | | ✓ | [90171b1](https://github.com/rhea-io/stackbench/commit/90171b1af), [d553dc7](https://github.com/rhea-io/stackbench/commit/d553dc78c) |
 | F5 | Ask again when the ACK that opens the client's window is lost | | ✓ | [c6a87e7](https://github.com/rhea-io/stackbench/commit/c6a87e75a) |
 | F6 | Take the window of a packet that is sent again | | ✓ | [a8ad6c9](https://github.com/rhea-io/stackbench/commit/a8ad6c901) |
+| F7 | Keep packets the network card has no room for, and send them in order | | ✓ | [697f30f](https://github.com/rhea-io/stackbench/commit/697f30ff6) |
 | **Faults our side avoids** | | | | |
 | A1 | Report received data to IX only when all of it has been read | ✓ | ✓ | [7c745a0](https://github.com/rhea-io/stackbench/commit/7c745a05d) |
 | **Integration** | | | | |
@@ -28,7 +29,7 @@ Authors' version: commit [550bf28](https://github.com/ix-project/ix/tree/550bf28
 
 ## Fixes
 
-An ACK is the client's message that data has arrived; it also carries the window, the amount of data the client can still take. IX sends data in segments of up to 1,460 bytes and never splits one that is waiting. We tested every fix in a simulation on one machine: IX's real TCP code runs in it, but no network card. The results of F1 to F6 are those of the code as we install it, compiled with `-O3` and without assertions; a second build with `-O1` looks for memory errors. "Without the fix" is `ix`, unless we say otherwise. "The SPDK case" is a test with 80 connections in which the storage server SPDK answers reads of 128 KiB to a client that offers its window as ours does, 64 KiB at first. So that this window runs out, every second connection starts with 90 small commands, which our client doesn't send; on the others it never ran out. Every byte is compared; in both versions none was wrong. Only F6 is about bytes beyond the window.
+An ACK is the client's message that data has arrived; it also carries the window, the amount of data the client can still take. IX sends data in segments of up to 1,460 bytes and never splits one that is waiting. We tested F1 to F6 in a simulation on one machine: IX's real TCP code runs in it, but no network card. The results of F1 to F6 are those of the code as we install it, compiled with `-O3` and without assertions; a second build with `-O1` looks for memory errors. "Without the fix" is `ix`, unless we say otherwise. "The SPDK case" is a test with 80 connections in which the storage server SPDK answers reads of 128 KiB to a client that offers its window as ours does, 64 KiB at first. So that this window runs out, every second connection starts with 90 small commands, which our client doesn't send; on the others it never ran out. Every byte is compared; in both versions none was wrong. Only F6 is about bytes beyond the window.
 
 ### F1 · Notice an ACK that only opens the client's window
 - **Problem:** IX can overlook that the client has opened its window, and then sends nothing more on this connection until the client has sent two more packets.
@@ -135,6 +136,16 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **Upstream:** not fixed in IX, nor in lwIP.
 - **Commit:** [a8ad6c9](https://github.com/rhea-io/stackbench/commit/a8ad6c901)
 
+### F7 · Keep packets the network card has no room for, and send them in order
+- **Problem:** when the card's send queue is full, IX throws away the packets that don't fit, although its TCP counts them as sent. Their data goes out again only when TCP notices the loss.
+- **Who meets it:** SPDK in `ix-fixed` with 16 connections and 127 open requests on each. In the diagnostic Run `819530cb` the card refused 1,614 packets on port 0, queue 0, which has 1,024 descriptors. That build counted the refused packets and freed them as before. It didn't record which connections they belonged to, and the Run doesn't show that they caused its long gaps without a finished request.
+- **Reason:** IX collects up to 64 packets in a DPDK buffer and hands them to the card in one burst. When the card takes only the first part of a burst, DPDK's default callback frees the rest. IX never set another one.
+- **Change:** a callback of our own keeps the refused packets in a list, oldest first. Each time IX sends, it offers this list to the card first and stops when the card is full again. While the list isn't empty, new packets join its end, so all packets leave in the order in which IX sent them. `ix` keeps DPDK's default.
+- **Test:** `whole_ix refused` checks that the port receives all 96 frames in order after refusing part of both an explicit flush of 8 frames and the automatic flush on the 64th frame. The effect on a Run isn't measured.
+- **Side effect:** a refused packet keeps its DPDK buffer until the card takes it. The buffer comes from the 786,432 that sending and receiving share, and the list has no limit of its own. When they run out, the card gets no new buffers for arriving packets, and IX loses the packets it tries to send. See "No free packet buffer" in the known faults below.
+- **Upstream:** not fixed. The DPDK buffer came with I4. With the authors' own drivers, `eth_send()` returns an error when the queue is full, and TCP ignores it.
+- **Commit:** [697f30f](https://github.com/rhea-io/stackbench/commit/697f30ff6)
+
 ## Faults our side avoids
 
 ### A1 · Report received data to IX only when all of it has been read
@@ -224,7 +235,7 @@ Both versions have them, unless we say otherwise. Only one of these faults is kn
 - **A window that stays smaller than a packet.** `ix` sends such a client nothing more; `ix-fixed` keeps asking, but sends only a single byte. *Met when* a client has read everything and still offers less than 1,460 bytes. Ours then offers at least 64 KiB.
 - **No refusal on a wrong port.** While the server listens on one port, a client that tries another gets no answer it can use and waits until it gives up. *Met when* a client connects to a port nobody listens on.
 - **Outgoing connections.** An attempt that fails loses a port and memory and can end the program, and one to a machine that doesn't answer never ends. *Met when* an application opens connections itself.
-- **No free packet buffer.** IX loses an ACK it owes, and the next packet that arrives ends the program. *Met when* all 786,432 buffers are taken at once.
+- **No free packet buffer.** IX has two separate pools of 786,432 each. Without a free DPDK buffer, the card gets none for arriving packets, and IX loses the packets it tries to send, ACKs included. Without a free pbuf, lwIP's record of a packet, the next TCP packet that arrives ends the program, because IX doesn't check that it got one. *Met when* all buffers of either pool are taken at once.
 - **The end of the offered window can move back,** by up to 127 bytes, for SPDK in `ix-fixed` by up to 1,023, by rounding, which RFC 7323 allows. *Met by* a client that drops data or resets when that happens. Ours sends such data again, and IX accepts everything up to the furthest end it ever offered.
 - **The first window is too small** (`ix` only): 40,960 bytes instead of 65,535. *Met by* every client, but it only matters to one that sends more than 40,960 bytes before IX's first ACK.
 - **Clients without window scaling** (`ix` only) read a wrong window, which can be 0 though there is room. *Met by* a client that doesn't offer this option. Linux and our client always do.
@@ -233,3 +244,4 @@ Both versions have them, unless we say otherwise. Only one of these faults is kn
 - **A wait with a negative limit other than -1.** `ix_epoll_wait()` then compares the time with a value it never set, and returns early or keeps waiting (`sockets/epoll.c`). *Met when* an application passes a limit below -1. Ours pass -1, 0 or more.
 - **No port given.** `tcp_new_port()` in `dp/net/tcp.c` stops at an assertion or, with assertions off, reaches the end without returning a value. *Met when* IX's internal `tcp_bind()` is given port 0 or `tcp_connect()` finds the local port still 0. Our socket calls never reach `tcp_new_port()`. A listener given port 0 keeps it. The launcher takes only ports from 1 to 65,535, and for outgoing connections IX chooses a nonzero local port before calling `tcp_bind()`.
 - **Moving connections to another CPU while IX runs.** IX can take the wrong receive queue if none belongs to the connection's card, and can log a wrong error for a card number that it never set (`dp/core/ethfg.c`, two places). *Met when* the authors' control program `cp/ixcp.py` moves connections. We don't run it.
+- **Packets kept behind a gap never time out.** IX keeps packets that arrive after a missing one, and its slow clock should drop them when the connection has been silent for too long. That clock runs every 250 ms instead of every 500 ms and skips every active connection, because its two counters, `tcp_timer` and `tcp_timer_ctr` (`inc/ix/ethfg.h`), are of type `bool` and stay at 1. So the packets keep their buffers until the gap is filled or the connection is removed. Each connection has a timer of its own for sending again, for asking about a closed window and for delayed ACKs, and that one works. *Met when* a client falls silent before it has filled the gap, and the connection stays open.

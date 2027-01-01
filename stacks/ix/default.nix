@@ -198,7 +198,8 @@ let
       };
       # SIMULATED: the package's own libraries, whole, with eight client addresses at the other end of the
       # port; no hugepages, privileges or NIC, about 6 GB of memory. EAL reads the CPUs from /sys, which
-      # the build sandbox lacks, so Nix only builds it. small passes on both versions, spdk on ix-fixed only:
+      # the build sandbox lacks, so Nix only builds it. small passes on both versions, spdk and refused on
+      # ix-fixed only:
       # $(nix build --no-link --print-out-paths .#stacks.ix.{default,fixed}.tests.whole)/bin/whole_ix small
       passthru.tests.whole = selectedStdenv.mkDerivation {
         pname = if fixed then "ix-fixed-whole-test" else "ix-whole-test";
