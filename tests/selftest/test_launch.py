@@ -652,6 +652,11 @@ class PlanTest(Host):
             with self.subTest(bad_opts=bad_opts), self.assertRaises(StackError):
                 self.run_plan("linux", delegate=run_delegate, recorder="ebpf", options=bad_opts)
 
+    def test_sniffer_plan_of_h2o(self):
+        from selftest.test_launch_apps import H2OTest
+        with mock.patch.object(self, "cell", H2OTest.cell):
+            self.test_sniffer_plan()
+
     def test_sniffer_plan(self):
         with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
             import record
