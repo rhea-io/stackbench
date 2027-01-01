@@ -417,7 +417,6 @@ static void _nvmf_tcp_send_c2h_data(struct spdk_nvmf_tcp_qpair *tqpair,
 
 #ifdef SPDK_CONFIG_PDU_RECORD
 struct spdk_pdu_record *g_spdk_pdu_record;
-uint64_t g_spdk_pdu_write_tsc;
 #endif
 
 static inline void
@@ -431,7 +430,6 @@ nvmf_tcp_record_connection(struct spdk_nvmf_tcp_qpair *tqpair)
 	}
 	tqpair->record_connection = connections++;
 	*g_spdk_pdu_record++ = (struct spdk_pdu_record) {
-		.tsc = __builtin_ia32_rdtsc(),
 		.bytes = inet_addr(tqpair->initiator_addr),
 		.cid = tqpair->initiator_port,
 		.connection = tqpair->record_connection,
@@ -452,7 +450,7 @@ nvmf_tcp_record_pdu(struct spdk_nvmf_tcp_qpair *tqpair, struct nvme_tcp_pdu *pdu
 		return;
 	}
 	record = (struct spdk_pdu_record) {
-		.tsc = sent ? g_spdk_pdu_write_tsc : __builtin_ia32_rdtsc(),
+		.tsc = sent ? pdu->sock_req.internal.offered_tsc : 0,
 		.bytes = pdu->hdr.common.plen,
 		.connection = tqpair->record_connection,
 		.type = pdu->hdr.common.pdu_type,

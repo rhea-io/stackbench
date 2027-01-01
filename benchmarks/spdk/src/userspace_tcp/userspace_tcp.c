@@ -1260,6 +1260,36 @@ static int _sock_check_zcopy(struct spdk_sock *sock) {
 #define FLUSH_BYTES (256u << 10)
 #endif
 
+#ifdef SPDK_CONFIG_PDU_RECORD
+/* The write of iovcnt elements starts now. The requests whose last byte it is
+ * the first to offer all get one clock, whatever the socket takes. A write that
+ * only retries reads no clock. */
+static void utcp_stamp_offered(struct spdk_sock *sock, int iovcnt) {
+    struct spdk_sock_request *req;
+    uint64_t now = 0;
+
+    TAILQ_FOREACH(req, &sock->queued_reqs, internal.link) {
+        size_t offset = req->internal.offset;
+        int i;
+
+        /* Without the elements already sent, as in spdk_sock_prep_req(). */
+        for (i = 0; i < req->iovcnt && offset >= SPDK_SOCK_REQUEST_IOV(req, i)->iov_len; i++) {
+            offset -= SPDK_SOCK_REQUEST_IOV(req, i)->iov_len;
+        }
+        iovcnt -= req->iovcnt - i;
+        if (iovcnt < 0) {
+            return;
+        }
+        if (req->internal.offered_tsc == 0) {
+            if (now == 0) {
+                now = __builtin_ia32_rdtsc();
+            }
+            req->internal.offered_tsc = now;
+        }
+    }
+}
+#endif
+
 static int _sock_flush(struct spdk_sock *sock) {
     struct spdk_utcp_sock *psock = __utcp_sock(sock);
     struct msghdr msg = {};
@@ -1316,7 +1346,9 @@ static int _sock_flush(struct spdk_sock *sock) {
     msg.msg_iovlen = iovcnt;
 
 #ifdef SPDK_CONFIG_PDU_RECORD
-    g_spdk_pdu_write_tsc = __builtin_ia32_rdtsc();
+    if (g_spdk_pdu_record != NULL) {
+        utcp_stamp_offered(sock, iovcnt);
+    }
 #endif
     rc = mux_sendmsg(psock->fd, &msg, flags);
 
@@ -1643,6 +1675,9 @@ static void utcp_sock_writev_async(struct spdk_sock *sock,
                                    struct spdk_sock_request *req) {
     int rc;
 
+#ifdef SPDK_CONFIG_PDU_RECORD
+    req->internal.offered_tsc = 0;
+#endif
     spdk_sock_request_queue(sock, req);
 
     /* If there are a sufficient number queued, just flush them out immediately.

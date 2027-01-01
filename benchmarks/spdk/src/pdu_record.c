@@ -1,6 +1,6 @@
 /* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
 /* The memory and the file of the PDU records (spdk/pdu_record.h). SB_PDUS names the file, or /dev/null to record and
- * discard. Without it nothing is recorded. The file is the eight bytes "SBPDUS", the number of records and the records.
+ * discard. Without it nothing is recorded. The file is "SBPDUS2" with its NUL, the number of records and the records.
  * Any error at the start ends the process. */
 #include "spdk/pdu_record.h"
 
@@ -42,7 +42,7 @@ int pdu_record_finish(void)
     const uint64_t count = g_spdk_pdu_record - records;
     g_spdk_pdu_record = NULL;
     FILE *out = fopen(path, "we");
-    int failed = !out || fwrite("SBPDUS\0", 8, 1, out) != 1 || fwrite(&count, sizeof count, 1, out) != 1
+    int failed = !out || fwrite("SBPDUS2", 8, 1, out) != 1 || fwrite(&count, sizeof count, 1, out) != 1
         || fwrite(records, sizeof *records, count, out) != count;
     if (out && fclose(out)) failed = 1;
     fprintf(stderr, "pdu_record: valid=%s records=%" PRIu64 " SB_PDUS=%s%s%s\n", failed ? "false" : "true", count, path,

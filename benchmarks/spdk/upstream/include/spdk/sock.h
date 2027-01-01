@@ -12,6 +12,7 @@
 
 #include "spdk/stdinc.h"
 
+#include "spdk/config.h"
 #include "spdk/queue.h"
 #include "spdk/json.h"
 #include "spdk/assert.h"
@@ -55,6 +56,11 @@ struct spdk_sock_request {
 
 		/* Indicate if the whole req or part of it is sent with zerocopy */
 		bool				is_zcopy;
+
+#ifdef SPDK_CONFIG_PDU_RECORD
+		/* TSC before the first write that offered the last byte, 0 until then (spdk/pdu_record.h) */
+		uint64_t			offered_tsc;
+#endif
 	} internal;
 
 	int				iovcnt;

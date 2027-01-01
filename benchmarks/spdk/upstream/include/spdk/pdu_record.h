@@ -10,7 +10,8 @@
  * A record of its own precedes them: type SPDK_PDU_RECORD_CONNECTION, with the client's IPv4 address in network order
  * in bytes and its port in cid. Only for a target with one reactor. launch/sniffer/spdk.hh reads them. */
 struct spdk_pdu_record {
-	uint64_t tsc;		/* received: after its last byte is read. Sent: before the write that took its last byte */
+	uint64_t tsc;		/* sent: before the first write that offered its last byte, even if the socket took none of
+				 * it. Otherwise 0, as the socket marks have the read */
 	uint32_t bytes;		/* the whole PDU */
 	uint16_t cid;		/* of its command, 0 if it has none */
 	uint16_t connection;	/* by accept order, from 0 */
@@ -26,8 +27,6 @@ struct spdk_pdu_record {
 #ifdef SPDK_CONFIG_PDU_RECORD
 /* Where the next record goes, NULL while recording is off. The application sets it. */
 extern struct spdk_pdu_record *g_spdk_pdu_record;
-/* The sock module sets it before each write to a socket, before it completes the requests the write took. */
-extern uint64_t g_spdk_pdu_write_tsc;
 #endif
 
 #endif
