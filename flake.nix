@@ -460,8 +460,9 @@
 
             launch = import ./launch { inherit pkgs evalsync layout workloads fixedNames; benchmarks = measuredPrograms; };
             launch-record = import ./launch/record {
-              inherit pkgs evalsync masstree spdk fixedStacks workloads layoutFor shiftedProgram;
+              inherit pkgs evalsync masstree h2o spdk fixedStacks workloads layoutFor shiftedProgram;
               fixedMasstree = fixedPrograms.masstree;
+              fixedH2O = fixedPrograms.h2o;
               fixedSpdk = fixedPrograms.spdk;
             } // {
               # Reads marks.bin and sniff.bin after a run, and SPDK's pdus.bin. Not in launch/record, as every

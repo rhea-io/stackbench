@@ -8,16 +8,17 @@ LAUNCHER is the cell's own (launch). Its input gains "record" in "app", one of m
   "discard": the same processes, which write to /dev/null.
 The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
 Where another thread than the server's polls the NIC (POLLERS), it stamps the receive bursts into the shared memory
-SB_SHM, and the server writes them into its marks. On gVisor and Caladan nothing stamps bursts: the marks are the
-server's calls alone.
+SB_SHM, and the server writes them into its marks. On Linux, gVisor and Caladan nothing stamps bursts: the marks are
+the server's calls alone.
 mTCP's network thread shares the server's CPU. There the server starts LOADER (linux_record.c, without a port), which
 records on a CPU of its own, before the sniffer's, when the server's thread did not have its CPU: <dir>/taken.bin.
 
-linux.py has a recorder of its own, whose "record" is null or false (off) or an object (options()): {"duration_ms":
-<int >= 1>, "delay_ms"?: <int >= 0>}, with "delay_ms" defaulting to the workload's warmup window in ms. For transition
-safety bin/stackbench-launch alone also takes the legacy object of LEGACY_KEYS.
+linux.py is Linux's other recorder, with eBPF and without the sniffer (launch-record.masstree.linux.ebpf). Its "record"
+is null or false (off) or an object (options()): {"duration_ms": <int >= 1>, "delay_ms"?: <int >= 0>}, with "delay_ms"
+defaulting to the workload's warmup window in ms. For transition safety bin/stackbench-launch alone also takes the
+legacy object of LEGACY_KEYS.
 
-Linux's raw recording files live outside the input's "dir" (which the runner collects) and are NEVER added to
+Its raw recording files live outside the input's "dir" (which the runner collects) and are NEVER added to
 "leftovers" (which legacy runners delete before starting the server): analyse.py ensures the scratch
 directory exists before spawning mtd and removes it in its finally block.
 """
@@ -194,7 +195,7 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None):
         reader_cpu, sniffer_cpu = cpus[base:used]
         server["env"].update(SB_RECORD=loader, SB_SERVER=str(cpus[0]), SB_READER=str(reader_cpu),
                              SB_OUT=output("taken.bin"))
-    # The sniffer's too. A DPDK stack's cell has them for its port, gVisor's has no module of its own.
+    # The sniffer's too. A DPDK stack's cell has them for its port, Linux's and gVisor's have no module of their own.
     cell.setdefault("modules", [[name] for name in meta["rdma_modules"]])
     # First: a runner takes the last process for the application, and the copies begin before the stack has the port.
     cell["processes"].insert(0, dict(

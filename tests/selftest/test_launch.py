@@ -133,7 +133,8 @@ class RecorderTest(Host):
         return dict(record=options, threads=1) | changes
 
     def wrapped(self, on, app, cpus=None, default_delay_ms="10000", core_fn=None):
-        """Run the native launcher on the fixture host in place of the subprocess, then check the cell as the guest."""
+        """Run the native launcher on the fixture host in place of the subprocess, then check the cell as the guest.
+        On linux it is the eBPF recorder's: PlanTest.test_sniffer_plan has the sniffer there."""
         module = self.linux if on == "linux" else self.record
         given = self.given(cpus=[1, 2, 3, 4] if cpus is None else cpus, app=app)
         paths = {} if on == "linux" else dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
@@ -625,13 +626,13 @@ class PlanTest(Host):
                 return rec_linux.launch("launcher", "loader", "split", "12345", "10000", legacy)
 
         with self.subTest(mode="silent"):
-            silent = self.run_plan("linux", delegate=run_delegate, recorder=True, options={})
+            silent = self.run_plan("linux", delegate=run_delegate, recorder="ebpf", options={})
             no_hwtstamp(silent)
-            no_hwtstamp(self.run_plan("linux", delegate=run_delegate, recorder=True, options=dict(record=False)))
+            no_hwtstamp(self.run_plan("linux", delegate=run_delegate, recorder="ebpf", options=dict(record=False)))
             self.assertEqual(silent["tasks"][-1]["stop"], dict(signal="SIGINT", timeout_s=10))
             self.assertEqual(list(scratch_root.iterdir()), [])
         with self.subTest(mode="recording"):
-            active = self.run_plan("linux", delegate=run_delegate, recorder=True,
+            active = self.run_plan("linux", delegate=run_delegate, recorder="ebpf",
                                    options=dict(record=dict(duration_ms=5000)))
             raw, = scratch_root.iterdir()
             self.assertEqual(active["tasks"][-1]["stop"], dict(signal="SIGINT", timeout_s=120))
@@ -642,13 +643,19 @@ class PlanTest(Host):
             self.assertEqual(c_cmd, "cleanup-leftovers")
             self.assertIn(str(raw), c_payload["patterns"])
             self.check_hwtstamp_recovery(active)
-        # plan.py strictly rejects legacy recorder fields and arrival_stamps.
+        # plan.py strictly rejects legacy recorder fields, the sniffer's modes and arrival_stamps.
         for bad_opts in (
+            *(dict(record=mode) for mode in ("off", "discard", "keep")),
             dict(record=dict(dir="/var/tmp/x", delay_ms=0, window_ms=500, max_requests=100, interruptions=True)),
             dict(arrival_stamps=True),
         ):
             with self.subTest(bad_opts=bad_opts), self.assertRaises(StackError):
-                self.run_plan("linux", delegate=run_delegate, recorder=True, options=bad_opts)
+                self.run_plan("linux", delegate=run_delegate, recorder="ebpf", options=bad_opts)
+
+    def test_sniffer_plan_of_h2o(self):
+        from selftest.test_launch_apps import H2OTest
+        with mock.patch.object(self, "cell", H2OTest.cell):
+            self.test_sniffer_plan()
 
     def test_spdk_sniffer_plan(self):
         """SPDK's target also writes its PDUs, and is mTCP's poller as mtd is."""
@@ -669,12 +676,12 @@ class PlanTest(Host):
         self.check_sniffer_plan(record, "ntcp", [1, 2], {})
         # frameworks/record takes the server's address from the environment. In mTCP, TAS and VPP another thread than the
         # server's polls the NIC and shares memory with it: one of its process, or the daemon's on the CPUs after it.
-        # gVisor and Caladan share none, even where iokerneld polls: they record no receive bursts.
+        # Linux, gVisor and Caladan share none, even where iokerneld polls: they record no receive bursts.
         caladan = dict(modules=str(self.caladan_modules()), datapath="iokernel")
         for on, cpus, shared in (*((on, [1], False) for on in ("demikernel", "fstack", "iip", "ix", "seastar")),
-                                 ("gvisor", [1], False), ("caladan", [1, 2, 3], False),
+                                 ("linux", [1], False), ("gvisor", [1], False), ("caladan", [1, 2, 3], False),
                                  ("mtcp", [1], True), ("tas", [1, 2, 3], True), ("vpp", [1, 2, 3], True)):
-            for fixed in (False, True):
+            for fixed in (False, True) if on != "linux" else (False,):
                 with self.subTest(on=on, fixed=fixed), mock.patch.object(self, "cell", self.cell | dict(fixed=fixed)):
                     self.check_sniffer_plan(record, on, cpus, dict(SB_ADDRESS="10.10.1.2", SB_PORT="2117"), shared,
                                             loader="loader" if on == "mtcp" else None,
@@ -686,8 +693,9 @@ class PlanTest(Host):
 
         for bad_opts in (*(dict(record=bad) for bad in (None, False, "on", dict(duration_ms=5000))),
                          dict(arrival_stamps=True)):
-            with self.subTest(bad_opts=bad_opts), self.assertRaises(StackError):
-                self.run_plan("ntcp", delegate=refuse, recorder=True, options=bad_opts)
+            for on in ("ntcp", "linux"):  # linux.py's options are not the sniffer's
+                with self.subTest(on=on, bad_opts=bad_opts), self.assertRaises(StackError):
+                    self.run_plan(on, delegate=refuse, recorder=True, options=bad_opts)
         with self.subTest(threads=2), self.assertRaisesRegex(record.RecordError, "one thread"):
             self.run_plan("ntcp", delegate=refuse, recorder=True, options=dict(threads=2, record="keep"))
 
@@ -734,7 +742,7 @@ class PlanTest(Host):
                     _, payload = self.helper_payload(cleanup)
                     payload["patterns"].append("/dev/shm" + shm)
                     cleanup["argv"][5] = json.dumps(payload)
-                if on == "gvisor":  # its cell alone has no modules of its own: the sniffer's are those of a DPDK stack
+                if on in ("linux", "gvisor"):  # no modules of their own: the sniffer's are those of a DPDK stack
                     tasks.insert(0, self.run_plan("iip", cpus=cpus)["tasks"][0])
                 # After the host's setup, before all that runs beside it.
                 setup = [task for task in tasks if task["name"].startswith("setup-")]
