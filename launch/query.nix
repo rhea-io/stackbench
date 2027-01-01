@@ -10,7 +10,10 @@ let
   makeQuery = { app, backend, fixed ? false, workload, recorder ? null, defaultDelayMs ? null }:
     let
       stackMeta = meta.stacks.${backend};
-      recordMeta = if recorder == null then null else meta.record.${backend};
+      recordMeta =
+        if recorder == null then null
+        else if recorder == "ebpf" then meta.record.${backend}.ebpf
+        else meta.record.${backend};
       # options.record is one of record_modes, not a window of time.
       sniffed = recorder != null && recordMeta.sniffer or false;
       appBinds = !(builtins.elem app [ "memcached" "knot" ]);

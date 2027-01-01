@@ -79,9 +79,10 @@ def _parse_peers(raw_peers):
     return peers
 
 
-def _sniffed(stack):
-    """Whether options.record of the recorder of <stack> is one of record_modes, not a window of time."""
-    return META["record"][stack].get("sniffer", False)
+def _sniffed(stack, recorder):
+    """Whether options.record of <stack>'s <recorder> (plan()) is one of record_modes, not a window of time."""
+    info = META["record"][stack]
+    return (info["ebpf"] if recorder == "ebpf" else info).get("sniffer", False)
 
 
 def _check_record_mode(value):
@@ -164,7 +165,7 @@ def _parse_request(cell, text, recorder=False):
 
     app_keys = set(launch.APP_SETTINGS) | set(app_obj.settings) | ({"record"} if recorder else set())
     stack_keys = set(stack_obj.settings)
-    sniffed = recorder and _sniffed(cell["stack"])
+    sniffed = recorder and _sniffed(cell["stack"], recorder)
     check_record = _check_record_mode if sniffed else _check_minimal_record
     app_opts, stack_opts = {}, {}
     for key, value in options.items():
@@ -361,7 +362,7 @@ def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, re
             argv=_helper_argv("cleanup-leftovers", dict(patterns=leftovers)),
             privileged=True,
         ))
-    if recorder and cell["stack"] == "linux" and legacy["app"].get("record") not in (None, False):
+    if recorder == "ebpf" and legacy["app"].get("record") not in (None, False):
         # The child restores early after the recording window. Keep independent rollback for SIGKILL.
         hwtstamp = dict(interface=legacy["nic"]["interface"], state=str(workdir / ".stackbench-hwtstamp-state.json"))
         launched["processes"][-1]["env"]["SB_HWTSTAMP_STATE"] = hwtstamp["state"]
@@ -402,7 +403,8 @@ def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, re
 
 
 def plan(cell, text, root=Path("/"), delegate=None, recorder=False, tools=None):
-    """Run cell configuration for a version-1 plan request and return the generic version-1 plan."""
+    """Run cell configuration for a version-1 plan request and return the generic version-1 plan.
+    <recorder>: True if <delegate> is the stack's recorder (launch/record/record.py), "ebpf" if it is linux.py."""
     legacy, app_obj, stack_obj, mac = _parse_request(cell, text, recorder=recorder)
     if delegate is None:
         launched = launch.launch(cell, json.dumps(legacy), root, privileged_daemon=True)

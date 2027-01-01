@@ -1,4 +1,4 @@
-"""masstree.linux's cell launcher with the latency recorder."""
+"""masstree.linux's cell launcher with the eBPF latency recorder (launch-record.masstree.linux.ebpf)."""
 import json
 from pathlib import Path
 import shutil
@@ -8,12 +8,12 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent))
 import record as rec
 from record import (RecordError, analyse, base_cpus, check_cpus, core, load_meta, make_scratch, options, place,
-                    recorder_cpus, require)
+                    require)
 
 
 def launch(launcher, loader, split, fill, default_delay_ms, given, meta_path=None):
     meta = load_meta(meta_path)
-    base, extra = base_cpus(meta, "linux"), recorder_cpus(meta, "linux")
+    base, extra = base_cpus(meta, "linux"), meta["record"]["linux"]["ebpf"]["recorder_cpus"]
     require(type(given) is dict, "the input must be an object")
     require(type(given.get("app")) is dict, "app must be an object")
     given = dict(given, app=given["app"].copy())
@@ -47,7 +47,7 @@ def launch(launcher, loader, split, fill, default_delay_ms, given, meta_path=Non
             SB_DELAY=str(record["delay_ms"]), SB_WINDOW=str(record["window_ms"]),
         )
         analyse(server, split, given["dir"], recording)
-        print("stackbench-launch record masstree.linux: Linux streams to disk without enforcing max_requests",
+        print("stackbench-launch record masstree.linux.ebpf: Linux streams to disk without enforcing max_requests",
               file=sys.stderr)
         Path(recording).parent.mkdir()
         return cell
@@ -72,7 +72,7 @@ def main(launcher, loader, split, fill, default_delay_ms, meta_path=None):
         print(json.dumps(launch(launcher, loader, split, fill, default_delay_ms, json.load(sys.stdin),
                                 meta_path=meta_path), indent=1))
     except (RecordError, OSError, ValueError, KeyError, TypeError) as error:
-        sys.exit(f"stackbench-launch record masstree.linux: {error!r}")
+        sys.exit(f"stackbench-launch record masstree.linux.ebpf: {error!r}")
 
 
 if __name__ == "__main__":
