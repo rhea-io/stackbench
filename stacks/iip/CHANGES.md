@@ -30,6 +30,7 @@ iip runs inside the application. A connection has at most 7 packets under way (9
 | I5 | Report acknowledged writes and allow an immediate reset | ✓ | ✓ | [ce58d20](https://github.com/rhea-io/stackbench/commit/ce58d20cb91e305fbb415546ff26bc7d6cc3701d) |
 | I6 | End a run without packet buffers with an error | ✓ | ✓ | [61fb066](https://github.com/rhea-io/stackbench/commit/61fb066aace15d38bc0e4acdd840185959a9c15f), [bc980a5](https://github.com/rhea-io/stackbench/commit/bc980a5f9f0b289cf1da65a1aa45e9ab78fa763f), [739a632](https://github.com/rhea-io/stackbench/commit/739a6327e0cf0e6d082d701ee047bb21df58790d), [894aaff](https://github.com/rhea-io/stackbench/commit/894aaffbb945b32d8055a48c16d8bf4093935979) |
 | I7 | Build with Clang as well as GCC (built, not yet run on a network card) | ✓ | ✓ | [72d9670](https://github.com/rhea-io/stackbench/commit/72d967070e89cf4a5122df1ef7bc430334240643) |
+| I8 | Require receive timestamps and IPv4 TCP RSS hashes for recording | opt-in | opt-in | |
 | **Improvements** | | | | |
 | P1 | Offer the 32 MiB receive window that SPDK asks for | | ✓ | [d062dd2](https://github.com/rhea-io/stackbench/commit/d062dd273760550ce980f6a9f67b5da048776bc2), [2198849](https://github.com/rhea-io/stackbench/commit/21988498536d52249683795d97144c076ebc9dd3) |
 
@@ -297,6 +298,10 @@ We tested the fixes in memory, with the real TCP code, a simulated network ([dfe
 - **Change:** the set with Clang no longer refuses iip. Neither the code nor a compiler flag had to change.
 - **Test:** the tests of the TCP code and of our adapters gave the same results with both compilers. In 2.25 million steps with the same packets, many of them broken, the TCP code sent the same bytes with both. With both, a small server over iip answered the kernel's TCP on a virtual network card without a wrong byte, also with 1 % of the client's packets lost, and ended with status 97 when we took its packet buffers away.
 - **Commit:** [72d9670](https://github.com/rhea-io/stackbench/commit/72d967070e89cf4a5122df1ef7bc430334240643)
+
+### I8 · Require receive timestamps and IPv4 TCP RSS hashes for recording
+
+With `ethdev_record = true`, iip requests hardware receive timestamps and RSS hashes and refuses to start if the port cannot provide both for IPv4 TCP. The mlx5 driver registers the timestamp field and flag when it sets up the receive queue.
 
 ## Improvements
 

@@ -7,6 +7,7 @@ let
     , profiling ? false
     , sanitizer ? ""
     , fixed ? false
+    , ethdev_record ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "iip: build_type must be Debug, Release or RelWithDebInfo";
@@ -32,6 +33,7 @@ let
         cflags = (if build_type == "Debug" then "-O0 -g"
         else if build_type == "Release" then "-O3" else "-O2 -g")
         + pkgs.lib.optionalString fixed " -DNETSTACKBENCH_FIXED"
+        + pkgs.lib.optionalString ethdev_record " -DSTACKBENCH_ETHDEV_RECORD"
         + pkgs.lib.optionalString profiling " -g -fno-omit-frame-pointer -fno-optimize-sibling-calls";
       in
       stdenv.mkDerivation {
