@@ -71,13 +71,22 @@ void window() {
     __atomic_store_n(&capture->deadline, trace.stop, __ATOMIC_RELAXED);
 }
 
+// Fresh mappings are zeroed. A nonzero poll publishes the burst and its frames.
+template <size_t N>
+static size_t burst_count(const Burst (&bursts)[N]) {
+    size_t n = 0;
+    while (n < N && __atomic_load_n(&bursts[n].poll, __ATOMIC_ACQUIRE))
+        ++n;
+    return n;
+}
+
 int finish(int status) {
     if (!next || status)
         return status;
     // The packet owner can keep appending. Only the published RX prefix
     // reaching stop guarantees the final clock sample is complete.
-    size_t nrx = __atomic_load_n(&capture->nrx, __ATOMIC_ACQUIRE);
-    size_t ntx = __atomic_load_n(&capture->ntx, __ATOMIC_ACQUIRE);
+    size_t nrx = burst_count(capture->rx);
+    size_t ntx = burst_count(capture->tx);
     if (nrx && capture->rx[nrx - 1].poll >= trace.stop)
         trace.last = capture->last;
     if (!trace.stop || trace.last.tsc < trace.stop)

@@ -104,7 +104,7 @@ if (MASSTREE_RECORD_ETHDEV)
 
         add_library(ethdev_record SHARED ethdev_port.cc)
         set_target_properties(ethdev_record PROPERTIES CXX_STANDARD 17 CXX_VISIBILITY_PRESET default)
-        target_compile_definitions(ethdev_record PRIVATE MASSTREE_RECORD_ETHDEV MASSTREE_RECORD_DAEMON)
+        target_compile_definitions(ethdev_record PRIVATE MASSTREE_RECORD_DAEMON)
         # SocketMuxConfig imports the stack's DPDK. The daemon needs only that part of its link interface.
         target_link_libraries(ethdev_record PRIVATE PkgConfig::DPDK ${CMAKE_DL_LIBS})
         install(TARGETS ethdev_record LIBRARY DESTINATION lib)

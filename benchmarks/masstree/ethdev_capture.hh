@@ -25,7 +25,7 @@ struct Capture {
     uint8_t key[256], key_size;
     uint64_t hz;
     Clock first, last;
-    uint64_t deadline, nrx, ntx;
+    uint64_t deadline;
     Frame frames[request_capacity * 3 / 2];
     TxFrame sent[request_capacity * 2];
     Burst rx[request_capacity * 3 / 2], tx[request_capacity * 2];

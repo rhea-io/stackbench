@@ -124,10 +124,7 @@ Capture* start_port(int port) {
     memcpy(cap->key, key, info.hash_key_size);
     cap->key_size = info.hash_key_size;
     cap->hz = rte_get_tsc_hz();
-    cap->last = {};
     cap->deadline = UINT64_MAX;
-    cap->nrx = 0;
-    cap->ntx = 0;
 
     frame_next = cap->frames;
     frame_limit = std::end(cap->frames);
@@ -223,8 +220,9 @@ static uint16_t rx_burst(void* queue, rte_mbuf** pkts, uint16_t count) {
         *dst++ = {nic, rss, m->pkt_len};
     }
     frame_next = dst;
-    *rx_next++ = {tsc, uint64_t(dst - cap->frames)};
-    __atomic_store_n(&cap->nrx, uint64_t(rx_next - cap->rx), __ATOMIC_RELEASE);
+    rx_next->end = dst - cap->frames;
+    __atomic_store_n(&rx_next->poll, tsc, __ATOMIC_RELEASE);
+    ++rx_next;
     return n;
 }
 
@@ -242,8 +240,9 @@ static uint16_t tx_burst(void* queue, rte_mbuf** pkts, uint16_t count) {
         return 0;
     uint64_t tsc = __rdtsc();
     sent_next = dst + n;
-    *tx_next++ = {tsc, uint64_t(sent_next - cap->sent)};
-    __atomic_store_n(&cap->ntx, uint64_t(tx_next - cap->tx), __ATOMIC_RELEASE);
+    tx_next->end = sent_next - cap->sent;
+    __atomic_store_n(&tx_next->poll, tsc, __ATOMIC_RELEASE);
+    ++tx_next;
     return n;
 }
 
