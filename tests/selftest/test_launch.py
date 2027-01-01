@@ -32,6 +32,9 @@ import stack_ntcp  # noqa: E402
 import stacks  # noqa: E402
 from stacks import StackError, native  # noqa: E402
 
+with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
+    import pack  # noqa: E402
+
 VARIANT = support.store("masstree")
 CELL = dict(app="masstree", stack="linux", ethtool="/ethtool", variant=VARIANT, paths={},
             workload=dict(port=2117, connections=256, logging=False))
@@ -303,8 +306,11 @@ class PlanTest(Host):
     def run_plan(self, on="linux", cell=None, delegate=None, recorder=False, tools=None, **changes):
         paths = {} if on in ("linux", "rdma") else dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
         target = dict(self.cell if cell is None else cell, stack=on, paths=paths, ethtool="/ethtool")
-        result = plan.plan(target, json.dumps(self.request(**changes)), self.root, delegate=delegate,
-                           recorder=recorder, tools=tools)
+        text = json.dumps(self.request(**changes))
+        if recorder is True:  # the sniffer's, as launch/record/default.nix has it
+            result = pack.plan(target, text, self.root, packer="packer", delegate=delegate, tools=tools)
+        else:
+            result = plan.plan(target, text, self.root, delegate=delegate, recorder=recorder, tools=tools)
         for task in result["tasks"]:
             self.assertRegex(task["name"], RHEA_NAME)
             self.assertNotIn("..", task["name"])
@@ -630,6 +636,7 @@ class PlanTest(Host):
             no_hwtstamp(silent)
             no_hwtstamp(self.run_plan("linux", delegate=run_delegate, recorder="ebpf", options=dict(record=False)))
             self.assertEqual(silent["tasks"][-1]["stop"], dict(signal="SIGINT", timeout_s=10))
+            self.assertEqual(silent["hooks"]["postprocess"], [])
             self.assertEqual(list(scratch_root.iterdir()), [])
         with self.subTest(mode="recording"):
             active = self.run_plan("linux", delegate=run_delegate, recorder="ebpf",
@@ -637,6 +644,8 @@ class PlanTest(Host):
             raw, = scratch_root.iterdir()
             self.assertEqual(active["tasks"][-1]["stop"], dict(signal="SIGINT", timeout_s=120))
             self.assertEqual(Path(active["tasks"][-1]["argv"][2]).name, "analyse.py")
+            self.assertEqual([h["name"] for h in active["hooks"]["postprocess"]],
+                             ["restore-hwtstamp", "cleanup-leftovers"])  # nothing to pack
             # Scratch dir is cleaned ONLY in postprocess, never pre-start.
             cleanup = next(h for h in active["hooks"]["postprocess"] if h["name"] == "cleanup-leftovers")
             c_cmd, c_payload = self.helper_payload(cleanup)
@@ -762,6 +771,12 @@ class PlanTest(Host):
                     cpus=recorder_cpus[-1:],
                     completion="daemon", ready=dict(kind="stdout", pattern="sniffing "), sync_agents=[],
                     stop=dict(signal="SIGTERM", timeout_s=120), privileged=True))
+                if mode == "keep":
+                    names = ["sniff.bin", "marks.bin", *(["pdus.bin"] if self.cell["app"] == "spdk" else []),
+                             *(["taken.bin"] if on == "mtcp" else [])]
+                    expected["hooks"]["postprocess"].append(dict(
+                        name="pack-recordings", argv=["packer", "pack", *(str(self.dir / name) for name in names)],
+                        privileged=True))
                 self.assertEqual(self.run_plan(on, cpus=[*cpus, *recorder_cpus], delegate=run_delegate, recorder=True,
                                                options=settings | dict(record=mode)), expected)
 
