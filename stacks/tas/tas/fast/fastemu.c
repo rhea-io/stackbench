@@ -182,7 +182,14 @@ void dataplane_loop(struct dataplane_context *ctx)
       poll_scale(ctx);
 
     was_idle = (n == 0);
+#ifdef NETSTACKBENCH_FIXED
+    /* Don't sleep while poll_rx() leaves packets in the NIC's queue: the app
+     * makes room without waking us. */
+    if (config.fp_interrupts && notify_canblock(&nbs, !was_idle, cyc) &&
+        ctx->arx_hold == 0) {
+#else
     if (config.fp_interrupts && notify_canblock(&nbs, !was_idle, cyc)) {
+#endif
       dataplane_block(ctx, ts);
       notify_canblock_reset(&nbs);
     }
@@ -262,6 +269,14 @@ static unsigned poll_rx(struct dataplane_context *ctx, uint32_t ts,
   void *fss[BATCH_SIZE];
   struct tcp_opts tcpopts[BATCH_SIZE];
   struct network_buf_handle *bhs[BATCH_SIZE];
+
+#ifdef NETSTACKBENCH_FIXED
+  /* Each packet adds at most one entry to an app rx queue, and we don't know
+   * yet to which. While one lacks room for a batch, leave all packets in the
+   * NIC's queue, neither acknowledged nor counted. */
+  if (UNLIKELY(ctx->arx_hold != 0) && --ctx->arx_hold != 0)
+    return 0;
+#endif
 
   n = BATCH_SIZE;
   if (TXBUF_SIZE - ctx->tx_num < n)
