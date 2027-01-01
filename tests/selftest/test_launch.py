@@ -16,7 +16,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
-from urllib.parse import unquote
+from urllib.parse import quote
 
 import selftest.support as support
 
@@ -647,11 +647,14 @@ class PlanTest(Host):
             import record
 
         self.check_sniffer_plan(record, "ntcp", [1, 2], {})
-        # frameworks/record takes the server's address from the environment, and these stacks have no housekeeping CPU.
-        for on in ("demikernel", "fstack", "iip", "ix", "seastar"):
+        # frameworks/record takes the server's address from the environment. In mTCP, TAS and VPP another thread than the
+        # server's polls the NIC and shares memory with it: one of its process, or the daemon's on the CPUs after it.
+        for on, cpus, shared in (*((on, [1], False) for on in ("demikernel", "fstack", "iip", "ix", "seastar")),
+                                 ("mtcp", [1], True), ("tas", [1, 2, 3], True), ("vpp", [1, 2, 3], True)):
             for fixed in (False, True):
                 with self.subTest(on=on, fixed=fixed), mock.patch.object(self, "cell", self.cell | dict(fixed=fixed)):
-                    self.check_sniffer_plan(record, on, [1], dict(SB_ADDRESS="10.10.1.2", SB_PORT="2117"))
+                    self.check_sniffer_plan(record, on, cpus, dict(SB_ADDRESS="10.10.1.2", SB_PORT="2117"), shared,
+                                            loader="loader" if on == "mtcp" else None)
 
         # Bad options are refused before the native launcher runs, by code that every sniffed stack shares.
         def refuse(legacy):
@@ -664,15 +667,17 @@ class PlanTest(Host):
         with self.subTest(threads=2), self.assertRaisesRegex(record.RecordError, "one thread"):
             self.run_plan("ntcp", delegate=refuse, recorder=True, options=dict(threads=2, record="keep"))
 
-    def check_sniffer_plan(self, record, on, cpus, address):
-        """The plans of <on>, whose server has <cpus>: the native one, and with the sniffer on the next CPU."""
+    def check_sniffer_plan(self, record, on, cpus, address, shared=False, loader=None):
+        """The plans of <on>, whose server and daemon have <cpus>: the native one, and with the sniffer on the next CPU.
+        <shared>: what polls the NIC and the server have the same SB_SHM.
+        <loader>: the server starts it with its reader on the next CPU, and the sniffer has the one after."""
         def run_delegate(legacy):
             def native_run(argv, *, input, **_):
                 return subprocess.CompletedProcess(argv, 0, json.dumps(self.output(on, **json.loads(input))))
 
             with mock.patch.object(record, "core", side_effect=lambda n: {n}), \
                     mock.patch("subprocess.run", side_effect=native_run):
-                return json.loads(record.launch("launcher", on, "sniffer", json.dumps(legacy)))
+                return json.loads(record.launch("launcher", on, "sniffer", json.dumps(legacy), loader=loader))
 
         native_plan = json.loads(json.dumps(self.run_plan(on, cpus=cpus)))
         self.assertEqual(native_plan["tasks"][-1]["cpus"], [1])
@@ -680,19 +685,35 @@ class PlanTest(Host):
             with self.subTest(options=options):
                 self.assertEqual(self.run_plan(on, cpus=cpus, delegate=run_delegate, recorder=True, options=options),
                                  native_plan)
-        sniffer_cpu = cpus[-1] + 1
-        for mode, marks, sniff in (("discard", "/dev/null", "/dev/null"),
-                                   ("keep", str(self.dir / "marks.bin"), str(self.dir / "sniff.bin"))):
+        recorder_cpus = [cpus[-1] + 1, cpus[-1] + 2] if loader else [cpus[-1] + 1]
+        for mode, marks, sniff, taken in (
+                ("discard", "/dev/null", "/dev/null", "/dev/null"),
+                ("keep", *(str(self.dir / name) for name in ("marks.bin", "sniff.bin", "taken.bin")))):
             with self.subTest(mode=mode):
                 expected = json.loads(json.dumps(native_plan))
-                server = expected["tasks"][-1]
+                tasks = expected["tasks"]
+                server = tasks[-1]
                 server["env"] |= dict(SB_MARKS=marks) | address
+                if loader:
+                    server["env"] |= dict(SB_RECORD=loader, SB_SERVER="1", SB_READER=str(recorder_cpus[0]),
+                                          SB_OUT=taken)
                 server["stop"]["timeout_s"] = 120
-                expected["tasks"].insert(-1, dict(
-                    name="nic-sniffer", argv=["sniffer", PCI, "eno1", "2117"], env=dict(SB_SNIFF=sniff), cpus=[sniffer_cpu],
+                running = [task for task in tasks if task["completion"] == "daemon"]  # the stack's daemon, the server
+                if shared:
+                    shm = f"/stackbench-{on}-{quote(str(self.dir), safe='')}"
+                    for task in running:
+                        task["env"]["SB_SHM"] = shm
+                    cleanup, = (h for h in expected["hooks"]["postprocess"] if h["name"] == "cleanup-leftovers")
+                    _, payload = self.helper_payload(cleanup)
+                    payload["patterns"].append("/dev/shm" + shm)
+                    cleanup["argv"][5] = json.dumps(payload)
+                # After the host's setup, before all that runs beside it.
+                tasks.insert(tasks.index(running[0]), dict(
+                    name="nic-sniffer", argv=["sniffer", PCI, "eno1", "2117"], env=dict(SB_SNIFF=sniff),
+                    cpus=recorder_cpus[-1:],
                     completion="daemon", ready=dict(kind="stdout", pattern="sniffing "), sync_agents=[],
                     stop=dict(signal="SIGTERM", timeout_s=120), privileged=True))
-                self.assertEqual(self.run_plan(on, cpus=[*cpus, sniffer_cpu], delegate=run_delegate, recorder=True,
+                self.assertEqual(self.run_plan(on, cpus=[*cpus, *recorder_cpus], delegate=run_delegate, recorder=True,
                                                options=dict(record=mode)), expected)
 
     def check_hwtstamp_recovery(self, active):
@@ -770,72 +791,6 @@ class PlanTest(Host):
                     self.assertRaises(OSError):
                 plan._helper_restore_hwtstamp(payload)
             self.assertEqual(state.read_text(), "[0, 0, 1]")
-
-    def test_ethdev_recorder_plan(self):
-        with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
-            import ethdev
-            from record import load_meta
-
-        daemons = ("tas", "vpp")
-        record = load_meta()["record"]
-        for on in daemons:
-            self.assertEqual(record[on]["recorder_cpus"], 0)
-        for on in ("mtcp", *daemons):
-            def run_delegate(legacy):
-                def native_run(argv, *, input, **_):
-                    self.assertEqual(argv, ["launcher"])
-                    return subprocess.CompletedProcess(argv, 0, json.dumps(self.output(on, **json.loads(input))))
-
-                with mock.patch("subprocess.run", side_effect=native_run):
-                    cell = ethdev.launch("launcher", on, "12345", "10000", legacy)
-                self.assertIn("anon_huge_pages", cell)
-                return cell
-
-            cpus = [1, 2, 3] if on in daemons else [1]
-            native_plan = self.run_plan(on, cpus=cpus)
-            self.assertEqual(native_plan["tasks"][-1]["cpus"], [1])
-            self.assertEqual(native_plan["tasks"][-1]["stop"], dict(signal="SIGINT", timeout_s=10))
-            for app in ({}, dict(record=None), dict(record=False), dict(threads=2)):
-                with self.subTest(on=on, app=app), mock.patch("subprocess.run") as native:
-                    with self.assertRaisesRegex(ethdev.RecordError, r"app\.record object"):
-                        ethdev.launch("launcher", on, "12345", "10000", self.given(app=app))
-                    native.assert_not_called()
-            for rec_opt, expected_delay in ((dict(duration_ms=5000), "10000"),
-                                            (dict(duration_ms=5000, delay_ms=0), "0")):
-                with self.subTest(on=on, record=rec_opt):
-                    active = self.run_plan(on, cpus=cpus, delegate=run_delegate, recorder=True,
-                                           options=dict(record=rec_opt))
-                    expected = json.loads(json.dumps(native_plan))
-                    expected["tasks"][-1]["env"] |= dict(
-                        SB_OUT=str(self.dir / "latency.csv"),
-                        SB_ADDRESS="10.10.1.2",
-                        SB_AFTER="12345",
-                        SB_DELAY=expected_delay,
-                        SB_WINDOW="5000",
-                    )
-                    expected["tasks"][-1]["stop"] = dict(signal="SIGINT", timeout_s=300)
-                    if on in daemons:
-                        daemon, server = [t for t in expected["tasks"] if t["completion"] == "daemon"]
-                        shm = active["tasks"][-1]["env"]["SB_SHM"]
-                        self.assertRegex(shm, r"^/[^/]+$")
-                        self.assertEqual(unquote(shm), f"/stackbench-{on}-{self.dir}")
-                        daemon["env"] |= dict(LD_PRELOAD=f"{VARIANT}/lib/libethdev_record.so",
-                                              SB_ADDRESS="10.10.1.2", SB_PORT="2117", SB_SHM=shm)
-                        server["env"]["SB_SHM"] = shm
-                        cleanup = next(h for h in expected["hooks"]["postprocess"] if h["name"] == "cleanup-leftovers")
-                        _, payload = self.helper_payload(cleanup)
-                        payload["patterns"].append("/dev/shm" + shm)
-                        cleanup["argv"][5] = json.dumps(payload)
-                    self.assertEqual(active, expected)
-            with self.subTest(on=on, threads=2), self.assertRaisesRegex(ethdev.RecordError, "one thread"):
-                self.run_plan(on, cpus=[1, 2], delegate=run_delegate, recorder=True,
-                              options=dict(threads=2, record=dict(duration_ms=5000)))
-            legacy_record = dict(dir="/var/tmp/x", delay_ms=0, window_ms=500, max_requests=100, interruptions=True)
-            with self.subTest(on=on, legacy="plan"), self.assertRaises(StackError):
-                self.run_plan(on, cpus=[1], delegate=run_delegate, recorder=True, options=dict(record=legacy_record))
-            with self.subTest(on=on, legacy="launch"), \
-                    self.assertRaisesRegex(ethdev.RecordError, "unknown fields"):
-                run_delegate(self.given(cpus=[1], app=dict(record=legacy_record)))
 
     def test_version_1_ignores_unknown_fields_and_reads_nic_prefix_and_role_peers(self):
         result = self.run_plan("mtcp", cpus=[1], extra_ignored={"k": 1},
