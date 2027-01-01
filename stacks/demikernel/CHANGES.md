@@ -244,6 +244,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 ### P1 · Let the start-up settings carry 32 MiB each way
 - **Reason:** only SPDK needs it. It gets 32 MiB each way on a connection, as on every stack that can hold them. I2's settings reach that, but two limits of the authors remain: 8,191 packet buffers, and at most 1,024 segments (1.4 MiB) kept behind a lost one.
 - **Change:** accept `body_pool_size`, and keep one segment per KiB of the receive window, at least 1,024. Without that setting and with a window of up to 1 MiB both are the authors' values.
+- **Launcher** — We added 512 buffers per connection for four open requests of 128 KiB each, too few to hold the full 32 MiB receive window we offered. Only `demikernel-fixed` with large buffers gets the new allowance. On top of the authors' 8,191 buffers, the launcher adds one per full or partial 1,450-byte segment (MSS) in each receive window and three for each of the 960 outstanding pushes A3 allows across all connections.
 - **Test:** 3,000 segments behind a lost one, with a window of 32 MiB.
 
   | | Without the change | With the change |
@@ -251,7 +252,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
   | Segments kept | 1,024 | 3,000 |
 
 - **Side effect:** each packet buffer takes 2.5 KB of huge pages.
-- **Commit:** [d35ad76](https://github.com/rhea-io/stackbench/commit/d35ad760a)
+- **Commit:** [d35ad76](https://github.com/rhea-io/stackbench/commit/d35ad760a), [9b2a27060](https://github.com/rhea-io/stackbench/commit/9b2a270609d965e5add00a29d6b8a910613f4817) (launcher fix)
 
 ## Limits
 
