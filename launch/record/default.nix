@@ -46,9 +46,14 @@ let
     "${backend}-fixed" = fixedMasstree.makeMasstree { inherit backend; latency_record = true; };
   }) queryLib.meta.record;
   benchmarks.masstree = lib.mapAttrs (backend: _: masstree.makeMasstree { inherit backend; latency_record = true; }) queryLib.meta.record // fixed;
-  layout = layoutFor benchmarks;
-  native = import ../. { inherit pkgs evalsync workloads benchmarks layout; fixedNames = lib.attrNames fixed; };
-  recorder = stack: ordinary:
+  # ebpf: with linux.py, not beside the sniffer.
+  recorders = ebpf: benchmarks:
+    let
+      layout = layoutFor benchmarks;
+      native = import ../. { inherit pkgs evalsync workloads benchmarks layout; fixedNames = lib.attrNames fixed; };
+    in
+    lib.mapAttrs (recorder { inherit ebpf layout native; }) benchmarks.masstree;
+  recorder = { ebpf, layout, native }: stack: ordinary:
     let
       inherit (ordinary) backend;
       launch = native.masstree.${stack};
@@ -56,17 +61,18 @@ let
         let
           inherit (launcher) cell;
           variant = if key == null then ordinary else shiftedProgram (layout "masstree" stack (lib.toInt key)) ordinary;
-          name = "stackbench-launch-record-masstree-${stack}" + lib.optionalString (key != null) "-layout-${key}";
+          name = "stackbench-launch-record-masstree-${stack}" + lib.optionalString ebpf "-ebpf"
+            + lib.optionalString (key != null) "-layout-${key}";
           query = queryLib.makeQuery {
             app = "masstree";
             inherit backend defaultDelayMs;
             inherit (cell) workload fixed;
-            recorder = backend;
+            recorder = if ebpf then "ebpf" else backend;
           };
           # mTCP's network thread shares the application's CPU, so its server also records who had that CPU.
           loader = lib.optionalString (backend == "mtcp") " ${recordTools}/bin/stackbench-linux-record";
           launchScript =
-            if queryLib.meta.record.${backend}.sniffer or false then ''
+            if !ebpf then assert queryLib.meta.record.${backend}.sniffer; ''
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/record.py ${launcher}/bin/stackbench-launch \
                 ${backend} ${sniffer}/bin/stackbench-nic-sniffer ${../stacks/meta.json}${loader}
@@ -87,13 +93,14 @@ let
             import plan
 
             sys.exit(plan.main(json.loads(${builtins.toJSON (builtins.toJSON cell)}), *sys.argv[1:],
-                               delegate=str(Path(__file__).with_name("stackbench-launch")), recorder=True,
+                               delegate=str(Path(__file__).with_name("stackbench-launch")),
+                               recorder=${if ebpf then "\"ebpf\"" else "True"},
                                tools=json.loads(${toolsJson})))
           '';
         in
         assert lib.assertMsg
           (lib.all (info: builtins.isInt info.recorder_cpus && info.recorder_cpus >= 0)
-            (builtins.attrValues queryLib.meta.record))
+            (builtins.attrValues queryLib.meta.record ++ [ queryLib.meta.record.linux.ebpf ]))
           "launch/record: recorder_cpus in launch/stacks/meta.json must be non-negative integers";
         assert lib.assertMsg
           (cell.app == "masstree" && cell.stack == backend && cell.fixed == (stack != backend)
@@ -115,8 +122,16 @@ let
     wrap null launch // {
       layouts = lib.genAttrs (map toString (lib.range 1 5)) (key: wrap key launch.layouts.${key});
     };
+  sniffed = recorders false benchmarks;
 in
 {
   inherit recordTools;
-  masstree = lib.mapAttrs recorder benchmarks.masstree;
+  masstree = sniffed // {
+    # Linux's finer view: mtd's own marks and the kernel's events between them.
+    linux = sniffed.linux // {
+      ebpf = (recorders true {
+        masstree.linux = masstree.makeMasstree { backend = "linux"; linux_record = true; };
+      }).linux;
+    };
+  };
 }

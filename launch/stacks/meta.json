@@ -148,7 +148,11 @@
   "record_modes": ["off", "discard", "keep"],
   "record": {
     "linux": {
-      "recorder_cpus": 1
+      "recorder_cpus": 1,
+      "sniffer": true,
+      "ebpf": {
+        "recorder_cpus": 1
+      }
     },
     "ntcp": {
       "recorder_cpus": 1,
