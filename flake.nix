@@ -219,7 +219,7 @@
                       for p in ${lib.escapeShellArgs fullRoots}; do skip[$p]=1; done
                       declare -A shifted=()
                       while read -r old new; do
-                        if [ -n "$old" ]; then shifted[$old]=$new; fi
+                        shifted[$old]=$new
                       done < ${moves}
                       while read -r package; do
                         [ -z "''${skip[$package]:-}" ] || continue

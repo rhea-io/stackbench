@@ -71,9 +71,8 @@ None. The code of VPP's TCP and of VCL is the authors', apart from the counting 
 - **Commit:** [2050edd](https://github.com/rhea-io/stackbench/commit/2050edd6f), [207cdb6](https://github.com/rhea-io/stackbench/commit/207cdb6e6759041d1ad6604c453a30834ebaa8f9)
 
 ### I6 · Keep source paths and generated API files with the debug symbols
-- VPP records `../build` as the compilation directory. In the symbols build we keep absolute paths under `/build/source/src` in the line tables so the debugger can find the sources ([76a59ba](https://github.com/rhea-io/stackbench/commit/76a59ba58ddce6ab5bfc9f8fb10f186f3b94c43f)).
+- We remove VPP's `-fdebug-prefix-map` so the line tables keep absolute paths under `/build/source/src` ([76a59ba](https://github.com/rhea-io/stackbench/commit/76a59ba58ddce6ab5bfc9f8fb10f186f3b94c43f)).
 - VPP generates some of those files during the build. We save the API's C files and headers from `CMakeFiles` in a separate `apiSources` output and link it at `source/src/build` in the source tree so the debugger sees the files we compiled ([bf48ef6](https://github.com/rhea-io/stackbench/commit/bf48ef65f81e600af9687206e2221696ddad96dc), [a94ea84](https://github.com/rhea-io/stackbench/commit/a94ea84ae9fc21767344dfb5f43d8078be340502)).
-- With Clang in Release, keeping only line tables changes the machine code, and ThinLTO uses debug paths to name the functions it promotes. We keep full debug information (`-g`) and give the C files of `vppinfra` the same source and Clang header paths as in the measured build. We link `libvppinfra.so` with DWARF 4 so `debugedit` can restore absolute paths after ThinLTO. Assembly and all other targets keep absolute paths throughout ([3e5a50e](https://github.com/rhea-io/stackbench/commit/3e5a50e487563776a5509e9623f4ec6353747bf1)).
 
 ## Improvements
 

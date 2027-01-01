@@ -161,7 +161,7 @@ We tested the fixes on one machine, not over a real network card.
 
 ### I12 · Match debug line numbers to the right cgo sources
 - **Reason** — Go gives six generated C files just two paths in the debug information. A file name and line number can then point to the wrong code.
-- **Change** — Only the debug build gives each file its own directory in the line tables. It saves the generated C sources and the bridge's Go declarations for source lookup. Its numbered layouts use the same files.
+- **Change** — Give each generated C file its own directory in the line tables. The ordinary build saves the C sources and the bridge's Go declarations for source lookup. Numbered layouts reuse those files and link from the ordinary build's Go cache.
 - **Commits** — [0e57436](https://github.com/rhea-io/stackbench/commit/0e57436a01780e1b8b63a20a0b1d8f7d2eb13e4c) (build), [1461272](https://github.com/rhea-io/stackbench/commit/1461272898f5695c33db037b2e0434369a56e780) (source lookup)
 
 ## Improvements

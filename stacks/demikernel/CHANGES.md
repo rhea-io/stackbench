@@ -222,10 +222,8 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 
 ### I7 · Build the C code with Clang as well as GCC
 - **Change** — Both versions can use Clang to build DPDK and compile its C wrapper `inlined.c` through `cc-rs`. Cargo uses Clang as the linker driver in these builds.
-- **Linker** — Selecting Clang explicitly drops Rust's default choice of LLD. The linker script for the Release twin relies on LLD's section layout. `-Z linker-features=+lld` keeps the pinned Rust toolchain's LLD and `COMPILER_PATH` lets the wrapper that records the link find it.
+- **Linker** — With both GCC and Clang, `-Z linker-features=-lld` selects GNU ld so the executable `PT_LOAD` segment's file offset equals its virtual address, as libdw in perf 6.17 expects.
 - **Runtime** — With either driver, `libdemikernel.so` needs `libgcc_s.so.1`. We put the same GCC runtime directory in its `RUNPATH` alongside DPDK's.
-- **Debug twin** — In Clang RelWithDebInfo builds, Cargo already emits Rust debug information. Adding the sections again failed on `.debug_frame`. The twin uses the measured build's `RUSTFLAGS` and keeps its own `libdemikernel.so` and DPDK.
-- **Clang flags** — Choose the twin's flags by build type. Keep `-g` for RelWithDebInfo because replacing it with `-gline-tables-only` changes the code in Masstree and DPDK. Release twins still use `-gline-tables-only`. This includes evalsync, which always builds as Release.
 - **Test** — With Clang 19.1.7 in Release, each version's measured `libdemikernel.so` and its copy with debug information had identical `.text` sections. The same held for both versions in native RelWithDebInfo builds of Masstree. These checks do not exercise the TCP faults in F1 to F6.
 - **Commits** — [fb9d63f](https://github.com/rhea-io/stackbench/commit/fb9d63ffb), [f3b9db7](https://github.com/rhea-io/stackbench/commit/f3b9db7cd)
 
@@ -236,7 +234,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 
 ### I9 · Keep the generated DPDK bindings with the debug sources
 - **Reason** — The debug information points to `bindings.rs`, which Cargo generates during the build. The source tree alone lacks that file.
-- **Change** — The debug build saves `bindings.rs` at its original relative path in a separate output, `dpdkBindings`. The ordinary debug twin and its numbered layouts share that copy.
+- **Change** — The ordinary build saves `bindings.rs` at its original relative path in the `dpdkBindings` output. Numbered layouts reuse that copy.
 - **Commit** — [c929e52](https://github.com/rhea-io/stackbench/commit/c929e52ef239005c17a258c88d27b4146ae8d5f9)
 
 ## Improvements

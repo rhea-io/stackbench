@@ -14,13 +14,6 @@ We use [h2o at b165770](upstream.json). Both builds serve static files with the 
 - **Test** — The [shutdown test](tests/controller-exit.py) checks that workers finish before the final statistics write and that the controller removes the PID file.
 - **Commits** — [79ef630](https://github.com/rhea-io/stackbench/commit/79ef630209dde6429c1aa205e165154ce6e40e78), [032f376](https://github.com/rhea-io/stackbench/commit/032f3769c3fb9fee9c2ad0f3a3759dcec294f191)
 
-### F3 · Match the code for picotls in the measured build and its debug twin
-- **Problem** — With line tables, Clang 19.1.7 keeps an extra branch in `decode_client_hello`. In Release this shifted later functions by 16 bytes in the twin used to look up source lines.
-- **Change** — In measured Clang Release builds without profiling or sanitizers, `makeH2O` adds `-gline-tables-only` to `deps/picotls/lib/picotls.c` alone on every backend. We strip the line tables after linking except on `ix` and `ix-fixed`. There we pass `-Wl,--strip-debug` at link time to preserve IX's ELF layout.
-- **Derivation paths** — The `drvPath` changes for every program except `stock` under `clang.release.benchmarks.h2o` (native) and `machines.<cpu>.clang.release.benchmarks.h2o` (`broadwell` and `skylake-avx512`). This includes `lyco` and all nine `-fixed` variants. Since `default` names `linux`, the 69 selectors cover 66 distinct derivations.
-- **Test** — In five native builds, including Linux and IX, the measured `bin/h2o` had no debug sections and its `.text` matched the twin's byte for byte.
-- **Commit** — [8bb1ec3](https://github.com/rhea-io/stackbench/commit/8bb1ec3f06c1ce4f7cb3b7ebec581e9eb7b3dc29)
-
 ## Integration
 
 ### I1 · Give each worker its own listener
