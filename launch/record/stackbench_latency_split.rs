@@ -2329,7 +2329,9 @@ impl Split<'_> {
                 continue;
             }
             if self.record.linux && self.bounded_frame[frame] {
-                if first && arrival >= self.record.count_from {
+                if arrival < self.record.count_from {
+                    self.before_count += first as u32;
+                } else if first {
                     let longest = (self.piece_start[self.handed_piece[i] as usize] - arrival) as u64;
                     self.totals.push(longest);
                     self.bounded.push(longest);
