@@ -462,6 +462,13 @@
             launch-record = import ./launch/record {
               inherit pkgs evalsync masstree fixedStacks workloads layoutFor shiftedProgram;
               fixedMasstree = fixedPrograms.masstree;
+            } // {
+              # Reads marks.bin and sniff.bin after a run. Not in launch/record, as every recording launcher
+              # copies that directory and would change with this rule.
+              reader = pkgs.runCommandCC "stackbench-latency-reader" { } ''
+                mkdir -p $out/bin
+                $CXX -std=c++20 -O2 -Wall -Wextra -Werror ${./launch/sniffer/latency.cc} -o $out/bin/stackbench-latency-split
+              '';
             };
 
             # Live test framework (NixOS guest, host tools, self-tests); xylem built
