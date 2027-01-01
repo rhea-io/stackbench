@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Minhu Wang
 #include "ethdev_record.h"
 #include <err.h>
+#include <stddef.h>
 #include <string.h>
 #ifndef ALLOW_EXPERIMENTAL_API
 #define ALLOW_EXPERIMENTAL_API // rte_eth_read_clock
@@ -54,15 +55,14 @@ extern "C" void sb_eth_clock(uint64_t* tsc, uint64_t* card) {
     }
 }
 
+// DPDK returns packet bytes directly unless the header straddles segments.
+// The packet need not meet the header type's alignment.
 template <typename Header>
-static inline Header header(const rte_mbuf* m, uint32_t offset) {
-    Header scratch, h;
-    const void* p = rte_pktmbuf_read(m, offset, sizeof(h), &scratch);
+static inline const uint8_t* header(const rte_mbuf* m, uint32_t offset, Header& scratch) {
+    const void* p = rte_pktmbuf_read(m, offset, sizeof(scratch), &scratch);
     if (!p)
         errx(1, "ethdev: truncated header at byte %u", offset);
-    // An unaligned load from the packet or split-header scratch, inlined by field.
-    memcpy(&h, p, sizeof(h));
-    return h;
+    return static_cast<const uint8_t*>(p);
 }
 
 static_assert(sizeof(sb_frame) == 2 * sizeof(uint64_t), "ethdev frame size");
@@ -87,34 +87,48 @@ static uint16_t capture(uint16_t port, rte_mbuf** pkts, uint16_t count) {
         bool stamped = kind == SB_RX && (m->ol_flags & stamp_mask);
         if (stamped)
             saw_stamp = true;
-        uint16_t type = header<rte_ether_hdr>(m, 0).ether_type;
+        rte_ether_hdr eth_scratch;
+        uint16_t type;
+        memcpy(&type, header(m, 0, eth_scratch) + offsetof(rte_ether_hdr, ether_type), sizeof(type));
         uint32_t l2 = sizeof(rte_ether_hdr);
         while (type == rte_cpu_to_be_16(RTE_ETHER_TYPE_VLAN) || type == rte_cpu_to_be_16(RTE_ETHER_TYPE_QINQ)) {
-            type = header<rte_vlan_hdr>(m, l2).eth_proto;
+            rte_vlan_hdr vlan_scratch;
+            memcpy(&type, header(m, l2, vlan_scratch) + offsetof(rte_vlan_hdr, eth_proto), sizeof(type));
             l2 += sizeof(rte_vlan_hdr);
         }
         if (type != rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4))
             continue;
-        auto ip = header<rte_ipv4_hdr>(m, l2);
-        if (ip.next_proto_id != IPPROTO_TCP)
+        rte_ipv4_hdr ip_scratch;
+        const uint8_t* ip = header(m, l2, ip_scratch);
+        if (ip[offsetof(rte_ipv4_hdr, next_proto_id)] != IPPROTO_TCP)
             continue;
-        if (ip.fragment_offset & rte_cpu_to_be_16(RTE_IPV4_HDR_MF_FLAG | RTE_IPV4_HDR_OFFSET_MASK))
+        uint16_t fragment;
+        memcpy(&fragment, ip + offsetof(rte_ipv4_hdr, fragment_offset), sizeof(fragment));
+        if (fragment & rte_cpu_to_be_16(RTE_IPV4_HDR_MF_FLAG | RTE_IPV4_HDR_OFFSET_MASK))
             errx(1, "ethdev: fragmented IPv4/TCP packet");
 
         // A segmentation offload header need not describe the full byte range.
         uint32_t available = rte_pktmbuf_pkt_len(m) - l2;
-        uint32_t total = m->ol_flags & (kind == SB_TX ? RTE_MBUF_F_TX_TCP_SEG : RTE_MBUF_F_RX_LRO)
-            ? available : rte_be_to_cpu_16(ip.total_length);
-        uint32_t ihl = rte_ipv4_hdr_len(&ip);
-        if (ip.version != 4 || ihl < sizeof(ip) || total < ihl + sizeof(rte_tcp_hdr) || total > available)
+        uint32_t total = available;
+        if (!(m->ol_flags & (kind == SB_TX ? RTE_MBUF_F_TX_TCP_SEG : RTE_MBUF_F_RX_LRO))) {
+            uint16_t ip_len;
+            memcpy(&ip_len, ip + offsetof(rte_ipv4_hdr, total_length), sizeof(ip_len));
+            total = rte_be_to_cpu_16(ip_len);
+        }
+        uint8_t version_ihl = ip[offsetof(rte_ipv4_hdr, version_ihl)];
+        uint32_t ihl = (version_ihl & RTE_IPV4_HDR_IHL_MASK) * RTE_IPV4_IHL_MULTIPLIER;
+        if ((version_ihl >> 4) != 4 || ihl < sizeof(rte_ipv4_hdr)
+            || total < ihl + sizeof(rte_tcp_hdr) || total > available)
             errx(1, "ethdev: invalid IPv4 header or length");
-        auto tcp = header<rte_tcp_hdr>(m, l2 + ihl);
-        uint32_t thl = (tcp.data_off >> 4) * 4;
-        if (thl < sizeof(tcp) || ihl + thl > total || total - ihl - thl > UINT16_MAX)
+        rte_tcp_hdr tcp_scratch;
+        const uint8_t* tcp = header(m, l2 + ihl, tcp_scratch);
+        uint32_t thl = (tcp[offsetof(rte_tcp_hdr, data_off)] >> 4) * 4;
+        if (thl < sizeof(rte_tcp_hdr) || ihl + thl > total || total - ihl - thl > UINT16_MAX)
             errx(1, "ethdev: invalid TCP header or unrepresentable payload length");
         uint16_t length = total - ihl - thl;
-        if (!length && !(tcp.tcp_flags & RTE_TCP_SYN_FLAG)) {
-            if (tcp.tcp_flags == RTE_TCP_ACK_FLAG) {
+        uint8_t flags = tcp[offsetof(rte_tcp_hdr, tcp_flags)];
+        if (!length && !(flags & RTE_TCP_SYN_FLAG)) {
+            if (flags == RTE_TCP_ACK_FLAG) {
                 if (kind == SB_TX)
                     tx_ack_index[acks] = i;
                 ++acks;
@@ -125,10 +139,17 @@ static uint16_t capture(uint16_t port, rte_mbuf** pkts, uint16_t count) {
             errx(1, "ethdev: event buffer full");
 
         uint64_t* out = sb_next + burst_words(kind, frames);
+        uint32_t peer, seq;
+        uint16_t src, dst;
+        constexpr size_t peer_offset = kind == SB_RX
+            ? offsetof(rte_ipv4_hdr, src_addr) : offsetof(rte_ipv4_hdr, dst_addr);
+        memcpy(&peer, ip + peer_offset, sizeof(peer));
+        memcpy(&seq, tcp + offsetof(rte_tcp_hdr, sent_seq), sizeof(seq));
+        memcpy(&src, tcp + offsetof(rte_tcp_hdr, src_port), sizeof(src));
+        memcpy(&dst, tcp + offsetof(rte_tcp_hdr, dst_port), sizeof(dst));
         sb_frame frame = {
-            kind == SB_RX ? ip.src_addr : ip.dst_addr, tcp.sent_seq,
-            kind == SB_RX ? tcp.src_port : tcp.dst_port, length,
-            tcp.tcp_flags, uint8_t(stamped), kind == SB_RX ? tcp.dst_port : tcp.src_port
+            peer, seq, kind == SB_RX ? src : dst, length,
+            flags, uint8_t(stamped), kind == SB_RX ? dst : src
         };
         memcpy(out, &frame, sizeof(frame));
         if (kind == SB_RX) {

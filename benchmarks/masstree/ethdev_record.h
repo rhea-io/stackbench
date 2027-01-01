@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 
-#define SB_MAGIC UINT64_C(0x5342455448440003)
+#define SB_MAGIC UINT64_C(0x5342455448440004)
 #define SB_FIRST (UINT64_C(1) << 32)
 
 enum {
@@ -41,7 +41,9 @@ int sb_record_finish(void);
 void sb_record_pass(uint64_t *first, uint64_t tsc);
 void sb_record_wait_begin(void);
 void sb_record_wait_end(int ready);
-// REQUEST deltas include the handshake. A zero reply delta means incomplete.
+// SB_REQUEST bits 24–39 hold the low 16 bits of the absolute parsed end.
+// Bits 40–55 hold the reply delta (zero means incomplete). The first end
+// in each direction includes the handshake.
 void sb_record_request(int fd, uint64_t end);
 void sb_record_reply(int fd, uint64_t buffered);
 void sb_record_window(uint64_t served);

@@ -30,7 +30,7 @@ def app(fd, kind, n=0, reply=0):
 
 
 def connect(fd, t):
-    # Each handshake contributes four request bytes and eight reply bytes to the first deltas.
+    # The handshake adds four bytes to request ends and eight to the first reply delta.
     return b"".join([
         burst(RX, t + 10, (fd, 100, 0, 400 + t // 2), first=True, flags=0x02),
         burst(TX, t + 20, (fd, 500, 0, 0), flags=0x12), mark(PASS, t + 24),
@@ -42,22 +42,31 @@ def connect(fd, t):
 
 _, join = sys.argv
 warmup = connect(A, 0) + connect(B, 100)
+# Four 19-frame requests put A at byte 65516, twenty bytes short of wrapping.
+for i in range(4):
+    t = 190 + 10 * i
+    frames = ((A, 105 + 16378 * i + offset, 862, 395 + t // 2) for offset in range(0, 16378, 862))
+    warmup += b"".join([
+        burst(RX, t, *frames, first=True), mark(PASS, t + 2),
+        app(A, READ, 16378), app(A, REQUEST, 4 + 16378 * (i + 1), 24 if i == 0 else 16),
+        app(A, WRITE, 16), burst(TX, t + 6, (A, 509 + 16 * i, 16, 0)), mark(END, t + 8),
+    ])
 active = b"".join([
-    burst(RX, 240, (A, 105, 10, 509), (B, 105, 10, 515), first=True), mark(PASS, 320),
-    app(A, READ, 10), app(A, REQUEST, 14, 24), app(A, WRITE, 16),
+    burst(RX, 240, (A, 65617, 10, 509), (B, 105, 10, 515), first=True), mark(PASS, 320),
+    app(A, READ, 10), app(A, REQUEST, 65526, 16), app(A, WRITE, 16),
     app(B, READ, 10), app(B, REQUEST, 14, 24), app(B, WRITE, 16), mark(QUIET, 480),
     # One epoll_wait spins from 720 to 960 between passes while B1 awaits TX.
-    burst(TX, 640, (A, 509, 16, 0), first=True), mark(PASS, 720),
-    burst(RX, 960, (A, 105, 10, 860), (A, 115, 20, 870), first=True), mark(PASS, 1040),
-    # Ignore the late copy of A1. A3 is buffered, so A2 and A3 flush together next batch.
-    app(A, READ, 20), app(A, REQUEST, 10, 16), mark(END, 1200),
+    burst(TX, 640, (A, 573, 16, 0), first=True), mark(PASS, 720),
+    burst(RX, 960, (A, 65617, 10, 860), (A, 65627, 20, 870), first=True), mark(PASS, 1040),
+    # Ignore the late copy of A1. A2 ends at 65536 with A3 buffered. Both flush next batch.
+    app(A, READ, 20), app(A, REQUEST, 0, 16), mark(END, 1200),
     mark(RESUME, 1280), app(A, REQUEST, 10, 16), app(A, WRITE, 32),
-    burst(TX, 1440, (A, 525, 32, 0)), mark(QUIET, 1520),
+    burst(TX, 1440, (A, 589, 32, 0)), mark(QUIET, 1520),
     burst(RX, 1640, (B, 115, 10, 1210), first=True), burst(TX, 1680, (B, 509, 16, 0)),
-    mark(PASS, 1760), app(B, READ, 10), app(B, REQUEST, 10, 16), app(B, WRITE, 16), mark(END, 1840),
+    mark(PASS, 1760), app(B, READ, 10), app(B, REQUEST, 24, 16), app(B, WRITE, 16), mark(END, 1840),
 ])
 count = (len(warmup) + len(active)) // 8
-header = pack("@16Q", 0x5342455448440003, count, len(warmup) // 8, count, 2_000_000_000,
+header = pack("@16Q", 0x5342455448440004, count, len(warmup) // 8, count, 2_000_000_000,
               1000, 1900, 200, 500, 2000, 1400, 11, 22, 33, 44, 5)
 with TemporaryDirectory() as tmp:
     trace, table = Path(tmp) / "trace", Path(tmp) / "table.csv"
@@ -78,7 +87,7 @@ assert output == (
     "mark_clocks,unlogged_rx,hot_clocks,estimated_turns,mean_pass_us,mean_estimated_own_turn_us,"
     "mean_estimated_other_turn_us,mean_unassigned_us,mean_unassigned_before_write_lower_bound_us,"
     "mean_unassigned_after_write_lower_bound_us,mean_unassigned_write_ambiguous_us,mean_awaiting_tx_quiet_us\n"
-    "unassigned,104,8,missing_tx_at_end,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,\n"
-    "summary,,,,1000,1900,5,4,1,present,4,0,0,9.000,350.000,11,22,33,44,107,856,55,440,"
+    "unassigned,376,8,missing_tx_at_end,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,\n"
+    "summary,,,,1000,1900,5,4,1,present,4,0,0,9.000,350.000,11,22,33,44,379,3032,55,440,"
     "3,3,5,3,0,0,4,4,4,2,2,1,0,9,5,20,4,0.065,0.060,0.110,0.115,0.020,0.095,0.000,0.055\n"
 ), output

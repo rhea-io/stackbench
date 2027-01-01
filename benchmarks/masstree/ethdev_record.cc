@@ -30,7 +30,7 @@ static sb_header header;
 static const char* path;
 
 struct Stream {
-    uint64_t sent, request_end, reply_end;
+    uint64_t sent, reply_end;
     uint64_t* pending;
 };
 static Stream streams[UINT16_MAX + 1];
@@ -219,9 +219,9 @@ extern "C" void sb_record_request(int fd, uint64_t end) {
     if (!sb_next)
         return;
     Stream& s = streams[checked_fd(fd)];
-    s.pending = reserve();
-    *s.pending = SB_REQUEST | (uint64_t(fd) << 8) | (delta(fd, end, s.request_end) << 24);
-    s.request_end = end;
+    uint64_t* word = reserve();
+    *word = SB_REQUEST | (uint64_t(fd) << 8) | (uint64_t(uint16_t(end)) << 24);
+    s.pending = word;
 }
 
 extern "C" void sb_record_reply(int fd, uint64_t buffered) {

@@ -30,6 +30,10 @@ struct Record {
     uint8_t kind() const { return tag; }
     uint16_t fd() const { return tag >> 8; }
     uint16_t frames() const { return tag >> 8; }
+    uint64_t request_end(uint64_t delivered) const {
+        // The 20 KiB receive buffer bounds the gap between delivered and parsed bytes.
+        return delivered - uint16_t(delivered - (tag >> 24));
+    }
     bool burst() const { return kind() == SB_RX || kind() == SB_TX; }
     bool first() const { return burst() && (tag & SB_FIRST); }
     bool timed() const { return burst() || (kind() >= SB_PASS && kind() <= SB_RESUME); }
@@ -410,7 +414,6 @@ struct Flow {
         tx_high = outbound.high;
         inbound.rewind();
         outbound.rewind();
-        request = 0;
     }
 
     void frame(const sb_frame& f, const Frame& point, bool incoming, bool inspect, Results& results) {
@@ -447,10 +450,10 @@ struct Flow {
             auto& total = e.kind() == SB_READ ? inbound.delivered : written;
             total += e.tag >> 24;
         } else if (e.kind() == SB_REQUEST) {
-            uint16_t delta = e.tag >> 24;
-            if (!delta)
+            uint64_t end = e.request_end(inbound.delivered);
+            if (end <= request || end - request > UINT16_MAX)
                 error = "ambiguous_request_end";
-            request += delta;
+            request = end;
             if (counted && !first_request)
                 first_request = request;
         }
@@ -466,7 +469,7 @@ struct Flow {
         }
         if (e.kind() != SB_REQUEST)
             return;
-        request += uint16_t(e.tag >> 24);
+        request = e.request_end(reads.end);
         uint16_t delta = e.tag >> 40;
         reply += delta;
         bool rx_issue = inbound.ambiguous(request);
