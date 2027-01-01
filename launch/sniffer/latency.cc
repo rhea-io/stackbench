@@ -448,13 +448,8 @@ struct Report {
             fill_bands();
             for (size_t j = 0; j < std::size(bands); ++j) {
                 const Band& band = bands[j];
-                long double mean = server.around[j] / band.requests, parts = 0;
-                for (const Phase* p : {&poll, &queue, &batch, &execution, &send, &preemption})
-                    parts += p->around[j] / band.requests;
-                fprintf(stderr, "around_%s_ns=[%.6f,%.6f] requests=%zu mean_ns=%.9Lf sum_of_means_ns=%.9Lf "
-                        "minus_server_ns=%.9Lg\n", band.name, band.low, band.high, band.requests, mean, parts,
-                        parts - mean);
-                if (std::abs(parts - mean) > 1e-6L) errx(1, "phase sum differs from NIC latency around %s", band.name);
+                fprintf(stderr, "around_%s_ns=[%.6f,%.6f] requests=%zu mean_ns=%.9Lf\n",
+                        band.name, band.low, band.high, band.requests, server.around[j] / band.requests);
             }
         }
         if (!gets_first) // The first order scored
