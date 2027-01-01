@@ -140,10 +140,10 @@ class RecorderTest(Host):
         paths = {} if on == "linux" else dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
 
         def native(argv, *, input, **_):
-            self.assertEqual(argv, ["launcher"])
+            self.assertEqual(argv, ["launcher"] if on == "linux" else ["launcher", "/", "privileged"])
             stdout = io.StringIO()
             with mock.patch.object(sys, "stdin", io.StringIO(input)), contextlib.redirect_stdout(stdout):
-                status = launch.main(dict(self.cell, stack=on, paths=paths), self.root)
+                status = launch.main(dict(self.cell, stack=on, paths=paths), self.root, *argv[2:])
             if not status:
                 self.native = json.loads(stdout.getvalue())
             return subprocess.CompletedProcess(argv, status, stdout.getvalue())
@@ -704,13 +704,24 @@ class PlanTest(Host):
         <shared>: what polls the NIC and the server have the same SB_SHM.
         <loader>: the server starts it with its reader on the next CPU, and the sniffer has the one after.
         <settings>: the stack's own options."""
+        paths = {} if on == "linux" else dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
+        cell = dict(self.cell, stack=on, paths=paths, ethtool="/ethtool")
+
         def run_delegate(legacy):
             def native_run(argv, *, input, **_):
-                return subprocess.CompletedProcess(argv, 0, json.dumps(self.output(on, **json.loads(input))))
+                # The launcher's program with the recorder's arguments but for the root, run by another user than root.
+                stdout = io.StringIO()
+                with mock.patch.object(sys, "stdin", io.StringIO(input)), contextlib.redirect_stdout(stdout), \
+                        mock.patch.object(os, "geteuid", return_value=1000):
+                    status = launch.main(cell, self.root, *argv[2:])
+                return subprocess.CompletedProcess(argv, status, stdout.getvalue())
 
             with mock.patch.object(record, "core", side_effect=lambda n: {n}), \
                     mock.patch("subprocess.run", side_effect=native_run):
-                return json.loads(record.launch("launcher", on, "sniffer", json.dumps(legacy), loader=loader))
+                launched = json.loads(record.launch("launcher", on, "sniffer", json.dumps(legacy), loader=loader))
+            if self.cell["app"] == "h2o":  # root starts it, and it must stay root
+                self.assertIn("user: root", (self.dir / "h2o.conf").read_text().splitlines())
+            return launched
 
         native_plan = json.loads(json.dumps(self.run_plan(on, cpus=cpus, options=settings)))
         self.assertEqual(native_plan["tasks"][-1]["cpus"], [1])
