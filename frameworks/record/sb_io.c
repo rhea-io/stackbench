@@ -1,6 +1,7 @@
 /* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
-/* Starts and finishes the recording with the adapter's worker, and marks the
- * calls an application makes into the adapter: socket-mux, or libevent-mux with
+/* Starts and finishes the recording with the adapter's worker, except on
+ * Seastar, whose library does so around its reactor, and marks the calls an
+ * application makes into the adapter: socket-mux, or libevent-mux with
  * SB_LIBEVENT_MUX. Link this object into the executable with
  * --wrap=<function> for every function wrapped below. The linker
  * redirects only undefined references, so a call between two functions of one
@@ -26,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef USE_SEASTAR
 /* The executor calls these on the worker's thread, around the application's
  * callback. EAL is up before init, and the stack can still receive during fini.
  * A failed call returns unchanged, errno included, and starts or writes nothing. */
@@ -47,6 +49,7 @@ int __wrap_stack_exec_backend_thread_fini(void)
     if (!error) sb_marks_finish();
     return error;
 }
+#endif
 
 /* Both have the adapter header's own type: a changed prototype fails to compile. */
 #define DECLARE(name) extern __typeof__(MUX(name)) REAL(name), WRAP(name)
