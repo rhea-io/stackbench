@@ -407,7 +407,8 @@ class PlanTest(Host):
             ["ip", "link", "del", "mtcp0"],
         ])
 
-    def test_caladan_ksched_lifecycle(self):
+    def caladan_modules(self):
+        """The host made ready for Caladan, without a cpuidle driver; returns the root of its modules."""
         import stack_caladan
         cpuidle = self.root / "sys/devices/system/cpu/cpuidle"
         cpuidle.mkdir(parents=True)
@@ -417,8 +418,15 @@ class PlanTest(Host):
         extra.mkdir(parents=True)
         for ko in ("fake_idle.ko", "ksched.ko"):
             (extra / ko).touch()
-        with mock.patch.object(stack_caladan.STACK, "root", self.root):
-            result = self.run_plan("caladan", cpus=[1, 2, 3], options=dict(modules=str(self.tmp / "caladan-mods")))
+        patch = mock.patch.object(stack_caladan.STACK, "root", self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return self.tmp / "caladan-mods"
+
+    def test_caladan_ksched_lifecycle(self):
+        modules = self.caladan_modules()
+        extra = modules / "lib/modules" / os.uname().release / "extra"
+        result = self.run_plan("caladan", cpus=[1, 2, 3], options=dict(modules=str(modules)))
         self.assertEqual([t["name"] for t in result["tasks"]],
                          ["setup-modules", "setup-nic", "setup-files", "ksched-device", "iokerneld", "mtd"])
         self.assertEqual(result["host"]["sysctls"],
@@ -649,12 +657,16 @@ class PlanTest(Host):
         self.check_sniffer_plan(record, "ntcp", [1, 2], {})
         # frameworks/record takes the server's address from the environment. In mTCP, TAS and VPP another thread than the
         # server's polls the NIC and shares memory with it: one of its process, or the daemon's on the CPUs after it.
+        # gVisor and Caladan share none, even where iokerneld polls: they record no receive bursts.
+        caladan = dict(modules=str(self.caladan_modules()), datapath="iokernel")
         for on, cpus, shared in (*((on, [1], False) for on in ("demikernel", "fstack", "iip", "ix", "seastar")),
+                                 ("gvisor", [1], False), ("caladan", [1, 2, 3], False),
                                  ("mtcp", [1], True), ("tas", [1, 2, 3], True), ("vpp", [1, 2, 3], True)):
             for fixed in (False, True):
                 with self.subTest(on=on, fixed=fixed), mock.patch.object(self, "cell", self.cell | dict(fixed=fixed)):
                     self.check_sniffer_plan(record, on, cpus, dict(SB_ADDRESS="10.10.1.2", SB_PORT="2117"), shared,
-                                            loader="loader" if on == "mtcp" else None)
+                                            loader="loader" if on == "mtcp" else None,
+                                            settings=caladan if on == "caladan" else {})
 
         # Bad options are refused before the native launcher runs, by code that every sniffed stack shares.
         def refuse(legacy):
@@ -667,10 +679,11 @@ class PlanTest(Host):
         with self.subTest(threads=2), self.assertRaisesRegex(record.RecordError, "one thread"):
             self.run_plan("ntcp", delegate=refuse, recorder=True, options=dict(threads=2, record="keep"))
 
-    def check_sniffer_plan(self, record, on, cpus, address, shared=False, loader=None):
+    def check_sniffer_plan(self, record, on, cpus, address, shared=False, loader=None, settings={}):
         """The plans of <on>, whose server and daemon have <cpus>: the native one, and with the sniffer on the next CPU.
         <shared>: what polls the NIC and the server have the same SB_SHM.
-        <loader>: the server starts it with its reader on the next CPU, and the sniffer has the one after."""
+        <loader>: the server starts it with its reader on the next CPU, and the sniffer has the one after.
+        <settings>: the stack's own options."""
         def run_delegate(legacy):
             def native_run(argv, *, input, **_):
                 return subprocess.CompletedProcess(argv, 0, json.dumps(self.output(on, **json.loads(input))))
@@ -679,12 +692,12 @@ class PlanTest(Host):
                     mock.patch("subprocess.run", side_effect=native_run):
                 return json.loads(record.launch("launcher", on, "sniffer", json.dumps(legacy), loader=loader))
 
-        native_plan = json.loads(json.dumps(self.run_plan(on, cpus=cpus)))
+        native_plan = json.loads(json.dumps(self.run_plan(on, cpus=cpus, options=settings)))
         self.assertEqual(native_plan["tasks"][-1]["cpus"], [1])
         for options in ({}, dict(record="off")):
             with self.subTest(options=options):
-                self.assertEqual(self.run_plan(on, cpus=cpus, delegate=run_delegate, recorder=True, options=options),
-                                 native_plan)
+                self.assertEqual(self.run_plan(on, cpus=cpus, delegate=run_delegate, recorder=True,
+                                               options=settings | options), native_plan)
         recorder_cpus = [cpus[-1] + 1, cpus[-1] + 2] if loader else [cpus[-1] + 1]
         for mode, marks, sniff, taken in (
                 ("discard", "/dev/null", "/dev/null", "/dev/null"),
@@ -707,14 +720,17 @@ class PlanTest(Host):
                     _, payload = self.helper_payload(cleanup)
                     payload["patterns"].append("/dev/shm" + shm)
                     cleanup["argv"][5] = json.dumps(payload)
+                if on == "gvisor":  # its cell alone has no modules of its own: the sniffer's are those of a DPDK stack
+                    tasks.insert(0, self.run_plan("iip", cpus=cpus)["tasks"][0])
                 # After the host's setup, before all that runs beside it.
-                tasks.insert(tasks.index(running[0]), dict(
+                setup = [task for task in tasks if task["name"].startswith("setup-")]
+                tasks.insert(len(setup), dict(
                     name="nic-sniffer", argv=["sniffer", PCI, "eno1", "2117"], env=dict(SB_SNIFF=sniff),
                     cpus=recorder_cpus[-1:],
                     completion="daemon", ready=dict(kind="stdout", pattern="sniffing "), sync_agents=[],
                     stop=dict(signal="SIGTERM", timeout_s=120), privileged=True))
                 self.assertEqual(self.run_plan(on, cpus=[*cpus, *recorder_cpus], delegate=run_delegate, recorder=True,
-                                               options=dict(record=mode)), expected)
+                                               options=settings | dict(record=mode)), expected)
 
     def check_hwtstamp_recovery(self, active):
         save = active["tasks"][0]
