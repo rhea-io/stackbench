@@ -69,7 +69,7 @@ int fake_async_close(demi_qtoken_t *token, int fd)
 {
     assert(native_allowed && !worker());
     assert(fd >= QD_FIRST && fd < QD_END && !closes[fd]);
-    assert(!sockets[fd].tx_held || sockets[fd].tx_releasable);
+    assert(!sockets[fd].tx_open);
     ++closes[fd];
     begun[fd] = true;
     if (close_error[fd]) return close_error[fd];
@@ -234,7 +234,7 @@ static void completion_drain_checks(void)
     s->kind = CONNECTION;
     ERROR(lem_read(fd, buf, 1), EAGAIN);
     assert(lem_write(fd, "x", 1) == 1);
-    demi_qtoken_t rx = s->rx_token, tx = s->tx_token;
+    demi_qtoken_t rx = s->rx_token, tx = s->tx[0].token;
     complete(tx, ECONNRESET);
     unsigned before = freed, submissions = issued;
     progress(); /* RX still pending, TX failed. */
@@ -259,17 +259,17 @@ static void completion_drain_checks(void)
         s = &sockets[fd]; s->kind = CONNECTION;
         ERROR(lem_read(fd, buf, 1), EAGAIN);
         assert(lem_write(fd, "x", 1) == 1);
-        rx = s->rx_token; tx = s->tx_token;
+        rx = s->rx_token; tx = s->tx[0].token;
         complete(rx, ECONNRESET);
         if (!later) complete(tx, EBUSY);
         before = freed; submissions = issued;
         progress();
         if (later) {
-            assert(s->tx_pending && freed == before);
+            assert(s->tx[0].pending && freed == before);
             complete(tx, EBUSY);
             progress();
         }
-        assert(!s->tx_held && !s->tx_pending && freed == before + 1);
+        assert(!s->tx_held && !s->tx_open && freed == before + 1);
         assert(ops[rx].collected == 1 && ops[tx].collected == 1);
         progress();
         ERROR(lem_write(fd, "x", 1), ECONNRESET);
@@ -362,7 +362,7 @@ static void room_checks(void)
         }
         assert(lem_write(fd, "abcdefghij", 10) == (ssize_t)taken[i]);
         assert(pushed == pushes + 1 && polled == polls);
-        complete(s->tx_token, 0);
+        complete(s->tx[0].token, 0);
         progress();
         assert(!s->tx_held);
     }
@@ -519,17 +519,19 @@ int main(int argc, char **argv)
 
     struct iovec iov[] = {{"abc", 3}, {"defghijkl", 9}};
     struct msghdr msg = {.msg_iov = iov, .msg_iovlen = 2};
+    send_room = 7; /* This one push fills the send buffer, including during retry. */
     assert(lem_sendmsg(fd, &msg, MSG_NOSIGNAL) == 7);
-    assert(s->tx_held && s->tx_pending && pushed == 1 && !(readiness(s) & EV_WRITE));
-    assert(!memcmp(s->tx.data_buf_ptr, "abcdefg", 7));
+    assert(s->tx_held && s->tx[0].pending && pushed == 1 && !(readiness(s) & EV_WRITE));
+    assert(!memcmp(s->tx[0].segment.data_buf_ptr, "abcdefg", 7));
     for (int i = 0; i < 4; ++i) ERROR(lem_write(fd, "z", 1), EAGAIN);
     assert(pushed == 1 && freed == 1);
-    complete(s->tx_token, EBUSY);
+    complete(s->tx[0].token, EBUSY);
     ERROR(lem_write(fd, "z", 1), EAGAIN);
-    assert(pushed == 2 && s->tx_held && s->tx_pending && freed == 1);
-    complete(s->tx_token, 0);
+    assert(pushed == 2 && s->tx_held && s->tx[0].pending && freed == 1);
+    complete(s->tx[0].token, 0);
     progress();
-    assert(!s->tx_held && !s->tx_pending && freed == 2 && (readiness(s) & EV_WRITE));
+    assert(!s->tx_held && !s->tx_open && freed == 2 && (readiness(s) & EV_WRITE));
+    send_room = SIZE_MAX;
 
     /* Two bases, actual evmap delivery, one-shot removal, persistent events,
      * deletion of another active callback, and retained token after event_del. */
@@ -571,7 +573,7 @@ int main(int argc, char **argv)
     assert(!bases && !base_count);
 
     assert(lem_write(fd, "x", 1) == 1);
-    complete(s->tx_token, ECONNRESET);
+    complete(s->tx[0].token, ECONNRESET);
     progress();
     int error = 0; socklen_t len = sizeof(error);
     assert(!lem_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) && error == ECONNRESET);
@@ -587,7 +589,7 @@ int main(int argc, char **argv)
     receive(buffered, "tail");
     assert(lem_recvfrom(buffered, buf, 1, MSG_PEEK, NULL, NULL) == 1);
     assert(lem_write(buffered, "x", 1) == 1);
-    complete(sockets[buffered].tx_token, ECONNRESET);
+    complete(sockets[buffered].tx[0].token, ECONNRESET);
     progress();
     assert(lem_read(buffered, buf, 2) == 2 && !memcmp(buf, "ta", 2));
     assert(lem_read(buffered, buf, sizeof(buf)) == 2 && !memcmp(buf, "il", 2));
@@ -957,7 +959,7 @@ static void io_close_checks(void)
         struct socket_state *s = &sockets[fd];
         ERROR(lem_read(fd, &buf, 1), EAGAIN);
         assert(lem_write(fd, "x", 1) == 1);
-        demi_qtoken_t rx = s->rx_token, tx = s->tx_token;
+        demi_qtoken_t rx = s->rx_token, tx = s->tx[0].token;
         receive(fd, "late");
         if (early) complete(tx, 0);
         unsigned before = freed;
@@ -989,7 +991,7 @@ static void io_close_checks(void)
     ERROR(lem_read(good, &buf, 1), EAGAIN); receive(good, "tail");
     demi_qtoken_t rx = sockets[good].rx_token;
     assert(!lem_close(blocked) && !lem_close(good));
-    complete(sockets[blocked].tx_token, 0); close_error[blocked] = EIO;
+    complete(sockets[blocked].tx[0].token, 0); close_error[blocked] = EIO;
     ERROR(settle(), EIO);
     assert(sockets[blocked].retiring && !sockets[good].kind && ops[rx].collected == 1);
     assert(freed == allocated && closes[blocked] == 1 && closes[good] == 1);
@@ -1103,7 +1105,7 @@ static void lifecycle_checks(void)
     receive(buffered, "retained");
     assert(lem_recvfrom(buffered, &buf, 1, MSG_PEEK, NULL, NULL) == 1);
     assert(lem_write(buffered, "prefix", 6) == 6);
-    complete(sockets[buffered].tx_token, EBUSY);
+    complete(sockets[buffered].tx[0].token, EBUSY);
     assert(!lem_close(buffered) && !sockets[buffered].close_started);
     close_error[fd] = ENOMEM; native_poll_error = EIO; free_error = ENOMEM;
     terminal_handoff_checks(fd);
@@ -1124,13 +1126,13 @@ static void quarantine_checks(void)
     int retry = connected();
     push_error = 0;
     assert(lem_write(retry, "x", 1) == 1);
-    complete(sockets[retry].tx_token, EBUSY);
+    complete(sockets[retry].tx[0].token, EBUSY);
     push_error = EIO;
     assert(!lem_close(submission) && !lem_close(retry) && !settle());
     push_error = 0;
     for (int i = 0; i < 3; ++i) assert(!settle());
-    assert(sockets[submission].tx_held && !sockets[submission].tx_pending && !closes[submission]);
-    assert(sockets[retry].tx_held && !sockets[retry].tx_pending && !closes[retry]);
+    assert(sockets[submission].tx_held && !sockets[submission].tx[0].pending && !closes[submission]);
+    assert(sockets[retry].tx_held && !sockets[retry].tx[0].pending && !closes[retry]);
     unsigned submissions = pushed, releases = freed;
     assert(!settle() && pushed == submissions && freed == releases);
     /* Others come and go meanwhile, and never get those qds. */
@@ -1151,7 +1153,7 @@ static void buffered_close_callback(evutil_socket_t fd, short events, void *arg)
     (void)arg;
     assert(events & EV_WRITE);
     assert(lem_write(fd, "prefix", 6) == 6);
-    deferred_tx = sockets[fd].tx_token;
+    deferred_tx = sockets[fd].tx[0].token;
     complete(deferred_tx, EBUSY);
     assert(!lem_close(fd));
     assert(sockets[fd].retiring && !sockets[fd].close_started && !closes[fd]);
@@ -1174,13 +1176,13 @@ static void deferred_close_checks(void)
     struct timeval zero = {0};
     assert(!lem_backend_dispatch(base, &zero));
     assert(ops[deferred_tx].collected == 1 && pushed == submissions + 2);
-    assert(sockets[fd].tx_held && sockets[fd].tx_pending && !closes[fd] && freed == before);
-    demi_qtoken_t retry = sockets[fd].tx_token;
-    assert(retry != deferred_tx && !memcmp(sockets[fd].tx.data_buf_ptr, "prefix", 6));
+    assert(sockets[fd].tx_held && sockets[fd].tx[0].pending && !closes[fd] && freed == before);
+    demi_qtoken_t retry = sockets[fd].tx[0].token;
+    assert(retry != deferred_tx && !memcmp(sockets[fd].tx[0].segment.data_buf_ptr, "prefix", 6));
     complete(retry, EBUSY);
     assert(!lem_backend_dispatch(base, &zero));
     assert(ops[retry].collected == 1 && pushed == submissions + 3 && !closes[fd] && freed == before);
-    retry = sockets[fd].tx_token;
+    retry = sockets[fd].tx[0].token;
     complete(retry, 0);
     close_error[fd] = ENOMEM;
     ERROR(lem_backend_dispatch(base, &zero), ENOMEM);
@@ -1297,7 +1299,7 @@ static void release_checks(void)
     int fd = connected();
     ERROR(lem_read(fd, &buf, 1), EAGAIN);
     assert(lem_write(fd, "x", 1) == 1);
-    demi_qtoken_t rx = sockets[fd].rx_token, tx = sockets[fd].tx_token;
+    demi_qtoken_t rx = sockets[fd].rx_token, tx = sockets[fd].tx[0].token;
     assert(!lem_close(fd) && !closes[fd]);
     assert(!settle() && !closes[fd] && sockets[fd].kind && admitted == admissions + 1);
     complete(tx, 0);
@@ -1393,7 +1395,7 @@ static void release_checks(void)
             receive(fd, "q");
             assert(!event_base_loop(base, EVLOOP_ONCE | EVLOOP_NONBLOCK));
             assert(sockets[fd].retiring && !closes[fd]);
-            complete(sockets[fd].tx_token, 0);
+            complete(sockets[fd].tx[0].token, 0);
             assert(!lem_backend_dispatch(base, &zero) && closes[fd] == 1);
         } else assert(!lem_close(fd)); /* Native cancels the outstanding POP. */
         event_free(ev);
@@ -1442,7 +1444,7 @@ static void round_callback(evutil_socket_t fd, short events, void *arg)
     assert(n == 3 && !memcmp(buf, "get", 3));
     ++round_reads;
     assert(lem_write(fd, "value", 5) == 5);
-    complete(sockets[fd].tx_token, 0);
+    complete(sockets[fd].tx[0].token, 0);
 }
 static void one_round(struct event_base *base, unsigned reads, unsigned errors)
 {
@@ -1474,7 +1476,7 @@ static void round_checks(void)
     for (int round = 0; round < 4; ++round) {
         for (int i = 0; i < 3; ++i) receive(fds[few[i]], "get");
         one_round(base, 3, 0);
-        for (int i = 0; i < 3; ++i) assert(sockets[fds[few[i]]].tx_pending);
+        for (int i = 0; i < 3; ++i) assert(sockets[fds[few[i]]].tx[0].pending);
         one_round(base, 0, 0); /* Collects each PUSH and arms the next POP. */
         for (int i = 0; i < 3; ++i) {
             assert(!sockets[fds[few[i]]].tx_held && sockets[fds[few[i]]].rx_pending);
@@ -1490,7 +1492,7 @@ static void round_checks(void)
     for (int i = 0; i < 600; ++i) {
         extra[i] = connected();
         assert(lem_write(extra[i], "x", 1) == 1);
-        complete(sockets[extra[i]].tx_token, 0);
+        complete(sockets[extra[i]].tx[0].token, 0);
     }
     one_round(base, 0, 0); /* Collects the PUSHes of fds, submitted first, and arms their POPs. */
     for (int i = 0; i < ROUND_CONNECTIONS; ++i) assert(sockets[fds[i]].rx_pending);
@@ -1529,7 +1531,7 @@ static void round_checks(void)
     /* Close with a pending PUSH too: the bytes go first, then the FIN. */
     rx = sockets[fds[10]].rx_token;
     assert(lem_write(fds[10], "last", 4) == 4);
-    demi_qtoken_t tx = sockets[fds[10]].tx_token;
+    demi_qtoken_t tx = sockets[fds[10]].tx[0].token;
     assert(!lem_close(fds[10]) && !closes[fds[10]]);
     one_round(base, 0, 0);
     assert(!closes[fds[10]] && ops[tx].live); /* Not completed: not closed. */
@@ -1548,14 +1550,18 @@ static void round_checks(void)
     assert(polled == polls);
     receive(fd, "get");
     assert(lem_read(fd, buf, sizeof(buf)) == 3 && !memcmp(buf, "get", 3) && polled == polls + 1);
+    send_room = 6;
     assert(lem_write(fd, "one", 3) == 3 && polled == polls + 1);
-    ERROR(lem_write(fd, "two", 3), EAGAIN);
+    assert(lem_write(fd, "two", 3) == 3 && polled == polls + 1);
+    ERROR(lem_write(fd, "end", 3), EAGAIN);
     assert(polled == polls + 2);
-    complete(sockets[fd].tx_token, 0);
-    assert(lem_write(fd, "two", 3) == 3 && polled == polls + 3);
-    complete(sockets[fd].tx_token, ECONNRESET);
+    complete(sockets[fd].tx[0].token, 0);
+    assert(lem_write(fd, "end", 3) == 3 && polled == polls + 3);
+    complete(sockets[fd].tx[0].token, 0);
+    complete(sockets[fd].tx[1].token, ECONNRESET);
     ERROR(lem_write(fd, "three", 5), ECONNRESET);
     assert(polled == polls + 4 && !sockets[fd].tx_held);
+    send_room = SIZE_MAX;
     int listener = lem_socket(AF_INET, SOCK_STREAM, 0);
     assert(!lem_listen(listener, 8));
     ERROR(lem_accept(listener, NULL, NULL), EAGAIN);

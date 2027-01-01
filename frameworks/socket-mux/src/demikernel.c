@@ -28,31 +28,26 @@
 #define EP_COUNT 64
 /* Most results one poll takes; the rest wait natively for the next one. */
 #define BATCH 256
-/* Most segments one send takes: 128 KiB at an MTU of 1500 and headers fit. */
-#define SEND_SEGMENTS 128
 struct token { demi_qtoken_t qt; int pending; };
+struct push { struct token token; demi_sgaseg_t tx; };
 struct socket_state {
     int used, connected, listener, accepted, error, terminal, eof, cloexec;
-    int closing, close_attempted, tx_uncertain, tx_accepted;
+    int closing, close_attempted;
     /* wr_shut: our SHUT_WR; shut_pending: its native call still deferred;
      * dropped: an accepted child was refused; qd_freed: native close ended;
      * reset: native failed the connection, its error pending until reported. */
     int wr_shut, shut_pending, dropped, qd_freed, reset;
-    int more; /* The open pushes behind push, in more_pushes. */
     uint64_t ep_mask;
-    struct token accept, connect, pop, push, close;
-    demi_sgaseg_t tx; /* One segment, held until its push completes. */
+    struct token accept, connect, pop, close;
+    struct push *pushes;
+    size_t tx_count, tx_capacity, tx_room;
+    int tx_single; /* No other push overlapped this one. */
+    demi_sgaseg_t tx_uncertain; /* Submission failed without a token. */
     uint32_t rx_segment; /* The first segment of rx with unread bytes, */
     size_t offset; /* and how many of its bytes were read. */
     demi_sgarray_t rx; /* What one pop brought, freed once all is read. */
 };
 static struct socket_state sockets[QLIMIT];
-/* The segments of long sends behind their first ones, which are the sockets'
- * push and tx. Native completes a push when the peer has acknowledged it. A
- * send that doesn't fit beside those of other sockets polls first, which takes
- * in the ACKs that have arrived. */
-static struct { int fd; struct token push; demi_sgaseg_t tx; } more_pushes[SEND_SEGMENTS - 1];
-static int more_count, more_done; /* Entries, and those completed since the last sweep. */
 static int refused_closes; /* Native closes of qds that adopt() refused. */
 static uint16_t closing_fds[QLIMIT - QBASE], closing_pos[QLIMIT];
 static int closing_count;
@@ -86,7 +81,7 @@ static struct socket_state *lookup(int fd)
     if (fd < QBASE || fd >= QLIMIT || !sockets[fd].used || sockets[fd].closing) { fail(EBADF); return NULL; }
     return &sockets[fd];
 }
-static int tx_open(const struct socket_state *s) { return s->tx.sgaseg_md || s->push.pending || s->more; }
+static int tx_open(const struct socket_state *s) { return s->tx_count || s->tx_uncertain.sgaseg_md; }
 /* Linux tcp_poll: a reset or failed connection is closed both ways, with ERR
  * until its error is reported; HUP needs both directions closed; after
  * SHUT_WR sends fail at once, so OUT. */
@@ -97,7 +92,7 @@ static uint32_t readiness(struct socket_state *s)
     if (s->terminal) return events | EPOLLIN | EPOLLRDHUP | EPOLLOUT;
     if (s->rx.sga_numsegs || s->eof) events |= EPOLLIN;
     if (s->eof) events |= EPOLLRDHUP | (s->wr_shut ? EPOLLHUP : 0);
-    if (s->connected && (s->wr_shut || !tx_open(s))) events |= EPOLLOUT;
+    if (s->connected && (s->wr_shut || s->tx_room || !tx_open(s))) events |= EPOLLOUT;
     return events;
 }
 static void epoll_ready_add(int ep, int fd)
@@ -211,12 +206,47 @@ static int allocate_tx(demi_sgaseg_t *tx, size_t n)
     *tx = sga.segments[0];
     return 0;
 }
-static int submit_push(struct token *push, int fd, const demi_sgaseg_t *tx)
+/* Results may arrive out of order. Index the full token on its own socket,
+ * mixing the native sequence number (high half) and slab slot (low half). */
+static struct push *push_slot(struct socket_state *s, demi_qtoken_t qt)
 {
-    demi_sgarray_t sga = one_segment(*tx);
-    int e = demi_push(&push->qt, fd, &sga);
-    if (!e) push->pending = 1;
-    return e;
+    size_t mask = s->tx_capacity - 1;
+    size_t i = ((qt * UINT64_C(11400714819323198485)) >> 32) & mask;
+    while (s->pushes[i].tx.sgaseg_md && s->pushes[i].token.qt != qt) i = (i + 1) & mask;
+    return &s->pushes[i];
+}
+static int reserve_push(struct socket_state *s)
+{
+    if (s->tx_count < s->tx_capacity / 2) return 0;
+    size_t capacity = s->tx_capacity ? 2 * s->tx_capacity : 8;
+    struct push *table = calloc(capacity, sizeof(*table));
+    if (!table) return -1;
+    struct push *old = s->pushes;
+    size_t n = s->tx_capacity;
+    s->pushes = table;
+    s->tx_capacity = capacity;
+    for (size_t i = 0; i < n; ++i)
+        if (old[i].tx.sgaseg_md) *push_slot(s, old[i].token.qt) = old[i];
+    free(old);
+    return 0;
+}
+static int submit_push(int fd, demi_sgaseg_t tx)
+{
+    struct socket_state *s = &sockets[fd];
+    demi_sgarray_t sga = one_segment(tx);
+    demi_qtoken_t qt;
+    s->tx_single = !s->tx_count;
+    int e = demi_push(&qt, fd, &sga);
+    if (e) {
+        /* The stack may already have sent it. Never retry or free it. */
+        s->tx_uncertain = tx;
+        terminal(s, e);
+        return fail(e);
+    }
+    *push_slot(s, qt) = (struct push){{qt, 1}, tx};
+    ++s->tx_count;
+    s->tx_room -= tx.data_len_bytes;
+    return 0;
 }
 static void closing_add(int fd)
 {
@@ -306,7 +336,7 @@ static int close_native(int fd)
     struct socket_state *s = &sockets[fd];
     /* TX must precede FIN (including proven-EBUSY retries), and a connect must
      * have ended. Unknown submission ownership may defer this until exit. */
-    if (s->close_attempted || s->tx_accepted || s->more || s->tx_uncertain || s->connect.pending) return 0;
+    if (s->close_attempted || tx_open(s) || s->connect.pending) return 0;
     s->close_attempted = 1;
     s->shut_pending = 0; /* Native close queues the FIN itself. */
     /* Native demi_close waits for the peer's FIN and TIME_WAIT, and all other
@@ -324,9 +354,15 @@ static int drain_closed(int fd)
     int error = 0;
     if (close_native(fd)) error = errno;
     if (free_sga(&s->rx) && !error) error = errno;
-    if (!s->push.pending && !s->tx_uncertain && free_tx(&s->tx) && !error) error = errno;
-    if (s->qd_freed && !s->rx.sga_numsegs && !s->tx.sgaseg_md && !s->connect.pending &&
-        !s->accept.pending && s->accepted < 0 && !s->pop.pending && !s->push.pending) {
+    if (!s->tx_count && s->pushes) {
+        /* A failed free leaves its completed segment in the table. */
+        if (s->terminal)
+            for (size_t i = 0; i < s->tx_capacity; ++i)
+                if (free_tx(&s->pushes[i].tx) && !error) error = errno;
+        if (!error) { free(s->pushes); s->pushes = NULL; s->tx_capacity = 0; }
+    }
+    if (s->qd_freed && !s->rx.sga_numsegs && !s->pushes && !s->connect.pending &&
+        !s->accept.pending && s->accepted < 0 && !s->pop.pending) {
         closing_del(fd);
         memset(s, 0, sizeof(*s));
         --admitted;
@@ -401,14 +437,14 @@ static int answers(struct token *t, const demi_qresult_t *qr, demi_opcode_t op)
 static int shut_native(int fd)
 {
     struct socket_state *s = &sockets[fd];
-    if (s->tx_accepted || s->more || s->tx_uncertain || s->closing || s->terminal) return 0;
+    if (tx_open(s) || s->closing || s->terminal) return 0;
     s->shut_pending = 0;
     int e = demi_shutdown(fd, SHUT_WR);
     if (e) native_failure(s, e);
     return result(e);
 }
-/* Native took other pushes of the same send although it refused this one: the
- * stream has a hole. The room asked for before the send rules it out. */
+/* Retrying a refused push after other submissions could reorder the stream.
+ * The configured send buffer credit rules out this refusal. */
 static void refused(int fd)
 {
     fprintf(stderr, "demikernel: qd %d: a push was refused despite room in the send buffer\n", fd);
@@ -434,60 +470,39 @@ static void popped(struct socket_state *s, const demi_qresult_t *qr)
         if (n == 1 && free_sga(&s->rx)) terminal(s, errno);
     }
 }
-static void pushed(int fd, const demi_qresult_t *qr)
+static int pushed(int fd, const demi_qresult_t *qr)
 {
     struct socket_state *s = &sockets[fd];
+    struct push *p = push_slot(s, qr->qr_qt);
+    if (!answers(&p->token, qr, DEMI_OPC_PUSH)) return 0;
+    --s->tx_count;
+    s->tx_room += p->tx.data_len_bytes;
     if (qr->qr_opcode == DEMI_OPC_FAILED && qr->qr_ret == EBUSY) {
-        /* Native EBUSY completion precedes admission; only this failure
-         * permits retry, also while draining a deferred graceful close. */
-        if (s->more) refused(fd);
-        int e = submit_push(&s->push, fd, &s->tx);
-        if (e) { s->tx_uncertain = 1; terminal(s, e); } /* Not safe to retry/free. */
-        return;
-    }
-    s->tx_accepted = 0;
-    if (qr->qr_opcode == DEMI_OPC_FAILED) native_failure(s, (int)qr->qr_ret);
-    if (free_tx(&s->tx)) terminal(s, errno);
-}
-/* The results come in the order of the pushes, so each search starts behind
- * the last hit. A completed entry stays until the sweep after the batch. */
-static int pushed_more(int fd, const demi_qresult_t *qr)
-{
-    static int next;
-    struct socket_state *s = &sockets[fd];
-    for (int i = 0; i < more_count; ++i) {
-        int at = (next + i) % more_count;
-        if (!answers(&more_pushes[at].push, qr, DEMI_OPC_PUSH)) continue;
-        next = at + 1;
-        ++more_done;
-        --s->more;
-        if (qr->qr_opcode == DEMI_OPC_FAILED) {
-            if (qr->qr_ret == EBUSY) refused(fd);
-            native_failure(s, (int)qr->qr_ret);
-        }
-        if (free_tx(&more_pushes[at].tx)) terminal(s, errno);
+        /* Only a lone push refused before admission may be retried, even
+         * during close. A later push might already have completed. */
+        if (!s->tx_single) refused(fd);
+        demi_sgaseg_t tx = p->tx;
+        p->tx.sgaseg_md = NULL;
+        submit_push(fd, tx);
         return 1;
     }
-    return 0;
-}
-static void sweep_more(void)
-{
-    int left = 0;
-    for (int i = 0; i < more_count; ++i)
-        if (more_pushes[i].push.pending) {
-            if (left != i) more_pushes[left] = more_pushes[i];
-            ++left;
-        }
-    more_count = left;
-    more_done = 0;
+    if (qr->qr_opcode == DEMI_OPC_FAILED) native_failure(s, (int)qr->qr_ret);
+    if (free_tx(&p->tx)) { terminal(s, errno); return 1; }
+    /* Restore the probe chain across the slot we just emptied. */
+    size_t mask = s->tx_capacity - 1;
+    for (size_t i = (p - s->pushes + 1) & mask; s->pushes[i].tx.sgaseg_md; i = (i + 1) & mask) {
+        struct push moved = s->pushes[i];
+        s->pushes[i] = (struct push){0};
+        *push_slot(s, moved.token.qt) = moved;
+    }
+    return 1;
 }
 static void deliver(const demi_qresult_t *qr)
 {
     int fd = qr->qr_qd;
     struct socket_state *s = fd >= QBASE && fd < QLIMIT ? &sockets[fd] : NULL;
     if (s && answers(&s->pop, qr, DEMI_OPC_POP)) popped(s, qr);
-    else if (s && answers(&s->push, qr, DEMI_OPC_PUSH)) pushed(fd, qr);
-    else if (s && s->more && pushed_more(fd, qr)) ;
+    else if (s && s->tx_count && pushed(fd, qr)) ;
     else if (s && answers(&s->connect, qr, DEMI_OPC_CONNECT)) {
         if (qr->qr_opcode == DEMI_OPC_FAILED) native_failure(s, (int)qr->qr_ret);
         else s->connected = 1;
@@ -529,7 +544,6 @@ static int poll_native(void)
         else deliver(&batch[i].qr);
     for (int i = 0; accepts; ++i)
         if (batch[i].qr.qr_opcode == DEMI_OPC_ACCEPT) { --accepts; deliver(&batch[i].qr); }
-    if (more_done) sweep_more();
     return e == ETIMEDOUT ? 0 : e; /* No result yet. */
 }
 int mux_sync(void)
@@ -762,17 +776,28 @@ static ssize_t io_error(struct socket_state *s, int sending)
     sync_epoll((int)(s - sockets));
     return e ? fail(e) : sending ? fail(EPIPE) : 0;
 }
-/* Pushes up to `rest` bytes of iov, from byte `skip` on, behind the first push
- * of a send. A push tells only after the next poll that native refused it, when
- * later ones may be on the wire: the caller has asked for the room, which only
- * the pushes themselves use up until then. Returns the bytes taken. */
-static size_t push_more(int fd, const struct iovec *iov, size_t skip, size_t rest, size_t mss)
+static ssize_t send_iov(int fd, const struct iovec *iov, size_t total)
 {
-    size_t done = 0;
-    while (done < rest && more_count < SEND_SEGMENTS - 1) {
-        size_t n = rest - done < mss ? rest - done : mss;
+    struct socket_state *s = &sockets[fd];
+    /* On an empty connection native room is the configured send buffer.
+     * It can rise on a partial ACK. Keep each segment charged until we
+     * collect its own completion, including across consecutive writes. */
+    if (!s->tx_room && !s->tx_count && result(demi_tcp_send_room(fd, &s->tx_room))) return -1;
+    if (!s->tx_room) {
+        /* A synchronous writer may retry without running the event loop. */
+        if (mux_sync()) return -1;
+        if (s->terminal) return io_error(s, 1);
+        if (!s->tx_room) return fail(EAGAIN);
+    }
+    if (total > s->tx_room) total = s->tx_room;
+    size_t mss;
+    if (result(demi_tcp_mss(fd, &mss))) return -1;
+    if (!mss || mss > 65535) return fail(EPROTO);
+    size_t done = 0, skip = 0;
+    while (done < total) {
+        size_t n = total - done < mss ? total - done : mss;
         demi_sgaseg_t tx;
-        if (allocate_tx(&tx, n)) break;
+        if (reserve_push(s) || allocate_tx(&tx, n)) break;
         for (size_t copied = 0; copied < n; ) {
             while (skip >= iov->iov_len) skip -= iov++->iov_len;
             size_t bytes = iov->iov_len - skip < n - copied ? iov->iov_len - skip : n - copied;
@@ -780,17 +805,11 @@ static size_t push_more(int fd, const struct iovec *iov, size_t skip, size_t res
             copied += bytes;
             skip += bytes;
         }
-        struct token push = {0};
-        int e = submit_push(&push, fd, &tx);
-        /* As for the first push, but the segments before this one were taken. */
-        if (e) { sockets[fd].tx_uncertain = 1; terminal(&sockets[fd], e); break; }
-        more_pushes[more_count].fd = fd;
-        more_pushes[more_count].push = push;
-        more_pushes[more_count++].tx = tx;
-        ++sockets[fd].more;
+        if (submit_push(fd, tx)) break;
         done += n;
     }
-    return done;
+    sync_epoll(fd);
+    return done ? (ssize_t)done : -1;
 }
 /* Up to `total` unread bytes; the segments end where the peer's frames did. */
 static size_t take_rx(struct socket_state *s, const struct iovec *iov, size_t total, int peek)
@@ -824,64 +843,13 @@ static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int 
     if (sending && s->wr_shut) return fail(EPIPE);
     if (!s->connected) return fail(s->connect.pending ? EAGAIN : ENOTCONN);
     if (!total) return 0;
-    size_t n = total;
-    if (sending) {
-        size_t rest = 0, mss = 0, room;
-        if (tx_open(s)) {
-            /* The push completes only in a poll: drive the stack once. */
-            if (mux_sync()) return -1;
-            if (s->terminal) return io_error(s, 1);
-            if (tx_open(s)) return fail(EAGAIN);
-        }
-        if (result(demi_tcp_mss(fd, &mss))) return -1;
-        if (!mss || mss > 65535) return fail(EPROTO);
-        if (n > mss) {
-            size_t segments = (n - 1) / mss;
-            if (more_count && more_count + segments > SEND_SEGMENTS - 1) {
-                if (mux_sync()) return -1;
-                if (s->terminal) return io_error(s, 1);
-            }
-        }
-        /* Only what the send buffer has room for: native refuses a push beyond
-         * it. Without room the stack runs once, as above. */
-        for (int polled = 0;; polled = 1) {
-            if (result(demi_tcp_send_room(fd, &room))) return -1;
-            if (room) break;
-            if (polled) return fail(EAGAIN);
-            if (mux_sync()) return -1;
-            if (s->terminal) return io_error(s, 1);
-        }
-        if (n > room) n = room < mss ? room : room - room % mss;
-        if (n > mss) {
-            rest = n - mss;
-            n = mss;
-        }
-        if (allocate_tx(&s->tx, n)) return -1;
-        for (size_t i = 0, done = 0; done < n; ++i) {
-            size_t bytes = iov[i].iov_len < n - done ? iov[i].iov_len : n - done;
-            if (bytes) memcpy((char *)s->tx.data_buf_ptr + done, iov[i].iov_base, bytes);
-            done += bytes;
-        }
-        int e = submit_push(&s->push, fd, &s->tx);
-        if (e) {
-            /* A submission error can occur after send: preserve ownership,
-             * mark terminal, never retry or report bytes completed. */
-            s->tx_uncertain = 1;
-            terminal(s, e);
-            return fail(e);
-        }
-        s->tx_accepted = 1;
-        if (rest) n += push_more(fd, iov, n, rest, mss);
+    if (sending) return send_iov(fd, iov, total);
+    if (arm(s, fd) < 0) return -1;
+    if (!s->rx.sga_numsegs) return s->eof ? 0 : fail(EAGAIN);
+    size_t n = take_rx(s, iov, total, flags & MSG_PEEK);
+    if (!(flags & MSG_PEEK) && s->rx_segment == s->rx.sga_numsegs) {
+        if (free_sga(&s->rx)) terminal(s, errno);
         sync_epoll(fd);
-        /* Accepted into bounded adapter buffers, not native completion. */
-    } else {
-        if (arm(s, fd) < 0) return -1;
-        if (!s->rx.sga_numsegs) return s->eof ? 0 : fail(EAGAIN);
-        n = take_rx(s, iov, n, flags & MSG_PEEK);
-        if (!(flags & MSG_PEEK) && s->rx_segment == s->rx.sga_numsegs) {
-            if (free_sga(&s->rx)) terminal(s, errno);
-            sync_epoll(fd);
-        }
     }
     return n;
 }

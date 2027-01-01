@@ -75,15 +75,15 @@ static void close_and_buffers(void)
     for (int completed = 0; completed <= 1; ++completed) {
         fd = connected();
         assert(mux_write(fd, "x", 1) == 1);
-        if (completed) finish(&sockets[fd].push, EBUSY);
+        if (completed) finish(&only_push(fd)->token, EBUSY);
         int before = frees, submissions = pushes;
         unsigned held = admitted;
         assert(!mux_close(fd) && frees == before && !close_calls[fd]);
         ERROR(mux_write(fd, "y", 1), EBADF);
-        if (!completed) finish(&sockets[fd].push, EBUSY);
+        if (!completed) finish(&only_push(fd)->token, EBUSY);
         assert(!mux_sync() && admitted == held && frees == before && pushes == submissions + 1);
-        assert(!close_calls[fd] && sockets[fd].push.pending);
-        finish(&sockets[fd].push, 0);
+        assert(!close_calls[fd] && only_push(fd)->token.pending);
+        finish(&only_push(fd)->token, 0);
         assert(!mux_sync() && admitted == held && frees == before + 1 && close_calls[fd] == 1);
         assert(!mux_sync() && admitted == held - 1);
         assert(!sockets[fd].used && !native_open[fd] && !mux_sync() && close_calls[fd] == 1);
@@ -92,18 +92,18 @@ static void close_and_buffers(void)
     char byte;
     fd = connected(); assert(mux_write(fd, "x", 1) == 1);
     ERROR(mux_read(fd, &byte, 1), EAGAIN);
-    finish(&sockets[fd].pop, ECONNRESET); finish(&sockets[fd].push, EBUSY);
+    finish(&sockets[fd].pop, ECONNRESET); finish(&only_push(fd)->token, EBUSY);
     int before = frees, submissions = pushes;
     assert(!mux_sync() && sockets[fd].terminal);
     assert(!mux_close(fd) && !close_calls[fd]);
     assert(!mux_sync() && pushes == submissions + 1 && frees == before);
-    finish(&sockets[fd].push, 0);
+    finish(&only_push(fd)->token, 0);
     assert(!mux_sync() && frees == before + 1 && close_calls[fd] == 1);
 
     /* A deferred native error surfaces once through sync, without retry/reuse. */
     fd = connected(); assert(mux_write(fd, "x", 1) == 1);
     assert(!mux_close(fd)); close_error[fd] = EIO;
-    finish(&sockets[fd].push, 0);
+    finish(&only_push(fd)->token, 0);
     ERROR(mux_sync(), EIO);
     assert(sockets[fd].closing && sockets[fd].close_attempted && close_calls[fd] == 1);
     ERROR(mux_fcntl(fd, F_GETFL), EBADF);
@@ -113,32 +113,32 @@ static void close_and_buffers(void)
     fd = connected(); assert(mux_write(fd, "x", 1) == 1);
     ERROR(mux_read(fd, &byte, 1), EAGAIN);
     assert(!mux_close(fd)); before = frees; submissions = pushes;
-    finish(&sockets[fd].push, ECONNRESET); finish(&sockets[fd].pop, 0);
+    finish(&only_push(fd)->token, ECONNRESET); finish(&sockets[fd].pop, 0);
     fake[sockets[fd].pop.qt].qr.qr_value.sga = demi_sgaalloc(2);
     assert(!mux_sync() && frees == before + 2 && pushes == submissions && close_calls[fd] == 1);
     assert(!mux_sync() && !sockets[fd].used);
 
     /* Failed free retains the SGA, not permission to send it a second time. */
     fd = connected(); assert(mux_write(fd, "x", 1) == 1);
-    finish(&sockets[fd].push, 0);
+    finish(&only_push(fd)->token, 0);
     free_error = EIO; before = frees; submissions = pushes;
     assert(!mux_close(fd) && !close_calls[fd]);
     ERROR(mux_sync(), EIO);
     ERROR(mux_sync(), EIO);
-    assert(sockets[fd].tx.sgaseg_md && !sockets[fd].push.pending && close_calls[fd] == 1);
+    assert(!only_push(fd)->token.pending && close_calls[fd] == 1);
     free_error = 0;
     assert(!mux_sync() && frees == before + 1 && pushes == submissions);
     assert(!sockets[fd].used);
 
     /* Completed TX held only by a failed free needs no deferred FIN. */
     fd = connected(); assert(mux_write(fd, "x", 1) == 1);
-    finish(&sockets[fd].push, 0); free_error = EIO;
-    assert(!mux_sync() && sockets[fd].tx.sgaseg_md && !sockets[fd].tx_accepted);
+    finish(&only_push(fd)->token, 0); free_error = EIO;
+    assert(!mux_sync() && only_push(fd)->tx.sgaseg_md && !sockets[fd].tx_count);
     close_error[fd] = EIO;
     ERROR(mux_close(fd), EIO);
     ERROR(mux_fcntl(fd, F_GETFL), EBADF);
     free_error = 0;
-    assert(!mux_sync() && !sockets[fd].tx.sgaseg_md && close_calls[fd] == 1);
+    assert(!mux_sync() && !sockets[fd].pushes && close_calls[fd] == 1);
 
     fd = connected(); ERROR(mux_read(fd, &byte, 1), EAGAIN);
     finish(&sockets[fd].pop, 0);
@@ -175,7 +175,7 @@ static void pending_connections(void)
     assert(!mux_close(fd) && !close_calls[fd]);
     finish(&sockets[fd].pop, 0);
     fake[sockets[fd].pop.qt].qr.qr_value.sga = demi_sgaalloc(1);
-    finish(&sockets[fd].push, 0); native_poll_error = EIO;
+    finish(&only_push(fd)->token, 0); native_poll_error = EIO;
     ERROR(mux_sync(), EIO);
     assert(!sockets[fd].rx.sga_numsegs && close_calls[fd] == 1); native_poll_error = 0;
     assert(!mux_sync() && !sockets[fd].used);
@@ -303,10 +303,10 @@ static void quarantine(void)
     assert(!mux_close(uncertain) && !close_calls[uncertain]);
     /* An ambiguous retry submission still owns the previously accepted TX. */
     int retry = connected(); assert(mux_write(retry, "x", 1) == 1);
-    assert(!mux_close(retry)); finish(&sockets[retry].push, EBUSY);
+    assert(!mux_close(retry)); finish(&only_push(retry)->token, EBUSY);
     push_submit_error = EBUSY;
     assert(!mux_sync()); push_submit_error = 0;
-    assert(sockets[retry].tx_accepted && sockets[retry].tx_uncertain && !close_calls[retry]);
+    assert(sockets[retry].tx_uncertain.sgaseg_md && !sockets[retry].tx_count && !close_calls[retry]);
     int submissions = pushes, before = frees;
     int independent = connected();
     assert(!mux_close(independent) && !mux_sync() && close_calls[independent] == 1);
@@ -317,9 +317,9 @@ static void quarantine(void)
     ++submissions;
     forbid_native_cleanup = 1;
     assert(!mux_demikernel_worker_fini());
-    assert(!worker && admitted == 3 && sockets[waiting].pop.pending && sockets[waiting].push.pending);
-    assert(sockets[uncertain].tx_uncertain && sockets[uncertain].tx.sgaseg_md && pushes == submissions);
-    assert(!close_calls[waiting] && sockets[waiting].tx.sgaseg_md);
+    assert(!worker && admitted == 3 && sockets[waiting].pop.pending && only_push(waiting)->token.pending);
+    assert(sockets[uncertain].tx_uncertain.sgaseg_md && pushes == submissions);
+    assert(!close_calls[waiting] && only_push(waiting)->tx.sgaseg_md);
     assert(!stack_exec_demikernel_global_fini());
     assert(atomic_load(&phase) == 3 && admitted == 3 && frees == before);
 }
@@ -364,12 +364,14 @@ static void finalization(void)
     int listening = listener();
     ERROR(mux_accept(listening, NULL, NULL), EAGAIN);
     assert(admitted == 3 && allocs == frees + 2);
+    struct push saved_push;
+    memcpy(&saved_push, only_push(fd), sizeof(saved_push));
     struct socket_state saved, saved_listener;
     memcpy(&saved, &sockets[fd], sizeof(saved));
     memcpy(&saved_listener, &sockets[listening], sizeof(saved_listener));
     /* Neither terminal hook may enter native cleanup or consume any token,
      * even with live buffers, available results and native errors queued. */
-    finish(&sockets[fd].push, 0);
+    finish(&only_push(fd)->token, 0);
     close_error[fd] = native_poll_error = free_error = EIO;
     forbid_native_cleanup = 1;
     pthread_t thread;
@@ -383,7 +385,8 @@ static void finalization(void)
     assert(!mux_demikernel_worker_fini() && !worker && worker_used);
     assert(admitted == 3 && !memcmp(&saved, &sockets[fd], sizeof(saved)));
     assert(!memcmp(&saved_listener, &sockets[listening], sizeof(saved_listener)));
-    assert(!fake[saved.push.qt].consumed && !fake[saved_listener.accept.qt].consumed);
+    assert(!memcmp(&saved_push, only_push(fd), sizeof(saved_push)));
+    assert(!fake[saved_push.token.qt].consumed && !fake[saved_listener.accept.qt].consumed);
     ERROR(mux_demikernel_worker_fini(), EPERM);
     ERROR(mux_read(fd, &byte, 1), EPERM);
     ERROR(mux_write(fd, "x", 1), EPERM);
@@ -404,6 +407,7 @@ static void finalization(void)
     ERROR(mux_init(&init), EALREADY);
     assert(!memcmp(&saved, &sockets[fd], sizeof(saved)));
     assert(!memcmp(&saved_listener, &sockets[listening], sizeof(saved_listener)));
+    assert(!memcmp(&saved_push, only_push(fd), sizeof(saved_push)));
     assert(allocs == frees + 2 && admitted == 3);
 }
 int main(int argc, char **argv)

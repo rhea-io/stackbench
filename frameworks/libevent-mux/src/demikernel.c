@@ -38,14 +38,22 @@
 #define BASE_LIMIT 64
 /* Most results one poll takes; the rest wait natively for the next one. */
 #define BATCH 256
+struct push {
+    demi_qtoken_t token;
+    demi_sgaseg_t segment;
+    bool pending;
+};
 struct socket_state {
     enum { UNUSED, SOCKET, LISTENER, CONNECTION } kind;
     int error, pending_error, accepted;
-    bool rx_pending, tx_pending, close_pending, tx_held, eof;
-    bool retiring, close_started, orphan, detached, tx_releasable, qd_freed;
+    bool rx_pending, close_pending, eof, tx_single;
+    bool retiring, close_started, orphan, detached, qd_freed;
     struct linger linger;
-    demi_qtoken_t rx_token, tx_token, close_token;
-    demi_sgaseg_t tx; /* One segment, held until its push completes. */
+    demi_qtoken_t rx_token, close_token;
+    /* The first tx_open pushes still block FIN, including any with ambiguous
+     * submission errors. The rest of tx_held only await a successful free. */
+    struct push *tx;
+    size_t tx_open, tx_held, tx_capacity, tx_credit;
     uint32_t rx_segment; /* The first segment of rx with unread bytes, */
     size_t rx_offset; /* and how many of its bytes were read. */
     demi_sgarray_t rx; /* What one pop brought, freed once all is read. */
@@ -142,16 +150,11 @@ static demi_sgarray_t one_segment(demi_sgaseg_t segment)
     sga.segments[0] = segment;
     return sga;
 }
-static int free_tx(struct socket_state *s)
+static int submit_push(int fd, struct push *p)
 {
-    demi_sgarray_t sga = one_segment(s->tx);
-    return free_sga(&sga);
-}
-static int submit_push(int fd, struct socket_state *s)
-{
-    demi_sgarray_t sga = one_segment(s->tx);
-    int rc = demi_push(&s->tx_token, fd, &sga);
-    s->tx_pending = !rc;
+    demi_sgarray_t sga = one_segment(p->segment);
+    int rc = demi_push(&p->token, fd, &sga);
+    p->pending = !rc;
     return rc;
 }
 int stack_exec_backend_init(const char *program, int argc, char **argv)
@@ -273,7 +276,7 @@ static int begin_close(int fd, struct socket_state *s)
      * PUSH retains its buffer and therefore defers close until process exit:
      * native must keep, never reuse, that qd. Native demi_close would wait for
      * the peer's FIN and TIME_WAIT, and all other sockets with it. */
-    if (!s->close_started && (!s->tx_held || s->tx_releasable)) {
+    if (!s->close_started && !s->tx_open) {
         s->close_started = true; /* One native attempt, including errors. */
         int rc = demi_async_close(&s->close_token, fd);
         if (rc) { terminal(s, rc); error = rc; }
@@ -358,34 +361,48 @@ static void received(struct socket_state *s, const demi_qresult_t *qr)
         if (n == 1 && free_sga(&s->rx)) terminal(s, errno);
     }
 }
-static void sent(int fd, struct socket_state *s, const demi_qresult_t *qr)
+static bool sent(int fd, struct socket_state *s, const demi_qresult_t *qr)
 {
-    if (qr->qr_opcode != DEMI_OPC_FAILED) s->tx_releasable = true;
-    else if (qr->qr_ret != EBUSY) {
-        terminal(s, qr->qr_ret > 0 ? (int)qr->qr_ret : EIO);
-        s->tx_releasable = true;
-    } else if (s->error && !s->retiring) {
-        /* EBUSY proved rejection; abandoning this retry releases our buffer. */
-        s->tx_releasable = true;
-    } else {
-        /* Native EBUSY completion means no admission. Retain and retry the
-         * same owned prefix, never report issuance as PUSH completion. */
-        int rc = submit_push(fd, s);
-        if (rc) terminal(s, rc); /* Submission failures are not proven no-effect. */
+    for (size_t i = 0; i < s->tx_open; ++i) {
+        struct push *p = &s->tx[i];
+        if (!answers(&p->pending, p->token, qr, DEMI_OPC_PUSH)) continue;
+        if (qr->qr_opcode == DEMI_OPC_FAILED) {
+            if (qr->qr_ret != EBUSY) terminal(s, qr->qr_ret > 0 ? (int)qr->qr_ret : EIO);
+            else if (!s->tx_single) {
+                /* A later push might already have completed. Retrying this
+                 * one could reorder the stream. */
+                fprintf(stderr, "demikernel: qd %d: a push was refused despite room in the send buffer\n", fd);
+                abort();
+            } else if (!s->error || s->retiring) {
+                /* Rejected before admission. Keep the segment and its debit. */
+                int rc = submit_push(fd, p);
+                if (rc) terminal(s, rc);
+                return true;
+            }
+        }
+        /* Completions may arrive in any order. Move only the completed
+         * segment out of the open set for release. */
+        demi_sgaseg_t done = p->segment;
+        s->tx_credit += done.data_len_bytes;
+        *p = s->tx[--s->tx_open];
+        s->tx[s->tx_open].segment = done;
+        return true;
     }
+    return false;
 }
 static void release_tx(struct socket_state *s)
 {
-    if (!s->tx_held || !s->tx_releasable) return;
-    if (free_tx(s)) terminal(s, errno);
-    else s->tx_held = s->tx_releasable = false;
+    while (s->tx_held > s->tx_open) {
+        demi_sgarray_t sga = one_segment(s->tx[s->tx_held - 1].segment);
+        if (free_sga(&sga)) { terminal(s, errno); return; }
+        --s->tx_held;
+    }
 }
 static void deliver(const demi_qresult_t *qr)
 {
     int fd = qr->qr_qd;
     struct socket_state *s = fd >= QD_FIRST && fd < QD_END ? &sockets[fd] : NULL;
     if (s && s->kind == CONNECTION && answers(&s->rx_pending, s->rx_token, qr, DEMI_OPC_POP)) received(s, qr);
-    else if (s && answers(&s->tx_pending, s->tx_token, qr, DEMI_OPC_PUSH)) sent(fd, s, qr);
     else if (s && s->kind == LISTENER && answers(&s->rx_pending, s->rx_token, qr, DEMI_OPC_ACCEPT)) {
         --reserved;
         if (qr->qr_opcode == DEMI_OPC_FAILED) terminal(s, qr->qr_ret > 0 ? (int)qr->qr_ret : EIO);
@@ -397,7 +414,7 @@ static void deliver(const demi_qresult_t *qr)
     } else if (s && answers(&s->close_pending, s->close_token, qr, DEMI_OPC_CLOSE)) {
         if (qr->qr_opcode == DEMI_OPC_FAILED) terminal(s, qr->qr_ret > 0 ? (int)qr->qr_ret : EIO);
         else s->qd_freed = true;
-    } else {
+    } else if (!s || !sent(fd, s, qr)) {
         fprintf(stderr, "demikernel: qd %d: a result nobody waits for\n", fd);
         abort();
     }
@@ -437,6 +454,7 @@ static int retire(int fd, struct socket_state *s)
     if (begin_close(fd, s)) error = errno;
     if (s->rx.sga_numsegs && free_sga(&s->rx) && !error) error = errno;
     if (s->qd_freed && s->detached && !s->rx_pending && !s->rx.sga_numsegs && !s->tx_held) {
+        free(s->tx);
         *s = (struct socket_state){0};
         --admitted;
     }
@@ -549,44 +567,49 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
         total += v->iov_len;
     }
     if (!total) return 0;
-    if (s->tx_pending && drive()) return -1;
     if (s->error) return fail(s->error);
-    if (s->tx_held) return fail(EAGAIN);
     size_t mss;
     int rc = demi_tcp_mss(fd, &mss);
     if (rc) return fail(rc);
     if (!mss || mss > 65535) return fail(EPROTO);
     if (total > mss) total = mss;
-    /* Only what the send buffer has room for: native refuses a push beyond
-     * it. Without room the stack runs once. */
-    size_t room;
+    /* Take a fresh byte budget only when empty. While pushes are outstanding,
+     * account even for submissions that native room may not reflect yet. */
     for (int driven = 0;; driven = 1) {
-        if ((rc = demi_tcp_send_room(fd, &room))) return fail(rc);
-        if (room) break;
+        if (!s->tx_open && (rc = demi_tcp_send_room(fd, &s->tx_credit))) return fail(rc);
+        if (s->tx_credit) break;
         if (driven) return fail(EAGAIN);
         if (drive()) return -1;
         if (s->error) return fail(s->error);
     }
-    if (total > room) total = room;
+    if (total > s->tx_credit) total = s->tx_credit;
+    if (s->tx_held == s->tx_capacity) {
+        size_t capacity = s->tx_capacity ? 2 * s->tx_capacity : 4;
+        struct push *tx = reallocarray(s->tx, capacity, sizeof(*tx));
+        if (!tx) return -1;
+        s->tx = tx;
+        s->tx_capacity = capacity;
+    }
     demi_sgarray_t sga = demi_sgaalloc(total);
     if (!sga.sga_numsegs) return fail(ENOMEM);
     if (sga.sga_numsegs != 1 || sga.segments[0].data_len_bytes != total) {
         (void)free_sga(&sga);
         return fail(EPROTO);
     }
-    s->tx = sga.segments[0];
-    s->tx_held = true;
+    struct push *p = &s->tx[s->tx_held++];
+    *p = (struct push){.segment = sga.segments[0]};
     size_t copied = 0;
     for (size_t i = 0; i < msg->msg_iovlen && copied < total; ++i) {
         size_t n = msg->msg_iov[i].iov_len;
         if (n > total - copied) n = total - copied;
-        if (n) memcpy((char *)s->tx.data_buf_ptr + copied, msg->msg_iov[i].iov_base, n);
+        if (n) memcpy((char *)p->segment.data_buf_ptr + copied, msg->msg_iov[i].iov_base, n);
         copied += n;
     }
-    rc = submit_push(fd, s);
+    s->tx_single = !s->tx_open;
+    ++s->tx_open;
+    rc = submit_push(fd, p);
     if (rc) { terminal(s, rc); return fail(rc); }
-    /* This is bounded adapter enqueue progress, NOT native PUSH completion.
-     * Subsequent writes/readiness stay blocked until the completion succeeds. */
+    s->tx_credit -= total;
     return total;
 }
 ssize_t lem_write(int fd, const void *buf, size_t len)
@@ -726,7 +749,7 @@ static short readiness(struct socket_state *s)
     if (s->error) return EV_READ | EV_WRITE;
     short events = 0;
     if (s->rx.sga_numsegs || s->eof || s->accepted >= 0) events |= EV_READ;
-    if (s->kind == CONNECTION && !s->tx_held) events |= EV_WRITE;
+    if (s->kind == CONNECTION && (!s->tx_open || s->tx_credit)) events |= EV_WRITE;
     return events;
 }
 static uint64_t now_ns(void)

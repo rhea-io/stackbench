@@ -52,6 +52,18 @@ static void finish(struct token *t, int error)
     assert(t->pending && !fake[t->qt].consumed);
     complete(t->qt, error);
 }
+/* These cases submit one push, which a failed free can leave in its slot. */
+static struct push *only_push(int fd)
+{
+    struct socket_state *s = &sockets[fd];
+    struct push *p = NULL;
+    for (size_t i = 0; i < s->tx_capacity; ++i) if (s->pushes[i].tx.sgaseg_md) {
+        assert(!p);
+        p = &s->pushes[i];
+    }
+    assert(p && s->tx_count == (size_t)p->token.pending);
+    return p;
+}
 /* Runs the stack once and hands over every result once, by its token. */
 int demi_wait_next_n(demi_qresult_t *qr, int most, int *count, const struct timespec *timeout)
 {
@@ -69,7 +81,7 @@ int demi_async_close(demi_qtoken_t *qt, int fd)
 {
     assert(!forbid_native_cleanup);
     assert(is_owner && fd >= QBASE && fd < QLIMIT && native_open[fd] && !close_calls[fd]);
-    assert(!sockets[fd].tx_accepted && !sockets[fd].tx_uncertain && !sockets[fd].connect.pending);
+    assert(!sockets[fd].tx_count && !sockets[fd].tx_uncertain.sgaseg_md && !sockets[fd].connect.pending);
     ++close_calls[fd];
     if (close_error[fd]) return close_error[fd];
     bound_port[fd] = 0;
@@ -86,7 +98,7 @@ int demi_shutdown(int fd, int how)
 {
     assert(!forbid_native_cleanup);
     assert(is_owner && native_open[fd] && !close_calls[fd]);
-    assert(!sockets[fd].tx_accepted && !sockets[fd].tx_uncertain);
+    assert(!sockets[fd].tx_count && !sockets[fd].tx_uncertain.sgaseg_md);
     ++shutdown_calls[fd];
     if (how == SHUT_RD || how == SHUT_RDWR) return ENOTSUP;
     if (how != SHUT_WR) return EINVAL;
@@ -282,18 +294,19 @@ int main(void)
     char a[] = "ab", b[] = "cdef";
     struct iovec tx[] = {{a, 2}, {b, 4}}, saved[2]; memcpy(saved, tx, sizeof(tx));
     assert(mux_writev(fd, tx, 2) == 3); /* actual queried MSS prefix */
-    assert(!memcmp(tx, saved, sizeof(tx)) && !memcmp(s->tx.data_buf_ptr, "abc", 3));
+    assert(!memcmp(tx, saved, sizeof(tx)) && !memcmp(only_push(fd)->tx.data_buf_ptr, "abc", 3));
     a[0] = 'X';
     ERROR(mux_write(fd, b, 1), EAGAIN);
     assert(pushes == 1);
-    demi_qtoken_t first_push = s->push.qt;
-    finish(&s->push, EBUSY);
+    demi_qtoken_t first_push = only_push(fd)->token.qt;
+    finish(&only_push(fd)->token, EBUSY);
     assert(!mux_sync());
-    assert(pushes == 2 && s->push.qt != first_push && fake[first_push].consumed);
-    assert(!memcmp(s->tx.data_buf_ptr, "abc", 3) && frees == 1);
+    struct push *retry = only_push(fd);
+    assert(pushes == 2 && retry->token.qt != first_push && fake[first_push].consumed);
+    assert(!memcmp(retry->tx.data_buf_ptr, "abc", 3) && frees == 1);
     ERROR(mux_write(fd, b, 1), EAGAIN);
-    finish(&s->push, 0); assert(!mux_sync());
-    assert(frees == 2 && !s->tx.sgaseg_md);
+    finish(&retry->token, 0); assert(!mux_sync());
+    assert(frees == 2 && !retry->tx.sgaseg_md);
     int ep = mux_epoll_create1(EPOLL_CLOEXEC); assert(ep == 0);
     struct epoll_event ev = {.events = EPOLLOUT, .data.u64 = UINT64_C(0xfedcba9876543210)};
     assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev));
@@ -319,7 +332,7 @@ int main(void)
     fake[s->pop.qt].qr.qr_value.sga = demi_sgaalloc(0);
     assert(!mux_sync() && mux_read(fd, out, 1) == 0 && frees == 3);
     assert(mux_read(fd, out, 1) == 0 && pops == 2 && frees == 3);
-    assert(mux_write(fd, "z", 1) == 1); finish(&s->push, ECONNRESET); assert(!mux_sync());
+    assert(mux_write(fd, "z", 1) == 1); finish(&only_push(fd)->token, ECONNRESET); assert(!mux_sync());
     int error = 0; socklen_t len = sizeof(error);
     assert(!mux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) && error == ECONNRESET);
     assert(!mux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) && !error);
@@ -439,6 +452,7 @@ int main(void)
     }
     /* Deliberately retained terminal TX is owned, not a retry/free candidate. */
     assert(allocs == frees + 1);
-    assert(!free_tx(&sockets[client].tx)); /* Test cleanup, never production fini. */
+    assert(!free_tx(&sockets[client].tx_uncertain)); /* Test cleanup, never production fini. */
+    free(sockets[client].pushes);
     return 0;
 }
