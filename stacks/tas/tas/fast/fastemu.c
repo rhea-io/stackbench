@@ -35,6 +35,9 @@
 
 #include "internal.h"
 #include "fastemu.h"
+#ifdef SB_RECORD
+#include <sb_rounds.h>
+#endif
 
 #define DATAPLANE_TSCS
 
@@ -101,6 +104,11 @@ int dataplane_init(void)
 int dataplane_context_init(struct dataplane_context *ctx)
 {
   char name[32];
+
+#ifdef SB_RECORD
+  /* on the fast path's own core, before the NIC starts and TAS reports ready */
+  sb_rounds_start();
+#endif
 
   /* initialize forwarding queue */
   sprintf(name, "qman_fwd_ring_%u", ctx->id);
@@ -286,6 +294,9 @@ static unsigned poll_rx(struct dataplane_context *ctx, uint32_t ts,
 
   /* receive packets */
   ret = network_poll(&ctx->net, n, bhs);
+#ifdef SB_RECORD
+  sb_rounds_append(tsc, ret);
+#endif
   if (ret <= 0) {
     STATS_ADD(ctx, rx_empty, 1);
     return 0;

@@ -9,11 +9,21 @@ let
     , compiler ? "gcc"
     , local_dev ? false
     , fixed ? false
+      # Stamp every receive burst of tas-dp (frameworks/record/sb_rounds.c).
+    , poll_record ? false
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       fixedArgs = if fixed then "-DNETSTACKBENCH_FIXED=ON" else "";
+      # These two files alone: an edit to their neighbours doesn't rebuild TAS.
+      recordArgs = pkgs.lib.optionalString poll_record " -DSB_ROUNDS_DIR=${pkgs.lib.fileset.toSource {
+        root = ../../frameworks/record;
+        fileset = pkgs.lib.fileset.unions [
+          ../../frameworks/record/sb_rounds.c
+          ../../frameworks/record/sb_rounds.h
+        ];
+      }}";
 
       selectedStdenv = libs.selectStdenv {
         inherit compiler profiling build_type sanitizer;
@@ -25,7 +35,7 @@ let
       };
 
       configureTAS = extraArgs: ''
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} -DUSEFUL_CPU=ON ${profilingArgs} ${sanitizerArgs} ${fixedArgs} ${extraArgs}
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} -DUSEFUL_CPU=ON ${profilingArgs} ${sanitizerArgs} ${fixedArgs}${recordArgs} ${extraArgs}
       '';
 
       # SIMULATED regression tests (tests/CMakeLists.txt, run with ctest):

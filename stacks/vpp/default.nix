@@ -7,6 +7,8 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
+      # Stamp the worker's receive bursts in a stream of their own (frameworks/record/sb_rounds.h).
+    , poll_record ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem compiler [ "gcc" "clang" ])
         "VPP: compiler must be gcc or clang";
@@ -83,7 +85,15 @@ let
         # Its link names no level, and Clang then optimizes with -O2; GCC takes -O3 from the compiled files.
         ++ pkgs.lib.optionals (build_type == "Release") [ "-DVPP_USE_LTO=ON" "-DCMAKE_SHARED_LINKER_FLAGS=-O3" ]
         ++ pkgs.lib.optional profiling
-          "-DCMAKE_C_FLAGS=-fno-omit-frame-pointer -fno-optimize-sibling-calls";
+          "-DCMAKE_C_FLAGS=-fno-omit-frame-pointer -fno-optimize-sibling-calls"
+        # These two files alone: an edit to their neighbours doesn't rebuild VPP.
+        ++ pkgs.lib.optional poll_record "-DSB_ROUNDS_DIR=${pkgs.lib.fileset.toSource {
+          root = ../../frameworks/record;
+          fileset = pkgs.lib.fileset.unions [
+            ../../frameworks/record/sb_rounds.c
+            ../../frameworks/record/sb_rounds.h
+          ];
+        }}";
         # The workers' useful time, printed to stderr at the end (vlib/main.c).
         env.NIX_CFLAGS_COMPILE = "-DSTACKBENCH_USEFUL_CPU -I${usefulCpu}";
         # Debug info of the debug-info types stays in the libraries.

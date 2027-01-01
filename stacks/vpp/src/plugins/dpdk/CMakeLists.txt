@@ -1,3 +1,4 @@
+# Modified for StackBench.
 # Copyright (c) 2016 Cisco and/or its affiliates.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -127,6 +128,16 @@ if(OPENSSL_FOUND)
       cryptodev/cryptodev_raw_data_path.c)
 endif()
 
+# StackBench: the recorder of receive bursts. The definition and the include path
+# are the directory's, so node.c's multiarch variants get them too; the writer
+# itself is compiled once.
+set(SB_ROUNDS_DIR "" CACHE PATH "Directory of sb_rounds.c and sb_rounds.h to stamp receive bursts (empty for none)")
+if(SB_ROUNDS_DIR)
+  add_compile_definitions(SB_RECORD)
+  include_directories(${SB_ROUNDS_DIR})
+  set(SB_ROUNDS_SOURCE ${SB_ROUNDS_DIR}/sb_rounds.c)
+endif()
+
 add_vpp_plugin(dpdk
   SOURCES
   buffer.c
@@ -140,6 +151,7 @@ add_vpp_plugin(dpdk
   device/init.c
   device/node.c
   ${DPDK_CRYPTODEV_SOURCE}
+  ${SB_ROUNDS_SOURCE}
 
   MULTIARCH_SOURCES
   buffer.c

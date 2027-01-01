@@ -1,8 +1,11 @@
-/*
+/* Modified for StackBench.
  * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
  */
 
+#ifdef SB_RECORD
+#include <sb_rounds.h> /* before vppinfra's always_inline */
+#endif
 #include <vnet/vnet.h>
 #include <vppinfra/vec.h>
 #include <vppinfra/error.h>
@@ -645,6 +648,13 @@ dpdk_lib_init (dpdk_main_t * dm)
 
   for (int i = 0; i < vec_len (dm->devices); i++)
     vnet_hw_if_update_runtime_data (vnm, dm->devices[i].hw_if_index);
+
+#ifdef SB_RECORD
+  /* The stream has one writer, the thread of the only receive queue. Start here,
+     while the workers wait at the barrier: one that took longer than
+     BARRIER_SYNC_TIMEOUT in its own init would end VPP. */
+  sb_rounds_start ();
+#endif
 
   return 0;
 }

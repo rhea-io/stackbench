@@ -1,8 +1,11 @@
-/*
+/* Modified for StackBench.
  * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
  */
 
+#ifdef SB_RECORD
+#include <sb_rounds.h> /* before vppinfra's always_inline */
+#endif
 #include <vnet/vnet.h>
 #include <vppinfra/vec.h>
 #include <vppinfra/error.h>
@@ -359,8 +362,14 @@ dpdk_device_input (vlib_main_t *vm, dpdk_main_t *dm, dpdk_device_t *xd,
     {
       u32 n_to_rx = clib_min (DPDK_RX_BURST_SZ - n_rx_packets, 32);
 
+#ifdef SB_RECORD
+      uint64_t stamp = sb_rounds_begin ();
+#endif
       n = rte_eth_rx_burst (xd->port_id, queue_id, ptd->mbufs + n_rx_packets,
 			    n_to_rx);
+#ifdef SB_RECORD
+      sb_rounds_append (stamp, n);
+#endif
       n_rx_packets += n;
 
       if (n < n_to_rx)

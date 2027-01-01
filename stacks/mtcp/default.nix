@@ -8,7 +8,8 @@ let
     { fixed ? false
     , profiling ? false
     , tracepoint ? false
-    , ethdev_record ? false
+      # Stamp the network thread's receive bursts in a stream of their own (frameworks/record/sb_rounds.h).
+    , poll_record ? false
     , sanitizer ? ""
     , build_type ? "Release"
     , compiler ? "gcc"
@@ -17,7 +18,14 @@ let
     let
       fixedArgs = if fixed then "-DNETSTACKBENCH_FIXED=ON" else "-DNETSTACKBENCH_FIXED=OFF";
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
-      recordArgs = pkgs.lib.optionalString ethdev_record " -DCMAKE_C_FLAGS=-DSB_MTCP_ETHDEV_RECORD";
+      # These two files alone: an edit to their neighbours doesn't rebuild mTCP.
+      recordArgs = pkgs.lib.optionalString poll_record " -DSB_ROUNDS_DIR=${pkgs.lib.fileset.toSource {
+        root = ../../frameworks/record;
+        fileset = pkgs.lib.fileset.unions [
+          ../../frameworks/record/sb_rounds.c
+          ../../frameworks/record/sb_rounds.h
+        ];
+      }}";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
 
       selectedStdenv = libs.selectStdenv {

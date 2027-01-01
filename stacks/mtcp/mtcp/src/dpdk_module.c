@@ -39,6 +39,10 @@
 #endif
 /* for retrieving rte version(s) */
 #include <rte_version.h>
+#ifdef SB_RECORD
+/* for stamping receive bursts */
+#include <sb_rounds.h>
+#endif
 /*----------------------------------------------------------------------------*/
 /* Essential macros */
 #define MAX_RX_QUEUE_PER_LCORE		MAX_CPUS
@@ -468,8 +472,14 @@ dpdk_recv_pkts(struct mtcp_thread_context *ctxt, int ifidx)
 	}
 
 	int portid = CONFIG.eths[ifidx].ifindex;
+#ifdef SB_RECORD
+	uint64_t stamp = sb_rounds_begin();
+#endif
 	ret = rte_eth_rx_burst((uint8_t)portid, ctxt->cpu,
 			       dpc->pkts_burst, MAX_PKT_BURST);
+#ifdef SB_RECORD
+	sb_rounds_append(stamp, ret);
+#endif
 #ifdef RX_IDLE_ENABLE
 	dpc->rx_idle = (likely(ret != 0)) ? 0 : dpc->rx_idle + 1;
 #endif

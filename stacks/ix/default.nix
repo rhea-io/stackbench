@@ -17,10 +17,13 @@ let
     let
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       fixedArgs = if fixed then "-DNETSTACKBENCH_FIXED=ON" else "-DNETSTACKBENCH_FIXED=OFF";
-      # The header alone: an edit to its neighbours doesn't rebuild IX.
+      # The headers of sb_marks.c alone: an edit to their other neighbours doesn't rebuild IX.
       recordFlags = "-DSB_RECORD -I${pkgs.lib.fileset.toSource {
         root = ../../frameworks/record;
-        fileset = ../../frameworks/record/sb_marks.h;
+        fileset = pkgs.lib.fileset.unions [
+          ../../frameworks/record/sb_marks.h
+          ../../frameworks/record/sb_rounds.h
+        ];
       }}";
       recordArgs = pkgs.lib.optionalString poll_record " -DCMAKE_C_FLAGS='${recordFlags}'";
       # What the install check's program needs beside IX.

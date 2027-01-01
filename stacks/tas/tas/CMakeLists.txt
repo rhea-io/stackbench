@@ -42,6 +42,12 @@ target_compile_definitions(tas-dp PRIVATE
 )
 endif()
 
+if (SB_ROUNDS_DIR)
+target_sources(tas-dp PRIVATE "${SB_ROUNDS_DIR}/sb_rounds.c")
+target_include_directories(tas-dp PRIVATE "${SB_ROUNDS_DIR}")
+target_compile_definitions(tas-dp PRIVATE SB_RECORD)
+endif()
+
 target_include_directories(tas-dp PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/include

@@ -60,6 +60,13 @@ if (NETSTACKBENCH_FIXED)
     target_compile_definitions(mtcp PRIVATE NETSTACKBENCH_FIXED)
 endif()
 
+# The network thread's own stream of receive bursts.
+if (SB_ROUNDS_DIR)
+    target_sources(mtcp PRIVATE "${SB_ROUNDS_DIR}/sb_rounds.c")
+    target_include_directories(mtcp PRIVATE "${SB_ROUNDS_DIR}")
+    target_compile_definitions(mtcp PRIVATE SB_RECORD)
+endif()
+
 target_include_directories(mtcp PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_FULL_INCLUDEDIR}>

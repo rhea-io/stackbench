@@ -7,6 +7,7 @@ option(PROFILING "enable global profiling mode" OFF)
 option(TAS_TESTS "build hardware-free simulation tests (run with ctest)" OFF)
 option(NETSTACKBENCH_FIXED "enable StackBench repairs and 32 MiB window scaling" OFF)
 option(USEFUL_CPU "print the cycles of tas-dp's loop rounds that handled something" OFF)
+set(SB_ROUNDS_DIR "" CACHE PATH "directory of sb_rounds.c and sb_rounds.h to stamp receive bursts (empty for none)")
 set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for none)")
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 

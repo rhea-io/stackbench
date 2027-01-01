@@ -8,6 +8,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
 option(NETSTACKBENCH_FIXED "Enable StackBench repairs and 32 MiB window scale" OFF)
 option(PROFILING "Enable global profiling mode" OFF)
+set(SB_ROUNDS_DIR "" CACHE PATH "Directory of sb_rounds.c and sb_rounds.h to stamp receive bursts (empty for none)")
 set(SANITIZER "" CACHE STRING "Enable sanitizer (address, thread, or empty for none)")
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 
