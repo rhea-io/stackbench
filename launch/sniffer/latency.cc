@@ -367,7 +367,8 @@ Captured capture(std::span<const Frame> frames, Clock& clock, const Marks& m, Po
     Captured n;
     for (const auto& f : frames) {
         uint64_t nic = clock.nic(f);
-        if (queued(f, m.round_kind, port)) {
+        // The thread that makes the calls of kinds 1 and 2 has its last poll before the stop.
+        if (queued(f, m.round_kind, port) && (m.round_kind > 2 || clock.tsc(nic) <= m.stop)) {
             ++n.eligible;
             if (round < rounds.size() && n.eligible > rounds[round].end) ++round;
             // A frame can wait in the queue from before the start.
@@ -733,7 +734,7 @@ int main(int argc, char** argv) {
         || m.driven() != (m.rounds > 0) || m.rounds > m.words || m.hz <= 0 || m.setup != m.start || m.start >= m.stop
         || m.start_ns >= m.stop_ns) errx(1, "invalid SBMARKS v3 header");
     if (!m.round_kind || m.round_kind > 4) errx(1, "unknown SBMARKS round kind %u", m.round_kind);
-    if (m.external() && m.rounds == m.words) errx(1, "no calls in SBMARKS");
+    if (m.rounds == m.words) errx(1, "no calls in SBMARKS");
     if (m.server.reserved > 1) errx(1, "unknown SBMARKS read clock %u", m.server.reserved);
     if (memcmp(h.magic, "SBSNIFF", 8) || !h.khz || h.port != ntohs(m.server.port))
         errx(1, "invalid SBSNIFF header or port");
@@ -742,6 +743,15 @@ int main(int argc, char** argv) {
     auto words = marks.take<uint64_t>(m.words);
     // With the drives, unless those are a stream of their own.
     auto calls = m.external() ? words.subspan(m.rounds) : words;
+    // No call needs the time of a drive after the last one, and idle times there can hide wraps. Only count those.
+    uint64_t idle = 0, idle_frames = 0;
+    while (m.round_kind <= 2 && !calls.empty() && (calls.back() >> 32 & 3) == ROUND) {
+        unsigned slot = calls.back() >> 34 & 1023, n = calls.back() >> 44;
+        if (slot || !n) errx(1, "invalid event kind 0 slot %u count %u", slot, n);
+        ++idle;
+        idle_frames += n;
+        calls = calls.first(calls.size() - 1);
+    }
     auto clocks = sniff.take<Pair>(h.pairs);
     auto frames = sniff.take<Frame>(h.records);
     bool gapped = sniff.left; // Older captures end here.
@@ -782,8 +792,9 @@ int main(int argc, char** argv) {
         totals[kind] += n;
         if (kind == ROUND) rounds.push_back({totals[ROUND], time});
     });
-    if (rounds.size() != m.rounds) errx(1, "round count differs from SBMARKS header"); // Also a round among the calls
-    const uint64_t received = m.driven() ? rounds.back().end : 0;
+    if (rounds.size() + idle != m.rounds) // Also a round among the calls
+        errx(1, "round count differs from SBMARKS header");
+    const uint64_t received = m.driven() ? rounds.back().end + idle_frames : 0;
     std::vector<Slot> slots(m.slots);
     const int64_t start = m.external() && m.driven() ? rounds.front().time : m.start;
     auto [eligible, far] = capture(frames, clock, m, port, start, peers, slots, rounds);
@@ -797,7 +808,7 @@ int main(int argc, char** argv) {
             "reads=%lu bytes=%lu writes=%lu bytes=%lu window_tsc=[%ld,%ld)\n",
             m.slots, m.rounds, received, eligible, loss, h.errors, h.drops, count[READ], totals[READ],
             count[WRITE], totals[WRITE], begin, end);
-    // Whole wraps the recording has room for before the first event and after the last. With none the
+    // Whole wraps the recording has room for before the first event and after the last call. With none the
     // event clock is certain. Otherwise it needs every frame near its drive. Calls without the drives have the first
     // one's full TSC, and need the last write near its reply's departure.
     int64_t wraps = (m.external() ? 0 : (first - m.start) >> 32) + ((m.stop - stops.marks.end) >> 32);
