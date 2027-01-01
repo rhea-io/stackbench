@@ -1,9 +1,10 @@
 # Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
-"""Masstree launcher with the in-process ethdev latency recorder."""
+"""Masstree launcher with ethdev capture in mtd or the stack's daemon."""
 import json
 from pathlib import Path
 import subprocess
 import sys
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -20,7 +21,19 @@ def launch(launcher, backend, fill, default_delay_ms, given):
     started = subprocess.run([launcher], input=json.dumps(given), stdout=subprocess.PIPE, text=True)
     require(started.returncode == 0, f"{launcher} ended with {started.returncode}")
     cell = json.loads(started.stdout)
-    server, = cell["processes"]
+    *before, server = cell["processes"]
+    if before:
+        daemon = before[0]
+        require(daemon["name"] in ("tas-dp", "vpp"), f"unexpected ethdev daemon {daemon['name']!r}")
+        # Include the whole run directory, even when each run's last component is the same.
+        shm = f"/stackbench-{backend}-{quote(given['dir'], safe='')}"
+        daemon["env"].update(
+            LD_PRELOAD=str(Path(server["argv"][0]).parents[1] / "lib/libethdev_record.so"),
+            SB_ADDRESS=given["address"],
+            SB_PORT=str(given["port"]),
+            SB_SHM=shm,
+        )
+        server["env"]["SB_SHM"] = shm
     server["env"].update(
         SB_OUT=str(Path(given["dir"]) / "latency.csv"),
         SB_ADDRESS=given["address"],

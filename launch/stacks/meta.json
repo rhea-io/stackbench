@@ -168,6 +168,12 @@
     },
     "mtcp": {
       "recorder_cpus": 0
+    },
+    "tas": {
+      "recorder_cpus": 0
+    },
+    "vpp": {
+      "recorder_cpus": 0
     }
   }
 }
