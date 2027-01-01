@@ -456,7 +456,6 @@ struct Report {
     // Left out: answered by several writes. The marks have the bytes each write took, not those it offered. mtd also
     // writes when its output buffer is full, before it answers the rest, so the first write may not have offered all.
     size_t multi_write_groups = 0, multi_write_requests = 0;
-    size_t lifetime_multi_write_groups = 0, lifetime_multi_write_requests = 0; // Also outside the window
     size_t large_groups = 0, affected = 0;
     Phase poll, queue, batch, execution, send, preemption, server;
     Band bands[2] = {{"p50", 495'000, 505'000}, {"p99", 989'000, 991'000}};
@@ -553,10 +552,8 @@ struct Report {
         size_t matched = server.samples.size(), missing = requests - matched;
         fprintf(stderr, "requests=%zu matched=%zu unmatched=%zu batches=%zu shared=%zu mixed_batches=%zu "
                 "multi_read_groups=%zu\n", requests, matched, missing, batches, shared, mixed, multi_read);
-        if (lifetime_multi_write_groups)
-            fprintf(stderr, "multi_write_groups=%zu multi_write_requests=%zu lifetime_multi_write_groups=%zu "
-                    "lifetime_multi_write_requests=%zu\n", multi_write_groups, multi_write_requests,
-                    lifetime_multi_write_groups, lifetime_multi_write_requests);
+        if (multi_write_groups)
+            fprintf(stderr, "multi_write_groups=%zu multi_write_requests=%zu\n", multi_write_groups, multi_write_requests);
         fprintf(stderr, "repeated_rx=%zu missing_rx=%zu repeated_tx=%zu missing_tx=%zu "
                 "ambiguous_groups=%zu ambiguous_requests=%zu variable_order_groups=%zu variable_order_requests=%zu\n",
                 repeated_rx, missing_rx, repeated_tx, missing_tx, ambiguous_groups, ambiguous_requests,
@@ -699,10 +696,6 @@ void reply(Slot& s, unsigned slot, unsigned output, double write, bool multi_wri
     s.rx.bytes = in.end;
     s.tx.bytes = out.end;
     s.input -= batch.bytes(); // An incomplete request waits for the next read.
-    if (multi_write) {
-        ++report.lifetime_multi_write_groups;
-        report.lifetime_multi_write_requests += n;
-    }
     if (!s.scored) return;
     bool mixed = batch.gets && batch.replaces;
     report.mixed += mixed;
