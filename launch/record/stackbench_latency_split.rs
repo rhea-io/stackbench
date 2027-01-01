@@ -87,7 +87,8 @@ struct Record<'a> {
     f: &'a [u64],
     s: &'a [u64], // S_*, and R_*
     r: &'a [u64],
-    raw: [&'a [u64]; 2], // REQUEST_* and ROUND_*, empty on Linux
+    s_tsc: &'a [u64], // full request times and raw rounds, empty on Linux
+    raw_r: &'a [u64],
     flush_excess: u64,    // flushes beyond the first between two entries
     flush_remainder: u64, // after the last entry
     x: Vec<&'a [u64]>,
@@ -152,7 +153,8 @@ impl<'a> Record<'a> {
             f: at[SECTION_F],
             s: &unpacked.s,
             r: &unpacked.r,
-            raw: [at[SECTION_S], at[SECTION_R]],
+            s_tsc: &unpacked.s_tsc,
+            raw_r: at[SECTION_R],
             flush_excess: unpacked.excess,
             flush_remainder: unpacked.remainder,
             x: unpacked.x.chunks_exact(ENTRY_WORDS[SECTION_X]).collect(),
@@ -298,7 +300,8 @@ impl<'a> Record<'a> {
         refuse_if!(self.s.is_empty() || self.r.is_empty(), "no requests or no rounds");
         refuse_if!(!self.has(FLAG_COUNTS), "the recorder didn't fill in its counts per stream");
         let (x, pairs, stops) = (self.x.len(), self.pairs.len(), self.stops.len());
-        let entries = [self.f.len(), self.s.len(), self.r.len(), x, pairs, stops, 0];
+        let s_words = SECTION_ENTRIES.get(&h[SECTIONS_AT + 3 * SECTION_S..]) as usize;
+        let entries = [self.f.len(), s_words, self.r.len(), x, pairs, stops, 0];
         for ((count, entries), stream) in h[COUNTS_AT..].chunks_exact(3).zip(entries).zip(STREAM_NAMES) {
             refuse_if!(count.iter().any(|&n| n != entries as u64), "{entries} {stream} entries in the file, but {} were \
                 produced, {} taken out of the buffer and {} written to disk", count[0], count[1], count[2]);
@@ -330,8 +333,8 @@ impl<'a> Record<'a> {
 
     fn streams(&self) -> [Stream<'a>; 2] {
         let mut streams = [
-            Stream { words: self.s, raw: self.raw[0], name: "S", tsc: S_TSC, before: X_SERVED, next: 0, x: 0, time: 0 },
-            Stream { words: self.r, raw: self.raw[1], name: "R", tsc: R_TSC, before: X_ROUNDS, next: 0, x: 0, time: 0 },
+            Stream { words: self.s, full: self.s_tsc.chunks_exact(1), name: "S", tsc: S_TSC, before: X_SERVED, next: 0, x: 0, time: 0 },
+            Stream { words: self.r, full: self.raw_r.chunks_exact(2), name: "R", tsc: R_TSC, before: X_ROUNDS, next: 0, x: 0, time: 0 },
         ];
         for stream in &mut streams { stream.unwrap(self) }
         streams
@@ -422,10 +425,26 @@ impl<'a> Record<'a> {
     }
 }
 
+/// Each ntcp request with its full time. Only S advances the high bits of this clock.
+fn requests(mut words: &[u64], start: u64) -> impl Iterator<Item = (u64, &[u64])> {
+    let mut high = start >> 32;
+    std::iter::from_fn(move || {
+        if words.is_empty() { return None }
+        let n = 1 + S_EXT.get(words) as usize;
+        let (entry, rest) = words.split_at_checked(n).unwrap_or_else(|| refuse!("truncated S extension"));
+        words = rest;
+        if n == 2 { high = S_HIGH.get(entry) }
+        let kept = n == 2 && S_LEFT.get(entry) != 0;
+        refuse_if!((S_KEPT.get(entry) != 0) != kept, "S kept bit disagrees with the octets left");
+        Some((high << 32 | S_TSC.get(entry), entry))
+    })
+}
+
 /// What follows from the raw values that ntcp's marks store: S and R in a word each, X with TURN_FLUSHED.
 #[derive(Default)]
 struct Unpacked {
     s: Vec<u64>,
+    s_tsc: Vec<u64>,
     r: Vec<u64>,
     x: Vec<u64>,
     seen: u64, // COUNTER_FLUSHES as of the last entry
@@ -435,13 +454,9 @@ struct Unpacked {
 
 impl Unpacked {
     fn fill(&mut self, header: &[u64], s: &[u64], r: &[u64], x: &[u64]) {
-        let (s, r): (Vec<_>, Vec<_>) = (s.chunks_exact(2).collect(), r.chunks_exact(2).collect());
-        for (i, entry) in s.iter().enumerate() {
-            let (fd, end) = (REQUEST_FD.get(entry), REQUEST_END.get(entry));
-            refuse_if!(S_FD.get(&[S_FD.put(fd)]) != fd, "request {i} is of fd {fd}, which this program doesn't take");
-            let kept = (REQUEST_LEFT.get(entry) != 0) as u64;
-            self.s.push(S_TSC.put(REQUEST_TSC.get(entry)) | S_FD.put(fd) | S_KEPT.put(kept) | S_END.put(end));
-        }
+        let start = H_WINDOW_START.get(header);
+        let mut s = requests(s, start).peekable();
+        let r: Vec<_> = r.chunks_exact(2).collect();
         for (i, entry) in r.iter().enumerate() {
             let frames = ROUND_FRAMES.get(entry);
             refuse_if!(R_FRAMES.get(&[R_FRAMES.put(frames)]) != frames, "round {i} received {frames} frames");
@@ -452,19 +467,30 @@ impl Unpacked {
         // In the order in which the entries were made: S and R by their times, and a rare one behind as many of each as
         // it says. Between two of them ntcp's count grows by far less than its 16 bits hold.
         self.seen = header[COUNTERS_AT + 2 * COUNTER_FLUSHES];
-        let (mut request, mut round) = (0, 0);
+        let mut round = 0;
         for i in 0..=x.len() / 8 {
             let rare = x.get(8 * i..).filter(|x| !x.is_empty());
             let before = |field: Field, all: usize| rare.map_or(all, |x| all.min(field.get(x) as usize));
-            let (requests, rounds) = (before(X_SERVED, s.len()), before(X_ROUNDS, r.len()));
-            while request < requests || round < rounds {
-                if round >= rounds || request < requests && REQUEST_TSC.get(s[request]) < ROUND_TSC.get(r[round]) {
-                    self.s[request] |= S_FLUSHED.put(self.flushed(REQUEST_FLUSHES.get(s[request])));
-                    request += 1;
-                } else {
+            let (requests, rounds) = (before(X_SERVED, usize::MAX), before(X_ROUNDS, r.len()));
+            loop {
+                let next = s.peek().filter(|_| self.s.len() < requests);
+                if round < rounds && next.is_none_or(|&(tsc, _)| ROUND_TSC.get(r[round]) <= tsc) {
                     self.r[round] |= R_FLUSHED.put(self.flushed(ROUND_FLUSHES.get(r[round])));
                     round += 1;
+                    continue;
                 }
+                let Some(&(tsc, entry)) = next else { break };
+                let mut word = entry[0];
+                if S_EXT.get(entry) != 0 {
+                    let flushed = self.flushed(S_FLUSHES.get(entry));
+                    let previous = self.s_tsc.last().copied().unwrap_or(start);
+                    refuse_if!(flushed == 0 && S_LEFT.get(entry) == 0 && tsc >> 32 == previous >> 32,
+                        "unnecessary S extension at request {}", self.s.len());
+                    word = word & !S_EXT.put(1) | S_FLUSHED.put(flushed);
+                }
+                self.s.push(word);
+                self.s_tsc.push(tsc);
+                s.next();
             }
             match rare.map(|x| X_KIND.get(x)) {
                 Some(KIND_EMPTY_TURN) => {
@@ -1072,7 +1098,7 @@ impl Connection {
 /// One stream's times, unwrapped by themselves and by the full times that rare entries give.
 struct Stream<'a> {
     words: &'a [u64],
-    raw: &'a [u64], // two words for each of `words`, the first a full time; empty on Linux
+    full: std::slice::ChunksExact<'a, u64>, // first word of each chunk is the full time, empty on Linux
     name: &'static str,
     tsc: Field,
     before: Field, // entries of the stream before a rare one
@@ -1094,8 +1120,8 @@ impl Stream<'_> {
             self.time = t;
             self.x += 1;
         }
-        if let Some(&full) = self.raw.get(2 * self.next) {
-            let time = record.since_start(full);
+        if let Some(entry) = self.full.next() {
+            let time = record.since_start(entry[0]);
             refuse_if!(time < self.time, "entry {} of {} comes {} cycles before the last known time: the times aren't in \
                 order", self.next, self.name, self.time - time);
             self.time = time;
@@ -1415,7 +1441,11 @@ impl<'a> Split<'a> {
             if linux { self.bounded_frame.push(false) }
 
             if !is_long {
-                let octets = (F_END.get(entry) as u16).wrapping_sub(expected as u16) as u64;
+                let octets = if linux {
+                    (F_END.get(entry) as u16).wrapping_sub(expected as u16) as u64
+                } else {
+                    F_OCTETS.get(entry)
+                };
                 refuse_if!(octets == 0 || octets > max_data, "fd {fd} after {accepted} octets: a frame in order ends {octets} \
                     octets on; the same octets were accepted twice in order, or entries are missing");
                 let next = accepted + octets;
