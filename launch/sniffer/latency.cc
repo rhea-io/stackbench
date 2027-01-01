@@ -15,8 +15,14 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../record/linux_record.h"
+
 namespace {
-// SBMARKS v3 and SBSNIFF (nic_sniffer.c).
+// SBMARKS v3 and SBSNIFF (nic_sniffer.c). Round kinds 1 (receive drives) and 2 (bursts) have one event stream, by the
+// thread that also makes the calls. Kind 3 has bursts of another thread or process. Two full TSCs follow its peers, of
+// the first burst and the first call. Then come its `rounds` bursts by time and the calls in order, `words` in all.
+// These bursts have 44 bits of the TSC, in place of a kind and a slot. Start and stop are those of the calls. Bursts
+// can come before or after.
 struct Endpoint { uint8_t ip[4]; uint16_t port, reserved; };
 struct Marks {
     char magic[8];
@@ -26,6 +32,7 @@ struct Marks {
     uint32_t slots, first_fd;
     Endpoint server; // Its reserved field tells the clock of reads: 0 at entry, 1 at return.
 
+    bool external() const { return round_kind == 3; }
     int64_t tsc(int64_t unix_ns) const {
         // First TSC tick at or after the boundary. Use both realtime samples.
         auto elapsed = (unix_ns - start_ns) * __int128(stop - start);
@@ -120,6 +127,20 @@ template<class Visit> void events(const Marks& m, std::span<const uint64_t> word
 }
 
 struct Round { uint64_t end; int64_t time; };
+constexpr uint64_t burst_tsc = (uint64_t(1) << 44) - 1; // A wrap is 2 hours at 2.4 GHz.
+// The bursts of a stream of their own, from the first one's full TSC on by shortest steps as in events(). They have no
+// known end, so only the arrivals can show a missing wrap.
+std::vector<Round> bursts(std::span<const uint64_t> words, int64_t t) {
+    std::vector<Round> rounds;
+    rounds.reserve(words.size());
+    uint64_t frames = 0;
+    for (uint64_t word : words) {
+        if (!(word >> 44)) errx(1, "burst %zu without frames", rounds.size());
+        t += (word - t) & burst_tsc;
+        rounds.push_back({frames += word >> 44, t});
+    }
+    return rounds;
+}
 struct Range { int64_t first, end; };
 // Add r to sorted disjoint ranges and join those it touches. Returns the end of the joined range.
 int64_t join(std::vector<Range>& ranges, Range r) {
@@ -132,6 +153,20 @@ int64_t join(std::vector<Range>& ranges, Range r) {
     }
     ranges.insert(ranges.erase(from, after), r);
     return r.end;
+}
+// What is left of the ranges outside the cuts. Both are sorted and disjoint.
+std::vector<Range> without(std::span<const Range> ranges, std::span<const Range> cuts) {
+    std::vector<Range> left;
+    auto cut = cuts.begin();
+    for (Range r : ranges) {
+        while (cut != cuts.end() && cut->end <= r.first) ++cut;
+        for (auto c = cut; c != cuts.end() && c->first < r.end; ++c) {
+            if (c->first > r.first) left.push_back({r.first, c->first});
+            r.first = c->end;
+        }
+        if (r.first < r.end) left.push_back(r);
+    }
+    return left;
 }
 // How much of r the ranges cover: 0 nothing, 1 a part, 2 all.
 unsigned cover(const std::vector<Range>& ranges, Range r) {
@@ -213,7 +248,7 @@ struct Stream {
 };
 struct Slot {
     Stream rx, tx;
-    double begin = 0, visible = 0; // NIC ticks
+    double begin = 0, visible = 0, taken = 0; // NIC ticks. Visible is without taken.
     bool scored = false;
     unsigned reads = 0, input = 0;
     unsigned carried = 0; // Input from before the latest read
@@ -228,10 +263,10 @@ struct Clock {
 
     explicit Clock(std::span<const Pair> pairs) : pairs(pairs) {
         if (pairs.size() < 2 || pairs.back().nic - pairs.front().nic >= wrap)
-            errx(1, "missing or ambiguous NIC clock range");
+            errx(1, "missing or ambiguous clock range");
         for (size_t j = 1; j < pairs.size(); ++j)
             if (pairs[j].nic <= pairs[j - 1].nic || pairs[j].tsc <= pairs[j - 1].tsc)
-                errx(1, "non-increasing NIC clock pair %zu", j);
+                errx(1, "non-increasing clock pair %zu", j);
     }
     // Ticks since the first pair.
     uint64_t nic(const Frame& f) const {
@@ -249,6 +284,53 @@ struct Clock {
     }
 };
 
+// Stream T of stackbench-linux-record without a port: when the application's thread did not have its CPU.
+struct Taken {
+    int64_t first = INT64_MIN, end = INT64_MAX; // TSC, of the recording
+    std::vector<Range> ranges{}; // TSC, joined and only between the first and the last event
+};
+Taken taken(const char* path, Range events) {
+    Input in(path);
+    std::vector<Pair> pairs; // CLOCK_MONOTONIC in place of the NIC's clock
+    std::vector<std::span<const lr_taken>> blocks;
+    const lr_counters* c = nullptr;
+    size_t pieces = 0;
+    while (in.left) {
+        const auto& b = in.take<lr_block>(1).front();
+        if (c) errx(1, "%s goes on after its counters", path);
+        if (b.tag == 'K' && b.bytes == sizeof(lr_clock)) {
+            const auto& k = in.take<lr_clock>(1).front();
+            uint64_t width = k.tsc_after - k.tsc_before;
+            pairs.push_back({int64_t(k.tsc_before + width / 2), k.ns, width});
+        } else if (b.tag == 'T' && b.bytes % sizeof(lr_taken) == 0) {
+            blocks.push_back(in.take<lr_taken>(b.bytes / sizeof(lr_taken)));
+            pieces += blocks.back().size();
+        } else if (b.tag == 'C' && b.bytes == sizeof(lr_counters)) c = &in.take<lr_counters>(1).front();
+        else errx(1, "unexpected block %u of %u bytes in %s", b.tag, b.bytes, path);
+    }
+    if (!c) errx(1, "%s is incomplete: it has no counters", path);
+    // The loader adds the last piece itself if another thread has the CPU at the end.
+    if (c->cpu.lost || c->cpu.too_deep || c->cpu.head != c->cpu.tail
+        || pieces != c->cpu.head + (c->cpu.running != c->tid))
+        errx(1, "incomplete T: pieces=%zu written=%llu read=%llu lost=%llu too_deep=%u",
+             pieces, c->cpu.head, c->cpu.tail, c->cpu.lost, c->cpu.too_deep);
+    Clock clock(pairs);
+    if (c->begin < pairs.front().nic || c->end > pairs.back().nic) errx(1, "T outside its clock pairs");
+    auto tsc = [&](uint64_t ns) { return clock.tsc(ns - pairs.front().nic); };
+    Taken t{tsc(c->begin), tsc(c->end)};
+    for (auto block : blocks)
+        for (const auto& p : block) {
+            if (p.begin < c->begin || p.begin > p.end || p.end > c->end) errx(1, "T piece outside its recording");
+            Range r{std::max(tsc(p.begin), events.first), std::min(tsc(p.end), events.end)};
+            // Pieces are in the order of their ends, so an outer one joins those inside it at the back.
+            if (r.first < r.end) join(t.ranges, r);
+        }
+    fprintf(stderr, "taken_tid=%u taken_cpu=%u taken_pieces=%zu taken_ranges=%zu taken_tsc=[%ld,%ld) "
+            "taken_clock_width_max_tsc=%lu\n", c->tid, c->server_cpu, pieces, t.ranges.size(), t.first, t.end,
+            std::ranges::max(pairs, {}, &Pair::window).window);
+    return t;
+}
+
 // What the server's port takes besides its own MAC. DEFAULT leaves that to the round kind.
 enum class Port { DEFAULT, PROMISCUOUS, ALLMULTICAST };
 
@@ -265,18 +347,20 @@ bool queued(const Frame& f, uint32_t round_kind, Port port) {
     // first byte of the destination MAC, so any ff:* counts as broadcast and any IPv6 to 33:* as multicast.
     bool group = (f.flags & OTHER) && (f.client == 0xff || (f.client == 0x33 && f.port == 0x86dd));
     return !(f.flags & SENT)
-        && (!(f.flags & NEITHER) || (round_kind == 1 && arp) || (round_kind == 2 && group));
+        && (!(f.flags & NEITHER) || (round_kind == 1 && arp) || (round_kind >= 2 && group));
 }
 
-struct Captured { uint64_t eligible = 0, far = 0; }; // Far: half a TSC wrap or more from its drive
-Captured capture(std::span<const Frame> frames, Clock& clock, const Marks& m, Port port,
+constexpr int64_t half = int64_t(1) << 31; // Of a TSC wrap, except for bursts of their own
+struct Captured { uint64_t eligible = 0, far = 0; }; // Far: half a wrap of its drive's clock or more from the drive
+// No drive is before `start`.
+Captured capture(std::span<const Frame> frames, Clock& clock, const Marks& m, Port port, int64_t start,
                  std::span<const Endpoint> peers, std::span<Slot> slots, std::span<const Round> rounds) {
     std::unordered_map<unsigned, Slot*> by_peer;
     for (size_t i = 0; i < peers.size(); ++i) {
         unsigned key = peers[i].ip[3] * 65536u + ntohs(peers[i].port);
         if (!by_peer.emplace(key, &slots[i]).second) errx(1, "indistinguishable peer in slot %zu", i);
     }
-    constexpr int64_t half = int64_t(1) << 31;
+    const int64_t limit = m.external() ? int64_t(1) << 43 : half;
     size_t round = 0;
     Captured n;
     for (const auto& f : frames) {
@@ -284,9 +368,9 @@ Captured capture(std::span<const Frame> frames, Clock& clock, const Marks& m, Po
         if (queued(f, m.round_kind, port)) {
             ++n.eligible;
             if (round < rounds.size() && n.eligible > rounds[round].end) ++round;
-            // A frame can wait in the queue from before the recording.
+            // A frame can wait in the queue from before the start.
             if (round < rounds.size())
-                n.far += std::abs(rounds[round].time - std::max(clock.tsc(nic), m.start)) >= half;
+                n.far += std::abs(rounds[round].time - std::max(clock.tsc(nic), start)) >= limit;
         }
         if ((f.flags & (OTHER | NEITHER)) || (!(f.flags & SYN) && !f.length)) continue;
         auto it = by_peer.find(f.client * 65536u + f.port);
@@ -294,6 +378,21 @@ Captured capture(std::span<const Frame> frames, Clock& clock, const Marks& m, Po
         auto& stream = f.flags & SENT ? it->second->tx : it->second->rx;
         stream.receive(f, nic, round < rounds.size() ? rounds[round].time : 0);
     }
+    return n;
+}
+// How many of the last calls may be early by whole wraps, when no drives are among them to compare with arrivals.
+// A missing wrap makes all later calls early. A reply leaves after its write, so a write less than half a wrap before
+// its reply left proves that none is missing up to there. Moves the slots' TX bytes and cursors.
+size_t unplaced(const Marks& m, std::span<const uint64_t> calls, int64_t first, Clock& clock, std::span<Slot> slots) {
+    size_t n = 0;
+    events(m, calls, first, [&](unsigned kind, unsigned slot, unsigned bytes, int64_t time) {
+        ++n;
+        if (kind != WRITE) return;
+        auto& tx = slots[slot].tx;
+        int64_t from = tx.bytes;
+        tx.bytes += bytes;
+        if (cover(tx.seen, {from, tx.bytes}) == 2 && std::abs(clock.tsc(tx.through(tx.bytes).nic) - time) < half) n = 0;
+    });
     return n;
 }
 
@@ -315,16 +414,32 @@ struct Phase {
         negative += value < 0;
     }
 };
+// Sorted disjoint stretches of NIC ticks.
+struct Cuts {
+    struct Cut { double begin, end; };
+    std::vector<Cut> cuts{};
+    size_t next = 0;
+    // Their ticks between two NIC times, negative if `to` is the earlier one. So the parts
+    // of an interval add up to the whole in any order.
+    double within(double from, double to) {
+        if (to < from) return -within(to, from);
+        while (next && cuts[next - 1].end > from) --next;
+        while (next < cuts.size() && cuts[next].end <= from) ++next;
+        double sum = 0;
+        for (size_t i = next; i < cuts.size() && cuts[i].begin < to; ++i)
+            sum += std::min(cuts[i].end, to) - std::max(cuts[i].begin, from);
+        return sum;
+    }
+};
 struct Report {
     std::span<const Pair> clocks;
     size_t pair = 0;
     int64_t server_ticks = 0;
     double ns;
-    bool split, gapped;
+    bool split, gapped, recorded; // Recorded: with T
     bool gets_first; // Order assumed in mixed groups: all GETs first or all REPLACEs first
-    struct Stop { double begin, end; }; // NIC ticks
-    std::vector<Stop> stops;
-    size_t stop = 0;
+    Cuts stops, taken; // Taken is T outside the stops.
+    long double moved = 0; // ns of T from execution to preemption
     size_t requests = 0;
     size_t repeated_rx = 0, missing_rx = 0, repeated_tx = 0, missing_tx = 0; // One request can count in several
     size_t ambiguous_groups = 0, ambiguous_requests = 0; // Left out: mixed and partly repeated or missing
@@ -335,10 +450,11 @@ struct Report {
     Band bands[2] = {{"p50", 495'000, 505'000}, {"p99", 989'000, 991'000}};
     double residual = 0;
 
-    Report(std::span<const Pair> clocks, double ns, bool split, bool gapped, bool gets_first,
-           std::span<const Range> kept, size_t reads)
-        : clocks(clocks), ns(ns), split(split), gapped(gapped), gets_first(gets_first) {
-        for (const auto& r : kept) stops.push_back({ticks(r.first), ticks(r.end)});
+    Report(std::span<const Pair> clocks, double ns, bool split, bool gapped, bool recorded, bool gets_first,
+           std::span<const Range> kept, std::span<const Range> lost, size_t reads)
+        : clocks(clocks), ns(ns), split(split), gapped(gapped), recorded(recorded), gets_first(gets_first) {
+        for (const auto& r : kept) stops.cuts.push_back({ticks(r.first), ticks(r.end)});
+        for (const auto& r : lost) taken.cuts.push_back({ticks(r.first), ticks(r.end)});
         for (Phase* p : {&poll, &queue, &batch, &execution, &send, &preemption, &server})
             if ((p != &poll || split) && (p != &preemption || gapped)) p->samples.reserve(reads);
     }
@@ -353,18 +469,7 @@ struct Report {
         const auto& b = clocks[pair + 1];
         return (a.nic - clocks.front().nic) + double(tsc - a.tsc) * (b.nic - a.nic) / (b.tsc - a.tsc);
     }
-    // Stopped ticks between two NIC times, negative if `to` is the earlier one. So the parts
-    // of an interval add up to the whole in any order.
-    double stopped(double from, double to) {
-        if (to < from) return -stopped(to, from);
-        while (stop && stops[stop - 1].end > from) --stop;
-        while (stop < stops.size() && stops[stop].end <= from) ++stop;
-        double sum = 0;
-        for (size_t i = stop; i < stops.size() && stops[i].begin < to; ++i)
-            sum += std::min(stops[i].end, to) - std::max(stops[i].begin, from);
-        return sum;
-    }
-    double running(double from, double to) { return to - from - stopped(from, to); }
+    double running(double from, double to) { return to - from - stops.within(from, to); }
     // Leave out n requests if a request or reply byte was repeated or missing. n > 1 is a group
     // taken as a whole, so a part of its bytes does not tell which requests it hit.
     bool exclude(const Slot& s, Range in, Range out, unsigned n) {
@@ -388,10 +493,11 @@ struct Report {
         double service = split ? ticks(rx.poll) : rx.nic;
         double p = running(rx.nic, service) * ns;
         double q = running(service, group.begin) * ns;
-        double e = group.visible * ns / n;
-        double b = running(group.begin, write) * ns - e;
+        double e = group.visible * ns / n, t = group.taken * ns / n;
+        double b = running(group.begin, write) * ns - e - t;
         double s = running(write, tx.nic) * ns;
-        double x = stopped(rx.nic, tx.nic) * ns;
+        double x = stops.within(rx.nic, tx.nic) * ns + t;
+        moved += t;
         int64_t elapsed = tx.nic - rx.nic;
         server_ticks += elapsed;
         double total = elapsed * ns;
@@ -430,7 +536,8 @@ struct Report {
                     if (!p->samples.empty()) p->around[j] += p->samples[i];
             }
     }
-    void print(const std::string& cause, bool ntcp, bool returned) {
+    void print(const std::string& cause, uint32_t round_kind, bool returned) {
+        bool ntcp = round_kind == 1;
         size_t matched = server.samples.size(), missing = requests - matched;
         fprintf(stderr, "requests=%zu matched=%zu unmatched=%zu batches=%zu shared=%zu mixed_batches=%zu "
                 "multi_read_groups=%zu\n", requests, matched, missing, batches, shared, mixed, multi_read);
@@ -475,7 +582,7 @@ struct Report {
                 printf("%.6f,", *pos);
                 previous = rank;
             };
-            // As in ethdev_stats.cc, put all missing requests first or last at each nearest rank.
+            // Put all missing requests first or last at each nearest rank.
             for (size_t k : {requests - requests / 2, requests - requests / 100}) {
                 bound(k > missing ? k - missing : 0);
                 bound(k);
@@ -501,12 +608,21 @@ struct Report {
                             + std::to_string(affected) + " requests");
         row("execution", execution, (returned ? "application" : "read call plus application")
             + (". Gaps after " + read) + " and before write entry counted once and divided equally among requests. "
-              "Unmarked middle turns count as batch. A gap can include a receive drive or another connection's call.");
+              "Unmarked middle turns count as batch. "
+            + (recorded ? "Outside stops the recorded time off the CPU counts as preemption only in the gaps counted "
+                          "here. In unmarked middle turns it stays in batch. A gap can include"
+               : round_kind == 3 ? "A gap can include other threads' work on this CPU or"
+                                 : "A gap can include a receive drive or")
+            + " another connection's call.");
         row("send", send, ntcp ? "Write entry to NIC departure. ntcp holds the doorbell for up to eight replies "
                                  "so this includes work for other connections." : "Write entry to NIC departure");
         row("preemption", preemption, gapped
-            ? "Inferred overlap with stops and taken out of every phase above. A stop is a sniffer poll gap's longest "
-              "stretch above 100 us without an owner mark. This does not prove that the whole machine paused."
+            ? std::string("Inferred overlap with stops and taken out of every phase above. A stop is a sniffer poll "
+                          "gap's longest stretch above 100 us without an owner mark. This does not prove that the "
+                          "whole machine paused.")
+              + (recorded ? " Also the recorded time in the gaps of execution when other threads or interrupts or idle "
+                            "had the application's CPU. It is outside the stops and divided equally among requests. "
+                            "Such time elsewhere stays in the phases above." : "")
             : "Unavailable. The capture has no sniffer poll gaps so the phases above include any stop.");
         row("server", server, "NIC departure minus NIC arrival at the respective byte ends");
         fputc('\n', stderr);
@@ -598,11 +714,11 @@ void reply(Slot& s, unsigned slot, unsigned output, double write, Report& report
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 6 && argc != 7)
+    if (argc < 6 || argc > 8)
         errx(1, "usage: %s marks.bin sniff.bin measurement_epoch_unix_us duration_secs ring_loss "
-                "[promiscuous|allmulticast]", argv[0]);
+                "[promiscuous|allmulticast [taken.bin]]", argv[0]);
     Port port = Port::DEFAULT;
-    if (argc == 7) {
+    if (argc > 6) {
         if (!strcmp(argv[6], "promiscuous")) port = Port::PROMISCUOUS;
         else if (!strcmp(argv[6], "allmulticast")) port = Port::ALLMULTICAST;
         else errx(1, "unknown port mode: %s", argv[6]);
@@ -613,11 +729,16 @@ int main(int argc, char** argv) {
     if (memcmp(m.magic, "SBMARKS", 8) || m.version != 3 || !m.slots || m.slots > 1024 || m.first_fd >= 1024
         || !m.rounds || m.rounds > m.words || m.hz <= 0 || m.setup != m.start || m.start >= m.stop
         || m.start_ns >= m.stop_ns) errx(1, "invalid SBMARKS v3 header");
+    if (!m.round_kind || m.round_kind > 3) errx(1, "unknown SBMARKS round kind %u", m.round_kind);
+    if (m.external() && m.rounds == m.words) errx(1, "no calls in SBMARKS");
     if (m.server.reserved > 1) errx(1, "unknown SBMARKS read clock %u", m.server.reserved);
     if (memcmp(h.magic, "SBSNIFF", 8) || !h.khz || h.port != ntohs(m.server.port))
         errx(1, "invalid SBSNIFF header or port");
     auto peers = marks.take<Endpoint>(m.slots);
+    auto anchors = marks.take<int64_t>(m.external() ? 2 : 0);
     auto words = marks.take<uint64_t>(m.words);
+    // With the drives, unless those are a stream of their own.
+    auto calls = m.external() ? words.subspan(m.rounds) : words;
     auto clocks = sniff.take<Pair>(h.pairs);
     auto frames = sniff.take<Frame>(h.records);
     bool gapped = sniff.left; // Older captures end here.
@@ -639,42 +760,63 @@ int main(int argc, char** argv) {
     Clock clock(clocks);
     auto frame = std::ranges::find_if(frames, [&](const Frame& f) { return queued(f, m.round_kind, port); });
     if (frame == frames.end()) errx(1, "no eligible RX frame");
-    if ((words.front() >> 32 & 3) != ROUND) errx(1, "the first event is not a receive drive");
-    const int64_t arrival = clock.tsc(clock.nic(*frame)), first = anchor(words.front(), arrival, m.start);
+    if (m.external()) {
+        if (((anchors[0] ^ words.front()) & burst_tsc) || uint32_t(anchors[1]) != uint32_t(calls.front()))
+            errx(1, "the full TSCs are not those of the first burst and the first call");
+    } else if ((words.front() >> 32 & 3) != ROUND) errx(1, "the first event is not a receive drive");
+    const int64_t arrival = clock.tsc(clock.nic(*frame));
+    const int64_t first = m.external() ? anchors[1] : anchor(words.front(), arrival, m.start);
 
     std::vector<Round> rounds;
-    rounds.reserve(m.rounds);
+    if (m.external()) rounds = bursts(words.first(m.rounds), anchors[0]);
+    else rounds.reserve(m.rounds);
     uint64_t count[3] = {}, totals[3] = {};
     Stops stops{gaps, m.hz / 10000}; // 100 us
-    events(m, words, first, [&](unsigned kind, unsigned, unsigned n, int64_t time) {
+    events(m, calls, first, [&](unsigned kind, unsigned, unsigned n, int64_t time) {
         stops.mark(time);
         ++count[kind];
         totals[kind] += n;
         if (kind == ROUND) rounds.push_back({totals[ROUND], time});
     });
-    if (rounds.size() != m.rounds) errx(1, "round count differs from SBMARKS header");
+    if (rounds.size() != m.rounds) errx(1, "round count differs from SBMARKS header"); // Also a round among the calls
+    const uint64_t received = rounds.back().end;
     std::vector<Slot> slots(m.slots);
-    auto [eligible, far] = capture(frames, clock, m, port, peers, slots, rounds);
+    const int64_t start = m.external() ? rounds.front().time : m.start;
+    auto [eligible, far] = capture(frames, clock, m, port, start, peers, slots, rounds);
     std::string cause;
     if (loss) cause = "Server ring loss";
     else if (h.errors || h.drops) cause = "Sniffer errors or drops";
-    else if (eligible != totals[ROUND]) cause = "Eligible RX count differs from summed rounds";
+    else if (eligible != received) cause = "Eligible RX count differs from summed rounds";
+    else if (m.external() && far) cause = "Ambiguous burst clock"; // The calls have their own.
     fprintf(stderr, "slots=%u rounds=%lu frames=%lu eligible_rx=%lu ring_loss=%lu errors=%lu drops=%lu\n"
             "reads=%lu bytes=%lu writes=%lu bytes=%lu window_tsc=[%ld,%ld)\n",
-            m.slots, m.rounds, totals[ROUND], eligible, loss, h.errors, h.drops, count[READ], totals[READ],
+            m.slots, m.rounds, received, eligible, loss, h.errors, h.drops, count[READ], totals[READ],
             count[WRITE], totals[WRITE], begin, end);
     // Whole wraps the recording has room for before the first event and after the last. With none the
-    // event clock is certain. Otherwise it needs every frame near its drive.
-    int64_t wraps = ((first - m.start) >> 32) + ((m.stop - stops.marks.end) >> 32);
-    fprintf(stderr, "first_drive_minus_arrival_tsc=%ld spare_wraps=%ld far_frames=%lu\n", first - arrival, wraps, far);
+    // event clock is certain. Otherwise it needs every frame near its drive. Calls without the drives have the first
+    // one's full TSC, and need the last write near its reply's departure.
+    int64_t wraps = (m.external() ? 0 : (first - m.start) >> 32) + ((m.stop - stops.marks.end) >> 32);
+    fprintf(stderr, "first_drive_minus_arrival_tsc=%ld spare_wraps=%ld far_frames=%lu\n",
+            rounds.front().time - arrival, wraps, far);
+    if (m.external()) {
+        size_t late = unplaced(m, calls, first, clock, slots);
+        fprintf(stderr, "unplaced_calls=%zu\n", late);
+        if (wraps && late)
+            errx(1, "ambiguous event clock: %zu calls after the last write within half a TSC wrap of its reply's "
+                 "departure, room for %ld wraps", late, wraps);
     // A loss or mismatch can count frames to the wrong drive, but then nothing else resolves the clock.
-    if (wraps && far)
+    } else if (wraps && far)
         errx(1, "ambiguous event clock: %lu frames half a TSC wrap or more from their drive, room for %ld wraps%s%s",
              far, wraps, cause.empty() ? "" : ". ", cause.c_str());
     if (!cause.empty()) fprintf(stderr, "combining poll and queue: %s\n", cause.c_str());
+    const bool recorded = argc == 8;
+    if (recorded && !gapped) errx(1, "T needs the capture's sniffer poll gaps");
+    const Taken t = recorded ? taken(argv[7], stops.marks) : Taken{};
+    if (t.first > begin) errx(1, "T begins after the start of the measurement window");
+    const auto lost = without(t.ranges, stops.kept); // Every phase is already without the stops.
     // One order at a time, as each keeps a sample of every phase per request.
     for (bool gets_first : {false, true}) {
-        Report report(clocks, 1e6 / h.khz, cause.empty(), gapped, gets_first, stops.kept, count[READ]);
+        Report report(clocks, 1e6 / h.khz, cause.empty(), gapped, recorded, gets_first, stops.kept, lost, count[READ]);
         fprintf(stderr, "order=%s\n", report.order());
         for (auto& s : slots) { // Keep only what the frames gave.
             s = Slot{std::move(s.rx), std::move(s.tx)};
@@ -683,25 +825,30 @@ int main(int argc, char** argv) {
         }
         if (gapped)
             fprintf(stderr, "sniffer_gaps=%zu candidates=%zu inferred_stops=%zu inferred_stop_ns=%.3f\n",
-                    gaps.size(), stops.candidates(), stops.kept.size(), report.stopped(0, INFINITY) * report.ns);
+                    gaps.size(), stops.candidates(), stops.kept.size(), report.stops.within(0, INFINITY) * report.ns);
         else fprintf(stderr, "stops unavailable: the capture has no sniffer poll gaps\n");
         Slot* fresh = nullptr;
         double previous = 0;
         size_t active = 0, conflicts = 0;
         long double covered = 0, conflicts_ns = 0;
-        events(m, words, first, [&](unsigned kind, unsigned slot, unsigned bytes, int64_t time) {
-            double now = report.ticks(time), gap = report.running(previous, now);
+        events(m, calls, first, [&](unsigned kind, unsigned slot, unsigned bytes, int64_t time) {
+            double now = report.ticks(time), cut = report.taken.within(previous, now);
+            double gap = report.running(previous, now) - cut;
             previous = now;
             if (active) covered += gap * report.ns;
             auto& s = slots[slot];
             // The newly started turn owns the gap even if another slot writes next.
             if (fresh) {
                 fresh->visible = gap;
+                fresh->taken = cut;
                 if (kind == WRITE && fresh != &s && fresh->scored && s.scored) {
                     ++conflicts;
                     conflicts_ns += gap * report.ns;
                 }
-            } else if (kind == WRITE) s.visible += gap;
+            } else if (kind == WRITE) {
+                s.visible += gap;
+                s.taken += cut;
+            }
             fresh = nullptr;
             if (kind == READ) {
                 // A group starts at the read that completed it, the last one before the write. A read before
@@ -715,6 +862,7 @@ int main(int argc, char** argv) {
                 s.carried = s.input;
                 s.input += bytes;
             } else if (kind == WRITE) {
+                if (s.scored && time > t.end) errx(1, "T ends before the last measured write");
                 masstree::reply(s, slot, bytes, now, report);
                 active -= s.scored;
                 s.reads = 0; // reply() leaves the bytes of an incomplete request in s.input.
@@ -722,6 +870,9 @@ int main(int argc, char** argv) {
         });
         fprintf(stderr, "execution_ns=%.3Lf union_ns=%.3Lf adjacent_other_write=%zu assigned_to_read_ns=%.3Lf\n",
                 report.execution.sum, covered, conflicts, conflicts_ns);
+        if (recorded) // The line above is without T. Only the matched requests' T in execution moves to preemption.
+            fprintf(stderr, "taken_outside_stops_ns=%.3f taken_from_execution_to_preemption_ns=%.3Lf\n",
+                    report.taken.within(0, INFINITY) * report.ns, report.moved);
         uint64_t operations = 0;
         auto length = [](const std::vector<Range>& ranges) {
             int64_t n = 0;
@@ -742,6 +893,6 @@ int main(int argc, char** argv) {
             }
         }
         fprintf(stderr, "lifetime_operations=%lu ", operations);
-        report.print(cause, m.round_kind == 1, m.server.reserved == 1);
+        report.print(cause, m.round_kind, m.server.reserved == 1);
     }
 }
