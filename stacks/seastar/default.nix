@@ -7,6 +7,8 @@ let
     , sanitizer ? ""
     , privateAllocator ? false
     , fixed ? false
+      # Stamp each receive burst (frameworks/record). The program that links the library defines the cursor.
+    , poll_record ? false
     }:
       assert pkgs.lib.assertMsg
         (!privateAllocator ||
@@ -19,12 +21,14 @@ let
       let
         stdenv = libs.selectStdenv { inherit compiler profiling sanitizer build_type; };
         dpdk = libs.makeDPDK { version = "26.03"; inherit compiler profiling sanitizer build_type; };
+        cxxFlags = pkgs.lib.optionals profiling [ "-fno-omit-frame-pointer" "-fno-optimize-sibling-calls" ]
+          ++ pkgs.lib.optionals poll_record [ "-DSB_RECORD" "-I${../../frameworks/record}" ];
       in
       stdenv.mkDerivation (finalAttrs: {
         pname = "seastar${pkgs.lib.optionalString fixed "-fixed"}";
         version = "0-unstable-7cbf032d";
         # Vendored scylladb/seastar (upstream.json).
-        src = pkgs.lib.cleanSource ./.;
+        src = libs.sourceOf ./.;
         nativeBuildInputs = with pkgs; [ cmake ninja pkg-config ragel python3 ];
         buildInputs = [ pkgs.xfsprogs ];
         # The installed CMake config discovers these even for shared consumers.
@@ -57,8 +61,8 @@ let
           "-DSeastar_PRIVATE_ALLOCATOR=${if privateAllocator then "ON" else "OFF"}"
           "-DNETSTACKBENCH_FIXED=${if fixed then "ON" else "OFF"}"
           "-DSeastar_SANITIZE=${if sanitizer == "" then "OFF" else "ON"}"
-        ] ++ pkgs.lib.optional profiling
-          "-DSeastar_CXX_FLAGS=-fno-omit-frame-pointer;-fno-optimize-sibling-calls";
+        ] ++ pkgs.lib.optional (cxxFlags != [ ])
+          "-DSeastar_CXX_FLAGS=${pkgs.lib.concatStringsSep ";" cxxFlags}";
         # Native DPDK and Seastar's allocator follow upstream benchmark settings.
         NIX_ENFORCE_NO_NATIVE = 0;
         hardeningDisable = [ "all" ];

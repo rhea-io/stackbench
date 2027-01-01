@@ -249,14 +249,27 @@ struct Clock {
     }
 };
 
+// What the server's port takes besides its own MAC. DEFAULT leaves that to the round kind.
+enum class Port { DEFAULT, PROMISCUOUS, ALLMULTICAST };
+
 // Whether the server's queue got the frame too, ACKs, SYNs and other non-payload traffic included.
-bool queued(const Frame& f, uint32_t round_kind) {
+// SENT only means our source MAC, as the capture has no direction. A promiscuous port's count so includes
+// any frame sent with another source MAC.
+bool queued(const Frame& f, uint32_t round_kind, Port port) {
+    if (port == Port::PROMISCUOUS) return !(f.flags & SENT);
+    // Only OTHER frames keep the first byte of the destination MAC. Its low bit marks multicast and broadcast.
+    if (port == Port::ALLMULTICAST)
+        return !(f.flags & SENT) && (!(f.flags & NEITHER) || ((f.flags & OTHER) && (f.client & 1)));
     bool arp = (f.flags & OTHER) && f.port == 0x0806 && f.client == 0xff;
-    return !(f.flags & SENT) && (!(f.flags & NEITHER) || (round_kind == 1 && arp));
+    // A burst's port also takes broadcast and IPv6 multicast. This is approximate: the sniffer keeps only the
+    // first byte of the destination MAC, so any ff:* counts as broadcast and any IPv6 to 33:* as multicast.
+    bool group = (f.flags & OTHER) && (f.client == 0xff || (f.client == 0x33 && f.port == 0x86dd));
+    return !(f.flags & SENT)
+        && (!(f.flags & NEITHER) || (round_kind == 1 && arp) || (round_kind == 2 && group));
 }
 
 struct Captured { uint64_t eligible = 0, far = 0; }; // Far: half a TSC wrap or more from its drive
-Captured capture(std::span<const Frame> frames, Clock& clock, const Marks& m,
+Captured capture(std::span<const Frame> frames, Clock& clock, const Marks& m, Port port,
                  std::span<const Endpoint> peers, std::span<Slot> slots, std::span<const Round> rounds) {
     std::unordered_map<unsigned, Slot*> by_peer;
     for (size_t i = 0; i < peers.size(); ++i) {
@@ -268,7 +281,7 @@ Captured capture(std::span<const Frame> frames, Clock& clock, const Marks& m,
     Captured n;
     for (const auto& f : frames) {
         uint64_t nic = clock.nic(f);
-        if (queued(f, m.round_kind)) {
+        if (queued(f, m.round_kind, port)) {
             ++n.eligible;
             if (round < rounds.size() && n.eligible > rounds[round].end) ++round;
             // A frame can wait in the queue from before the recording.
@@ -284,9 +297,17 @@ Captured capture(std::span<const Frame> frames, Clock& clock, const Marks& m,
     return n;
 }
 
+// The requests around a percentile: all whose NIC-to-NIC time is in [low, high], ties with either end included.
+struct Band {
+    const char* name;
+    size_t from, to; // Nearest ranks of low and high, per million matched requests
+    double low = 0, high = 0; // ns
+    size_t requests = 0;
+};
 struct Phase {
     std::vector<double> samples;
     long double sum = 0;
+    long double around[2] = {}; // Sums over the requests of each band
     size_t negative = 0;
     void add(double value) {
         samples.push_back(value);
@@ -311,6 +332,7 @@ struct Report {
     size_t batches = 0, shared = 0, mixed = 0, multi_read = 0;
     size_t large_groups = 0, affected = 0;
     Phase poll, queue, batch, execution, send, preemption, server;
+    Band bands[2] = {{"p50", 495'000, 505'000}, {"p99", 989'000, 991'000}};
     double residual = 0;
 
     Report(std::span<const Pair> clocks, double ns, bool split, bool gapped, bool gets_first,
@@ -382,6 +404,32 @@ struct Report {
         if (gapped) preemption.add(x);
         server.add(total);
     }
+    // The bands of the third pass in launch/record/stackbench_latency_split.rs at 1e09db677. Every phase sums
+    // the same requests, so the phase means add up to the band's mean NIC-to-NIC time. Call it with a request
+    // matched and before row(), which reorders each phase's samples on their own.
+    void fill_bands() {
+        const auto& totals = server.samples; // Whole NIC ticks times ns: equal only if the ticks are.
+        {
+            auto ranked = totals; // 8 bytes per request, freed before the sums
+            auto at = [&](size_t per_million) {
+                size_t rank = (ranked.size() * per_million + 999'999) / 1'000'000;
+                auto pos = ranked.begin() + (rank - 1);
+                std::nth_element(ranked.begin(), pos, ranked.end());
+                return *pos;
+            };
+            for (Band& band : bands) {
+                band.low = at(band.from);
+                band.high = at(band.to);
+            }
+        }
+        for (size_t i = 0; i < totals.size(); ++i)
+            for (size_t j = 0; j < std::size(bands); ++j) {
+                if (totals[i] < bands[j].low || totals[i] > bands[j].high) continue;
+                ++bands[j].requests;
+                for (Phase* p : {&poll, &queue, &batch, &execution, &send, &preemption, &server})
+                    if (!p->samples.empty()) p->around[j] += p->samples[i];
+            }
+    }
     void print(const std::string& cause, bool ntcp, bool returned) {
         size_t matched = server.samples.size(), missing = requests - matched;
         fprintf(stderr, "requests=%zu matched=%zu unmatched=%zu batches=%zu shared=%zu mixed_batches=%zu "
@@ -397,12 +445,19 @@ struct Report {
             fprintf(stderr, "server_ticks=%ld max_abs_residual_ns=%.9g sum_of_means_ns=%.9Lf minus_server_ns=%.9Lg\n",
                     server_ticks, residual, means, error);
             if (residual > 1e-6 || std::abs(error) > 1e-6L) errx(1, "phase sum differs from NIC latency");
+            fill_bands();
+            for (size_t j = 0; j < std::size(bands); ++j) {
+                const Band& band = bands[j];
+                fprintf(stderr, "around_%s_ns=[%.6f,%.6f] requests=%zu mean_ns=%.9Lf\n",
+                        band.name, band.low, band.high, band.requests, server.around[j] / band.requests);
+            }
         }
         if (!gets_first) // The first order scored
             puts("order,phase,mean_ns,p50_lower_ns,p50_upper_ns,p99_lower_ns,p99_upper_ns,"
                  "requests,matched,unmatched,unmatched_fraction,missing_rx,missing_tx,"
                  "repeated_rx,repeated_tx,ambiguous_groups,ambiguous_requests,"
-                 "variable_order_groups,variable_order_requests,note");
+                 "variable_order_groups,variable_order_requests,"
+                 "around_p50_mean_ns,around_p99_mean_ns,around_p50_requests,around_p99_requests,note");
         auto row = [&](const char* name, Phase& phase, const std::string& note) {
             auto& values = phase.samples; // None if the phase is unavailable
             if (!values.empty()) fprintf(stderr, "%s_negative=%zu ", name, phase.negative);
@@ -428,8 +483,13 @@ struct Report {
             printf("%zu,%zu,%zu,", requests, matched, missing);
             if (requests) printf("%.9f", double(missing) / requests);
             else printf("NA");
-            printf(",%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%s\n", missing_rx, missing_tx, repeated_rx, repeated_tx,
-                   ambiguous_groups, ambiguous_requests, variable_groups, variable_requests, note.c_str());
+            printf(",%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu,", missing_rx, missing_tx, repeated_rx, repeated_tx,
+                   ambiguous_groups, ambiguous_requests, variable_groups, variable_requests);
+            for (size_t j = 0; j < std::size(bands); ++j) {
+                if (!values.empty()) printf("%.6Lf,", phase.around[j] / bands[j].requests);
+                else printf("NA,");
+            }
+            printf("%zu,%zu,%s\n", bands[0].requests, bands[1].requests, note.c_str());
         };
         if (split) row("poll", poll, ntcp ? "NIC arrival to receive drive start. The first stamp of a service is taken "
                                             "before its optional event drain." : "NIC arrival to burst start");
@@ -538,7 +598,15 @@ void reply(Slot& s, unsigned slot, unsigned output, double write, Report& report
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 6) errx(1, "usage: %s marks.bin sniff.bin measurement_epoch_unix_us duration_secs ring_loss", argv[0]);
+    if (argc != 6 && argc != 7)
+        errx(1, "usage: %s marks.bin sniff.bin measurement_epoch_unix_us duration_secs ring_loss "
+                "[promiscuous|allmulticast]", argv[0]);
+    Port port = Port::DEFAULT;
+    if (argc == 7) {
+        if (!strcmp(argv[6], "promiscuous")) port = Port::PROMISCUOUS;
+        else if (!strcmp(argv[6], "allmulticast")) port = Port::ALLMULTICAST;
+        else errx(1, "unknown port mode: %s", argv[6]);
+    }
     Input marks(argv[1]), sniff(argv[2]);
     const auto& m = marks.take<Marks>(1).front();
     const auto& h = sniff.take<Sniff>(1).front();
@@ -569,7 +637,7 @@ int main(int argc, char** argv) {
 
     // The server can idle for more than a TSC wrap before its first frame.
     Clock clock(clocks);
-    auto frame = std::ranges::find_if(frames, [&](const Frame& f) { return queued(f, m.round_kind); });
+    auto frame = std::ranges::find_if(frames, [&](const Frame& f) { return queued(f, m.round_kind, port); });
     if (frame == frames.end()) errx(1, "no eligible RX frame");
     if ((words.front() >> 32 & 3) != ROUND) errx(1, "the first event is not a receive drive");
     const int64_t arrival = clock.tsc(clock.nic(*frame)), first = anchor(words.front(), arrival, m.start);
@@ -586,7 +654,7 @@ int main(int argc, char** argv) {
     });
     if (rounds.size() != m.rounds) errx(1, "round count differs from SBMARKS header");
     std::vector<Slot> slots(m.slots);
-    auto [eligible, far] = capture(frames, clock, m, peers, slots, rounds);
+    auto [eligible, far] = capture(frames, clock, m, port, peers, slots, rounds);
     std::string cause;
     if (loss) cause = "Server ring loss";
     else if (h.errors || h.drops) cause = "Sniffer errors or drops";

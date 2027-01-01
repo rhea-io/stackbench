@@ -52,6 +52,8 @@ let
       # ntcp's event recorder (stacks/ntcp makeNtcp's poll_record).
     , ntcp_poll_record ? false
     , mtcp_ethdev_record ? false
+      # Link the recorder of receive bursts and mux_* calls (frameworks/record), off until SB_MARKS is set.
+    , poll_record ? false
       # -fPIC archives (this one and the executor's), for consumers that link
       # a PIE with another compiler than this one.
     , pic ? false
@@ -64,10 +66,13 @@ let
         "ntcp_rx_poll_window requires the ntcp backend";
       assert pkgs.lib.assertMsg (!ntcp_poll_record || backend == "ntcp")
         "ntcp_poll_record requires the ntcp backend";
+      assert pkgs.lib.assertMsg (!poll_record || builtins.elem backend [ "demikernel" "fstack" "iip" "ix" "seastar" ])
+        "poll_record requires the demikernel, fstack, iip, ix or seastar backend";
       let
         executor = stack-executor.makeStackExecutor ({
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator fixed;
-        } // pkgs.lib.optionalAttrs pic { inherit pic; });
+        } // pkgs.lib.optionalAttrs pic { inherit pic; }
+        // pkgs.lib.optionalAttrs poll_record { inherit poll_record; });
 
         custom_dpdk =
           if backend == "rdma" then null
@@ -89,7 +94,8 @@ let
           inherit compiler profiling build_type sanitizer;
         };
 
-        stackArgs = { inherit profiling sanitizer build_type compiler; } // pkgs.lib.optionalAttrs fixed { inherit fixed; };
+        stackArgs = { inherit profiling sanitizer build_type compiler; } // pkgs.lib.optionalAttrs fixed { inherit fixed; }
+          // pkgs.lib.optionalAttrs poll_record { inherit poll_record; };
         backendLibs =
           if backend == "ntcp" then
             assert ntcp != null;
@@ -146,6 +152,14 @@ let
         version = "0.0.1";
 
         src = backendSource backend;
+
+        # Appended here, so that the recorder is no input of the other builds.
+        ${if poll_record then "postPatch" else null} = ''
+          cat >> src/CMakeLists.txt <<'EOF'
+          include(${../record}/record.cmake)
+          sb_record(socket_mux mux)
+          EOF
+        '';
 
         dontStrip = backend == "ix" || record.debug;
         # Keep DWARF in the static archive; the binaries that link it split it into their own debug output.
@@ -236,11 +250,12 @@ let
     , ntcp_loopback ? true
     , ntcp_poll_record ? false
     , mtcp_ethdev_record ? false
+    , poll_record ? false
     , pic ? false
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window ntcp_poll_record mtcp_ethdev_record pic fixed;
+        inherit profiling tracepoint sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window ntcp_poll_record mtcp_ethdev_record poll_record pic fixed;
       };
     in
     let

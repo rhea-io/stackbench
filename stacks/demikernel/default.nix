@@ -6,6 +6,8 @@ let
     , profiling ? false
     , sanitizer ? ""
     , fixed ? false
+      # Stamp every receive burst (frameworks/record); the program that links the library supplies sb_marks.c.
+    , poll_record ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "Demikernel: unsupported build_type";
@@ -40,15 +42,23 @@ let
         env = pkgs.lib.optionalAttrs (compiler == "clang") {
           CC_x86_64_unknown_linux_gnu = "${stdenv.cc}/bin/clang";
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${stdenv.cc}/bin/clang";
+        } // pkgs.lib.optionalAttrs poll_record {
+          # cc-rs reads it. The header alone: an edit to its neighbours doesn't rebuild Demikernel.
+          CPPFLAGS = "-DSB_RECORD -I${pkgs.lib.fileset.toSource {
+            root = ../../frameworks/record;
+            fileset = ../../frameworks/record/sb_marks.h;
+          }}";
         };
         # Disable rustc's default lld so both compilers link with GNU ld through the compiler wrappers.
         RUSTFLAGS = libs.native.rustflags + " -C force-unwind-tables=yes -Z linker-features=-lld";
         CARGO_PROFILE_RELEASE_DEBUG = if build_type == "RelWithDebInfo" then "2" else "0";
+        # Cargo.lock takes the bindings from crates.io. The stamps are in the vendored dpdk_bindings/, the same version,
+        # which Cargo's path override compiles instead, with the lock as it is.
         buildPhase = ''
           runHook preBuild
           export CARGO_HOME="$TMPDIR/cargo-home"
           cargo build --frozen --offline --no-default-features --features ${features} --lib \
-            -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"}
+            -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"}${pkgs.lib.optionalString poll_record " --config 'paths=[\"dpdk_bindings\"]'"}
           runHook postBuild
         '';
         installPhase = ''

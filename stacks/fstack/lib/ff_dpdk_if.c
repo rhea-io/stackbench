@@ -3849,6 +3849,10 @@ loop_state_init(struct loop_state *state)
     }
 }
 
+#ifdef SB_RECORD
+#include "sb_marks.h"
+#endif
+
 static inline int
 loop_iteration(struct loop_state *state, struct loop_routine *lr)
 {
@@ -4016,8 +4020,14 @@ loop_iteration(struct loop_state *state, struct loop_routine *lr)
             if (likely(!no_hw)) {
                 idle &= !process_dispatch_ring(port_id, queue_id, pkts_burst, ctx);
 
+#ifdef SB_RECORD
+                uint64_t stamp = sb_marks_begin();
+#endif
                 nb_rx = rte_eth_rx_burst(port_id, queue_id, pkts_burst,
                     MAX_PKT_BURST);
+#ifdef SB_RECORD
+                sb_marks_round(stamp, nb_rx);
+#endif
                 if (nb_rx == 0) {
                     if (ctx->lro != NULL)
                         ff_lro_flush(ctx->lro);

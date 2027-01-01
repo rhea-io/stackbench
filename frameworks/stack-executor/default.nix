@@ -21,6 +21,9 @@ let
     , sanitizer ? ""
     , compiler ? libs.compiler
     , seastarPrivateAllocator ? false
+      # The adapter's poll_record: the Seastar linked here must be the adapter's. The other recorded
+      # stacks give this archive only their DPDK, which recording leaves alone, or nothing.
+    , poll_record ? false
       # -fPIC archives, for consumers that link a PIE with another compiler
       # than this one (Manticore's clang searchd on GCC-built backends).
     , pic ? false
@@ -34,7 +37,7 @@ let
         seastarLib = seastar.makeSeastar (fixes // {
           inherit profiling sanitizer build_type compiler;
           privateAllocator = seastarPrivateAllocator;
-        });
+        } // pkgs.lib.optionalAttrs poll_record { inherit poll_record; });
         stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
         record = libs.buildType.follows {
           checked = !profiling;

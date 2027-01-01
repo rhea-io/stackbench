@@ -19,6 +19,8 @@ let
     , build_type ? defaultBuildType
     , compiler ? libs.compiler
     , local_dev ? false
+      # The stack and its adapter with the recorder (frameworks/record): fstack, iip, seastar, ix, demikernel.
+    , latency_record ? false
     }:
       assert lib.assertMsg (builtins.elem backend backends) "Unsupported Knot backend";
       let
@@ -102,6 +104,7 @@ let
         };
         mux = socket-mux.makeSocketMux {
           inherit backend profiling tracepoint sanitizer build_type compiler local_dev;
+          poll_record = latency_record;
           seastarPrivateAllocator = backend == "seastar";
         };
         # Older stacks expose their actual DPDK as an input rather than passthru.
@@ -122,7 +125,7 @@ let
         };
       in
       stdenv.mkDerivation {
-        pname = "knot-${backend}";
+        pname = "knot-${backend}" + lib.optionalString latency_record "-record";
         inherit version;
         src = libs.sourceOf ./.;
         stackbenchBackend = backend;

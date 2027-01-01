@@ -19,6 +19,7 @@ Both also keep F-Stack v2.0's [IPFW firewall](lib/Makefile#L44) enabled, so Free
 | I3 | Let one application thread drive the network loop | ✓ | ✓ | [27b87cc](https://github.com/rhea-io/stackbench/commit/27b87cc54) |
 | I4 | Build with Clang as well as GCC | ✓ | ✓ | [8aab6b6](https://github.com/rhea-io/stackbench/commit/8aab6b6bc), [4aee94d](https://github.com/rhea-io/stackbench/commit/4aee94dfc), [e947cec](https://github.com/rhea-io/stackbench/commit/e947ceccb) |
 | I5 | End a run without packet buffers with an error | ✓ | ✓ | [aa75b78](https://github.com/rhea-io/stackbench/commit/aa75b7868), [56642f0](https://github.com/rhea-io/stackbench/commit/56642f0ea), [d938c92](https://github.com/rhea-io/stackbench/commit/d938c9283), [f49ce6b](https://github.com/rhea-io/stackbench/commit/f49ce6b93) |
+| I6 | Record receive bursts and socket calls to pair with NIC captures | Optional | Optional | [cc1155a](https://github.com/rhea-io/stackbench/commit/cc1155a8241cff5c0bc5c402f7f4997b891ec8d5), [14e2c35](https://github.com/rhea-io/stackbench/commit/14e2c35ed5e72312e6ede04583f27cf450b257d2) |
 | **Improvements** | none | | | |
 
 ## Fixes
@@ -98,6 +99,9 @@ The TCP is that of the package's own library, built as it is installed: `-O3 -ma
 - **Reason:** when F-Stack finds no packet buffer, it drops the packet or even the connection and says nothing. Such a run would look like a good one.
 - **Change:** this is ours, not the authors', and it only counts. When the server ends, it prints how often there was no buffer to send with, no mbuf, page or cluster of FreeBSD's own, or nothing for the network card to receive into, also if that is 0. Packets that the card drops because a queue is full are not part of it. Only what has already failed is counted, so a request costs no instruction more. If it happened, the server ends with exit status 97, which no server uses for anything else. Three ends don't get there. If the server leaves a connection open, it ends with another error, without the line. On a second SIGTERM h2o leaves at once with 1. An error of the application's own comes before 97. If FreeBSD's own clusters ran out, a write would wait for one and never end. That takes 64 Mi of them (128 GiB), which our loads don't reach.
 - **Commits:** [aa75b78](https://github.com/rhea-io/stackbench/commit/aa75b7868), [56642f0](https://github.com/rhea-io/stackbench/commit/56642f0ea) (test), [d938c92](https://github.com/rhea-io/stackbench/commit/d938c9283) (adapters), [f49ce6b](https://github.com/rhea-io/stackbench/commit/f49ce6b93) (exit status)
+
+### I6 · Record receive bursts and socket calls to pair with NIC captures
+To match socket calls to NIC captures, F-Stack records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default.
 
 ## Improvements
 

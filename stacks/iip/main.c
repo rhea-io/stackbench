@@ -41,6 +41,9 @@
 #include <rte_mbuf.h>
 #include <rte_bus_pci.h>
 #include <rte_thash.h>
+#ifdef SB_RECORD
+#include "sb_marks.h"
+#endif
 
 #ifndef NUM_RX_DESC
 #define NUM_RX_DESC (1024)
@@ -371,7 +374,13 @@ static uint64_t iip_dpdk_poll(struct iip_dpdk_engine *engine, uint32_t *next_us)
 		opaque[0] = io;
 		iip_ops_util_now_ns(t, opaque);
 		workspace->now_ms = t[1] * 1000UL + t[2] / 1000000UL;
+#ifdef SB_RECORD
+		uint64_t stamp = sb_marks_begin();
+#endif
 		uint16_t cnt = rte_eth_rx_burst(portid, core_idx, m, ETH_RX_BATCH);
+#ifdef SB_RECORD
+		sb_marks_round(stamp, cnt);
+#endif
 		total_rx_cnt += cnt;
 		io->stat[stat_idx].eth.rx_pkt += cnt;
 		iip_run(workspace, m, cnt, &delay, opaque);

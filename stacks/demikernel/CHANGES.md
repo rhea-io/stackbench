@@ -29,6 +29,7 @@ Demikernel runs inside the application, on the thread that serves the requests, 
 | I7 | Build the C code with Clang as well as GCC | ✓ | ✓ | [fb9d63f](https://github.com/rhea-io/stackbench/commit/fb9d63ffb), [f3b9db7](https://github.com/rhea-io/stackbench/commit/f3b9db7cd) |
 | I8 | Let `libdemikernel.so` find DPDK at startup | ✓ | ✓ | [673565f](https://github.com/rhea-io/stackbench/commit/673565f8d6083e5e83eef5b14833fddb644c2636) |
 | I9 | Keep the generated DPDK bindings with the debug sources | ✓ | ✓ | [c929e52](https://github.com/rhea-io/stackbench/commit/c929e52ef239005c17a258c88d27b4146ae8d5f9) |
+| I10 | Record receive bursts and socket calls to pair with NIC captures | Optional | Optional | [cc1155a](https://github.com/rhea-io/stackbench/commit/cc1155a8241cff5c0bc5c402f7f4997b891ec8d5), [14e2c35](https://github.com/rhea-io/stackbench/commit/14e2c35ed5e72312e6ede04583f27cf450b257d2) |
 | **Improvements** | | | | |
 | P1 | Let the start-up settings carry 32 MiB each way | | ✓ | [d35ad76](https://github.com/rhea-io/stackbench/commit/d35ad760a) |
 
@@ -238,6 +239,9 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 - **Reason** — The debug information points to `bindings.rs`, which Cargo generates during the build. The source tree alone lacks that file.
 - **Change** — The ordinary build saves `bindings.rs` at its original relative path in the `dpdkBindings` output. Numbered layouts reuse that copy.
 - **Commit** — [c929e52](https://github.com/rhea-io/stackbench/commit/c929e52ef239005c17a258c88d27b4146ae8d5f9)
+
+### I10 · Record receive bursts and socket calls to pair with NIC captures
+To match socket calls to NIC captures, Demikernel records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default.
 
 ## Improvements
 

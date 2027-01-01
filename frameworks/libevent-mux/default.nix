@@ -12,12 +12,15 @@ let
     , local_dev ? false
     , sanitizer ? ""
     , compiler ? libs.compiler
+      # Link the recorder of receive bursts and lem_* calls (frameworks/record), off until SB_MARKS is set.
+    , poll_record ? false
     }:
     let
-      executor = stack-executor.makeStackExecutor {
+      executor = stack-executor.makeStackExecutor ({
         inherit backend profiling build_type local_dev sanitizer compiler fixed;
-      };
-      stackArgs = { inherit profiling build_type sanitizer compiler; } // pkgs.lib.optionalAttrs fixed { inherit fixed; };
+      } // pkgs.lib.optionalAttrs poll_record { inherit poll_record; });
+      stackArgs = { inherit profiling build_type sanitizer compiler; } // pkgs.lib.optionalAttrs fixed { inherit fixed; }
+        // pkgs.lib.optionalAttrs poll_record { inherit poll_record; };
       raw =
         if backend == "gvisor" then
           assert gvisor != null;
@@ -54,6 +57,8 @@ let
         source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (nixpkgs libevent with frameworks/libevent-mux)";
       };
     in
+    assert pkgs.lib.assertMsg (!poll_record || builtins.elem backend [ "demikernel" "fstack" "iip" "ix" "seastar" ])
+      "poll_record requires the demikernel, fstack, iip, ix or seastar backend";
     (pkgs.libevent.override { inherit stdenv; sslSupport = false; static = true; }).overrideAttrs (finalAttrs: old: {
       pname = "libevent-mux-${backend}";
       nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
@@ -70,6 +75,12 @@ let
         cp ${./cmake/FindNtcpMux.cmake} cmake/FindNtcpMux.cmake
       '' + pkgs.lib.optionalString usefulCpu ''
         cat ${./cmake/useful-cpu.cmake} >> CMakeLists.txt
+      '' + pkgs.lib.optionalString poll_record ''
+        cat >> CMakeLists.txt <<'EOF'
+        include(${../record}/record.cmake)
+        sb_record(event_core_static lem)
+        sb_record(event_static lem)
+        EOF
       '';
       postFixup = (old.postFixup or "") + ''
         substituteInPlace "$dev/lib/pkgconfig/"*.pc \
