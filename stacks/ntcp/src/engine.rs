@@ -4,8 +4,6 @@
 use ntcp_io::PacketIo;
 #[cfg(any(test, loopback))]
 use ntcp_io::{PacketLayer, TxOutcome};
-#[cfg(feature = "latency-record")]
-use ntcp_native::{ArrivalBase, ArrivalCounts, ArrivalWriter};
 use ntcp_native::{
     ConnId, ConnectOptions, ConnectionInfo, Counters, DrainReport, DriveReport, Error, Event,
     FastPathStats, IcmpOutputCounters, Instant, ListenerId, Network, PushReport, ReadOutcome,
@@ -49,15 +47,6 @@ pub trait Backend: PacketIo + 'static {
     /// with no such pool.
     fn tx_nombuf(&self) -> u64 {
         0
-    }
-
-    /// Where the counts of the bursts that went to the driver lie, and eight
-    /// words on that of the bursts it refused whole; they stay there as long as
-    /// the backend. Zeroes for a backend that stages no frames.
-    #[cfg(feature = "latency-record")]
-    fn tx_bursts(&self) -> *const u64 {
-        static NONE: [u64; 9] = [0; 9];
-        NONE.as_ptr()
     }
 }
 
@@ -383,28 +372,6 @@ pub trait Engine {
     fn fast_path_stats(&self) -> FastPathStats {
         FastPathStats::default()
     }
-    /// Backend::tx_bursts, and the Network's calls of the same names: what
-    /// the latency recorder asks (record.rs).
-    #[cfg(feature = "latency-record")]
-    fn tx_bursts(&self) -> *const u64 {
-        unimplemented!()
-    }
-    #[cfg(feature = "latency-record")]
-    fn set_arrival_log(&mut self, _: Option<ArrivalWriter>) -> Result<Option<ArrivalWriter>> {
-        unimplemented!()
-    }
-    #[cfg(feature = "latency-record")]
-    fn arrival_position(&self) -> u64 {
-        unimplemented!()
-    }
-    #[cfg(feature = "latency-record")]
-    fn arrival_counts(&self) -> ArrivalCounts {
-        unimplemented!()
-    }
-    #[cfg(feature = "latency-record")]
-    fn arrival_base(&self, _: ConnId) -> Result<ArrivalBase> {
-        unimplemented!()
-    }
 }
 
 impl<P: Backend> Engine for Network<P> {
@@ -598,26 +565,6 @@ impl<P: Backend> Engine for Network<P> {
     fn fast_path_stats(&self) -> FastPathStats {
         Network::fast_path_stats(self)
     }
-    #[cfg(feature = "latency-record")]
-    fn tx_bursts(&self) -> *const u64 {
-        self.backend().tx_bursts()
-    }
-    #[cfg(feature = "latency-record")]
-    fn set_arrival_log(&mut self, log: Option<ArrivalWriter>) -> Result<Option<ArrivalWriter>> {
-        Network::set_arrival_log(self, log)
-    }
-    #[cfg(feature = "latency-record")]
-    fn arrival_position(&self) -> u64 {
-        Network::arrival_position(self)
-    }
-    #[cfg(feature = "latency-record")]
-    fn arrival_counts(&self) -> ArrivalCounts {
-        Network::arrival_counts(self)
-    }
-    #[cfg(feature = "latency-record")]
-    fn arrival_base(&self, id: ConnId) -> Result<ArrivalBase> {
-        Network::arrival_base(self, id)
-    }
 }
 
 /// An owner's end of the loopback link: a nonblocking AF_UNIX datagram
@@ -777,14 +724,6 @@ impl Backend for ntcp_io_dpdk::HostedQueue {
     }
     fn tx_nombuf(&self) -> u64 {
         ntcp_io_dpdk::HostedQueue::tx_nombuf(self)
-    }
-    #[cfg(feature = "latency-record")]
-    fn tx_bursts(&self) -> *const u64 {
-        use std::mem::offset_of;
-        type Stats = ntcp_io_dpdk::TxQueueStats;
-        const { assert!(offset_of!(Stats, bursts) == 0) };
-        const { assert!(offset_of!(Stats, accepted_per_burst) == 64) };
-        std::ptr::from_ref(self.dpdk().tx_queue_stats()).cast()
     }
 }
 

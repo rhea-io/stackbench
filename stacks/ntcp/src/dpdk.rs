@@ -88,9 +88,6 @@ pub struct Started {
     /// Whether every attached queue leaves its segments' TCP checksums to
     /// the device.
     pub tx_checksum: bool,
-    /// Whether the recorder's frames carry timestamps from the card.
-    #[cfg(feature = "latency-record")]
-    pub hardware_stamps: bool,
     /// The mbufs of each queue's pool (PortConfig::mbufs_per_queue).
     pub mbufs_per_queue: u32,
     /// The arguments EAL was initialized with (eal_args), as the status
@@ -320,15 +317,6 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
     // (ENOTSUP), and the mlx5 PMD registers the mbuf timestamp field at
     // queue setup, which each queue's attach() looks up.
     port_config.rx_timestamps = config.residence;
-    // Only a recording can fall back to poll time. Measuring stamps with
-    // the recorder off requires them, and residence requests its own.
-    #[cfg(feature = "latency-record")]
-    if config.arrival_stamps && !config.residence {
-        port_config.arrival_stamps = config.latency_record.is_none()
-            || eal
-                .supports_arrival_stamps(&device)
-                .map_err(|e| failed(format!("probe arrival stamps on DPDK port {device}"), e))?;
-    }
     check_room(&port_config).map_err(|why| (libc::EINVAL, format!("DPDK port {device}: {why}")))?;
     let port = Port::start(eal, port_config.clone())
         .map_err(|e| failed(format!("start DPDK port {device}"), e))?;
@@ -389,8 +377,6 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
             tcp_segmentation: port.tcp_segmentation(),
             rx_checksum: port.rx_checksum(),
             tx_checksum: port.tx_checksum(),
-            #[cfg(feature = "latency-record")]
-            hardware_stamps: port_config.rx_timestamps || port_config.arrival_stamps,
             mbufs_per_queue: port_config.mbufs_per_queue,
             eal_args: args,
             driver,
@@ -404,18 +390,14 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "latency-record")]
-    const STAMPS: &str = r#""arrival_stamps": false, "#;
-    #[cfg(not(feature = "latency-record"))]
-    const STAMPS: &str = "";
 
     #[test]
     fn eal_gets_an_lcore_per_owner_on_its_cpu_with_lcores_owners() {
-        let config = Config::parse(&format!(
-            r#"{{{STAMPS}"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 4,
+        let config = Config::parse(
+            r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 4,
                 "prefix_len": 24, "mtu": 1500, "max_connections": 4, "cpus": [0, 2, 1, 6],
-                "lcores": "owners", "eal_args": ["--log-level=8"]}}"#
-        ))
+                "lcores": "owners", "eal_args": ["--log-level=8"]}"#,
+        )
         .unwrap();
         assert_eq!(
             eal_args(&config, 0),
@@ -431,10 +413,10 @@ mod tests {
 
     #[test]
     fn eal_gets_the_device_without_devargs_when_they_are_empty() {
-        let config = Config::parse(&format!(
-            r#"{{{STAMPS}"io": "dpdk", "pci": "0000:5e:00.0", "devargs": "", "address": "10.10.1.2", "owners": 1,
-                "prefix_len": 24, "mtu": 1500, "max_connections": 4}}"#
-        ))
+        let config = Config::parse(
+            r#"{"io": "dpdk", "pci": "0000:5e:00.0", "devargs": "", "address": "10.10.1.2", "owners": 1,
+                "prefix_len": 24, "mtu": 1500, "max_connections": 4}"#,
+        )
         .unwrap();
         assert_eq!(
             eal_args(&config, 5),
@@ -444,10 +426,10 @@ mod tests {
 
     #[test]
     fn a_port_takes_the_configurations_mbufs_per_queue_or_ntcps_default() {
-        let dpdk = r#""io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
+        let dpdk = r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
             "prefix_len": 24, "mtu": 1500, "max_connections": 4"#;
         let port = |extra: &str| {
-            let config = Config::parse(&format!("{{{STAMPS}{dpdk}{extra}}}")).unwrap();
+            let config = Config::parse(&format!("{dpdk}{extra}}}")).unwrap();
             let mut port_config = PortConfig::new("0000:00:03.0,dv_flow_en=1".to_owned());
             mbufs(&mut port_config, &config);
             port_config.mbufs_per_queue
@@ -461,7 +443,7 @@ mod tests {
     /// `extra` configuration), as far as its mbufs go.
     fn port_at(mtu: u16, extra: &str) -> PortConfig {
         let config = Config::parse(&format!(
-            r#"{{{STAMPS}"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
+            r#"{{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
                 "prefix_len": 24, "mtu": {mtu}, "max_connections": 4{extra}}}"#
         ))
         .unwrap();
@@ -548,11 +530,11 @@ mod tests {
 
     #[test]
     fn eal_gets_the_device_in_memory_and_one_lcore() {
-        let config = Config::parse(&format!(
-            r#"{{{STAMPS}"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
+        let config = Config::parse(
+            r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
                 "prefix_len": 24, "mtu": 1500, "max_connections": 4,
-                "eal_args": ["--log-level=8"]}}"#
-        ))
+                "eal_args": ["--log-level=8"]}"#,
+        )
         .unwrap();
         assert_eq!(
             eal_args(&config, 5),

@@ -905,8 +905,9 @@ pub const POLL_GAP_SCHEME: &str = "TSC cycles: one bucket per value below 16, th
                                    up to u64::MAX; keys are lower bounds";
 
 /// The TSC, read once per service (`Owner::service`) and per read or write
-/// call on a socket (`Owner::serve_between`), never else on a drive's path:
-/// no clock_gettime, no syscall.
+/// call on a socket (`Owner::serve_between`), and while recording (poll.rs)
+/// before each further drive of a service; never else on a drive's path: no
+/// clock_gettime, no syscall.
 #[inline(always)]
 pub fn tsc() -> u64 {
     // SAFETY: RDTSC is on every x86_64 CPU, the shim's only target.
@@ -934,7 +935,7 @@ pub fn tsc_hz() -> u64 {
 }
 
 /// `ns` nanoseconds in cycles of a TSC of `hz`.
-pub fn cycles_of(ns: u64, hz: u64) -> u64 {
+fn cycles_of(ns: u64, hz: u64) -> u64 {
     u64::try_from(u128::from(ns) * u128::from(hz) / 1_000_000_000).expect("cycles within u64")
 }
 
@@ -1347,9 +1348,8 @@ pub struct Owner {
     answerer: Option<crate::status::Answerer>,
     /// The residence diagnostic's (set_probe).
     probe: Option<Box<dyn Probe>>,
-    /// The latency recorder's (set_recorder).
-    #[cfg(feature = "latency-record")]
-    recorder: Option<Box<crate::record::Server>>,
+    #[cfg(feature = "poll-record")]
+    pub(super) poll: crate::poll::Recorder,
     /// A unit test's clock in place of CLOCK_MONOTONIC.
     #[cfg(test)]
     clock: fn() -> u64,
@@ -1376,6 +1376,7 @@ impl Owner {
         now: u64,
         wake: Option<OwnedFd>,
         answerer: Option<crate::status::Answerer>,
+        #[cfg(feature = "poll-record")] poll: crate::poll::Recorder,
     ) -> Self {
         // A unit test's counts of drives and clock reads per call are exact
         // on the real TSC: the tests of the calls' services set theirs.
@@ -1415,8 +1416,8 @@ impl Owner {
             listeners_changed: false,
             answerer,
             probe: None,
-            #[cfg(feature = "latency-record")]
-            recorder: None,
+            #[cfg(feature = "poll-record")]
+            poll,
             #[cfg(test)]
             clock: monotonic_ns,
             #[cfg(test)]
@@ -1444,38 +1445,6 @@ impl Owner {
         let result = f(self, &mut scratch);
         self.call_slices = scratch;
         result
-    }
-
-    /// Record this owner's rounds, and what the application tells of its
-    /// connections and requests (record.rs), when the recorder asks.
-    #[cfg(feature = "latency-record")]
-    pub fn set_recorder(&mut self, recorder: crate::record::Server) {
-        self.recorder = Some(Box::new(recorder));
-    }
-
-    /// Ends the recording, before the network goes: why there is no file.
-    #[cfg(feature = "latency-record")]
-    pub fn finish_recorder(&mut self) -> std::result::Result<(), String> {
-        self.recorder.take().map_or(Ok(()), |r| r.finish())
-    }
-
-    /// The recorder, the network and the connection of descriptor `fd`.
-    #[cfg(feature = "latency-record")]
-    pub fn recorded(
-        &mut self,
-        fd: i32,
-    ) -> Option<(&mut crate::record::Server, &mut dyn Engine, Option<ConnId>)> {
-        let id = usize::try_from(fd)
-            .ok()
-            .and_then(|fd| self.descriptors.get(fd)?.as_ref())
-            .and_then(|descriptor| match descriptor {
-                Descriptor::Socket(socket) => match socket.state {
-                    State::Connected(id) => Some(id),
-                    _ => None,
-                },
-                Descriptor::Epoll(_) => None,
-            });
-        Some((self.recorder.as_deref_mut()?, &mut *self.net, id))
     }
 
     /// Tell `probe` of every read, write, close and drive from now on.
@@ -1809,46 +1778,19 @@ impl Owner {
     /// CALL_RECEIVE_GAP_NS passed since the last service's start
     /// (`serve_now`). One RDTSC; neither call reads a clock before its work
     /// otherwise.
-    #[cfg(not(feature = "latency-record"))]
     #[inline(always)]
-    fn serve_between(&mut self) {
+    fn serve_between(&mut self) -> u64 {
         let now = self.cycles();
         if self.poll_gap.due(now, self.receive_gap) {
             self.serve_now(now);
         }
-    }
-
-    /// `serve_between` of a read or a write (`call`), whose clock the
-    /// recorder keeps: the turn's first read begins the work on its request.
-    #[cfg(feature = "latency-record")]
-    #[inline(always)]
-    fn serve_between_recorded(&mut self, call: u64) {
-        let now = self.cycles();
-        if call == crate::record::CALL_READ {
-            crate::record::read_begins(now);
-        }
-        if self.poll_gap.due(now, self.receive_gap) {
-            self.serve_inside(now, call);
-        }
-    }
-
-    /// `serve_now` within a read or a write (`call`), which the recorder tells.
-    #[cfg(feature = "latency-record")]
-    #[cold]
-    #[inline(never)]
-    fn serve_inside(&mut self, now: u64, call: u64) {
-        let before = self.recorder.as_ref().map_or(0, |r| r.rounds());
-        self.serve(now);
-        if let Some(recorder) = &self.recorder {
-            recorder.inside(&*self.net, call, before);
-        }
+        now
     }
 
     /// A service started at TSC `now` within a read or write call: a wait's
     /// (`serve`), whose events wait in the ready lists for the next
     /// epoll_wait. Its start ends a poll gap, so that the gaps are the
     /// owner's longest without a receive.
-    #[cfg(not(feature = "latency-record"))]
     #[cold]
     #[inline(never)]
     fn serve_now(&mut self, now: u64) {
@@ -1858,28 +1800,34 @@ impl Owner {
     /// `service`, started at TSC `now`.
     fn serve(&mut self, now: u64) -> (Option<DriveReport>, bool) {
         self.poll_gap.record(now);
-        #[cfg(feature = "latency-record")]
-        let place = self
-            .recorder
-            .as_ref()
-            .map_or(0, |recorder| recorder.round_begins(&*self.net));
         // The Readables of reads that left something to read, before an
         // arrival the drive receives joins them.
         if self.read_left {
             self.drain();
         }
         let mut received = 0;
+        // Each drive's start: the first's is the service's, before the drain.
+        #[cfg(feature = "poll-record")]
+        let mut drive_start = now;
         let report = loop {
             let report = self.drive::<false>();
             let Some(r) = report else {
                 break report;
             };
+            #[cfg(feature = "poll-record")]
+            if r.received != 0 {
+                self.poll.round(drive_start, r.received);
+            }
             received += r.received;
             if r.received < WORK_BUDGET.receive
                 || !r.more_work
                 || received >= SERVICE_RECEIVE_BUDGET
             {
                 break report;
+            }
+            #[cfg(feature = "poll-record")]
+            if self.poll.recording() {
+                drive_start = self.cycles();
             }
         };
         // ntcp tells, as the drive returns, whether drain_events has anything
@@ -1894,10 +1842,6 @@ impl Owner {
         let skip = self.probe.is_none() && report.is_some_and(|r| !r.events_pending);
         self.full_undrained = !skip;
         let more = if skip { false } else { self.drain() };
-        #[cfg(feature = "latency-record")]
-        if let Some(recorder) = &mut self.recorder {
-            recorder.round(&mut *self.net, now, place, received);
-        }
         (report, more)
     }
 
@@ -2525,6 +2469,8 @@ impl Owner {
         // before the next full drive (module docs).
         self.socket_mut(new)?.read_drain = self.drains + 1;
         self.read_left = true;
+        #[cfg(feature = "poll-record")]
+        self.poll.accept(new, ipv4(info.local), peer);
         Ok((new as i32, peer))
     }
 
@@ -2606,10 +2552,7 @@ impl Owner {
             self.socket_mut(fd)?;
             return Ok(0);
         }
-        #[cfg(not(feature = "latency-record"))]
-        self.serve_between();
-        #[cfg(feature = "latency-record")]
-        self.serve_between_recorded(crate::record::CALL_READ);
+        let _entry = self.serve_between();
         loop {
             // The socket, borrowed apart from the network and the probe.
             let socket = Self::socket_in(&mut self.descriptors, fd)?;
@@ -2698,6 +2641,8 @@ impl Owner {
             self.read_left |=
                 !empty && !(drained && Self::level_only(socket, self.probe.is_none()));
             if total > 0 {
+                #[cfg(feature = "poll-record")]
+                self.poll.read(_entry, fd, total);
                 return Ok(total as isize);
             }
             match failure {
@@ -2749,10 +2694,7 @@ impl Owner {
         }
         // Before the write's own drive count is taken: a full drive here
         // takes ACKs in as a wait's would.
-        #[cfg(not(feature = "latency-record"))]
-        self.serve_between();
-        #[cfg(feature = "latency-record")]
-        self.serve_between_recorded(crate::record::CALL_WRITE);
+        let _entry = self.serve_between();
         let mut total = 0usize;
         loop {
             let service = self.shim.drives_service;
@@ -2770,11 +2712,10 @@ impl Owner {
                 }
             };
             if socket.write_shut {
-                return if total > 0 {
-                    Ok(total as isize)
-                } else {
-                    Err(libc::EPIPE)
-                };
+                if total > 0 {
+                    break;
+                }
+                return Err(libc::EPIPE);
             }
             let nonblocking = socket.nonblocking;
             // A full send buffer frees only as the network takes the peer's
@@ -2787,10 +2728,7 @@ impl Owner {
                 let stale = socket.blocked_write == service + 1;
                 socket.blocked_write = 0;
                 if stale {
-                    #[cfg(not(feature = "latency-record"))]
                     self.service();
-                    #[cfg(feature = "latency-record")]
-                    self.serve_inside(self.cycles(), crate::record::CALL_WRITE);
                     continue;
                 }
             }
@@ -2842,7 +2780,7 @@ impl Owner {
                         if again {
                             self.push(id);
                         }
-                        return Ok(total as isize);
+                        break;
                     }
                     TurnStatus::WouldBlock => {}
                     TurnStatus::WriteFailed => failure = turn.error.take(),
@@ -2880,7 +2818,7 @@ impl Owner {
                 let errno = self.errno_of(fd, "write", &e);
                 if total > 0 {
                     self.written(id);
-                    return Ok(total as isize);
+                    break;
                 }
                 let socket = self.socket_mut(fd)?;
                 return Err(match e {
@@ -2896,7 +2834,7 @@ impl Owner {
             }
             if total == wanted || (nonblocking && total > 0) {
                 self.written(id);
-                return Ok(total as isize);
+                break;
             }
             if nonblocking {
                 let stamp = self.shim.drives_service + 1;
@@ -2905,6 +2843,9 @@ impl Owner {
             }
             self.block();
         }
+        #[cfg(feature = "poll-record")]
+        self.poll.write(_entry, fd, total);
+        Ok(total as isize)
     }
 
     /// The errno of ntcp's refusal `error` of `call` on socket `fd`. A
@@ -3892,6 +3833,8 @@ mod tests {
             monotonic_ns(),
             None,
             None,
+            #[cfg(feature = "poll-record")]
+            Default::default(),
         );
         (owner, drives)
     }
@@ -4464,6 +4407,8 @@ mod tests {
             0,
             None,
             None,
+            #[cfg(feature = "poll-record")]
+            Default::default(),
         );
         owner.clock = test_clock;
         (owner, drives)
