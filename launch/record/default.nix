@@ -35,9 +35,11 @@ let
     $CC -O2 -Wall -Wextra -Werror $dir/test_sequence.c -o test-sequence
     ./test-sequence
   '';
-  sniffer = pkgs.runCommandCC "stackbench-nic-sniffer" { buildInputs = [ pkgs.rdma-core ]; } ''
+  # It keeps 2^RECORD_BITS frames. SPDK's 128 KiB requests are about 4.3 M frames/s: 2^28 would be full after 63 s.
+  sniffer = app: pkgs.runCommandCC "stackbench-nic-sniffer" { buildInputs = [ pkgs.rdma-core ]; } ''
     mkdir -p $out/bin
-    $CC -O2 -Wall -Wextra -Werror -DETHTOOL='"${pkgs.ethtool}/bin/ethtool"' ${../sniffer/nic_sniffer.c} \
+    $CC -O2 -Wall -Wextra -Werror -DETHTOOL='"${pkgs.ethtool}/bin/ethtool"' \
+      -DRECORD_BITS=${if app == "spdk" then "29" else "28"} ${../sniffer/nic_sniffer.c} \
       -o $out/bin/stackbench-nic-sniffer -libverbs
   '';
   fill = toString workloads.masstree.client.keys;
@@ -79,7 +81,7 @@ let
             if queryLib.meta.record.${backend}.sniffer or false then ''
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/record.py ${launcher}/bin/stackbench-launch \
-                ${backend} ${sniffer}/bin/stackbench-nic-sniffer ${../stacks/meta.json}${loader}
+                ${backend} ${sniffer app}/bin/stackbench-nic-sniffer ${../stacks/meta.json}${loader}
             '' else assert app == "masstree" && backend == "linux"; ''
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/linux.py ${launcher}/bin/stackbench-launch \

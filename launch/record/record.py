@@ -30,7 +30,7 @@ from urllib.parse import quote
 
 SCRATCH_ROOT = Path("/var/tmp")
 DEFAULT_META = Path(__file__).resolve().parents[1] / "stacks/meta.json"
-# The server and the sniffer write their files, the sniffer up to 4 GiB, after the signal that stops them.
+# The server and sniffer write their files after the stop signal. The sniffer can write 8 GiB for SPDK, 4 GiB otherwise.
 STOP_TIMEOUT_S = 120
 # The process whose thread polls the NIC, on the stacks where that is not the application's thread. None: mTCP's network
 # thread is in the server, whatever the application.
