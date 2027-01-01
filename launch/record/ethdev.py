@@ -34,6 +34,7 @@ def launch(launcher, backend, fill, default_delay_ms, given):
             SB_SHM=shm,
         )
         server["env"]["SB_SHM"] = shm
+        cell["leftovers"].append("/dev/shm" + shm)
     server["env"].update(
         SB_OUT=str(Path(given["dir"]) / "latency.csv"),
         SB_ADDRESS=given["address"],
