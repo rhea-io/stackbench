@@ -33,7 +33,9 @@ let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
       ethdev_daemon = builtins.elem backend [ "tas" "vpp" ];
-      ethdev_record = latency_record && (ethdev_daemon || builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" "mtcp" ]);
+      ethdev_record = latency_record && (ethdev_daemon || backend == "mtcp");
+      # These stacks and their adapter hold the recorder (frameworks/record).
+      poll_record = latency_record && builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" ];
       recordArgs = if ethdev_record then " -DMASSTREE_RECORD_ETHDEV=ON"
         + pkgs.lib.optionalString ethdev_daemon " -DMASSTREE_RECORD_DAEMON=ON"
         else pkgs.lib.optionalString (latency_record && backend == "linux") " -DLATENCY_RECORD=${../../deps/latency-record}";
@@ -52,7 +54,7 @@ let
       jemalloc' = makeJemalloc { stdenv = selectedStdenv; inherit build_type; };
 
       socketMuxPkg = socket-mux.makeSocketMux ({
-        inherit tracepoint sanitizer build_type backend compiler profiling local_dev;
+        inherit tracepoint sanitizer build_type backend compiler profiling local_dev poll_record;
         mtcp_ethdev_record = ethdev_record && backend == "mtcp";
         # Masstree links jemalloc; keep Seastar's allocator private to Seastar
         # and its adapter (as Knot, HAProxy, ClickHouse and Manticore do).
@@ -78,7 +80,7 @@ let
         else if nativeDpdkInputs == [ ] then socketMuxPkg.custom_dpdk
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
-    assert pkgs.lib.assertMsg (!latency_record || ethdev_record || builtins.elem backend [ "linux" "ntcp" ])
+    assert pkgs.lib.assertMsg (!latency_record || ethdev_record || poll_record || builtins.elem backend [ "linux" "ntcp" ])
       "latency_record requires linux, ntcp, fstack, iip, seastar, ix, demikernel, mtcp, tas or vpp";
     selectedStdenv.mkDerivation (finalAttrs: {
       pname = "masstree-${backend}" + pkgs.lib.optionalString latency_record "-record";

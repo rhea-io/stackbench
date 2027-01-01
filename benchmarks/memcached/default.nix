@@ -11,11 +11,14 @@ let
     , build_type ? defaultBuildType
     , compiler ? libs.compiler
     , local_dev ? false
+      # The stack and its adapter with the recorder (frameworks/record): fstack, iip, seastar, ix, demikernel.
+    , latency_record ? false
     }:
     let
       selectedStdenv = libs.selectStdenv { inherit compiler profiling build_type; sanitizer = if sanitizer == null then "" else sanitizer; };
       muxEvent = libevent-mux.makeLibeventMux {
         inherit backend profiling build_type compiler local_dev;
+        poll_record = latency_record;
       };
       # The raw stack libevent-mux links (null on linux) and the DPDK it runs with: its own,
       # as an attribute or the one DPDK among its inputs, else the default DPDK of the raw
@@ -39,7 +42,7 @@ let
       };
     in
     selectedStdenv.mkDerivation (finalAttrs: rec {
-      pname = "memcached-${backend}";
+      pname = "memcached-${backend}" + pkgs.lib.optionalString latency_record "-record";
       stackbenchBackend = backend;
       version = "1.6.39";
 

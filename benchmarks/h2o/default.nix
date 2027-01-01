@@ -12,6 +12,8 @@ let
     , backend ? "linux"
     , compiler ? libs.compiler
     , local_dev ? false
+      # The stack and its adapter with the recorder (frameworks/record): fstack, iip, seastar, ix, demikernel.
+    , latency_record ? false
     }:
     let
       selectedStdenv = libs.selectStdenv {
@@ -19,6 +21,7 @@ let
       };
       socketMuxPkg = socket-mux.makeSocketMux {
         inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
+        poll_record = latency_record;
         # H2O links jemalloc; keep Seastar's allocator private to Seastar
         # and its adapter (as Knot, HAProxy, ClickHouse and Manticore do).
         seastarPrivateAllocator = backend == "seastar"
@@ -41,7 +44,7 @@ let
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
     selectedStdenv.mkDerivation {
-      pname = "h2o-${backend}";
+      pname = "h2o-${backend}" + pkgs.lib.optionalString latency_record "-record";
       version = "0.0.1";
       src = libs.sourceOf ./.;
       dontStrip = backend == "ix" || record.debug;
