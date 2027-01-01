@@ -80,7 +80,7 @@ let
           custom_dpdk = "${shifted variant.custom_dpdk}";
         };
       } // lib.optionalAttrs (builtins.elem backend [ "linux" "gvisor" ]) { ethtool = "${pkgs.ethtool}/bin/ethtool"; }
-      // lib.optionalAttrs ethdevRecord { ethdev_analyse = "${./record/analyse.py}"; };
+      // lib.optionalAttrs ethdevRecord { inherit ethdevRecord; };
       query = queryLib.makeQuery {
         inherit app backend ethdevRecord;
         fixed = backend != stack;
