@@ -15,6 +15,13 @@
  *                   connection keeps its window at 64 KiB, one lets it grow
  *                   from there to 32 MiB, one offers 32 MiB at once. Each
  *                   loses one in 50 of its segments and sends it again.
+ *   whole_ix refused  no client: a port with too little room for a flush, of a
+ *                   poll or of the 64th frame, must get the frames it refused
+ *                   in later polls, in order and before newer ones, and be
+ *                   offered none after a refusal until the next poll. The
+ *                   original frees them:
+ *                   "FAIL: after a short burst: IX freed frame 4 of 8, which
+ *                   the port had refused"
  *
  * No segment of IX's may lie beyond the window (ACK + window) offered so far.
  *
@@ -57,6 +64,13 @@ enum { ADDRESSES = 8, PORT = 8080, MSS = 1460, HEADER = 64, BLOCK = 128 * 1024, 
 #define TIMEOUT_US 5000000
 
 extern struct rte_mempool *dpdk_pool;
+
+/* IX's TX queues (inc/ix/ethqueue.h); eth_txqs is per CPU, at this thread's offset (inc/ix/cpu.h). */
+struct eth_tx_queue;
+extern struct eth_tx_queue *eth_txqs[];
+extern __thread void *offset;
+int eth_send(struct eth_tx_queue *txq, struct rte_mbuf *mbuf);
+void eth_process_send(void);
 
 static const struct rte_ether_addr server_mac = { { 2, 0, 0, 0, 0, 1 } }, client_mac = { { 2, 0, 0, 0, 0, 2 } };
 static int per_address, payload, open_requests, requests;
@@ -357,10 +371,37 @@ static uint16_t rx_burst(void *q, struct rte_mbuf **pkts, uint16_t n)
 	return got;
 }
 
+/* For refused: the frames given to IX, how many of them the port has taken, how many
+ * more it has room for, and whether it has refused any since the poll began. */
+static struct rte_mbuf *given[128];
+static int limited, nr_given, taken, room, full;
+
+static uint16_t take(struct rte_mbuf **pkts, uint16_t n)
+{
+	int i;
+
+	if (full) {
+		fprintf(stderr, "FAIL: IX offered %d frames to a port that had refused some in the same poll\n", n);
+		_exit(1);
+	}
+	for (i = 0; i < n && room > 0; i++, room--) {
+		if (taken == nr_given || pkts[i] != given[taken]) {
+			fprintf(stderr, "FAIL: IX sent another frame than %d of %d, the oldest it had\n", taken + 1, nr_given);
+			_exit(1);
+		}
+		taken++;
+		rte_pktmbuf_free(pkts[i]);
+	}
+	full = i < n;
+	return i;
+}
+
 static uint16_t tx_burst(void *q, struct rte_mbuf **pkts, uint16_t n)
 {
 	int a, i;
 
+	if (limited)
+		return take(pkts, n);
 	for (i = 0; i < n; i++) {
 		from_ix(pkts[i]);
 		rte_pktmbuf_free(pkts[i]);
@@ -436,6 +477,88 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
 int __wrap_shm_open(const char *name, int flags, mode_t mode)
 {
 	return memfd_create(name, 0);
+}
+
+/* ---- frames the port refuses ---- */
+
+/* Keeps a reference to each frame, so that its count is 2 until IX or the port frees it. */
+static void give(int n)
+{
+	struct eth_tx_queue *txq = *(struct eth_tx_queue **)((char *)offset + (uintptr_t)eth_txqs);
+
+	while (n--) {
+		struct rte_mbuf *m = rte_pktmbuf_alloc(dpdk_pool);
+
+		if (!m || !rte_pktmbuf_append(m, 60)) {
+			fprintf(stderr, "FAIL: the test is out of frames\n");
+			_exit(1);
+		}
+		rte_mbuf_refcnt_update(m, 1);
+		given[nr_given++] = m;
+		if (eth_send(txq, m)) {
+			fprintf(stderr, "FAIL: eth_send() took no frame\n");
+			_exit(1);
+		}
+	}
+}
+
+static void make_room(int n)
+{
+	room = n;
+	full = 0;
+}
+
+/* The port must have want frames, and IX must hold all the others. */
+static void check(const char *when, int want)
+{
+	int i;
+
+	for (i = taken; i < nr_given; i++)
+		if (rte_mbuf_refcnt_read(given[i]) != 2) {
+			fprintf(stderr, "FAIL: after %s: IX freed frame %d of %d, which the port had refused\n", when, i + 1,
+				nr_given);
+			_exit(1);
+		}
+	if (taken != want) {
+		fprintf(stderr, "FAIL: after %s: the port has %d frames instead of %d\n", when, taken, want);
+		_exit(1);
+	}
+}
+
+static void poll_with(int n, const char *when, int want)
+{
+	make_room(n);
+	eth_process_send();
+	check(when, want);
+}
+
+static int refused(void)
+{
+	unsigned in_use = rte_mempool_in_use_count(dpdk_pool);
+
+	limited = 1;
+	give(8);
+	poll_with(3, "a short burst", 3);
+	give(4);
+	check("new frames behind the refused ones", 3);
+	poll_with(0, "a poll without room", 3);
+	poll_with(6, "a second short burst", 9);
+	poll_with(128, "the port's recovery", 12);
+
+	/* The 64th frame makes eth_send() flush; the other 20 have to wait behind the 54 refused. */
+	make_room(10);
+	give(84);
+	check("a short burst at the 64th frame", 22);
+	poll_with(0, "a second poll without room", 22);
+	poll_with(128, "the port's second recovery", 96);
+
+	/* Only the test's references are left: a frame freed twice would be back in the pool. */
+	if (rte_mempool_in_use_count(dpdk_pool) - in_use != nr_given) {
+		fprintf(stderr, "FAIL: IX freed a frame that the port had taken\n");
+		return 1;
+	}
+	printf("PASS: whole_ix refused: the port got all %d frames in order\n", taken);
+	return 0;
 }
 
 /* ---- the server ---- */
@@ -522,6 +645,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "FAIL: ix_init_thread\n");
 		return 1;
 	}
+	if (argc > 1 && !strcmp(argv[1], "refused"))
+		return refused();
 	lfd = ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
 	ep = ix_epoll_create(64);
 	ev.data.fd = lfd;
