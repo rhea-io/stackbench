@@ -249,8 +249,17 @@ struct Clock {
     }
 };
 
+// What the server's port takes besides its own MAC. DEFAULT leaves that to the round kind.
+enum class Port { DEFAULT, PROMISCUOUS, ALLMULTICAST };
+
 // Whether the server's queue got the frame too, ACKs, SYNs and other non-payload traffic included.
-bool queued(const Frame& f, uint32_t round_kind) {
+// SENT only means our source MAC, as the capture has no direction. A promiscuous port's count so includes
+// any frame sent with another source MAC.
+bool queued(const Frame& f, uint32_t round_kind, Port port) {
+    if (port == Port::PROMISCUOUS) return !(f.flags & SENT);
+    // Only OTHER frames keep the first byte of the destination MAC. Its low bit marks multicast and broadcast.
+    if (port == Port::ALLMULTICAST)
+        return !(f.flags & SENT) && (!(f.flags & NEITHER) || ((f.flags & OTHER) && (f.client & 1)));
     bool arp = (f.flags & OTHER) && f.port == 0x0806 && f.client == 0xff;
     // A burst's port also takes broadcast and IPv6 multicast. This is approximate: the sniffer keeps only the
     // first byte of the destination MAC, so any ff:* counts as broadcast and any IPv6 to 33:* as multicast.
@@ -260,7 +269,7 @@ bool queued(const Frame& f, uint32_t round_kind) {
 }
 
 struct Captured { uint64_t eligible = 0, far = 0; }; // Far: half a TSC wrap or more from its drive
-Captured capture(std::span<const Frame> frames, Clock& clock, const Marks& m,
+Captured capture(std::span<const Frame> frames, Clock& clock, const Marks& m, Port port,
                  std::span<const Endpoint> peers, std::span<Slot> slots, std::span<const Round> rounds) {
     std::unordered_map<unsigned, Slot*> by_peer;
     for (size_t i = 0; i < peers.size(); ++i) {
@@ -272,7 +281,7 @@ Captured capture(std::span<const Frame> frames, Clock& clock, const Marks& m,
     Captured n;
     for (const auto& f : frames) {
         uint64_t nic = clock.nic(f);
-        if (queued(f, m.round_kind)) {
+        if (queued(f, m.round_kind, port)) {
             ++n.eligible;
             if (round < rounds.size() && n.eligible > rounds[round].end) ++round;
             // A frame can wait in the queue from before the recording.
@@ -542,7 +551,15 @@ void reply(Slot& s, unsigned slot, unsigned output, double write, Report& report
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 6) errx(1, "usage: %s marks.bin sniff.bin measurement_epoch_unix_us duration_secs ring_loss", argv[0]);
+    if (argc != 6 && argc != 7)
+        errx(1, "usage: %s marks.bin sniff.bin measurement_epoch_unix_us duration_secs ring_loss "
+                "[promiscuous|allmulticast]", argv[0]);
+    Port port = Port::DEFAULT;
+    if (argc == 7) {
+        if (!strcmp(argv[6], "promiscuous")) port = Port::PROMISCUOUS;
+        else if (!strcmp(argv[6], "allmulticast")) port = Port::ALLMULTICAST;
+        else errx(1, "unknown port mode: %s", argv[6]);
+    }
     Input marks(argv[1]), sniff(argv[2]);
     const auto& m = marks.take<Marks>(1).front();
     const auto& h = sniff.take<Sniff>(1).front();
@@ -550,6 +567,7 @@ int main(int argc, char** argv) {
         || !m.rounds || m.rounds > m.words || m.hz <= 0 || m.setup != m.start || m.start >= m.stop
         || m.start_ns >= m.stop_ns) errx(1, "invalid SBMARKS v3 header");
     if (m.server.reserved > 1) errx(1, "unknown SBMARKS read clock %u", m.server.reserved);
+    if (port != Port::DEFAULT && m.round_kind == 1) errx(1, "ntcp rounds take no port mode");
     if (memcmp(h.magic, "SBSNIFF", 8) || !h.khz || h.port != ntohs(m.server.port))
         errx(1, "invalid SBSNIFF header or port");
     auto peers = marks.take<Endpoint>(m.slots);
@@ -573,7 +591,7 @@ int main(int argc, char** argv) {
 
     // The server can idle for more than a TSC wrap before its first frame.
     Clock clock(clocks);
-    auto frame = std::ranges::find_if(frames, [&](const Frame& f) { return queued(f, m.round_kind); });
+    auto frame = std::ranges::find_if(frames, [&](const Frame& f) { return queued(f, m.round_kind, port); });
     if (frame == frames.end()) errx(1, "no eligible RX frame");
     if ((words.front() >> 32 & 3) != ROUND) errx(1, "the first event is not a receive drive");
     const int64_t arrival = clock.tsc(clock.nic(*frame)), first = anchor(words.front(), arrival, m.start);
@@ -590,7 +608,7 @@ int main(int argc, char** argv) {
     });
     if (rounds.size() != m.rounds) errx(1, "round count differs from SBMARKS header");
     std::vector<Slot> slots(m.slots);
-    auto [eligible, far] = capture(frames, clock, m, peers, slots, rounds);
+    auto [eligible, far] = capture(frames, clock, m, port, peers, slots, rounds);
     std::string cause;
     if (loss) cause = "Server ring loss";
     else if (h.errors || h.drops) cause = "Sniffer errors or drops";
