@@ -1130,7 +1130,7 @@ static int run_server(int, char **)
                     pinthreads && (capabilities & MUX_WORKER_THREAD_AFFINITY) ? cores[i] : -1,
                     1024, ti};
   }
-  mux_worker_group* workers = nullptr;
+  mux_worker_group* workers = nullptr; RECORD_BEFORE_WORKERS(tcpthreads, port)
   ret = mux_workers_start(&workers, tcpthreads, configs.data(), tcp_threadfunc);
   always_assert(pthread_sigmask(SIG_SETMASK, &controller_signal_mask, NULL) == 0);
   if (ret) {

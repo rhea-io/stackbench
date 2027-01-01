@@ -99,6 +99,8 @@ endif()
 if (MASSTREE_RECORD_ETHDEV)
     target_sources(mtd PRIVATE ethdev_record.cc ethdev_stats.cc)
     target_compile_definitions(mtd PRIVATE MASSTREE_RECORD_ETHDEV)
+    target_link_options(mtd PRIVATE -Wl,--export-dynamic-symbol=rte_eth_dev_configure)
+    target_link_libraries(mtd PRIVATE ${CMAKE_DL_LIBS})
 elseif (LATENCY_RECORD)
     # json holds kvthread.cc.
     target_compile_definitions(json PRIVATE MASSTREE_LATENCY_RECORD)

@@ -77,4 +77,30 @@ int main() {
     t.sent.back().length++;
     report();
     check("\nsend,", 5.5, 0, 11);
+
+    // Only the low bits of the server port contribute, so both peers hash to 1.
+    auto key = t.key;
+    t.key.assign(16, 0);
+    t.key.back() = 4;
+    for (auto& pkt : t.frames)
+        pkt.rss = 1;
+    report();
+    assert(strstr(csv, "\nserver,NA,NA,NA,2,0,2,1.000000000,2,0,"));
+    t.key = key;
+
+    // No TCP timestamps: SYN, padded ACK, 27-byte handshake, 19-byte GET.
+    t.rx_header = 54;
+    t.frames = {{base, rss, 74}, {base + 1, rss, 60}, {base + 3, rss, 81}, {base + 20, rss, 73}};
+    t.rx = {{109, 3}, {145, 4}};
+    t.requests = {{110, 27, 120, 0, 6}, {150, 46, 161, 0, 18}};
+    t.sent = {{ip, 2794, 6}, {ip, 2794, 12}};
+    t.tx = {{125, 1}, {165, 2}};
+    report();
+    check("\npoll,", 5, 5, 5);
+    // The last byte of a split GET during drain is indistinguishable from padding.
+    t.frames.insert(t.frames.end(), {{base + 45, rss, 72}, {base + 46, rss, 60}});
+    t.rx.push_back({200, 6});
+    t.requests.push_back({220, 65, 0, 0, 0});
+    report();
+    assert(strstr(csv, "\nserver,NA,NA,NA,1,0,1,1.000000000,1,0,"));
 }

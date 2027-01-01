@@ -39,7 +39,14 @@ static inline void reply(C* c) {
 }
 } // namespace ethdev
 
+#ifdef USE_MTCP
+// Creating the worker starts mTCP's network thread, which can poll before tcp_threadfunc.
+#define RECORD_BEFORE_WORKERS(owners, port) ethdev::start(owners, port);
+#define RECORD_START(owners, port)
+#else
+#define RECORD_BEFORE_WORKERS(owners, port)
 #define RECORD_START(owners, port) ethdev::start(owners, port);
+#endif
 #define RECORD_FIELD uint32_t record_slot;
 #define RECORD_OPENED(connection, peer) (connection)->record_slot = ethdev::opened(peer)
 #define RECORD_CLOSED(connection)
@@ -53,6 +60,7 @@ static inline void reply(C* c) {
 #define RECORD_FINISH(status) ((status) | ethdev::calibrate_end())
 #define RECORD_RESULT(status) ethdev::finish(status)
 #else
+#define RECORD_BEFORE_WORKERS(owners, port)
 #define RECORD_START(owners, port)
 #define RECORD_RESULT(status) status
 

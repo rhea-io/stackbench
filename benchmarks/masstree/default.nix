@@ -32,7 +32,7 @@ let
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
-      ethdev_record = latency_record && builtins.elem backend [ "fstack" "iip" ];
+      ethdev_record = latency_record && builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" "mtcp" ];
       recordArgs = if ethdev_record then " -DMASSTREE_RECORD_ETHDEV=ON"
         else pkgs.lib.optionalString latency_record " -DLATENCY_RECORD=${../../deps/latency-record}"
         + pkgs.lib.optionalString (latency_record && backend == "linux") " -DNTCP_RECORD_INCLUDE=${../../stacks/ntcp/include}";
@@ -52,13 +52,12 @@ let
 
       socketMuxPkg = socket-mux.makeSocketMux ({
         inherit tracepoint sanitizer build_type backend compiler profiling local_dev;
+        mtcp_ethdev_record = ethdev_record && backend == "mtcp";
         # Masstree links jemalloc; keep Seastar's allocator private to Seastar
         # and its adapter (as Knot, HAProxy, ClickHouse and Manticore do).
         seastarPrivateAllocator = backend == "seastar"
           && sanitizer == ""
           && builtins.elem build_type [ "Release" "RelWithDebInfo" ];
-      } // pkgs.lib.optionalAttrs ethdev_record {
-        inherit ethdev_record;
       } // pkgs.lib.optionalAttrs (backend == "ntcp") {
         # mtd serves on DPDK alone: no Network on ntcp's loopback link.
         inherit ntcp_rx_poll_window;
@@ -78,7 +77,7 @@ let
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
     assert pkgs.lib.assertMsg (!latency_record || ethdev_record || builtins.elem backend [ "linux" "ntcp" ])
-      "latency_record requires linux, ntcp, fstack or iip";
+      "latency_record requires linux, ntcp, fstack, iip, seastar, ix, demikernel or mtcp";
     selectedStdenv.mkDerivation (finalAttrs: {
       pname = "masstree-${backend}" + pkgs.lib.optionalString latency_record "-record";
       version = "0.0.1";

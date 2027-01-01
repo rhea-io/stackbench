@@ -37,7 +37,7 @@ struct Flow {
 };
 
 void report(const Trace& t, FILE* csv) {
-    if (!t.hz || !t.first.nic || !t.first.tsc || t.last.nic <= t.first.nic || t.last.tsc <= t.first.tsc
+    if (!t.first.nic || !t.first.tsc || t.last.nic <= t.first.nic || t.last.tsc <= t.first.tsc
         || t.key.size() < 16 || t.start >= t.stop)
         errx(1, "invalid ethdev clocks, RSS key or window");
     std::vector<Flow> flows(t.peers.size());
@@ -45,6 +45,7 @@ void report(const Trace& t, FILE* csv) {
     std::unordered_map<uint64_t, Flow*> endpoints;
     hashes.reserve(t.peers.size());
     endpoints.reserve(t.peers.size());
+    size_t collisions = 0;
     auto endpoint = [](const auto& peer) { return (uint64_t(peer.ip) << 16) | peer.port; };
     for (size_t i = 0; i < flows.size(); ++i) {
         auto [it, fresh] = hashes.emplace(rss(t.key.data(), t.peers[i], t.server), &flows[i]);
@@ -53,7 +54,10 @@ void report(const Trace& t, FILE* csv) {
         auto [ep, unique] = endpoints.emplace(endpoint(t.peers[i]), &flows[i]);
         if (!unique)
             ep->second = nullptr; // Reused tuple also makes TX ambiguous.
+        collisions += !fresh && unique; // Each additional distinct tuple sharing a hash.
     }
+    if (collisions)
+        fprintf(stderr, "ethdev rss_collisions=%zu\n", collisions);
     size_t requests = 0, missing_rx = 0, missing_tx = 0;
     for (const auto& request : t.requests) {
         Flow& f = flows[request.slot];
@@ -79,10 +83,10 @@ void report(const Trace& t, FILE* csv) {
                 f.syn = true;
                 continue;
             }
-            // Xylem negotiates TCP timestamps. Ethernet + IPv4 + TCP with TS, excluding FCS.
-            if (pkt.length <= 66)
+            // Ethernet pads short frames to 60 bytes excluding FCS.
+            if (pkt.length <= std::max(60u, t.rx_header))
                 continue;
-            f.received += pkt.length - 66;
+            f.received += pkt.length - t.rx_header;
             if (!pkt.nic)
                 f.rx_valid = false;
             while (f.rx_cursor < f.scored.size() && f.scored[f.rx_cursor].request->end <= f.received) {

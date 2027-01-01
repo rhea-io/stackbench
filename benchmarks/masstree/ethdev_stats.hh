@@ -23,6 +23,7 @@ struct Trace {
     Clock first, last;
     std::vector<Endpoint> peers; // One slot per accept, never reused.
     std::vector<Request> requests;
+    uint32_t rx_header = 66; // Ethernet + IPv4 + TCP, 54 without TCP timestamps.
     std::vector<Frame> frames;
     std::vector<Burst> rx, tx;
     std::vector<TxFrame> sent; // Accepted prefix of each TX burst.

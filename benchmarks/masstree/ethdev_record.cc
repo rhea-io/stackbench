@@ -7,6 +7,7 @@
 #include "record.hh"
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <err.h>
 #include <inttypes.h>
 #include <rte_cycles.h>
@@ -19,6 +20,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+extern "C" __attribute__((visibility("default"))) int rte_eth_dev_configure(
+    uint16_t port, uint16_t rx_queues, uint16_t tx_queues, const rte_eth_conf* config) {
+    auto configure = reinterpret_cast<decltype(&rte_eth_dev_configure)>(
+        dlsym(RTLD_NEXT, "rte_eth_dev_configure"));
+    if (!configure)
+        errx(1, "dlsym(rte_eth_dev_configure): %s", dlerror());
+
+    rte_eth_conf conf = *config;
+    conf.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
+    conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_TIMESTAMP | RTE_ETH_RX_OFFLOAD_RSS_HASH;
+    auto& rss = conf.rx_adv_conf.rss_conf;
+    rss.rss_hf |= RTE_ETH_RSS_NONFRAG_IPV4_TCP;
+    // Use mlx5's fixed 40-byte Toeplitz key on every stack. start() reads it back.
+    rss.rss_key = nullptr;
+    rss.rss_key_len = 0;
+    return configure(port, rx_queues, tx_queues, &conf);
+}
 
 namespace ethdev {
 
@@ -88,6 +107,9 @@ void start(int owners, int port) {
     if (!address || inet_pton(AF_INET, address, &addr) != 1)
         errx(1, "invalid or missing SB_ADDRESS");
     trace.server = {ntohl(addr.s_addr), uint16_t(port)};
+#if defined(USE_SEASTAR) || defined(USE_IX) || defined(USE_DEMIKERNEL)
+    trace.rx_header = 54;
+#endif
     after = number("SB_AFTER");
     delay_ms = number("SB_DELAY");
     window_ms = number("SB_WINDOW");
@@ -147,11 +169,20 @@ void start(int owners, int port) {
     ops.tx_pkt_burst = tx_burst;
 }
 
+#ifdef USE_MTCP
+extern "C" void sb_ethdev_detach(void) {
+    if (!orig_rx)
+        return;
+    auto& ops = rte_eth_fp_ops[live_port];
+    ops.rx_pkt_burst = orig_rx;
+    ops.tx_pkt_burst = orig_tx;
+    orig_rx = nullptr;
+}
+#endif
+
 uint32_t opened(const sockaddr_in& peer) {
     if (!next)
         return 0;
-    if (peer.sin_family != AF_INET || trace.peers.size() == UINT32_MAX)
-        errx(1, "invalid ethdev peer or no more connection slots");
     trace.peers.push_back({ntohl(peer.sin_addr.s_addr), ntohs(peer.sin_port)});
     return trace.peers.size() - 1;
 }
