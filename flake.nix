@@ -459,7 +459,10 @@
             clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux build_type; };
 
             launch = import ./launch { inherit pkgs evalsync layout workloads fixedNames; benchmarks = measuredPrograms; };
-            launch-record = import ./launch/record { inherit pkgs evalsync masstree workloads layoutFor shiftedProgram; };
+            launch-record = import ./launch/record {
+              inherit pkgs evalsync masstree workloads layoutFor shiftedProgram;
+              fixedMasstree = fixedPrograms.masstree;
+            };
 
             # Live test framework (NixOS guest, host tools, self-tests); xylem built
             # for the tree's CPU (libs.native.march: "native" is its packages.default)

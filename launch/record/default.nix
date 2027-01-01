@@ -1,5 +1,5 @@
 # Wrap the native Masstree launcher of each recorder build and layout.
-{ pkgs, evalsync, masstree, workloads, layoutFor, shiftedProgram }:
+{ pkgs, evalsync, masstree, fixedMasstree, workloads, layoutFor, shiftedProgram }:
 let
   inherit (pkgs) lib;
   queryLib = import ../query.nix { inherit lib; };
@@ -38,23 +38,25 @@ let
   fill = toString workloads.masstree.client.keys;
   defaultDelayMs = workloads.masstree.run.warmup_s * 1000;
   specialScripts = { linux = "linux.py"; ntcp = "record.py"; };
-  scripts = lib.mapAttrs (backend: _: specialScripts.${backend} or "ethdev.py") queryLib.meta.record;
-  benchmarks.masstree = lib.mapAttrs (backend: _: masstree.makeMasstree { inherit backend; latency_record = true; }) scripts;
+  benchmarks.masstree = lib.mapAttrs (backend: _: masstree.makeMasstree { inherit backend; latency_record = true; }) queryLib.meta.record // {
+    iip-fixed = fixedMasstree.makeMasstree { backend = "iip"; latency_record = true; };
+  };
   layout = layoutFor benchmarks;
-  native = import ../. { inherit pkgs evalsync workloads benchmarks layout; };
-  recorder = backend: script:
+  native = import ../. { inherit pkgs evalsync workloads benchmarks layout; fixedNames = [ "iip-fixed" ]; };
+  recorder = stack: ordinary:
     let
-      ordinary = benchmarks.masstree.${backend};
-      launch = native.masstree.${backend};
+      inherit (ordinary) backend;
+      script = specialScripts.${backend} or "ethdev.py";
+      launch = native.masstree.${stack};
       wrap = key: launcher:
         let
           inherit (launcher) cell;
-          variant = if key == null then ordinary else shiftedProgram (layout "masstree" backend (lib.toInt key)) ordinary;
-          name = "stackbench-launch-record-masstree-${backend}" + lib.optionalString (key != null) "-layout-${key}";
+          variant = if key == null then ordinary else shiftedProgram (layout "masstree" stack (lib.toInt key)) ordinary;
+          name = "stackbench-launch-record-masstree-${stack}" + lib.optionalString (key != null) "-layout-${key}";
           query = queryLib.makeQuery {
             app = "masstree";
             inherit backend defaultDelayMs;
-            inherit (cell) workload;
+            inherit (cell) workload fixed;
             recorder = backend;
           };
           launchScript =
@@ -88,7 +90,7 @@ let
             (builtins.attrValues queryLib.meta.record))
           "launch/record: recorder_cpus in launch/stacks/meta.json must be non-negative integers";
         assert lib.assertMsg
-          (cell.app == "masstree" && cell.stack == backend && !cell.fixed
+          (cell.app == "masstree" && cell.stack == backend && cell.fixed == (stack != backend)
             && cell.variant == "${variant}" && (key == null || cell.variant != "${ordinary}")
             && cell.paths == lib.optionalAttrs (backend != "linux") {
             backendLibs = "${variant.backendLibs}";
@@ -110,5 +112,5 @@ let
 in
 {
   inherit recordTools;
-  masstree = lib.mapAttrs recorder scripts;
+  masstree = lib.mapAttrs recorder benchmarks.masstree;
 }
