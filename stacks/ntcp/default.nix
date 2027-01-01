@@ -64,6 +64,9 @@ let
             postBuild = (old.postBuild or "") + ''
               ${libs.buildType.check { record = dpdkRecord; }}
             '';
+            postInstall = (old.postInstall or "") + ''
+              rm -r "$out/bin"
+            '';
             passthru = (old.passthru or { }) // {
               stackbenchBuild = dpdkRecord;
               # What the DPDK gate (tests/provenance/dpdk-gate.nix) checks beside the patches.

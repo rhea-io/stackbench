@@ -120,5 +120,6 @@ selectedStdenv.mkDerivation {
 
   installPhase = ''
     meson install -C $(pwd)/build
+    rm -r "$out/bin"
   '';
 }
