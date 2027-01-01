@@ -6,6 +6,8 @@ Authors' release: [v2.0](https://github.com/F-Stack/f-stack/tree/v2.0). Settings
 
 Both keep F-Stack v2.0's RX timestamp handling. On ConnectX ports, DPDK 26.03's `mlx5` driver advertises timestamp support, so F-Stack logs `RX timestamp offload supported` and [requests the offload](lib/ff_dpdk_if.c#L1360-L1363). When DPDK [marks a packet with a timestamp](lib/ff_dpdk_if.c#L2392-L2397), F-Stack [copies it into FreeBSD's `m_pkthdr.rcv_tstmp`](lib/ff_veth.c#L1299-L1303).
 
+Both also keep F-Stack v2.0's [IPFW firewall](lib/Makefile#L44) enabled, so FreeBSD [checks IPv4 packets](freebsd/netpfil/ipfw/ip_fw_pfil.c#L669-L676) even though the [default rule accepts them](lib/opt/opt_ipfw.h#L2).
+
 | | Change | In `fstack` | In `fstack-fixed` | Commit |
 |---|---|:-:|:-:|---|
 | **Fixes** | | | | |
