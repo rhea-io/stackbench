@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+from urllib.parse import unquote
 
 import selftest.support as support
 
@@ -776,7 +777,11 @@ class PlanTest(Host):
             import ethdev
             from record import load_meta
 
-        for on in sorted(load_meta()["record"].keys() - {"linux", "ntcp"}):
+        daemons = {"tas": "tas-dp", "vpp": "vpp"}
+        record = load_meta()["record"]
+        for on in daemons:
+            self.assertEqual(record[on]["recorder_cpus"], 0)
+        for on in sorted(record.keys() - {"linux", "ntcp"}):
             def run_delegate(legacy):
                 def native_run(argv, *, input, **_):
                     self.assertEqual(argv, ["launcher"])
@@ -787,7 +792,8 @@ class PlanTest(Host):
                 self.assertIn("anon_huge_pages", cell)
                 return cell
 
-            native_plan = self.run_plan(on, cpus=[1])
+            cpus = [1, 2, 3] if on in daemons else [1]
+            native_plan = self.run_plan(on, cpus=cpus)
             self.assertEqual(native_plan["tasks"][-1]["cpus"], [1])
             self.assertEqual(native_plan["tasks"][-1]["stop"], dict(signal="SIGINT", timeout_s=10))
             for app in ({}, dict(record=None), dict(record=False), dict(threads=2)):
@@ -798,7 +804,7 @@ class PlanTest(Host):
             for rec_opt, expected_delay in ((dict(duration_ms=5000), "10000"),
                                             (dict(duration_ms=5000, delay_ms=0), "0")):
                 with self.subTest(on=on, record=rec_opt):
-                    active = self.run_plan(on, cpus=[1], delegate=run_delegate, recorder=True,
+                    active = self.run_plan(on, cpus=cpus, delegate=run_delegate, recorder=True,
                                            options=dict(record=rec_opt))
                     expected = json.loads(json.dumps(native_plan))
                     expected["tasks"][-1]["env"] |= dict(
@@ -809,6 +815,16 @@ class PlanTest(Host):
                         SB_WINDOW="5000",
                     )
                     expected["tasks"][-1]["stop"] = dict(signal="SIGINT", timeout_s=300)
+                    if on in daemons:
+                        daemon, server = [t for t in expected["tasks"] if t["completion"] == "daemon"]
+                        self.assertEqual((daemon["name"], server["name"]), (daemons[on], "mtd"))
+                        self.assertEqual(daemon["cpus"], [2, 3])
+                        shm = active["tasks"][-1]["env"]["SB_SHM"]
+                        self.assertRegex(shm, r"^/[^/]+$")
+                        self.assertEqual(unquote(shm), f"/stackbench-{on}-{self.dir}")
+                        daemon["env"] |= dict(LD_PRELOAD=f"{VARIANT}/lib/libethdev_record.so",
+                                              SB_ADDRESS="10.10.1.2", SB_PORT="2117", SB_SHM=shm)
+                        server["env"]["SB_SHM"] = shm
                     self.assertEqual(active, expected)
             with self.subTest(on=on, threads=2), self.assertRaisesRegex(ethdev.RecordError, "one thread"):
                 self.run_plan(on, cpus=[1, 2], delegate=run_delegate, recorder=True,
