@@ -3933,14 +3933,14 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
             serde_json::Value::Null,
             "{owner}"
         );
-        // The loopback link copies what it receives: no frame budget, no
-        // frame held, copied or collapsed.
+        // The loopback link has no device frame budget, so neither
+        // received-frame counter advances.
         assert_eq!(
             member["rx_frame_budget"],
             serde_json::Value::Null,
             "{owner}"
         );
-        for name in ["rx_frames_held", "rx_frames_copied", "rx_frames_collapsed"] {
+        for name in ["rx_frames_held", "rx_frames_copied"] {
             assert_eq!(counter(member, name), 0, "{owner} {name}");
         }
         // TCP alone between the owners: no ICMP message originated, none

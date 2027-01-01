@@ -460,12 +460,11 @@
 //! n0bw stage 1b), the owner's own: "rx_frames_held", a level, the frames of
 //! its DPDK queue's pool handed to ntcp and not yet given back (unread in a
 //! receive queue, retained input, a handoff in another owner's inbox: read
-//! from the queue when the counters are taken); "rx_frames_copied", arrivals
-//! taken in as heap copies instead of held (past 3/4 of "rx_frame_budget"
-//! frames out, or a scatter chain the device received into); and
-//! "rx_frames_collapsed", held frames copied into heap frames and given back
-//! past 3/4 of it, to bring the frames out down to 1/2. Both only grow; on
-//! the loopback link all three stay 0.
+//! from the queue when the counters are taken), and "rx_frames_copied",
+//! arrivals ntcp could not hold once 3/4 of "rx_frame_budget" was in use
+//! (even if no copy was needed), plus heap frames the backend supplied on
+//! the ordinary receive path. This count only grows. Both stay 0 on the
+//! loopback link.
 //!
 //! Every "counters" also holds ntcp's ICMP output counts (ntcp 401e56c4,
 //! Network::icmp_counters: the ICMP messages the owner's Network originates
@@ -1104,7 +1103,6 @@ pub fn counters(counters: &ntcp_native::Counters, icmp: &ntcp_native::IcmpOutput
         ofo_drops,
         rx_frames_held,
         rx_frames_copied,
-        rx_frames_collapsed,
         ..
     } = *counters;
     let drops: Map<String, Value> = drops
@@ -1170,7 +1168,6 @@ pub fn counters(counters: &ntcp_native::Counters, icmp: &ntcp_native::IcmpOutput
     value["ofo_drops"] = ofo_drops.into();
     value["rx_frames_held"] = rx_frames_held.into();
     value["rx_frames_copied"] = rx_frames_copied.into();
-    value["rx_frames_collapsed"] = rx_frames_collapsed.into();
     let ntcp_native::IcmpOutputCounters {
         echo_replies,
         errors,
@@ -2494,7 +2491,6 @@ mod tests {
             ofo_drops: 32,
             rx_frames_held: 33,
             rx_frames_copied: 34,
-            rx_frames_collapsed: 35,
             ..Default::default()
         };
         let counts = crate::owner::Shim {
@@ -2604,7 +2600,6 @@ mod tests {
             ("ofo_drops", json!(32)),
             ("rx_frames_held", json!(33)),
             ("rx_frames_copied", json!(34)),
-            ("rx_frames_collapsed", json!(35)),
             ("icmp_echo_replies", json!(36)),
             ("icmp_errors", json!(37)),
             ("icmp_dropped", json!(38)),
