@@ -14,7 +14,11 @@ signal.signal(signal.SIGINT, signal.SIG_IGN)
 try:
     if mtd.wait():
         sys.exit(1)
-    sys.exit(subprocess.call([split, *(["--taken", taken] if taken else []), recording, table]))
+    status = subprocess.call([split, *(["--taken", taken] if taken else []), recording, table])
+    shutil.move(recording, os.path.dirname(table))
+    if taken:
+        shutil.move(taken, os.path.dirname(table))
+    sys.exit(status)
 finally:
     # Also after a refusal: nobody reads raw files on a server, and the next start needs the directory's name.
     shutil.rmtree(scratch, ignore_errors=True)
