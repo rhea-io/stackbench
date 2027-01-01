@@ -8,6 +8,7 @@ let
     { fixed ? false
     , profiling ? false
     , tracepoint ? false
+    , ethdev_record ? false
     , sanitizer ? ""
     , build_type ? "Release"
     , compiler ? "gcc"
@@ -16,6 +17,7 @@ let
     let
       fixedArgs = if fixed then "-DNETSTACKBENCH_FIXED=ON" else "-DNETSTACKBENCH_FIXED=OFF";
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
+      recordArgs = pkgs.lib.optionalString ethdev_record " -DCMAKE_C_FLAGS=-DSB_MTCP_ETHDEV_RECORD";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
 
       selectedStdenv = libs.selectStdenv {
@@ -63,7 +65,7 @@ let
       ];
 
       configurePhase = ''
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${fixedArgs} ${profilingArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${fixedArgs} ${profilingArgs} ${sanitizerArgs}${recordArgs} -DCMAKE_INSTALL_PREFIX=$out
       '';
 
       buildPhase = ''

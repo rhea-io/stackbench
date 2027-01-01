@@ -871,6 +871,11 @@ PendingLocalCloses(mtcp_manager_t mtcp)
 static void
 CompleteShutdown(struct mtcp_thread_context *ctx, int error)
 {
+#ifdef SB_MTCP_ETHDEV_RECORD
+	/* Polling can continue after the application wakes to read the trace. */
+	extern void sb_ethdev_detach(void);
+	sb_ethdev_detach();
+#endif
 	pthread_mutex_lock(&shutdown_lock);
 	shutdown_state[ctx->cpu].result = ctx->exit ? ECANCELED :
 			(ctx->drain_error ? ctx->drain_error : error);
