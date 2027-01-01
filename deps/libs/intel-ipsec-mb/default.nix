@@ -11,6 +11,10 @@ stdenv.mkDerivation rec {
     sha256 = "138n1gcn8y125i3q9ljz5j5mrhrf2l1fqlyjgrqidc63l95z461l";
   };
 
+  patches = [
+    ./keep-symbols.patch
+  ];
+
   nativeBuildInputs = with pkgs; [
     nasm
     pkg-config

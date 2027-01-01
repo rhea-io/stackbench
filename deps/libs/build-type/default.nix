@@ -1,11 +1,11 @@
 { pkgs }:
 
 # The build types of the run's one switch (tests/run.py --build-type) and the build
-# records of the layers that build them. A layer that follows the switch builds
-# - Release (release): -O3, no debug info;
+# records of the layers that build them. Visible layer flags describe the layer's debug:
+# - Release (release): -O3, no layer debug flag;
 # - RelWithDebInfo (relwithdebinfo): -O2 with debug info, kept in the layer's output;
-# Debug (-O0 with debug info) is for builds by hand only. A layer whose own build
-# fixes its flags records them instead.
+# Debug (-O0 with debug info) is for builds by hand only; a layer whose own build fixes
+# its flags records them instead. Native's compiler wrapper adds full debug in addition.
 #
 # A layer's record (its passthru.stackbenchBuild):
 #   { build_type = "release" | "relwithdebinfo" | "debug" | null;  # null: the layer's flags are its own

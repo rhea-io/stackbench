@@ -109,6 +109,7 @@ and so are our own new files, which are MIT.
 | `benchmarks/clickhouse/patches` | ClickHouse; in `base/poco`: POCO, Copyright (c) 2005-2006, Applied Informatics Software Engineering GmbH and Contributors | Apache-2.0; BSL-1.0, text in `LICENSES/BSL-1.0.txt` |
 | `benchmarks/{manticore,memcached,spdk}/patches`, `benchmarks/h2o/fuzz/gather-data.patch` | the tree they patch | as that tree |
 | `deps/libs/dpdk/patches` | DPDK | BSD-3-Clause |
+| `deps/libs/intel-ipsec-mb/keep-symbols.patch` | Intel IPsec Multi-Buffer library | BSD-3-Clause |
 | `frameworks/libevent-mux/libevent-mux.patch` | libevent, Copyright (c) 2000-2007 Niels Provos, 2007-2012 Niels Provos and Nick Mathewson | BSD-3-Clause |
 | `frameworks/socket-mux/src/dumpcap.c`, `frameworks/socket-mux/src/pdump.c` | DPDK's `app/dumpcap`, `app/pdump` | BSD-3-Clause |
 | `benchmarks/spdk/src/nvmf_main.c`, `benchmarks/spdk/src/nvmf_perf.c`, `benchmarks/spdk/src/userspace_tcp/{userspace_tcp.c,sock_internal.h,sock_kernel.h}` | SPDK | BSD-3-Clause |

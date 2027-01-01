@@ -78,8 +78,6 @@ selectedStdenv.mkDerivation {
   NIX_ENFORCE_NO_NATIVE = 0;
   hardeningDisable = [ "all" ];
 
-  dontStrip = record.debug;
-
   buildInputs = with pkgs; [
     numactl
   ];

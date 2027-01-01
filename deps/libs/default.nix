@@ -2,12 +2,11 @@
 # and every DPDK's pkg-config -march) is built for: null, the build host's
 # (-march=native), or a -march name such as "skylake-avx512" (DPDK's
 # cpu_instruction_set) for machines other than the build host.
-# `debugInfo`: native/default.nix's (the flake's benchmarks-symbols).
 # `compiler`: "gcc" or "clang", of every C and C++ compile that names none itself.
-{ pkgs, machine ? null, debugInfo ? false, compiler ? "gcc" }:
+{ pkgs, machine ? null, compiler ? "gcc" }:
 
 let
-  native = import ./native { inherit pkgs debugInfo; march = if machine == null then "native" else machine; };
+  native = import ./native { inherit pkgs layouts; march = if machine == null then "native" else machine; };
   selectStdenv = args: native.stdenv (import ./select-stdenv { inherit pkgs; } ({ inherit compiler; } // args));
   dpdkOf = import ./dpdk { inherit pkgs selectStdenv intel-ipsec-mb; };
   makeDPDK = args: dpdkOf ({ inherit compiler; } // args // pkgs.lib.optionalAttrs (machine != null) {
@@ -53,10 +52,10 @@ in
 {
   inherit compiler native sourceOf fetchUpstream makeDPDK intel-ipsec-mb selectStdenv likwid profile-stdenv profile-clang-stdenv buildType layouts;
 
-  # Keep the existing recipes outside Clang RelWithDebInfo. Its DWARF has
-  # absolute relocations, but only SHF_ALLOC targets end up in the PIE.
+  # Keep the existing recipes outside Clang. Its DWARF has absolute
+  # relocations, but only SHF_ALLOC targets end up in the PIE.
   picRelocations = { compiler, build_type, archive }:
-    if compiler != "clang" || build_type != "RelWithDebInfo" then
+    if compiler != "clang" then
       "${pkgs.binutils}/bin/readelf -rW ${archive} > relocations.txt"
     else ''
       # Join readelf's relocation blocks to their headers by file offset.

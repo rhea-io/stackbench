@@ -1,10 +1,11 @@
 """Link our programs and libraries again with the same functions in the same order and filler between them.
 
-record LD ARG...            what the compilers call for ld in a kit's build: links, and keeps the link's inputs
-any PACKAGE PROGRAM         whether PACKAGE has an ELF file to load
-kit PACKAGE PROGRAM OUT     after that build: the links of PACKAGE's ELF files, each shown to give PACKAGE's file
+record LD ARG...            what the compilers call for ld during a build: links, and keeps the link's inputs
+kit PACKAGE OUT             after that build: the links of PACKAGE's ELF files, from their original maps
 link K PACKAGE PROGRAM KIT OUT [OLD NEW]...
-                            PACKAGE as layout K: its ELF files linked again, every store path OLD in it now NEW
+                            PACKAGE as layout K: its ELF files linked with filler into OUT,
+                            every store path OLD in them now NEW
+strip PACKAGE               strip debug info from ET_EXEC and ET_DYN ELF files in PACKAGE
 
 PROGRAM: which of PACKAGE's programs are meant beside its shared libraries: one by its name, all (""), none ("-").
 """
@@ -68,8 +69,7 @@ def record(ld, *args):
                 kept.append(path)
             elif path in {os.path.abspath(name) for name in inputs[:-len(args)]}:
                 gone.append(path)
-    (here / "link.json").write_text(json.dumps(dict(ld=ld, args=args, made=made, cwd=os.getcwd(), top=TOP, files=kept, gone=gone,
-                                                    strip=not os.environ.get("dontStrip"))))
+    (here / "link.json").write_text(json.dumps(dict(ld=ld, args=args, made=made, cwd=os.getcwd(), top=TOP, files=kept, gone=gone)))
 
 
 def elves(package, program=""):
@@ -90,13 +90,15 @@ def inside(tree, item, file):
     return tree + file if file.startswith(item["top"] + "/") else file
 
 
-def lld(item):
-    """Whether LLD made ITEM: rustc's linker, with another map and no --section-ordering-file."""
-    return item["ld"].endswith("/ld.lld")
+def parse_map(text, tree=""):
+    """The .text sections of a linker map: [(section, file, size, address)]."""
+    text = re.search(r"^\.text\s.*?(?=^\.)", text, re.M | re.S)[0]
+    found = re.findall(r"^ (\.\S+)\s+0x([0-9a-f]+)\s+0x([0-9a-f]+) (.+)$", text, re.M)
+    return [(section, file.removeprefix(tree), int(size, 16), int(address, 16)) for section, address, size, file in found]
 
 
-def link(kit, item, target, script=None):
-    """Link ITEM of KIT again to TARGET, finished as Nix's fixup does; its .text sections: [(section, file, size, address)]."""
+def link(kit, item, target, script):
+    """Link ITEM of KIT again to TARGET; its .text sections: [(section, file, size, address)]."""
     tree = f"{kit}/tree"
     args = []
     # gcc's plugin gives ld the objects made of LTO's after all others: it runs here, too, but gets the recorded ones.
@@ -112,18 +114,12 @@ def link(kit, item, target, script=None):
             # A RUNPATH goes into the file and keeps its length; ld finds the libraries' own libraries in the kit.
             args += [arg, "-rpath-link", here] if before == "-rpath" else [here]
     args[args.index("-o") + 1] = str(target)
-    run(item["ld"], *args, f"-Map={target}.map", *([f"{'-T' if lld(item) else '--section-ordering-file='}{script}"] if script else []),
+    run(item["ld"], *args, f"-Map={target}.map", f"--section-ordering-file={script}",
         cwd=tree + item["cwd"], env={**os.environ, "COLLECT_GCC_OPTIONS": "'-save-temps'"})
     text = Path(f"{target}.map").read_text()
     os.remove(f"{target}.map")
     Path(f"{target}.lto_wrapper_args").unlink(missing_ok=True)
-    if lld(item):
-        found = re.findall(r"^ *(\w+) +\w+ +(\w+) +\d+ {9}(\S.*):\((\.text\S*)\)$", text, re.M)
-        found = [(section, address, size, file) for address, size, file, section in found]
-    else:
-        text = re.search(r"^\.text\s.*?(?=^\.)", text, re.M | re.S)[0]
-        found = re.findall(r"^ (\.\S+)\s+0x([0-9a-f]+)\s+0x([0-9a-f]+) (.+)$", text, re.M)
-    return [(section, file.removeprefix(tree), int(size, 16), int(address, 16)) for section, address, size, file in found]
+    return parse_map(text, tree)
 
 
 def runpath(file):
@@ -136,31 +132,30 @@ def runpath(file):
     return data, places["dynstr"][0] + found[0] if found else None
 
 
-def finish(item, target, ordinary):
-    """What came after ORDINARY's link: strip and the edits of its RUNPATH."""
-    if item["strip"]:
-        run("strip", "-p", *(["-S"] if " .symtab " in run("readelf", "-SW", ordinary) else []), target)
+def patch_runpath(target, ordinary):
+    """Match ORDINARY's finalized RUNPATH in TARGET (from Nix's fixup and any postFixup patchelf)."""
     (data, here), (source, there) = runpath(target), runpath(ordinary)
-    if here:
-        length = data.index(b"\0", here) - here
-        # Demikernel sets a longer RUNPATH after Nix has shrunk it. patchelf moves the string table for it.
-        path = source[there:source.index(b"\0", there)]
-        if len(path) > length:
-            run("patchelf", "--shrink-rpath", target)
-            run("patchelf", "--set-rpath", os.fsdecode(path), target)
-        else:
-            Path(target).write_bytes(data[:here] + source[there:there + length] + data[here + length:])
+    if there is None:
+        if here is not None:
+            run("patchelf", "--remove-rpath", target)
+        return
+    rpath = source[there:source.index(b"\0", there)]
+    if here is None:
+        run("patchelf", "--set-rpath", os.fsdecode(rpath), target)
+        return
+    length = data.index(b"\0", here) - here
+    # Demikernel sets a longer RUNPATH after Nix has shrunk it. patchelf moves the string table for it.
+    if len(rpath) > length:
+        run("patchelf", "--shrink-rpath", target)
+        run("patchelf", "--set-rpath", os.fsdecode(rpath), target)
+    else:
+        Path(target).write_bytes(data[:here] + rpath.ljust(length, b"\0") + data[here + length:])
 
 
-def same(*files):
-    """Whether two ELF files are the same but for the order of their dynamic strings, which a link without LTO's plugin changes."""
-    views = []
-    for file in files:
-        data = bytearray(Path(file).read_bytes())
-        for start, size in re.findall(r"\] \.(?:dynstr|dynsym|dynamic|gnu\.version_[rd]) +\S+ +\S+ (\S+) (\S+)", run("readelf", "-SW", file)):
-            data[int(start, 16):int(start, 16) + int(size, 16)] = bytes(int(size, 16))
-        views.append((data, run("readelf", "-dVW", "--dyn-syms", file)))
-    return views[0] == views[1]
+def strip_runtime(package):
+    """Strip debug info from ET_EXEC and ET_DYN ELF files in PACKAGE."""
+    for path in elves(package):
+        run("strip", "-p", "--strip-debug", path)
 
 
 def functions(program):
@@ -195,30 +190,31 @@ def renamer(names):
     return renamed
 
 
-def keep(package, program, out):
-    """The kit OUT of PACKAGE: the links whose results it installs, with their inputs."""
-    links, kept, again = {}, {}, Path(TOP, "layout-again")
+def keep(package, out):
+    """The kit OUT of PACKAGE: the links whose results it installs, with their inputs and original maps."""
+    links, kept = {}, {}
     for file in sorted(LINKS.glob("*/link.json"), key=os.path.getmtime):
         item = json.loads(file.read_text())
-        links[os.path.basename(item["args"][item["args"].index("-o") + 1])] = item, file.parent / "tree"
+        links[os.path.basename(item["args"][item["args"].index("-o") + 1])] = item, file.parent
     Path(out, "tree").mkdir(parents=True)
-    for path, name in elves(package, program).items():
-        item, tree = links.get(name, ({"gone": "it"}, None))
+    for path, name in elves(package).items():
+        item, link_dir = links.get(name, ({"gone": "it"}, None))
         if item["gone"]:
             print(f"layouts: {path} can't be linked again, {item['gone']} wasn't recorded")
             continue
+        item = dict(item)
+        tree = link_dir / "tree"
         for file in item["files"]:
             target = Path(f"{out}/tree{file}")
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists() and target.read_bytes() != Path(f"{tree}{file}").read_bytes():
-                sys.exit(f"layouts: {file} changed between two links")
-            shutil.copy(f"{tree}{file}", target)
+            if target.exists():
+                if target.read_bytes() != Path(f"{tree}{file}").read_bytes():
+                    sys.exit(f"layouts: {file} changed between two links")
+            else:
+                shutil.copy(f"{tree}{file}", target)
         Path(f"{out}/tree{item['cwd']}").mkdir(parents=True, exist_ok=True)
-        sections = link(out, item, again)
-        starts = sorted({address for address, _, _ in functions(again)})
-        finish(item, again, path)
-        if not same(again, path):
-            sys.exit(f"layouts: linked again, {path} has other bytes")
+        sections = parse_map((link_dir / "map").read_text())
+        starts = sorted({address for address, _, _ in functions(path)})
         align = alignments(out, item, {file for _, file, _, _ in sections})
         item["sections"] = [(section, file, size, align.get((section, file), 1),
                              bisect_left(starts, address + size) - bisect_left(starts, address))
@@ -244,12 +240,12 @@ def script(item, key, tree):
         # libx.a(y.o) in the map is libx.a:y.o in a script. A pattern for what LTO made: ld would open a plain name at once.
         name = re.sub(r"o(?=\d*$)", "[o]", file) if file in item["made"] else re.sub(r"\((.*)\)$", r":\1", inside(tree, item, file))
         lines.append(f"{name}({section})")
-    text = ".text :\n{\n" + "\n".join(lines) + "\n}\n"
-    return f"SECTIONS {{\n{text}}} INSERT BEFORE .init;\n" if lld(item) else text
+    return ".text :\n{\n" + "\n".join(lines) + "\n}\n"
 
 
 def shift(number, package, program, kit, out, *names):
-    """PACKAGE as layout NUMBER, without what only a build reads and without the programs that PROGRAM doesn't mean."""
+    """PACKAGE as layout NUMBER: its ELF files linked with filler into OUT, store paths renamed."""
+    Path(out).mkdir(parents=True, exist_ok=True)
     renamed = renamer(names)
     kept = json.loads(Path(kit, "links.json").read_text()) if kit else {}
     every, wanted = elves(package), elves(package, program)
@@ -261,7 +257,7 @@ def shift(number, package, program, kit, out, *names):
         if path.is_symlink():
             target.symlink_to(os.fsdecode(renamed(os.fsencode(os.readlink(path)))))
         elif path.is_dir():
-            target.mkdir(parents=True)
+            target.mkdir(parents=True, exist_ok=True)
         elif path not in every:
             target.write_bytes(renamed(path.read_bytes()))
             shutil.copymode(path, target)
@@ -273,11 +269,11 @@ def shift(number, package, program, kit, out, *names):
             order.write_text(script(item, f"{number} {wanted[path]}", f"{kit}/tree"))
             if [s[:3] for s in link(kit, item, target, order)] != [tuple(s[:3]) for s in item["sections"]]:
                 sys.exit(f"layouts: {target}'s sections differ in name, size or order")
-            finish(item, target, path)
+            patch_runpath(target, path)
             target.write_bytes(renamed(target.read_bytes()))
             if [f[1:] for f in functions(target)] != [f[1:] for f in functions(path)]:
                 sys.exit(f"layouts: {target}'s functions differ in name, size or order")
 
 
 if __name__ == "__main__":
-    sys.exit(dict(record=record, any=lambda *package: not elves(*package), kit=keep, link=shift)[sys.argv[1]](*sys.argv[2:]))
+    sys.exit(dict(record=record, kit=keep, link=shift, strip=strip_runtime)[sys.argv[1]](*sys.argv[2:]))
