@@ -216,6 +216,7 @@ struct Slot {
     double begin = 0, visible = 0; // NIC ticks
     bool scored = false;
     unsigned reads = 0, input = 0;
+    unsigned carried = 0; // Input from before the latest read
     uint64_t ordinal = 0;
 };
 
@@ -299,23 +300,27 @@ struct Report {
     int64_t server_ticks = 0;
     double ns;
     bool split, gapped;
+    bool gets_first; // Order assumed in mixed groups: all GETs first or all REPLACEs first
     struct Stop { double begin, end; }; // NIC ticks
     std::vector<Stop> stops;
     size_t stop = 0;
     size_t requests = 0;
     size_t repeated_rx = 0, missing_rx = 0, repeated_tx = 0, missing_tx = 0; // One request can count in several
-    size_t ambiguous_groups = 0, ambiguous_requests = 0;
+    size_t ambiguous_groups = 0, ambiguous_requests = 0; // Left out: mixed and partly repeated or missing
+    size_t variable_groups = 0, variable_requests = 0;   // Scored: mixed and the order may change the times
     size_t batches = 0, shared = 0, mixed = 0, multi_read = 0;
     size_t large_groups = 0, affected = 0;
     Phase poll, queue, batch, execution, send, preemption, server;
     double residual = 0;
 
-    Report(std::span<const Pair> clocks, double ns, bool split, bool gapped, std::span<const Range> kept, size_t reads)
-        : clocks(clocks), ns(ns), split(split), gapped(gapped) {
+    Report(std::span<const Pair> clocks, double ns, bool split, bool gapped, bool gets_first,
+           std::span<const Range> kept, size_t reads)
+        : clocks(clocks), ns(ns), split(split), gapped(gapped), gets_first(gets_first) {
         for (const auto& r : kept) stops.push_back({ticks(r.first), ticks(r.end)});
         for (Phase* p : {&poll, &queue, &batch, &execution, &send, &preemption, &server})
             if ((p != &poll || split) && (p != &preemption || gapped)) p->samples.reserve(reads);
     }
+    const char* order() const { return gets_first ? "get_first" : "replace_first"; }
     // Service and I/O marks can move backwards across a clock pair. Only these
     // marks need interpolation. Frame times stay in ticks since the first pair.
     double ticks(int64_t tsc) {
@@ -338,23 +343,18 @@ struct Report {
         return sum;
     }
     double running(double from, double to) { return to - from - stopped(from, to); }
-    // Leave out a group whose requests can't be told apart or timed.
-    void ambiguous(unsigned n) {
-        requests += n;
-        ++ambiguous_groups;
-        ambiguous_requests += n;
-    }
     // Leave out n requests if a request or reply byte was repeated or missing. n > 1 is a group
     // taken as a whole, so a part of its bytes does not tell which requests it hit.
     bool exclude(const Slot& s, Range in, Range out, unsigned n) {
         unsigned hit[] = {cover(s.rx.repeated, in), 2 - cover(s.rx.seen, in),
                           cover(s.tx.repeated, out), 2 - cover(s.tx.seen, out)};
         if (!std::ranges::any_of(hit, [](unsigned h) { return h > 0; })) return false;
+        requests += n;
         if (n > 1 && std::ranges::count(hit, 1u)) {
-            ambiguous(n);
+            ++ambiguous_groups;
+            ambiguous_requests += n;
             return true;
         }
-        requests += n;
         repeated_rx += hit[0] ? n : 0;
         missing_rx += hit[1] ? n : 0;
         repeated_tx += hit[2] ? n : 0;
@@ -387,8 +387,9 @@ struct Report {
         fprintf(stderr, "requests=%zu matched=%zu unmatched=%zu batches=%zu shared=%zu mixed_batches=%zu "
                 "multi_read_groups=%zu\n", requests, matched, missing, batches, shared, mixed, multi_read);
         fprintf(stderr, "repeated_rx=%zu missing_rx=%zu repeated_tx=%zu missing_tx=%zu "
-                "ambiguous_groups=%zu ambiguous_requests=%zu\n",
-                repeated_rx, missing_rx, repeated_tx, missing_tx, ambiguous_groups, ambiguous_requests);
+                "ambiguous_groups=%zu ambiguous_requests=%zu variable_order_groups=%zu variable_order_requests=%zu\n",
+                repeated_rx, missing_rx, repeated_tx, missing_tx, ambiguous_groups, ambiguous_requests,
+                variable_groups, variable_requests);
         if (matched) {
             long double means = 0;
             for (const Phase* p : {&poll, &queue, &batch, &execution, &send, &preemption}) means += p->sum / matched;
@@ -397,13 +398,15 @@ struct Report {
                     server_ticks, residual, means, error);
             if (residual > 1e-6 || std::abs(error) > 1e-6L) errx(1, "phase sum differs from NIC latency");
         }
-        puts("phase,mean_ns,p50_lower_ns,p50_upper_ns,p99_lower_ns,p99_upper_ns,"
-             "requests,matched,unmatched,unmatched_fraction,missing_rx,missing_tx,"
-             "repeated_rx,repeated_tx,ambiguous_groups,ambiguous_requests,note");
+        if (!gets_first) // The first order scored
+            puts("order,phase,mean_ns,p50_lower_ns,p50_upper_ns,p99_lower_ns,p99_upper_ns,"
+                 "requests,matched,unmatched,unmatched_fraction,missing_rx,missing_tx,"
+                 "repeated_rx,repeated_tx,ambiguous_groups,ambiguous_requests,"
+                 "variable_order_groups,variable_order_requests,note");
         auto row = [&](const char* name, Phase& phase, const std::string& note) {
             auto& values = phase.samples; // None if the phase is unavailable
             if (!values.empty()) fprintf(stderr, "%s_negative=%zu ", name, phase.negative);
-            printf("%s,", name);
+            printf("%s,%s,", order(), name);
             if (!values.empty()) printf("%.6Lf,", phase.sum / matched);
             else printf("NA,");
             size_t previous = 0;
@@ -425,8 +428,8 @@ struct Report {
             printf("%zu,%zu,%zu,", requests, matched, missing);
             if (requests) printf("%.9f", double(missing) / requests);
             else printf("NA");
-            printf(",%zu,%zu,%zu,%zu,%zu,%zu,%s\n", missing_rx, missing_tx, repeated_rx, repeated_tx,
-                   ambiguous_groups, ambiguous_requests, note.c_str());
+            printf(",%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%s\n", missing_rx, missing_tx, repeated_rx, repeated_tx,
+                   ambiguous_groups, ambiguous_requests, variable_groups, variable_requests, note.c_str());
         };
         if (split) row("poll", poll, ntcp ? "NIC arrival to receive drive start. The first stamp of a service is taken "
                                             "before its optional event drain." : "NIC arrival to burst start");
@@ -483,6 +486,11 @@ void reply(Slot& s, unsigned slot, unsigned output, double write, Report& report
     uint64_t first = s.ordinal;
     Batch batch = answered(first, s.input, output, slot);
     unsigned n = batch.size();
+    // mtd writes the replies to all whole requests before it reads again. So the input from before the
+    // last read was only a part of the first request, and 19 bytes or more of it make that a REPLACE.
+    if (s.carried >= (batch.replaces ? 85u : 19u))
+        errx(1, "slot %u ordinal %lu: read again with a whole request unanswered", slot, first);
+    unsigned forced = s.carried >= 19;
     Range in{s.rx.bytes, s.rx.bytes + batch.bytes()}, out{s.tx.bytes, s.tx.bytes + output};
     s.ordinal += n; // Includes preload. MessagePack encodes the low 16 bits.
     s.rx.bytes = in.end;
@@ -496,27 +504,30 @@ void reply(Slot& s, unsigned slot, unsigned output, double write, Report& report
         ++report.batches;
         report.shared += n;
     }
-    if (mixed || s.reads > 1) {
+    if (mixed) {
         if (report.exclude(s, in, out, n)) return;
         // The marks don't tell the order of a mixed group. Its first request can end after 19 bytes and
-        // its first reply after 3 and the ordinal. One edge must hold all from there on, each way.
+        // its first reply after 3 and the ordinal. The order is moot if one edge holds all from there on,
+        // each way, or if the only REPLACE must be first.
         const Edge& rx = s.rx.through(in.first + 19);
         const Edge& tx = s.tx.through(out.first + 3 + width(first));
-        // mtd writes before it reads again, so the last read completed the group. s.begin is the first.
-        if (s.reads > 1 || rx.end < in.end || tx.end < out.end) {
-            report.ambiguous(n);
-            return;
+        if (batch.replaces > forced && (rx.end < in.end || tx.end < out.end)) {
+            ++report.variable_groups;
+            report.variable_requests += n;
         }
     }
     if (n > 2) {
         ++report.large_groups;
         report.affected += n;
     }
+    // The first k requests, g of them GETs, end at 85k - 66g in and at 3k + 65g plus k ordinals out. More
+    // GETs arrive earlier and leave later. So with all REPLACEs first every k has its shortest NIC time,
+    // and with all possible GETs first its longest. RX, TX and all phases take the same order.
+    unsigned lead = report.gets_first ? forced : batch.replaces; // REPLACEs before the first GET
     for (unsigned i = 0; i < n; ++i) {
-        if (!mixed) {
-            in.end = in.first + (batch.gets ? 19 : 85);
-            out.end = out.first + (batch.gets ? 68 : 3) + width(first + i);
-        }
+        bool get = i >= lead && i - lead < batch.gets;
+        in.end = in.first + (get ? 19 : 85);
+        out.end = out.first + (get ? 68 : 3) + width(first + i);
         if (mixed || !report.exclude(s, in, out, 1))
             report.score(s.rx.through(in.end), s.tx.through(out.end), s, write, n);
         in.first = in.end;
@@ -593,65 +604,76 @@ int main(int argc, char** argv) {
         errx(1, "ambiguous event clock: %lu frames half a TSC wrap or more from their drive, room for %ld wraps%s%s",
              far, wraps, cause.empty() ? "" : ". ", cause.c_str());
     if (!cause.empty()) fprintf(stderr, "combining poll and queue: %s\n", cause.c_str());
-    Report report(clocks, 1e6 / h.khz, cause.empty(), gapped, stops.kept, count[READ]);
-    if (gapped)
-        fprintf(stderr, "sniffer_gaps=%zu candidates=%zu inferred_stops=%zu inferred_stop_ns=%.3f\n",
-                gaps.size(), stops.candidates(), stops.kept.size(), report.stopped(0, INFINITY) * report.ns);
-    else fprintf(stderr, "stops unavailable: the capture has no sniffer poll gaps\n");
-    Slot* fresh = nullptr;
-    double previous = 0;
-    size_t active = 0, conflicts = 0;
-    long double covered = 0, conflicts_ns = 0;
-    events(m, words, first, [&](unsigned kind, unsigned slot, unsigned bytes, int64_t time) {
-        double now = report.ticks(time), gap = report.running(previous, now);
-        previous = now;
-        if (active) covered += gap * report.ns;
-        auto& s = slots[slot];
-        // The newly started turn owns the gap even if another slot writes next.
-        if (fresh) {
-            fresh->visible = gap;
-            if (kind == WRITE && fresh != &s && fresh->scored && s.scored) {
-                ++conflicts;
-                conflicts_ns += gap * report.ns;
-            }
-        } else if (kind == WRITE) s.visible += gap;
-        fresh = nullptr;
-        if (kind == READ) {
-            if (!s.reads) {
+    // One order at a time, as each keeps a sample of every phase per request.
+    for (bool gets_first : {false, true}) {
+        Report report(clocks, 1e6 / h.khz, cause.empty(), gapped, gets_first, stops.kept, count[READ]);
+        fprintf(stderr, "order=%s\n", report.order());
+        for (auto& s : slots) { // Keep only what the frames gave.
+            s = Slot{std::move(s.rx), std::move(s.tx)};
+            s.rx.bytes = s.tx.bytes = 0;
+            s.rx.cursor = s.tx.cursor = 0;
+        }
+        if (gapped)
+            fprintf(stderr, "sniffer_gaps=%zu candidates=%zu inferred_stops=%zu inferred_stop_ns=%.3f\n",
+                    gaps.size(), stops.candidates(), stops.kept.size(), report.stopped(0, INFINITY) * report.ns);
+        else fprintf(stderr, "stops unavailable: the capture has no sniffer poll gaps\n");
+        Slot* fresh = nullptr;
+        double previous = 0;
+        size_t active = 0, conflicts = 0;
+        long double covered = 0, conflicts_ns = 0;
+        events(m, words, first, [&](unsigned kind, unsigned slot, unsigned bytes, int64_t time) {
+            double now = report.ticks(time), gap = report.running(previous, now);
+            previous = now;
+            if (active) covered += gap * report.ns;
+            auto& s = slots[slot];
+            // The newly started turn owns the gap even if another slot writes next.
+            if (fresh) {
+                fresh->visible = gap;
+                if (kind == WRITE && fresh != &s && fresh->scored && s.scored) {
+                    ++conflicts;
+                    conflicts_ns += gap * report.ns;
+                }
+            } else if (kind == WRITE) s.visible += gap;
+            fresh = nullptr;
+            if (kind == READ) {
+                // A group starts at the read that completed it, the last one before the write. A read before
+                // that one got no whole request. Its gap is no execution but stays in the union.
+                if (s.reads) active -= s.scored;
                 fresh = &s;
                 s.begin = now;
                 s.scored = s.rx.bytes && begin <= time && time < end;
                 active += s.scored;
+                ++s.reads;
+                s.carried = s.input;
+                s.input += bytes;
+            } else if (kind == WRITE) {
+                masstree::reply(s, slot, bytes, now, report);
+                active -= s.scored;
+                s.reads = 0; // reply() leaves the bytes of an incomplete request in s.input.
             }
-            ++s.reads;
-            s.input += bytes;
-        } else if (kind == WRITE) {
-            masstree::reply(s, slot, bytes, now, report);
-            active -= s.scored;
-            s.reads = 0; // reply() leaves the bytes of an incomplete request in s.input.
+        });
+        fprintf(stderr, "execution_ns=%.3Lf union_ns=%.3Lf adjacent_other_write=%zu assigned_to_read_ns=%.3Lf\n",
+                report.execution.sum, covered, conflicts, conflicts_ns);
+        uint64_t operations = 0;
+        auto length = [](const std::vector<Range>& ranges) {
+            int64_t n = 0;
+            for (const auto& r : ranges) n += r.end - r.first;
+            return n;
+        };
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const auto& s = slots[i];
+            if (s.input || !s.rx.bytes) errx(1, "slot %zu: incomplete read/write stream", i);
+            operations += s.ordinal;
+            for (const Stream* d : {&s.rx, &s.tx}) {
+                if (!d->seen.empty() && d->seen.back().end > d->bytes)
+                    errx(1, "slot %zu: wire bytes exceed successful I/O", i);
+                int64_t missing = d->bytes - length(d->seen), repeated = length(d->repeated);
+                if (missing || repeated)
+                    fprintf(stderr, "slot=%zu %s expected=%ld missing=%ld repeated=%ld\n",
+                            i, d == &s.rx ? "RX" : "TX", d->bytes, missing, repeated);
+            }
         }
-    });
-    fprintf(stderr, "execution_ns=%.3Lf union_ns=%.3Lf adjacent_other_write=%zu assigned_to_read_ns=%.3Lf\n",
-            report.execution.sum, covered, conflicts, conflicts_ns);
-    uint64_t operations = 0;
-    auto length = [](const std::vector<Range>& ranges) {
-        int64_t n = 0;
-        for (const auto& r : ranges) n += r.end - r.first;
-        return n;
-    };
-    for (size_t i = 0; i < slots.size(); ++i) {
-        const auto& s = slots[i];
-        if (s.input || !s.rx.bytes) errx(1, "slot %zu: incomplete read/write stream", i);
-        operations += s.ordinal;
-        for (const Stream* d : {&s.rx, &s.tx}) {
-            if (!d->seen.empty() && d->seen.back().end > d->bytes)
-                errx(1, "slot %zu: wire bytes exceed successful I/O", i);
-            int64_t missing = d->bytes - length(d->seen), repeated = length(d->repeated);
-            if (missing || repeated)
-                fprintf(stderr, "slot=%zu %s expected=%ld missing=%ld repeated=%ld\n",
-                        i, d == &s.rx ? "RX" : "TX", d->bytes, missing, repeated);
-        }
+        fprintf(stderr, "lifetime_operations=%lu ", operations);
+        report.print(cause, m.round_kind == 1, m.server.reserved == 1);
     }
-    fprintf(stderr, "lifetime_operations=%lu ", operations);
-    report.print(cause, m.round_kind == 1, m.server.reserved == 1);
 }
