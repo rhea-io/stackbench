@@ -678,7 +678,7 @@
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep: untouched",
+   "differs_note": "The owner chose to keep adaptive RX on by default for Linux and gVisor, which share the kernel's mlx5 driver. Adaptive RX caused the low-load tail on Linux. With Masstree, turning it off and fixing RX moderation at 8 us cut server p99 from 890 to 66 us at 42,662 requests/s and reduced closed-loop peak throughput by 18 %.",
    "observation": "no runtime observation",
    "rhea": {
     "setting": "adaptive-rx",
