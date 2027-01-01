@@ -29,8 +29,9 @@ enum {
     FRAME = 2048, /* the longest frame a slot takes: the NIC drops a longer one, it doesn't cut it */
 };
 #define RECORDS (UINT64_C(1) << 28) /* 4 GiB: 75 s of 3.5 M frames/s */
+#define GAP_NS UINT64_C(100000)     /* a longer time between two polls goes to the file */
 
-/* The file, little endian, its three parts without a gap:
+/* The file, little endian, its four parts one right after the other:
  *
  * head, 56 bytes: "SBSNIFF" with its NUL and six u64: the number of pairs, the number of records, the kHz of the NIC's
  *   clock, the server's TCP port, the copies that completed with an error and have no record, and the frames lost
@@ -48,7 +49,12 @@ enum {
  *   u8  flags: 1 sent (from our MAC; else received), 2 SYN, 4 FIN, 8 not TCP of the server's port, 16 neither to nor
  *       from our MAC. With 8, payload and sequence number are 0, the port is the EtherType and the address byte is the
  *       first one of the destination MAC (0xff broadcast, 0x33 IPv6 multicast, 0x01 other multicast): what tells
- *       whether the server's queue got the frame too. */
+ *       whether the server's queue got the frame too.
+ * gaps, after the last record up to the end of the file: u64 their number, there also when it is 0, then 16 bytes each,
+ *   in the order of polling: u64 TSC at the start of a poll, u64 TSC at the start of the next one. They are all those
+ *   strictly more than GAP_NS apart, in TSC cycles at the rate measured against CLOCK_MONOTONIC before the first poll.
+ *   A poll reads the TSC once, which ends one interval and begins the next, without a hole from just before the first
+ *   poll to the start of the last. */
 struct head {
     char magic[8];
     uint64_t pairs, records, nic_khz, server_port, cqe_errors, out_of_buffer;
@@ -62,7 +68,11 @@ struct record {
     uint16_t client_port;
     uint8_t client, flags;
 };
-_Static_assert(sizeof(struct head) == 56 && sizeof(struct pair) == 24 && sizeof(struct record) == 16, "layout");
+struct gap {
+    uint64_t begin, end;
+};
+_Static_assert(sizeof(struct head) == 56 && sizeof(struct pair) == 24 && sizeof(struct record) == 16 &&
+                   sizeof(struct gap) == 16, "layout");
 enum { SENT = 1, SYN = 2, FIN = 4, OTHER = 8, NEITHER = 16 };
 enum { EDGE_PAIRS = 5, READINGS = 8 /* a pair is the quickest of them */ };
 
@@ -73,6 +83,7 @@ static const char *const counter_names[COUNTERS] = {"rx_packets_phy", "tx_packet
 static uint8_t slots[SLOTS][KEPT] __attribute__((aligned(4096)));
 static uint8_t junk[FRAME - KEPT];
 static struct pair pairs[1 << 16]; /* 18 hours */
+static struct gap gaps[1 << 16] __attribute__((aligned(4096))); /* 1 MiB; one more ends the sniffer with an error */
 static volatile sig_atomic_t stopped;
 
 static void stop(int signal) {
@@ -105,6 +116,20 @@ static uint64_t tsc(void) {
     uint64_t time = __rdtsc();
     _mm_lfence();
     return time;
+}
+
+/* CLOCK_MONOTONIC and the TSC at the same time, to measure the TSC's rate between two of them. */
+struct anchor {
+    uint64_t tsc, ns, window;
+};
+
+static struct anchor read_anchor(void) {
+    struct anchor best = {.window = UINT64_MAX};
+    for (int i = 0; i < READINGS; i++) {
+        uint64_t start = tsc(), ns = now(), window = tsc() - start;
+        if (window < best.window) best = (struct anchor){start + window / 2, ns, window};
+    }
+    return best;
 }
 
 static struct pair read_clocks(struct ibv_context *context) {
@@ -194,10 +219,12 @@ int main(int argc, char **argv) {
     if (fscanf(address, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) != 6)
         fail(path, EINVAL);
     FILE *file = made("fopen SB_SNIFF", fopen(getenv("SB_SNIFF"), "wb"));
+    const struct anchor first_anchor = read_anchor(); /* the second comes after the 4 GiB are populated */
     /* transparent huge pages: mtd needs them too, so the host has them */
     struct record *records = made("aligned_alloc", aligned_alloc(HUGE_PAGE, RECORDS * sizeof *records));
     if (madvise(records, RECORDS * sizeof *records, MADV_HUGEPAGE)) fail("madvise MADV_HUGEPAGE", errno);
     if (madvise(records, RECORDS * sizeof *records, MADV_POPULATE_WRITE)) fail("madvise MADV_POPULATE_WRITE", errno);
+    if (madvise(gaps, sizeof gaps, MADV_POPULATE_WRITE)) fail("madvise MADV_POPULATE_WRITE of the gaps", errno);
 
     struct ibv_device *device = find_device(argv[1]);
     const char *name = ibv_get_device_name(device);
@@ -227,23 +254,31 @@ int main(int argc, char **argv) {
     uint64_t paired = 0, before[COUNTERS], after[COUNTERS];
     while (paired < EDGE_PAIRS) pairs[paired++] = read_clocks(context);
     read_counters(interface, name, before);
+    const struct anchor second_anchor = read_anchor();
+    const double cycles_per_ns = (double)(second_anchor.tsc - first_anchor.tsc) / (second_anchor.ns - first_anchor.ns);
+    const uint64_t gap_limit = GAP_NS * cycles_per_ns, pair_interval = 1e9 * cycles_per_ns;
     struct ibv_flow_attr sniffer = {.type = IBV_FLOW_ATTR_SNIFFER, .size = sizeof sniffer, .port = PORT};
     struct ibv_flow *flow = made("ibv_create_flow", ibv_create_flow(qp, &sniffer));
     printf("sniffing %s port %d (%s, %s)\n", name, PORT, argv[1], interface);
     fflush(stdout);
 
     struct record batch[4] __attribute__((aligned(64))) = {0};
-    uint64_t received = 0, sent = 0, used = 0, errors = 0, gap = 0, start = now(), last = start, last_pair = start;
+    uint64_t received = 0, sent = 0, used = 0, errors = 0, gapped = 0, largest_gap = 0;
+    uint64_t start = tsc(), last = start, last_pair = start;
     enum ibv_wc_status first_error = IBV_WC_SUCCESS;
     uint32_t first_vendor_error = 0;
     struct ibv_poll_cq_attr poll = {0};
     while (!stopped && used < RECORDS) {
-        uint64_t time = now();
-        if (time - last > gap) gap = time - last;
+        uint64_t time = tsc();
+        if (time - last > largest_gap) largest_gap = time - last;
+        if (time - last > gap_limit) {
+            if (gapped == sizeof gaps / sizeof *gaps) fail("keeping a poll gap (their array is full)", ENOBUFS);
+            gaps[gapped++] = (struct gap){last, time};
+        }
         last = time;
         int status = ibv_start_poll(cq, &poll);
         if (status == ENOENT) {
-            if (time - last_pair >= 1000000000) {
+            if (time - last_pair >= pair_interval) {
                 pairs[paired++] = read_clocks(context);
                 last_pair = time;
             }
@@ -270,12 +305,13 @@ int main(int argc, char **argv) {
     done("ibv_destroy_flow", ibv_destroy_flow(flow));
     read_counters(interface, name, after);
 
-    printf("polled for %.3f s\n", (last - start) / 1e9);
+    printf("polled for %.3f s\n", (last - start) / cycles_per_ns / 1e9);
     printf("copies: %" PRIu64 " received, %" PRIu64 " sent, %" PRIu64 " neither to nor from our MAC\n", received, sent,
            used - received - sent);
     printf("CQEs with an error: %" PRIu64 " (first: %s, vendor error 0x%x)\n", errors, ibv_wc_status_str(first_error),
            first_vendor_error);
-    printf("largest gap between two polls: %" PRIu64 " ns\n", gap);
+    printf("largest gap between two polls: %" PRIu64 " ns\n", (uint64_t)(largest_gap / cycles_per_ns));
+    printf("poll gaps above %" PRIu64 " ns (%" PRIu64 " TSC cycles): %" PRIu64 "\n", GAP_NS, gap_limit, gapped);
     for (int i = 0; i < COUNTERS; i++)
         printf("%s: %" PRIu64 " before, %" PRIu64 " after, %" PRIu64 " more\n", counter_names[i], before[i], after[i],
                after[i] - before[i]);
@@ -286,7 +322,8 @@ int main(int argc, char **argv) {
     struct head head = {"SBSNIFF", paired, used, limits.hca_core_clock, server_port, errors,
                         after[OUT_OF_BUFFER] - before[OUT_OF_BUFFER]};
     if (fwrite(&head, sizeof head, 1, file) != 1 || fwrite(pairs, sizeof *pairs, paired, file) != paired ||
-        fwrite(records, sizeof *records, used, file) != used || fclose(file))
+        fwrite(records, sizeof *records, used, file) != used || fwrite(&gapped, sizeof gapped, 1, file) != 1 ||
+        fwrite(gaps, sizeof *gaps, gapped, file) != gapped || fclose(file))
         fail("writing SB_SNIFF", errno);
     return 0;
 }
