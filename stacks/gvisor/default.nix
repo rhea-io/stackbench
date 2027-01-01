@@ -18,7 +18,7 @@ let
     case $tool in */link) exec ${shiftLink go}/bin/link -shiftlayout=${toString layout}:libgvisor_netstack.so "$@";; esac
     exec "$tool" "$@"
   '';
-  # Go maps every cgo object directory to /tmp/go-build. Give the twin's C units distinct
+  # Go maps every cgo object directory to /tmp/go-build. Give cgo's C units distinct
   # DWARF directories and save the exact input of each compile before Go removes it.
   cgoCC = pkgs.writeShellScript "gvisor-cgo-cc" ''
     set -eC
@@ -70,17 +70,10 @@ let
       let
         stdenv = libs.selectStdenv { inherit compiler profiling sanitizer build_type; };
         buildGoModule = pkgs.buildGo127Module.override { inherit stdenv; };
-        # The library keeps its debug info (dontStrip) only for these.
+        # Layer-specified debug info (CGO_CFLAGS -g) for these types.
         debug = profiling || libs.buildType.debug build_type;
-        capture = pkgs.lib.optionalString libs.native.debugInfo "gvisorCC=$CC CC=${cgoCC} ";
-        # Go's build cache after the ordinary build: a layout only links.
-        compiled = (makeGvisor (args // { layout = 0; })).overrideAttrs {
-          name = "gvisor-netstack-compiled";
-          doCheck = false;
-          installPhase = "cp -r $GOCACHE $out";
-          dontFixup = true;
-          disallowedReferences = [ ];
-        };
+        # Ordinary build (layout 0): shifted layouts reuse its goCache output to link only.
+        ordinary = makeGvisor (args // { layout = 0; });
       in
       buildGoModule (finalAttrs: {
         pname = "gvisor-netstack";
@@ -91,8 +84,6 @@ let
           filter = path: _: path != toString ./shift-layout.patch;
         };
         vendorHash = null;
-        # cgo reads C's types from full debug info; Clang's wrapper in a debugInfo set has -gline-tables-only.
-        ${if compiler == "clang" && libs.native.debugInfo then "NIX_CFLAGS_COMPILE" else null} = "-g";
         env.CGO_ENABLED = "1";
         # Go has no native target, so it gets the level of the CPU that every C compile here is
         # for (libs.native's wrapper adds -march): v4, the highest Go offers, with AVX-512, else
@@ -103,16 +94,15 @@ let
           if [ "$(grep -cE '__AVX512(F|BW|CD|DQ|VL)__ ' <<< "$macros")" = 5 ]; then GOAMD64=v4; fi
           echo "GOAMD64=$GOAMD64"
         '' + pkgs.lib.optionalString (layout != 0) ''
-          cp -r --no-preserve=mode ${compiled}/. $GOCACHE
+          cp -r --no-preserve=mode ${ordinary.goCache}/. "$GOCACHE"
         '';
         # The build rule's -O3 for the cgo C code (libs.native's wrapper adds -march);
-        # Go's default is -O2 -g. -g only where the debug info is kept: cgo's own
-        # type probe compiles with -gdwarf-2 whatever CGO_CFLAGS say (cmd/cgo gccCmd).
+        # Go's default is -O2 -g.
         env.CGO_CFLAGS = (if build_type == "Debug" then "-O0 -g" else "-O3" + pkgs.lib.optionalString debug " -g")
           + pkgs.lib.optionalString profiling " -fno-omit-frame-pointer -fno-optimize-sibling-calls";
         buildPhase = ''
           runHook preBuild
-          ${capture}go build -mod=vendor ${pkgs.lib.optionalString fixed "-tags fixed"} -buildmode=c-shared -ldflags="-buildid=" \
+          gvisorCC=$CC CC=${cgoCC} go build -mod=vendor ${pkgs.lib.optionalString fixed "-tags fixed"} -buildmode=c-shared -ldflags="-buildid=" \
             ${pkgs.lib.optionalString (build_type == "Debug") "-gcflags='all=-N -l'"} \
             ${pkgs.lib.optionalString (layout != 0) "-toolexec=${shiftExec finalAttrs.passthru.go layout} "}-o libgvisor_netstack.so ./bridge
           runHook postBuild
@@ -187,9 +177,12 @@ let
           Libs: -L\''${libdir} -lgvisor_netstack
           Cflags: -I\''${includedir}
           PC
-          runHook postInstall
-        '' + pkgs.lib.optionalString (libs.native.debugInfo && layout == 0) ''
+        '' + pkgs.lib.optionalString (layout == 0) ''
           mv "$TMPDIR/gvisor-cgo" "$out/share/gvisor-cgo"
+          mkdir -p "$goCache"
+          cp -r "$GOCACHE"/. "$goCache/"
+        '' + ''
+          runHook postInstall
         '';
         hardeningDisable = pkgs.lib.optional (build_type == "Debug") "fortify";
         # The -g of the C bridge stays in the library of the debug-info types.
@@ -207,6 +200,10 @@ let
           license = pkgs.lib.licenses.asl20;
           platforms = [ "x86_64-linux" ];
         };
+      } // pkgs.lib.optionalAttrs (layout == 0) {
+        outputs = [ "out" "goCache" ];
+        # goCache retains references to the Go toolchain; $out is independent of goCache.
+        allowGoReference = true;
       });
 in
 {

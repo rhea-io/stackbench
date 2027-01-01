@@ -22,9 +22,10 @@ let
         profile = if build_type == "Debug" then "debug" else "release";
         features = "catnip-libos,mlx5,direct-mapping" + pkgs.lib.optionalString fixed ",fixed";
       in
-      stdenv.mkDerivation ({
+      stdenv.mkDerivation {
         pname = "demikernel";
         version = "1.5.13";
+        outputs = [ "out" "dpdkBindings" ];
         src = libs.sourceOf ./.;
         cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
         nativeBuildInputs = [
@@ -39,12 +40,9 @@ let
         env = pkgs.lib.optionalAttrs (compiler == "clang") {
           CC_x86_64_unknown_linux_gnu = "${stdenv.cc}/bin/clang";
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${stdenv.cc}/bin/clang";
-          # Clang doesn't pass its -B search path on to layouts' recording-ld.
-          COMPILER_PATH = "${toolchain}/lib/rustlib/${stdenv.hostPlatform.rust.rustcTargetSpec}/bin/gcc-ld";
         };
-        # An explicit Clang driver loses rustc's default LLD selection. The debug
-        # twin's linker script relies on LLD's section layout.
-        RUSTFLAGS = libs.native.rustflags + " -C force-unwind-tables=yes" + pkgs.lib.optionalString (compiler == "clang") " -Z linker-features=+lld";
+        # Disable rustc's default lld so both compilers link with GNU ld through the compiler wrappers.
+        RUSTFLAGS = libs.native.rustflags + " -C force-unwind-tables=yes -Z linker-features=-lld";
         CARGO_PROFILE_RELEASE_DEBUG = if build_type == "RelWithDebInfo" then "2" else "0";
         buildPhase = ''
           runHook preBuild
@@ -72,6 +70,18 @@ let
           runHook postInstall
         '';
         dontStrip = build_type != "Release";
+        # Install generated DPDK bindings alongside the library for source mapping.
+        postInstall = ''
+          (
+            shopt -s nullglob
+            set -- target/${profile}/build/demikernel-dpdk-bindings-*/out/bindings.rs
+            [[ $# == 1 && -f $1 && $(realpath -e "$1") == "$NIX_BUILD_TOP/source/$1" ]] || {
+              echo "Demikernel: expected one generated DPDK bindings.rs under source/target/${profile}/build" >&2
+              exit 1
+            }
+            install -Dm644 "$1" "$dpdkBindings/source/$1"
+          )
+        '';
         # cargo names no directory for DPDK's libraries, and a program's own RUNPATH doesn't serve those of its libraries.
         postFixup = ''
           patchelf --set-rpath "${pkgs.lib.makeLibraryPath [ dpdk pkgs.stdenv.cc.cc.lib ]}" "$out/lib/libdemikernel.so"
@@ -90,21 +100,7 @@ let
           license = pkgs.lib.licenses.mit;
           platforms = [ "x86_64-linux" ];
         };
-      } // pkgs.lib.optionalAttrs libs.native.debugInfo {
-        # Only the donor installs sources. Its layout kit stops after buildPhase.
-        outputs = [ "out" "dpdkBindings" ];
-        postInstall = ''
-          (
-            shopt -s nullglob
-            set -- target/${profile}/build/demikernel-dpdk-bindings-*/out/bindings.rs
-            [[ $# == 1 && -f $1 && $(realpath -e "$1") == "$NIX_BUILD_TOP/source/$1" ]] || {
-              echo "Demikernel: expected one generated DPDK bindings.rs under source/target/${profile}/build" >&2
-              exit 1
-            }
-            install -Dm644 "$1" "$dpdkBindings/source/$1"
-          )
-        '';
-      });
+      };
 in
 {
   inherit makeDemikernel;

@@ -19,11 +19,6 @@ let
           if build_type == "Debug" then "-O0 -g"
           else "-O3" + pkgs.lib.optionalString (build_type == "RelWithDebInfo") " -g";
         fixedFlag = " -DNETSTACKBENCH_FIXED";
-        # The pass runs on the build host. Use the loading Clang's shared LLVM without the benchmark's -march.
-        loopLocations = pkgs.runCommandWith { stdenv = pkgs.clangStdenv; name = "fstack-loop-locations.so"; } ''
-          "$CXX" -fPIC -shared -Wl,-z,defs ${../../deps/libs/native/fstack-loop-locations.cpp} \
-            $(${stdenv.cc.cc.libllvm.dev}/bin/llvm-config --cxxflags --ldflags --link-shared --libs core passes) -o "$out"
-        '';
         dpdk = (libs.makeDPDK {
           version = "26.03";
           inherit build_type compiler profiling sanitizer;
@@ -71,8 +66,6 @@ let
               --eval='ff_ini_parser.o: HOST_CFLAGS += -Wno-error=stringop-truncation' \
               --eval='tcp_output.o: CFLAGS += -Wno-error=uninitialized' \
               --eval='rack.o: CFLAGS += -Wno-error=uninitialized' \
-            ''}${pkgs.lib.optionalString (compiler == "clang" && build_type == "Release" && libs.native.debugInfo) ''
-              --eval='ff_subr_prf.o: private CFLAGS += -fpass-plugin=${loopLocations}' \
             ''}'${if build_type == "Debug" then "DEBUG" else "CONF_CFLAGS"}=${flags}${pkgs.lib.optionalString fixed fixedFlag}'
           runHook postBuild
         '';
