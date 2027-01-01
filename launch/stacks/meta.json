@@ -174,13 +174,16 @@
       "sniffer": true
     },
     "mtcp": {
-      "recorder_cpus": 0
+      "recorder_cpus": 2,
+      "sniffer": true
     },
     "tas": {
-      "recorder_cpus": 0
+      "recorder_cpus": 1,
+      "sniffer": true
     },
     "vpp": {
-      "recorder_cpus": 0
+      "recorder_cpus": 1,
+      "sniffer": true
     }
   }
 }

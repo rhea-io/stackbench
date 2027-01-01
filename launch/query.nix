@@ -60,7 +60,6 @@ let
           spare = { type = "integer"; minimum = 0; default = 128; };
         };
 
-      recordRequired = recorder != null && !sniffed && recorder != "linux";
       recordObject = {
         type = "object";
         additionalProperties = false;
@@ -75,7 +74,7 @@ let
           type = "string";
           enum = meta.record_modes;
           default = "off";
-        } else if recordRequired then recordObject else {
+        } else {
           oneOf = [
             { type = "null"; }
             { type = "boolean"; const = false; }
@@ -89,7 +88,7 @@ let
         type = "object";
         additionalProperties = false;
         properties = baseProps // appProps // stackProps // recordProps;
-      } // lib.optionalAttrs recordRequired { required = [ "record" ]; };
+      };
 
       allowedOptionKeys = builtins.attrNames optionsSchema.properties;
 
@@ -204,8 +203,6 @@ let
       "query: options must be an attribute set";
     assert lib.assertMsg (unknown == [ ])
       "query: unknown option(s): ${lib.concatStringsSep ", " unknown}";
-    assert lib.assertMsg (!recordRequired || !(options ? record) || builtins.isAttrs recordOpt)
-      "query: options.record must be an object";
     assert lib.assertMsg (builtins.isInt threads && builtins.elem threads allowedThreads)
       "query: threads must be one of ${builtins.toJSON allowedThreads}";
     assert lib.assertMsg (builtins.isInt connections && connections >= 1)

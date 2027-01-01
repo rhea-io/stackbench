@@ -1,15 +1,19 @@
-"""bin/stackbench-launch of the recorder beside the NIC sniffer: record.py LAUNCHER STACK SNIFFER [META_JSON]
+"""bin/stackbench-launch of the recorder beside the NIC sniffer: record.py LAUNCHER STACK SNIFFER [META_JSON [LOADER]]
 
 LAUNCHER is the cell's own (launch). Its input gains "record" in "app", one of meta.json's "record_modes":
   "off", the default: the cell's own output, unchanged.
   "keep": SNIFFER (launch/sniffer/nic_sniffer.c) starts before the server, on one more CPU at the end of "cpus". The
     server writes its marks to <dir>/marks.bin and the sniffer its records to <dir>/sniff.bin, each once it is stopped.
   "discard": the same processes, which write to /dev/null.
-The server is the same program on the same CPU in each. It takes one thread.
+The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
+Where another thread than the server's polls the NIC (POLLERS), it stamps the receive bursts into the shared memory
+SB_SHM, and the server writes them into its marks.
+mTCP's network thread shares the server's CPU. There the server starts LOADER (linux_record.c, without a port), which
+records on a CPU of its own, before the sniffer's, when the server's thread did not have its CPU: <dir>/taken.bin.
 
-linux.py and ethdev.py have a recorder of their own, whose "record" is an object (options()): {"duration_ms": <int >= 1>,
-"delay_ms"?: <int >= 0>}, with "delay_ms" defaulting to the workload's warmup window in ms. Linux also takes null or
-false (off) and, for transition safety on bin/stackbench-launch alone, the legacy object of LEGACY_KEYS.
+linux.py has a recorder of its own, whose "record" is null or false (off) or an object (options()): {"duration_ms":
+<int >= 1>, "delay_ms"?: <int >= 0>}, with "delay_ms" defaulting to the workload's warmup window in ms. For transition
+safety bin/stackbench-launch alone also takes the legacy object of LEGACY_KEYS.
 
 Linux's raw recording files live outside the input's "dir" (which the runner collects) and are NEVER added to
 "leftovers" (which legacy runners delete before starting the server): analyse.py ensures the scratch
@@ -20,11 +24,15 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from urllib.parse import quote
 
 SCRATCH_ROOT = Path("/var/tmp")
 DEFAULT_META = Path(__file__).resolve().parents[1] / "stacks/meta.json"
 # The server and the sniffer write their files, the sniffer up to 4 GiB, after the signal that stops them.
 STOP_TIMEOUT_S = 120
+# The process whose thread polls the NIC, on the stacks where that is not the application's thread: mTCP's network
+# thread is in the server.
+POLLERS = dict(mtcp="mtd", tas="tas-dp", vpp="vpp")
 MINIMAL_REQUIRED = {"duration_ms"}
 MINIMAL_KEYS = {"duration_ms", "delay_ms"}
 LEGACY_KEYS = {"dir", "delay_ms", "window_ms", "max_requests", "interruptions"}
@@ -45,7 +53,10 @@ def load_meta(meta_path=None):
 
 
 def base_cpus(meta, stack):
-    return 1 + meta["stacks"][stack]["housekeeping"]
+    """The CPUs of the cell without its recorder: the server's one thread, the daemon's, then housekeeping
+    (launch.split())."""
+    info = meta["stacks"][stack]
+    return 1 + info["daemon_base"] + info["daemon_per_owner"] + info["housekeeping"]
 
 
 def recorder_cpus(meta, stack):
@@ -138,7 +149,7 @@ def analyse(server, split, run, recording):
     server["stop_timeout_s"] = 120  # writing and analysing a recording comes after SIGINT
 
 
-def launch(launcher, stack, sniffer, text, meta_path=None):
+def launch(launcher, stack, sniffer, text, meta_path=None, loader=None):
     meta = load_meta(meta_path)
     given = json.loads(text)
     require(type(given) is dict, "the input must be an object")
@@ -165,17 +176,30 @@ def launch(launcher, stack, sniffer, text, meta_path=None):
     if stack != "ntcp":  # its own recorder has them from its configuration; frameworks/record has only these
         server["env"].update(SB_ADDRESS=given["address"], SB_PORT=str(given["port"]))
     server["stop_timeout_s"] = STOP_TIMEOUT_S
-    # First: a runner takes the last process for the application, and the copies begin before it opens its port.
+    if stack in POLLERS:
+        poller, = (process for process in cell["processes"] if process["name"] == POLLERS[stack])
+        # The whole run directory, as two runs' can have the same last component.
+        shm = f"/stackbench-{stack}-{quote(given['dir'], safe='')}"
+        poller["env"]["SB_SHM"] = server["env"]["SB_SHM"] = shm
+        cell["leftovers"].append("/dev/shm" + shm)
+    # Either line fails if meta.json's recorder_cpus does not match.
+    if loader is None:
+        sniffer_cpu, = cpus[base:used]
+    else:
+        reader_cpu, sniffer_cpu = cpus[base:used]
+        server["env"].update(SB_RECORD=loader, SB_SERVER=str(cpus[0]), SB_READER=str(reader_cpu),
+                             SB_OUT=output("taken.bin"))
+    # First: a runner takes the last process for the application, and the copies begin before the stack has the port.
     cell["processes"].insert(0, dict(
         name="nic-sniffer", argv=[sniffer, nic["pci"], nic["interface"], str(given["port"])],
-        env=dict(SB_SNIFF=output("sniff.bin")), cpus=cpus[base:used], ready=dict(log="sniffing "), stop="SIGTERM",
+        env=dict(SB_SNIFF=output("sniff.bin")), cpus=[sniffer_cpu], ready=dict(log="sniffing "), stop="SIGTERM",
         stop_timeout_s=STOP_TIMEOUT_S))
     return json.dumps(cell, indent=1) + "\n"
 
 
-def main(launcher, stack, sniffer, meta_path=None):
+def main(launcher, stack, sniffer, meta_path=None, loader=None):
     try:
-        sys.stdout.write(launch(launcher, stack, sniffer, sys.stdin.read(), meta_path=meta_path))
+        sys.stdout.write(launch(launcher, stack, sniffer, sys.stdin.read(), meta_path=meta_path, loader=loader))
     except (RecordError, OSError, ValueError, KeyError, TypeError) as error:
         print(f"stackbench-launch record masstree.{stack}: {error!r}", file=sys.stderr)
         return 1

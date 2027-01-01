@@ -509,11 +509,13 @@ int main(int argc, char **argv)
 	if (!gap)
 		errx(1, "zero stop threshold");
 	window.stop_threshold = gap;
-	out = open(argv[4], O_CREAT | O_EXCL | O_WRONLY, 0644);
+	/* To record and discard. Never unlink the device. */
+	bool discard = !strcmp(argv[4], "/dev/null");
+	out = open(argv[4], discard ? O_WRONLY : O_CREAT | O_EXCL | O_WRONLY, 0644);
 	if (out < 0)
 		err(1, "%s", argv[4]);
 	if (marks) {
-		pending = argv[4];
+		pending = discard ? NULL : argv[4];
 		snapshot('A');
 	}
 	unsigned long long last = sample();
@@ -565,7 +567,7 @@ int main(int argc, char **argv)
 	finish();
 	if (close(out)) {
 		int error = errno;
-		if (!pending) unlink(argv[4]);
+		if (!pending && !discard) unlink(argv[4]);
 		errx(1, "close: %s", strerror(error));
 	}
 	if (marks && stop)

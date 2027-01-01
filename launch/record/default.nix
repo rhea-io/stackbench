@@ -63,20 +63,18 @@ let
             inherit (cell) workload fixed;
             recorder = backend;
           };
+          # mTCP's network thread shares the application's CPU, so its server also records who had that CPU.
+          loader = lib.optionalString (backend == "mtcp") " ${recordTools}/bin/stackbench-linux-record";
           launchScript =
             if queryLib.meta.record.${backend}.sniffer or false then ''
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/record.py ${launcher}/bin/stackbench-launch \
-                ${backend} ${sniffer}/bin/stackbench-nic-sniffer ${../stacks/meta.json}
-            '' else if backend == "linux" then ''
+                ${backend} ${sniffer}/bin/stackbench-nic-sniffer ${../stacks/meta.json}${loader}
+            '' else assert backend == "linux"; ''
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/linux.py ${launcher}/bin/stackbench-launch \
                 ${recordTools}/bin/stackbench-linux-record ${recordTools}/bin/stackbench-latency-split \
                 ${fill} ${toString defaultDelayMs} ${../stacks/meta.json}
-            '' else ''
-              #!/bin/sh
-              exec ${pkgs.python3}/bin/python3 -IB ${./.}/ethdev.py ${launcher}/bin/stackbench-launch \
-                ${backend} ${fill} ${toString defaultDelayMs}
             '';
           toolsJson = builtins.toJSON (builtins.toJSON launcher.planTools);
           planScript = ''
