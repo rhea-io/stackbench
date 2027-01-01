@@ -618,10 +618,15 @@ struct Report {
                                       + std::to_string(large_groups) + " groups of more than two with "
                                       + std::to_string(affected) + " requests"));
         row("execution", execution, (returned ? "application" : "read call plus application")
-            + (". Gaps after " + read) + " and before write entry counted once and divided equally among requests. "
-              "Unmarked middle turns count as batch. "
-            + (recorded ? "Outside stops the recorded time off the CPU counts as preemption only in the gaps counted "
-                          "here. In unmarked middle turns it stays in batch. A gap can include"
+            + (". Gaps after " + read)
+            + (http ? " or the previous reply's write entry and before the request's own write entry. Each gap counts "
+                      "once and for one request alone. Time between a request's two gaps counts as batch. "
+                    : " and before write entry counted once and divided equally among requests. "
+                      "Unmarked middle turns count as batch. ")
+            + (recorded ? std::string("Outside stops the recorded time off the CPU counts as preemption only in the "
+                                      "gaps counted here. ")
+                          + (http ? "Between them" : "In unmarked middle turns")
+                          + " it stays in batch. A gap can include"
                : round_kind == 3 ? "A gap can include other threads' work on this CPU or"
                : round_kind == 4 ? "A gap can include the stack's unmarked work or other threads' work on this CPU or"
                                  : "A gap can include a receive drive or")
@@ -632,9 +637,10 @@ struct Report {
             ? std::string("Inferred overlap with stops and taken out of every phase above. A stop is a sniffer poll "
                           "gap's longest stretch above 100 us without an owner mark. This does not prove that the "
                           "whole machine paused.")
-              + (recorded ? " Also the recorded time in the gaps of execution when other threads or interrupts or idle "
-                            "had the application's CPU. It is outside the stops and divided equally among requests. "
-                            "Such time elsewhere stays in the phases above." : "")
+              + (recorded ? std::string(" Also the recorded time in the gaps of execution when other threads or "
+                                        "interrupts or idle had the application's CPU. It is outside the stops")
+                            + (http ? "" : " and divided equally among requests")
+                            + ". Such time elsewhere stays in the phases above." : "")
             : "Unavailable. The capture has no sniffer poll gaps so the phases above include any stop.");
         row("server", server, "NIC departure minus NIC arrival at the respective byte ends");
         fputc('\n', stderr);
@@ -945,7 +951,10 @@ int main(int argc, char** argv) {
             } else if (kind == WRITE) {
                 if (s.scored && time > t.end) errx(1, "T ends before the last measured write");
                 if (!http) masstree::reply(s, slot, bytes, now, report);
-                else if (h2o::reply(s, slot, bytes, now, m.server, report)) return; // Its turn goes on.
+                else if (h2o::reply(s, slot, bytes, now, m.server, report)) {
+                    fresh = &s; // The next request's turn starts here, so it owns the gap up to any next event.
+                    return;
+                }
                 active -= s.scored;
                 s.reads = 0; // reply() leaves the bytes of an incomplete request in s.input.
             }
