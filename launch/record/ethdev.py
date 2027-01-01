@@ -13,19 +13,17 @@ from record import RecordError, options, require  # noqa: E402
 def launch(launcher, backend, fill, default_delay_ms, given):
     require(type(given) is dict, "the input must be an object")
     require(type(given.get("app")) is dict, "app must be an object")
+    require(type(given["app"].get("record")) is dict, f"{backend} requires an app.record object with duration_ms")
     given = dict(given, app=given["app"].copy())
     record, legacy = options(given["app"], backend, default_delay_ms)
     require(not legacy, "app: record has unknown fields; only duration_ms and delay_ms are allowed")
     started = subprocess.run([launcher], input=json.dumps(given), stdout=subprocess.PIPE, text=True)
     require(started.returncode == 0, f"{launcher} ended with {started.returncode}")
     cell = json.loads(started.stdout)
-    if record is None:
-        return cell
     server, = cell["processes"]
     server["env"].update(
         SB_OUT=str(Path(given["dir"]) / "latency.csv"),
         SB_ADDRESS=given["address"],
-        SB_PORT=str(given["port"]),
         SB_AFTER=str(fill),
         SB_DELAY=str(record["delay_ms"]),
         SB_WINDOW=str(record["duration_ms"]),

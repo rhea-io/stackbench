@@ -87,8 +87,6 @@ void start(int owners, int port) {
     in_addr addr;
     if (!address || inet_pton(AF_INET, address, &addr) != 1)
         errx(1, "invalid or missing SB_ADDRESS");
-    if (port <= 0 || port > UINT16_MAX || number("SB_PORT") != uint32_t(port))
-        errx(1, "SB_PORT must match the listening port");
     trace.server = {ntohl(addr.s_addr), uint16_t(port)};
     after = number("SB_AFTER");
     delay_ms = number("SB_DELAY");

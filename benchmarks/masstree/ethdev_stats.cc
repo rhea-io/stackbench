@@ -157,7 +157,8 @@ void report(const Trace& t, FILE* csv) {
             fputs("NA", csv);
         fprintf(csv, ",%zu,%zu,%s\n", missing_rx, missing_tx, note);
     };
-    row("poll", poll);
+    row("poll", poll, "Byte totals can match despite wrong arrival times if a client packet lost before RX "
+                      "is replaced after later data arrives.");
     row("queue", queue);
     row("execution", execution);
     row("send", send, "accepted TX burst covering last serialized reply byte");

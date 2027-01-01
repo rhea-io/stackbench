@@ -789,12 +789,11 @@ class PlanTest(Host):
             native_plan = self.run_plan(on, cpus=[1])
             self.assertEqual(native_plan["tasks"][-1]["cpus"], [1])
             self.assertEqual(native_plan["tasks"][-1]["stop"], dict(signal="SIGINT", timeout_s=10))
-            for opts in ({}, dict(record=None), dict(record=False)):
-                with self.subTest(on=on, disabled=opts):
-                    self.assertEqual(
-                        self.run_plan(on, cpus=[1], delegate=run_delegate, recorder=True, options=opts),
-                        native_plan,
-                    )
+            for app in ({}, dict(record=None), dict(record=False), dict(threads=2)):
+                with self.subTest(on=on, app=app), mock.patch("subprocess.run") as native:
+                    with self.assertRaisesRegex(ethdev.RecordError, r"app\.record object"):
+                        ethdev.launch("launcher", on, "12345", "10000", self.given(app=app))
+                    native.assert_not_called()
             for rec_opt, expected_delay in ((dict(duration_ms=5000), "10000"),
                                             (dict(duration_ms=5000, delay_ms=0), "0")):
                 with self.subTest(on=on, record=rec_opt):
@@ -804,17 +803,15 @@ class PlanTest(Host):
                     expected["tasks"][-1]["env"] |= dict(
                         SB_OUT=str(self.dir / "latency.csv"),
                         SB_ADDRESS="10.10.1.2",
-                        SB_PORT="2117",
                         SB_AFTER="12345",
                         SB_DELAY=expected_delay,
                         SB_WINDOW="5000",
                     )
                     expected["tasks"][-1]["stop"] = dict(signal="SIGINT", timeout_s=300)
                     self.assertEqual(active, expected)
-            for opts in (dict(threads=2), dict(threads=2, record=dict(duration_ms=5000))):
-                with self.subTest(on=on, rejected=opts), \
-                        self.assertRaisesRegex(ethdev.RecordError, "one thread"):
-                    self.run_plan(on, cpus=[1, 2], delegate=run_delegate, recorder=True, options=opts)
+            with self.subTest(on=on, threads=2), self.assertRaisesRegex(ethdev.RecordError, "one thread"):
+                self.run_plan(on, cpus=[1, 2], delegate=run_delegate, recorder=True,
+                              options=dict(threads=2, record=dict(duration_ms=5000)))
             legacy_record = dict(dir="/var/tmp/x", delay_ms=0, window_ms=500, max_requests=100, interruptions=True)
             with self.subTest(on=on, legacy="plan"), self.assertRaises(StackError):
                 self.run_plan(on, cpus=[1], delegate=run_delegate, recorder=True, options=dict(record=legacy_record))

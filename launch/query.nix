@@ -58,20 +58,22 @@ let
           spare = { type = "integer"; minimum = 0; default = 128; };
         };
 
+      recordRequired = builtins.elem recorder [ "fstack" "iip" ];
+      recordObject = {
+        type = "object";
+        additionalProperties = false;
+        required = [ "duration_ms" ];
+        properties = {
+          delay_ms = { type = "integer"; minimum = 0; maximum = uint32Max; default = defaultDelayMs; };
+          duration_ms = { type = "integer"; minimum = 1; maximum = uint32Max; };
+        };
+      };
       recordProps = lib.optionalAttrs (recorder != null) {
-        record = {
+        record = if recordRequired then recordObject else {
           oneOf = [
             { type = "null"; }
             { type = "boolean"; const = false; }
-            {
-              type = "object";
-              additionalProperties = false;
-              required = [ "duration_ms" ];
-              properties = {
-                delay_ms = { type = "integer"; minimum = 0; maximum = uint32Max; default = defaultDelayMs; };
-                duration_ms = { type = "integer"; minimum = 1; maximum = uint32Max; };
-              };
-            }
+            recordObject
           ];
           default = null;
         };
@@ -81,7 +83,7 @@ let
         type = "object";
         additionalProperties = false;
         properties = baseProps // appProps // stackProps // recordProps;
-      };
+      } // lib.optionalAttrs recordRequired { required = [ "record" ]; };
 
       allowedOptionKeys = builtins.attrNames optionsSchema.properties;
 
@@ -192,6 +194,8 @@ let
       "query: options must be an attribute set";
     assert lib.assertMsg (unknown == [ ])
       "query: unknown option(s): ${lib.concatStringsSep ", " unknown}";
+    assert lib.assertMsg (!recordRequired || !(options ? record) || builtins.isAttrs recordOpt)
+      "query: options.record must be an object";
     assert lib.assertMsg (builtins.isInt threads && builtins.elem threads allowedThreads)
       "query: threads must be one of ${builtins.toJSON allowedThreads}";
     assert lib.assertMsg (builtins.isInt connections && connections >= 1)
