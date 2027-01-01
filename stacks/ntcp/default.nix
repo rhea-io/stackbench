@@ -154,7 +154,7 @@ let
           pname = "ntcp-mux";
           version = "0.0.1";
 
-          src = pkgs.lib.cleanSource ./.;
+          src = libs.sourceOf ./.;
 
           cargoLock = {
             lockFile = ./Cargo.lock;
