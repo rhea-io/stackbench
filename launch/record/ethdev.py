@@ -1,5 +1,5 @@
 # Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
-"""masstree.{fstack,iip}'s cell launcher with the in-process ethdev latency recorder."""
+"""Masstree launcher with the in-process ethdev latency recorder."""
 import json
 from pathlib import Path
 import subprocess

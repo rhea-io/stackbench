@@ -37,7 +37,8 @@ let
   '';
   fill = toString workloads.masstree.client.keys;
   defaultDelayMs = workloads.masstree.run.warmup_s * 1000;
-  scripts = { linux = "linux.py"; ntcp = "record.py"; fstack = "ethdev.py"; iip = "ethdev.py"; };
+  specialScripts = { linux = "linux.py"; ntcp = "record.py"; };
+  scripts = lib.mapAttrs (backend: _: specialScripts.${backend} or "ethdev.py") queryLib.meta.record;
   benchmarks.masstree = lib.mapAttrs (backend: _: masstree.makeMasstree { inherit backend; latency_record = true; }) scripts;
   layout = layoutFor benchmarks;
   native = import ../. { inherit pkgs evalsync workloads benchmarks layout; };
@@ -82,8 +83,6 @@ let
                                tools=json.loads(${toolsJson})))
           '';
         in
-        assert lib.assertMsg (builtins.attrNames scripts == builtins.attrNames queryLib.meta.record)
-          "launch/record: scripts and launch/stacks/meta.json record stacks differ";
         assert lib.assertMsg
           (lib.all (info: builtins.isInt info.recorder_cpus && info.recorder_cpus >= 0)
             (builtins.attrValues queryLib.meta.record))

@@ -58,7 +58,7 @@ let
           spare = { type = "integer"; minimum = 0; default = 128; };
         };
 
-      recordRequired = builtins.elem recorder [ "fstack" "iip" ];
+      recordRequired = recorder != null && !(builtins.elem recorder [ "linux" "ntcp" ]);
       recordObject = {
         type = "object";
         additionalProperties = false;

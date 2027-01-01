@@ -156,6 +156,18 @@
     },
     "iip": {
       "recorder_cpus": 0
+    },
+    "seastar": {
+      "recorder_cpus": 0
+    },
+    "ix": {
+      "recorder_cpus": 0
+    },
+    "demikernel": {
+      "recorder_cpus": 0
+    },
+    "mtcp": {
+      "recorder_cpus": 0
     }
   }
 }
