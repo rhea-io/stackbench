@@ -245,6 +245,7 @@
 #define NTCP_MUX_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -267,6 +268,13 @@ int ntcp_mux_fini(void);
  * counters in the status file. */
 int ntcp_mux_thread_init(int owner);
 int ntcp_mux_thread_fini(void);
+
+/* Only in an archive with the event recorder (src/poll.rs): the calling
+ * owner's SB_EXTRA_MARKS, how many marks the caller adds per request. Unless
+ * it is 0, it adds one by storing rdtsc's low 32 bits | 3 << 32 at **cursor
+ * and advancing *cursor by one word, on the owner thread between two calls,
+ * before ntcp_mux_thread_fini. */
+int ntcp_mux_extra_marks(uint64_t ***cursor);
 
 /* Sockets of the calling owner. */
 int ntcp_mux_socket(int domain, int type, int protocol);

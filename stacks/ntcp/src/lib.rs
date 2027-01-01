@@ -1343,6 +1343,31 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
     }
 }
 
+/// SB_EXTRA_MARKS of the calling thread's owner (poll.rs), and in `*cursor`
+/// where its recorder keeps its cursor.
+///
+/// # Safety
+/// `cursor` is writable. What it is set to is good until
+/// ntcp_mux_thread_fini, and only on this thread between two calls.
+#[cfg(feature = "poll-record")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ntcp_mux_extra_marks(cursor: *mut *mut *mut u64) -> c_int {
+    let (current, busy) = ENTRY.with(|e| (e.current.get(), e.busy.get()));
+    if current.is_null() {
+        return -libc::ENOTSUP;
+    }
+    if busy {
+        return -libc::EBUSY;
+    }
+    // SAFETY: ntcp_mux_thread_init's Box, and no call runs on it. The cursor's
+    // address comes from ENTRY's own pointer and no reference, so on_owner's
+    // later borrows, which end with their calls, leave it valid.
+    unsafe {
+        cursor.write(&raw mut (*current).owner.poll.cursor);
+        (&(*current).owner.poll).extra() as c_int
+    }
+}
+
 /// Drop the calling thread's owner and its Network, after recording its
 /// counters, refusals, shim counts and poll gap in the status file.
 #[unsafe(no_mangle)]

@@ -1,6 +1,10 @@
 //! SBMARKS v3: the sole DPDK owner's productive receive drives and positive I/O calls,
 //! recorded into the file SB_MARKS names. Without SB_MARKS nothing is mapped or written.
 //! A drive and a write are stamped as they start, a read as it returns bytes.
+//!
+//! SB_EXTRA_MARKS (0, 2, 4 or 8; default 0) has the application add that many
+//! marks of kind 3 per request (ntcp_mux_extra_marks), to measure what a mark
+//! costs. Such a recording can only be discarded: SB_MARKS must be /dev/null.
 
 use crate::owner::tsc;
 use std::fs::File;
@@ -10,7 +14,8 @@ use std::os::fd::IntoRawFd;
 use std::path::PathBuf;
 
 const PAGE: usize = 4096; // Linux x86_64
-const BYTES: usize = if cfg!(test) { PAGE } else { 3 << 29 }; // 1.5 GiB
+// 8 GiB, whatever SB_EXTRA_MARKS: 97.6M requests of 3 + 8 marks, 101 s at 957,938/s.
+const BYTES: usize = if cfg!(test) { PAGE } else { 8 << 30 };
 const SLOTS: usize = 1 << 10;
 
 fn clocks() -> io::Result<[u64; 2]> {
@@ -39,7 +44,9 @@ fn endpoint(addr: SocketAddrV4) -> u64 {
 /// Off by default: a null cursor and no stream.
 #[derive(Default)]
 pub struct Recorder {
-    cursor: *mut u64,
+    /// The application's extra marks advance it too, between two calls
+    /// (ntcp_mux_extra_marks).
+    pub(crate) cursor: *mut u64,
     stream: Option<Box<Stream>>,
 }
 
@@ -51,6 +58,7 @@ struct Stream {
     start: [u64; 2],
     hz: u64,
     path: PathBuf,
+    extra: u64,
 }
 
 impl Drop for Stream {
@@ -68,7 +76,22 @@ impl Drop for Stream {
 
 impl Recorder {
     pub fn start(hz: u64, config: &crate::config::Config) -> io::Result<Self> {
-        let Some(path) = std::env::var_os("SB_MARKS") else {
+        let extra = match std::env::var("SB_EXTRA_MARKS").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => 0,
+            Ok("2") => 2,
+            Ok("4") => 4,
+            Ok("8") => 8,
+            other => {
+                let why = format!("SB_EXTRA_MARKS is {other:?}, not 0, 2, 4 or 8");
+                return Err(io::Error::other(why));
+            }
+        };
+        let path = std::env::var_os("SB_MARKS");
+        if extra != 0 && path.as_deref() != Some("/dev/null".as_ref()) {
+            let why = format!("SB_EXTRA_MARKS={extra} needs SB_MARKS=/dev/null, not {path:?}");
+            return Err(io::Error::other(why));
+        }
+        let Some(path) = path else {
             return Ok(Self::default());
         };
         if path.is_empty() {
@@ -77,7 +100,14 @@ impl Recorder {
         if config.io != crate::config::Io::Dpdk || config.owners != 1 {
             return Err(io::Error::other("SB_MARKS needs one DPDK owner"));
         }
-        Self::new(hz, config.address, path.into())
+        let mut recorder = Self::new(hz, config.address, path.into())?;
+        recorder.stream.as_mut().expect("a new recording").extra = extra;
+        Ok(recorder)
+    }
+
+    /// SB_EXTRA_MARKS, 0 while not recording.
+    pub fn extra(&self) -> u64 {
+        self.stream.as_deref().map_or(0, |s| s.extra)
     }
 
     fn new(hz: u64, address: Ipv4Addr, path: PathBuf) -> io::Result<Self> {
@@ -103,6 +133,7 @@ impl Recorder {
             start: [0; 2],
             hz,
             path,
+            extra: 0,
         });
         // SAFETY: enable and prefault exactly the event pages before the first
         // clock pair. The last page stays mapped with PROT_NONE.
@@ -208,7 +239,7 @@ impl Recorder {
 
 impl Stream {
     fn header(&self, words: &[u64], stop: [u64; 2], received: u64) -> io::Result<[u64; 12]> {
-        // All four possible kind values fit, including the unused fourth.
+        // All four possible kind values fit; the fourth is the extra marks'.
         let mut events = [0u64; 4];
         let mut totals = [0u64; 4];
         for &word in words {
@@ -216,12 +247,15 @@ impl Stream {
             events[kind] += 1;
             totals[kind] += word >> 44;
         }
-        let [rounds, reads, writes, unused] = events;
+        let [rounds, reads, writes, extra] = events;
         let [frames, read_bytes, write_bytes, _] = totals;
         let slots = self.peers.len() as u64;
         let words = words.len() as u64;
+        // The requests with extra marks; the application prints its own count.
+        let requests = extra.checked_div(self.extra).unwrap_or(0);
         let valid = !events[..3].contains(&0)
-            && unused == 0
+            && extra == requests * self.extra
+            && (requests != 0) == (self.extra != 0)
             && slots != 0
             && frames == received
             && self.hz != 0
@@ -230,8 +264,14 @@ impl Stream {
             "ntcp: poll-record valid={valid} server={} slots={slots} words={words} \
              rounds={rounds} frames={frames} received={received} reads={reads} read_bytes={read_bytes} \
              writes={writes} write_bytes={write_bytes} \
-             tsc_hz={} start_tsc={} SB_MARKS={:?} read_clock=return",
-            self.server, self.hz, self.start[0], self.path
+             tsc_hz={} start_tsc={} SB_MARKS={:?} read_clock=return \
+             SB_EXTRA_MARKS={} base_marks={} extra_marks={extra} extra_requests={requests}",
+            self.server,
+            self.hz,
+            self.start[0],
+            self.path,
+            self.extra,
+            words - extra
         );
         if !valid {
             return Err(io::Error::other("invalid poll recording"));
