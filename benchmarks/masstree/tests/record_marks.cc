@@ -85,22 +85,32 @@ static void the_clock_is_the_turns_own_read_or_the_tsc() {
     CHECK(last()[0] >= before && last()[0] <= __rdtsc() && rares.empty());
 }
 
-static void the_second_half_stops_requests_and_handshakes_only() {
+static void the_second_half_adds_metadata_for_requests_and_handshakes() {
     reset();
+    static uint16_t fd[3], flushes[3], end[3], left[3];
+    ntcp_mux_record.s_fd = fd;
+    ntcp_mux_record.s_flushes = flushes;
+    ntcp_mux_record.s_end = end;
+    ntcp_mux_record.s_left = left;
     connection c;
+    c.position = 0x12345;
     c.left = 3;
+    bursts[0] = 0x1000A, bursts[8] = 3;
     ntcp_mux_record.read_clock = 77;
     RECORD_HANDSHAKE(&c);
-    CHECK(ntcp_mux_record.s_at == 1 && *last() == 77);
+    CHECK(ntcp_mux_record.s_at == 1 && *last() == 77 && fd[0] == 0 && flushes[0] == 0 && end[0] == 0);
     ntcp_mux_record.on = 2;
     ntcp_mux_record.read_clock = 88;
-    ring[1] = 99;
     RECORD_REQUEST(&c);
+    CHECK(ntcp_mux_record.s_at == 2 && *last() == 88 && ntcp_mux_record.read_clock == 0);
+    CHECK(fd[1] == 5 && flushes[1] == 7 && end[1] == 0x2345 && left[1] == 3);
+    ntcp_mux_record.read_clock = 99;
     RECORD_HANDSHAKE(&c);
-    CHECK(ntcp_mux_record.s_at == 1 && ring[1] == 99 && ntcp_mux_record.read_clock == 88);
-    const uint64_t before = __rdtsc();
+    CHECK(ntcp_mux_record.s_at == 3 && *last() == 99 && ntcp_mux_record.read_clock == 0);
+    CHECK(fd[2] == 5 && flushes[2] == 7 && end[2] == 0x2345 && left[2] == 0);
+    ntcp_mux_record.read_clock = 111;
     RECORD_NOTHING(&c, 0);
-    CHECK(rares.size() == 1 && rares[0].tsc >= before && rares[0].served == 1);
+    CHECK(rares.size() == 1 && rares[0].tsc == 111 && rares[0].served == 3);
 }
 
 static void empty_turns_keep_the_count_of_flushes() {
@@ -223,7 +233,7 @@ static void freeing_is_told_with_both_its_ends() {
 
 int main() {
     the_clock_is_the_turns_own_read_or_the_tsc();
-    the_second_half_stops_requests_and_handshakes_only();
+    the_second_half_adds_metadata_for_requests_and_handshakes();
     empty_turns_keep_the_count_of_flushes();
     the_index_goes_on_when_the_ring_is_full();
     a_turn_that_serves_nobody_has_an_entry();

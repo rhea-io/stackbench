@@ -45,13 +45,7 @@ __attribute__((always_inline)) static inline uint64_t record_flushes() {
 template <typename C>
 __attribute__((always_inline)) static inline void record_request(C* c, bool handshake = false) {
     struct ntcp_mux_record& r = ntcp_mux_record;
-#ifdef MASSTREE_RECORD_LINUX
     if (!__builtin_expect(r.on, 1))
-#else
-    (void)c;
-    (void)handshake;
-    if (__builtin_expect(r.on != 1, 0)) // A alone records requests
-#endif
         return;
     uint64_t now = r.read_clock;
     if (__builtin_expect(!now, 0))
@@ -68,7 +62,14 @@ __attribute__((always_inline)) static inline void record_request(C* c, bool hand
         | SBL_PUT(SBL_S_KEPT, left != 0) | SBL_PUT(SBL_S_END, end);
     __atomic_store_n(&r.s_at, at + 1, __ATOMIC_RELEASE);
 #else
-    r.s[at % NTCP_MUX_RECORD_S] = now;
+    const uint64_t i = at % NTCP_MUX_RECORD_S;
+    __atomic_store_n(&r.s[i], now, __ATOMIC_RELAXED);
+    if (r.on == 2) {
+        __atomic_store_n(&r.s_fd[i], c->fd, __ATOMIC_RELAXED);
+        __atomic_store_n(&r.s_flushes[i], record_flushes(), __ATOMIC_RELAXED);
+        __atomic_store_n(&r.s_end[i], c->xposition(), __ATOMIC_RELAXED);
+        __atomic_store_n(&r.s_left[i], handshake ? 0 : c->check(0), __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&r.s_at, at + 1, __ATOMIC_RELEASE);
 #endif
 }
@@ -91,13 +92,7 @@ static inline void record_nothing(C* c, uint64_t before) {
     c->stopped_at = c->xposition();
     if (!ntcp_mux_record.on)
         return;
-#ifdef MASSTREE_RECORD_LINUX
     const uint64_t begin = ntcp_mux_record.read_clock ? ntcp_mux_record.read_clock : __rdtsc();
-#else
-    // B doesn't consume the preceding request's clock. Date the empty turn here.
-    const uint64_t begin = ntcp_mux_record.on == 2 || !ntcp_mux_record.read_clock
-        ? __rdtsc() : ntcp_mux_record.read_clock;
-#endif
     ntcp_mux_record.read_clock = 0;
     ntcp_mux_record_rare(SBL_KIND_EMPTY_TURN | SBL_PUT(SBL_TURN_FD, c->fd), begin, record_flushes());
 }
@@ -125,15 +120,13 @@ static void record_freed(uint64_t begin, uint64_t end) {
 // Between two rounds: `connections` maps descriptors to conn*.
 template <typename M>
 __attribute__((noinline, cold)) static void record_switch(const M& connections, uint64_t requests) {
-    threadinfo_freed = record_freed;
     ntcp_mux_record_switch(requests);
-    if (!ntcp_mux_record.on)
-        threadinfo_freed = nullptr;
+    threadinfo_freed = ntcp_mux_record.on ? record_freed : nullptr;
 #ifdef MASSTREE_RECORD_LINUX
     (void)connections;
 #else
     if (ntcp_mux_record.on == 2)
-        return; // same open log, no connection table at the midpoint
+        return; // same rings, no connection table at the midpoint
     for (const auto& entry : connections)
         ntcp_mux_record_row(entry.second->fd, record_served(entry.second));
 #endif
