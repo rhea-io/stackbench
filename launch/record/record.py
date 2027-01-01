@@ -7,7 +7,8 @@ LAUNCHER is the cell's own (launch). Its input gains "record" in "app", one of m
   "discard": the same processes, which write to /dev/null.
 The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
 Where another thread than the server's polls the NIC (POLLERS), it stamps the receive bursts into the shared memory
-SB_SHM, and the server writes them into its marks.
+SB_SHM, and the server writes them into its marks. On gVisor and Caladan nothing stamps bursts: the marks are the
+server's calls alone.
 mTCP's network thread shares the server's CPU. There the server starts LOADER (linux_record.c, without a port), which
 records on a CPU of its own, before the sniffer's, when the server's thread did not have its CPU: <dir>/taken.bin.
 
@@ -189,6 +190,8 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None):
         reader_cpu, sniffer_cpu = cpus[base:used]
         server["env"].update(SB_RECORD=loader, SB_SERVER=str(cpus[0]), SB_READER=str(reader_cpu),
                              SB_OUT=output("taken.bin"))
+    # The sniffer's too. A DPDK stack's cell has them for its port, gVisor's has no module of its own.
+    cell.setdefault("modules", [[name] for name in meta["rdma_modules"]])
     # First: a runner takes the last process for the application, and the copies begin before the stack has the port.
     cell["processes"].insert(0, dict(
         name="nic-sniffer", argv=[sniffer, nic["pci"], nic["interface"], str(given["port"])],

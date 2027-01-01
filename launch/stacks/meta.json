@@ -144,6 +144,7 @@
       "mtu_max": null
     }
   },
+  "rdma_modules": ["mlx5_ib", "ib_uverbs", "rdma_ucm"],
   "record_modes": ["off", "discard", "keep"],
   "record": {
     "linux": {
@@ -182,6 +183,14 @@
       "sniffer": true
     },
     "vpp": {
+      "recorder_cpus": 1,
+      "sniffer": true
+    },
+    "gvisor": {
+      "recorder_cpus": 1,
+      "sniffer": true
+    },
+    "caladan": {
       "recorder_cpus": 1,
       "sniffer": true
     }

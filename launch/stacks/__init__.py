@@ -250,8 +250,8 @@ assert HUGEPAGES["caladan"][2048] == CALADAN_PAGES, (
     f"meta.json caladan hugepages_2m ({HUGEPAGES['caladan'][2048]}) != CALADAN_PAGES ({CALADAN_PAGES})"
 )
 HUGEPAGE_MOUNTS = {2048: "/dev/hugepages", 1048576: "/dev/hugepages1G"}
-# In-tree RDMA modules the mlx5 PMD needs, loaded in this order.
-RDMA_MODULES = ("mlx5_ib", "ib_uverbs", "rdma_ucm")
+# In-tree RDMA modules the mlx5 PMD and the NIC sniffer (launch/record/record.py) need, loaded in this order.
+RDMA_MODULES = tuple(_META["rdma_modules"])
 
 
 class StackError(ValueError):

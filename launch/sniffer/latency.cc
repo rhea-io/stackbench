@@ -22,7 +22,8 @@ namespace {
 // thread that also makes the calls. Kind 3 has bursts of another thread or process. Two full TSCs follow its peers, of
 // the first burst and the first call. Then come its `rounds` bursts by time and the calls in order, `words` in all.
 // These bursts have 44 bits of the TSC, in place of a kind and a slot. Start and stop are those of the calls. Bursts
-// can come before or after.
+// can come before or after. Kind 4 is of a stack that marks no bursts: `rounds` is 0, and after the peers come only the
+// first call's full TSC and the calls.
 struct Endpoint { uint8_t ip[4]; uint16_t port, reserved; };
 struct Marks {
     char magic[8];
@@ -32,7 +33,8 @@ struct Marks {
     uint32_t slots, first_fd;
     Endpoint server; // Its reserved field tells the clock of reads: 0 at entry, 1 at return.
 
-    bool external() const { return round_kind == 3; }
+    bool external() const { return round_kind >= 3; } // The calls are without the drives and have a full TSC.
+    bool driven() const { return round_kind != 4; }   // Has drives at all
     int64_t tsc(int64_t unix_ns) const {
         // First TSC tick at or after the boundary. Use both realtime samples.
         auto elapsed = (unix_ns - start_ns) * __int128(stop - start);
@@ -612,6 +614,7 @@ struct Report {
             + (recorded ? "Outside stops the recorded time off the CPU counts as preemption only in the gaps counted "
                           "here. In unmarked middle turns it stays in batch. A gap can include"
                : round_kind == 3 ? "A gap can include other threads' work on this CPU or"
+               : round_kind == 4 ? "A gap can include the stack's unmarked work or other threads' work on this CPU or"
                                  : "A gap can include a receive drive or")
             + " another connection's call.");
         row("send", send, ntcp ? "Write entry to NIC departure. ntcp holds the doorbell for up to eight replies "
@@ -727,15 +730,15 @@ int main(int argc, char** argv) {
     const auto& m = marks.take<Marks>(1).front();
     const auto& h = sniff.take<Sniff>(1).front();
     if (memcmp(m.magic, "SBMARKS", 8) || m.version != 3 || !m.slots || m.slots > 1024 || m.first_fd >= 1024
-        || !m.rounds || m.rounds > m.words || m.hz <= 0 || m.setup != m.start || m.start >= m.stop
+        || m.driven() != (m.rounds > 0) || m.rounds > m.words || m.hz <= 0 || m.setup != m.start || m.start >= m.stop
         || m.start_ns >= m.stop_ns) errx(1, "invalid SBMARKS v3 header");
-    if (!m.round_kind || m.round_kind > 3) errx(1, "unknown SBMARKS round kind %u", m.round_kind);
+    if (!m.round_kind || m.round_kind > 4) errx(1, "unknown SBMARKS round kind %u", m.round_kind);
     if (m.external() && m.rounds == m.words) errx(1, "no calls in SBMARKS");
     if (m.server.reserved > 1) errx(1, "unknown SBMARKS read clock %u", m.server.reserved);
     if (memcmp(h.magic, "SBSNIFF", 8) || !h.khz || h.port != ntohs(m.server.port))
         errx(1, "invalid SBSNIFF header or port");
     auto peers = marks.take<Endpoint>(m.slots);
-    auto anchors = marks.take<int64_t>(m.external() ? 2 : 0);
+    auto anchors = marks.take<int64_t>(m.external() ? m.driven() + 1 : 0); // The first call's is the last.
     auto words = marks.take<uint64_t>(m.words);
     // With the drives, unless those are a stream of their own.
     auto calls = m.external() ? words.subspan(m.rounds) : words;
@@ -761,14 +764,15 @@ int main(int argc, char** argv) {
     auto frame = std::ranges::find_if(frames, [&](const Frame& f) { return queued(f, m.round_kind, port); });
     if (frame == frames.end()) errx(1, "no eligible RX frame");
     if (m.external()) {
-        if (((anchors[0] ^ words.front()) & burst_tsc) || uint32_t(anchors[1]) != uint32_t(calls.front()))
+        if ((m.driven() && ((anchors[0] ^ words.front()) & burst_tsc))
+            || uint32_t(anchors.back()) != uint32_t(calls.front()))
             errx(1, "the full TSCs are not those of the first burst and the first call");
     } else if ((words.front() >> 32 & 3) != ROUND) errx(1, "the first event is not a receive drive");
     const int64_t arrival = clock.tsc(clock.nic(*frame));
-    const int64_t first = m.external() ? anchors[1] : anchor(words.front(), arrival, m.start);
+    const int64_t first = m.external() ? anchors.back() : anchor(words.front(), arrival, m.start);
 
     std::vector<Round> rounds;
-    if (m.external()) rounds = bursts(words.first(m.rounds), anchors[0]);
+    if (m.external()) rounds = bursts(words.first(m.rounds), anchors[0]); // None for kind 4
     else rounds.reserve(m.rounds);
     uint64_t count[3] = {}, totals[3] = {};
     Stops stops{gaps, m.hz / 10000}; // 100 us
@@ -779,13 +783,14 @@ int main(int argc, char** argv) {
         if (kind == ROUND) rounds.push_back({totals[ROUND], time});
     });
     if (rounds.size() != m.rounds) errx(1, "round count differs from SBMARKS header"); // Also a round among the calls
-    const uint64_t received = rounds.back().end;
+    const uint64_t received = m.driven() ? rounds.back().end : 0;
     std::vector<Slot> slots(m.slots);
-    const int64_t start = m.external() ? rounds.front().time : m.start;
+    const int64_t start = m.external() && m.driven() ? rounds.front().time : m.start;
     auto [eligible, far] = capture(frames, clock, m, port, start, peers, slots, rounds);
     std::string cause;
     if (loss) cause = "Server ring loss";
     else if (h.errors || h.drops) cause = "Sniffer errors or drops";
+    else if (!m.driven()) cause = "The stack has no burst marks"; // So no drive to match a frame with
     else if (eligible != received) cause = "Eligible RX count differs from summed rounds";
     else if (m.external() && far) cause = "Ambiguous burst clock"; // The calls have their own.
     fprintf(stderr, "slots=%u rounds=%lu frames=%lu eligible_rx=%lu ring_loss=%lu errors=%lu drops=%lu\n"
@@ -796,8 +801,9 @@ int main(int argc, char** argv) {
     // event clock is certain. Otherwise it needs every frame near its drive. Calls without the drives have the first
     // one's full TSC, and need the last write near its reply's departure.
     int64_t wraps = (m.external() ? 0 : (first - m.start) >> 32) + ((m.stop - stops.marks.end) >> 32);
-    fprintf(stderr, "first_drive_minus_arrival_tsc=%ld spare_wraps=%ld far_frames=%lu\n",
-            rounds.front().time - arrival, wraps, far);
+    if (m.driven()) fprintf(stderr, "first_drive_minus_arrival_tsc=%ld spare_wraps=%ld far_frames=%lu\n",
+                            rounds.front().time - arrival, wraps, far);
+    else fprintf(stderr, "spare_wraps=%ld\n", wraps);
     if (m.external()) {
         size_t late = unplaced(m, calls, first, clock, slots);
         fprintf(stderr, "unplaced_calls=%zu\n", late);
