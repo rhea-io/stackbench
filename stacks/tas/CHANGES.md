@@ -32,7 +32,7 @@ TAS is a separate process that handles TCP on CPUs of its own. Applications reac
 
 ## Fixes
 
-An ACK is the client's message that data has arrived; it also carries the window, the amount of data the client can still take. We tested every fix except F11 in a simulation on one machine: TAS's real code runs in it, but no network card. "Without the fix" is `tas`, unless we say otherwise. "The SPDK case" is a test in which the storage server SPDK answers a read of 128 KiB to a client whose window is 64 KiB, as our client's is at first. It never sends beyond the window in `tas-fixed`, and every byte is compared.
+An ACK is the client's message that data has arrived; it also carries the window, the amount of data the client can still take. We tested every fix in a simulation on one machine: TAS's real code runs in it, but no network card. "Without the fix" is `tas`, unless we say otherwise. "The SPDK case" is a test in which the storage server SPDK answers a read of 128 KiB to a client whose window is 64 KiB, as our client's is at first. It never sends beyond the window in `tas-fixed`, and every byte is compared.
 
 ### F1 · Send nothing when the client's window ends before the data under way
 - **Problem:** if a client's window ends before the data already under way, TAS takes the window for unlimited and sends whatever its buffer holds.
