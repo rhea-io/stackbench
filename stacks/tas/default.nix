@@ -71,7 +71,7 @@ let
       pname = if fixed then "tas-fixed" else "tas";
       version = "0.0.1";
 
-      src = pkgs.lib.cleanSource ./.;
+      src = libs.sourceOf ./.;
       # Debug info of the debug-info types stays in the archives.
       dontStrip = profiling || libs.buildType.debug build_type;
       NIX_ENFORCE_NO_NATIVE = 0;
