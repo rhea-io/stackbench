@@ -12,7 +12,7 @@ let
     , backend ? "linux"
     , compiler ? libs.compiler
     , local_dev ? false
-      # The stack and its adapter with the recorder (frameworks/record): fstack, iip, seastar, ix, demikernel.
+      # The stack and its adapter with the recorder (frameworks/record).
     , latency_record ? false
     }:
     let

@@ -1,66 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2025-2026 Minhu Wang
 //
-// makeMasstree { latency_record = true; } selects a recorder. In ordinary builds the hooks are empty,
+// The Linux recorder of makeMasstree { latency_record = true; }. In every other build the hooks are empty,
 // on existing lines in mtd.cc so always_assert's __LINE__ stays the same.
 #pragma once
-
-#if defined(MASSTREE_RECORD_ETHDEV)
-#include "ethdev_stats.hh"
-#include <err.h>
-#include <netinet/in.h>
-#include <x86intrin.h>
-
-namespace ethdev {
-extern Request *next, *limit;
-extern uint64_t after;
-void start(int owners, int port);
-uint32_t opened(const sockaddr_in& peer);
-void window();
-int finish(int status);
-
-template <typename C>
-static inline void request(C* c) {
-    if (next) {
-        uint64_t begin = __rdtsc();
-        if (__builtin_expect(next == limit, 0))
-            errx(1, "ethdev request buffer full");
-        *next++ = {begin, c->xposition(), 0, c->record_slot, 0};
-    }
-}
-
-template <typename C>
-static inline void reply(C* c) {
-    if (next) {
-        next[-1].reply = __rdtsc();
-        next[-1].reply_end = c->kvout->accepted + c->kvout->n;
-    }
-}
-} // namespace ethdev
-
-#ifdef USE_MTCP
-// Creating the worker starts mTCP's network thread, which can poll before tcp_threadfunc.
-#define RECORD_BEFORE_WORKERS(owners, port) ethdev::start(owners, port);
-#define RECORD_START(owners, port)
-#else
-#define RECORD_BEFORE_WORKERS(owners, port)
-#define RECORD_START(owners, port) ethdev::start(owners, port);
-#endif
-#define RECORD_FIELD uint32_t record_slot;
-#define RECORD_OPENED(connection, peer) (connection)->record_slot = ethdev::opened(peer)
-#define RECORD_CLOSED(connection)
-#define RECORD_WINDOW(connections, requests) if (__builtin_expect((requests) >= ethdev::after, 0)) ethdev::window()
-#define RECORD_HANDSHAKE(connection) ethdev::request(connection)
-#define RECORD_REQUEST(connection) ethdev::request(connection)
-#define RECORD_REPLY(connection) ethdev::reply(connection);
-#define RECORD_NOTHING(connection, before)
-#define RECORD_BEFORE_FLUSH(connection)
-#define RECORD_FINISH(status) (status)
-#define RECORD_RESULT(status) ethdev::finish(status)
-#else
-#define RECORD_BEFORE_WORKERS(owners, port)
-#define RECORD_START(owners, port)
-#define RECORD_RESULT(status) status
 
 #if !defined(MASSTREE_LATENCY_RECORD)
 #define RECORD_FIELD
@@ -175,5 +118,4 @@ __attribute__((always_inline)) static inline void record_window(uint64_t request
 // Both always run.
 #define RECORD_FINISH(status) ((status) | ntcp_mux_record_finish())
 
-#endif
 #endif

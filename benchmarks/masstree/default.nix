@@ -32,13 +32,10 @@ let
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
-      ethdev_daemon = builtins.elem backend [ "tas" "vpp" ];
-      ethdev_record = latency_record && (ethdev_daemon || backend == "mtcp");
-      # These stacks and their adapter hold the recorder (frameworks/record).
-      poll_record = latency_record && builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" ];
-      recordArgs = if ethdev_record then " -DMASSTREE_RECORD_ETHDEV=ON"
-        + pkgs.lib.optionalString ethdev_daemon " -DMASSTREE_RECORD_DAEMON=ON"
-        else pkgs.lib.optionalString (latency_record && backend == "linux") " -DLATENCY_RECORD=${../../deps/latency-record}";
+      # These stacks and their adapter hold the recorder (frameworks/record): mtd compiles as in the plain build.
+      poll_record = latency_record
+        && builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" "mtcp" "tas" "vpp" ];
+      recordArgs = pkgs.lib.optionalString (latency_record && backend == "linux") " -DLATENCY_RECORD=${../../deps/latency-record}";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       record = libs.buildType.follows {
         checked = !profiling;
@@ -55,7 +52,6 @@ let
 
       socketMuxPkg = socket-mux.makeSocketMux ({
         inherit tracepoint sanitizer build_type backend compiler profiling local_dev poll_record;
-        mtcp_ethdev_record = ethdev_record && backend == "mtcp";
         # Masstree links jemalloc; keep Seastar's allocator private to Seastar
         # and its adapter (as Knot, HAProxy, ClickHouse and Manticore do).
         seastarPrivateAllocator = backend == "seastar"
@@ -80,7 +76,7 @@ let
         else if nativeDpdkInputs == [ ] then socketMuxPkg.custom_dpdk
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
-    assert pkgs.lib.assertMsg (!latency_record || ethdev_record || poll_record || builtins.elem backend [ "linux" "ntcp" ])
+    assert pkgs.lib.assertMsg (!latency_record || poll_record || builtins.elem backend [ "linux" "ntcp" ])
       "latency_record requires linux, ntcp, fstack, iip, seastar, ix, demikernel, mtcp, tas or vpp";
     selectedStdenv.mkDerivation (finalAttrs: {
       pname = "masstree-${backend}" + pkgs.lib.optionalString latency_record "-record";
@@ -131,16 +127,6 @@ let
             ./sends
             ${pkgs.python3}/bin/python3 -B ${./tests}/record_linux.py ${finalAttrs.finalPackage}/bin/mtd > $out
           '';
-        };
-      } // pkgs.lib.optionalAttrs ethdev_record {
-        tests.marks = selectedStdenv.mkDerivation {
-          name = "masstree-ethdev-record-marks";
-          dontUnpack = true;
-          buildPhase = ''
-            $CXX -std=c++17 -O2 -Wall -Wextra -Werror -I${finalAttrs.src} \
-              ${./tests/ethdev_stats.cc} ${finalAttrs.src}/ethdev_stats.cc -o marks
-          '';
-          installPhase = "./marks > $out";
         };
       } // pkgs.lib.optionalAttrs (backend == "epoll_uring") {
         # mtd's completion paths on loopback: split requests, short sends, more connections than its

@@ -1113,7 +1113,7 @@ main(int argc, char *argv[])
       fprintf(stderr, "mux_controller_run: %s (%d)\n", strerror(-ret), -ret);
       return EXIT_FAILURE;
   }
-  return RECORD_RESULT(ret);
+  return ret;
 }
 
 static int run_server(int, char **)
@@ -1130,7 +1130,7 @@ static int run_server(int, char **)
                     pinthreads && (capabilities & MUX_WORKER_THREAD_AFFINITY) ? cores[i] : -1,
                     1024, ti};
   }
-  mux_worker_group* workers = nullptr; RECORD_BEFORE_WORKERS(tcpthreads, port)
+  mux_worker_group* workers = nullptr;
   ret = mux_workers_start(&workers, tcpthreads, configs.data(), tcp_threadfunc);
   always_assert(pthread_sigmask(SIG_SETMASK, &controller_signal_mask, NULL) == 0);
   if (ret) {
@@ -1596,7 +1596,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
     uint64_t transactions = 0, response = 0;
     struct linger linger_opt = {0, 0};
 
-    prepare_thread(ti); RECORD_START(tcpthreads, port)
+    prepare_thread(ti);
 
     int listen_fd = mux_socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) { network_error("socket"); exit(EXIT_FAILURE); }

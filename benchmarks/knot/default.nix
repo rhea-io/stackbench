@@ -19,7 +19,7 @@ let
     , build_type ? defaultBuildType
     , compiler ? libs.compiler
     , local_dev ? false
-      # The stack and its adapter with the recorder (frameworks/record): fstack, iip, seastar, ix, demikernel.
+      # The stack and its adapter with the recorder (frameworks/record).
     , latency_record ? false
     }:
       assert lib.assertMsg (builtins.elem backend backends) "Unsupported Knot backend";
