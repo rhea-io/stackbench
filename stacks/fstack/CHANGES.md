@@ -101,7 +101,7 @@ The TCP is that of the package's own library, built as it is installed: `-O3 -ma
 - **Commits:** [aa75b78](https://github.com/rhea-io/stackbench/commit/aa75b7868), [56642f0](https://github.com/rhea-io/stackbench/commit/56642f0ea) (test), [d938c92](https://github.com/rhea-io/stackbench/commit/d938c9283) (adapters), [f49ce6b](https://github.com/rhea-io/stackbench/commit/f49ce6b93) (exit status)
 
 ### I6 · Record receive bursts and socket calls to pair with NIC captures
-To match socket calls to NIC captures, F-Stack records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default.
+To match socket calls to NIC captures, F-Stack records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default. With recording on, server-internal time on Masstree rose by 1.43 % at p50 and 3.29 % at p99 at 288,296 requests/s (median of five layouts).
 
 ## Improvements
 
