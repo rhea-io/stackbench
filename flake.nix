@@ -687,6 +687,11 @@
           workloads-table = pkgs.writeText "workloads.md" (lib.concatMapStrings table ([ "common" ] ++ apps));
           default = evalsync.combined;
           evalsync-java = evalsync.java;
+          # What one recorder mark costs, without a NIC: mark-cost SERVER_CPU POLL_CPU
+          mark-cost = pkgs.runCommandCC "stackbench-mark-cost" { meta.mainProgram = "mark-cost"; } ''
+            mkdir -p $out/bin
+            $CC -O3 -Wall -Wextra -Werror -pthread ${./launch/record/mark_cost.c} -o $out/bin/mark-cost
+          '';
         };
 
         apps = {
