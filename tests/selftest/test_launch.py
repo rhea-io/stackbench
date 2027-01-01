@@ -771,6 +771,57 @@ class PlanTest(Host):
                 plan._helper_restore_hwtstamp(payload)
             self.assertEqual(state.read_text(), "[0, 0, 1]")
 
+    def test_ethdev_recorder_plan(self):
+        with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
+            import ethdev
+
+        for on in ("fstack", "iip"):
+            def run_delegate(legacy):
+                def native_run(argv, *, input, **_):
+                    self.assertEqual(argv, ["launcher"])
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(self.output(on, **json.loads(input))))
+
+                with mock.patch("subprocess.run", side_effect=native_run):
+                    cell = ethdev.launch("launcher", on, "12345", "10000", legacy)
+                self.assertIn("anon_huge_pages", cell)
+                return cell
+
+            native_plan = self.run_plan(on, cpus=[1])
+            self.assertEqual(native_plan["tasks"][-1]["cpus"], [1])
+            self.assertEqual(native_plan["tasks"][-1]["stop"], dict(signal="SIGINT", timeout_s=10))
+            for opts in ({}, dict(record=None), dict(record=False)):
+                with self.subTest(on=on, disabled=opts):
+                    self.assertEqual(
+                        self.run_plan(on, cpus=[1], delegate=run_delegate, recorder=True, options=opts),
+                        native_plan,
+                    )
+            for rec_opt, expected_delay in ((dict(duration_ms=5000), "10000"),
+                                            (dict(duration_ms=5000, delay_ms=0), "0")):
+                with self.subTest(on=on, record=rec_opt):
+                    active = self.run_plan(on, cpus=[1], delegate=run_delegate, recorder=True,
+                                           options=dict(record=rec_opt))
+                    expected = json.loads(json.dumps(native_plan))
+                    expected["tasks"][-1]["env"] |= dict(
+                        SB_OUT=str(self.dir / "latency.csv"),
+                        SB_ADDRESS="10.10.1.2",
+                        SB_PORT="2117",
+                        SB_AFTER="12345",
+                        SB_DELAY=expected_delay,
+                        SB_WINDOW="5000",
+                    )
+                    expected["tasks"][-1]["stop"] = dict(signal="SIGINT", timeout_s=300)
+                    self.assertEqual(active, expected)
+            for opts in (dict(threads=2), dict(threads=2, record=dict(duration_ms=5000))):
+                with self.subTest(on=on, rejected=opts), \
+                        self.assertRaisesRegex(ethdev.RecordError, "one thread"):
+                    self.run_plan(on, cpus=[1, 2], delegate=run_delegate, recorder=True, options=opts)
+            legacy_record = dict(dir="/var/tmp/x", delay_ms=0, window_ms=500, max_requests=100, interruptions=True)
+            with self.subTest(on=on, legacy="plan"), self.assertRaises(StackError):
+                self.run_plan(on, cpus=[1], delegate=run_delegate, recorder=True, options=dict(record=legacy_record))
+            with self.subTest(on=on, legacy="launch"), \
+                    self.assertRaisesRegex(ethdev.RecordError, "unknown fields"):
+                run_delegate(self.given(cpus=[1], app=dict(record=legacy_record)))
+
     def test_version_1_ignores_unknown_fields_and_reads_nic_prefix_and_role_peers(self):
         result = self.run_plan("mtcp", cpus=[1], extra_ignored={"k": 1},
                                endpoint=dict(address="10.10.1.2",
