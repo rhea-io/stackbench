@@ -2,10 +2,9 @@
 // stackbench-pack pack PATH...: compress the files of a recording, each PATH to a new PATH.pack, and remove them once
 // all are packed. stackbench-pack unpack PATH.pack...: write each PATH again, byte for byte, and keep PATH.pack.
 //
-// PATH is a sniff.bin (launch/sniffer/nic_sniffer.c), marks.bin (frameworks/record/sb_marks.c), pdus.bin (SPDK's
-// pdu_record.h) or taken.bin (linux_record.h). A .pack is one zstd frame with a checksum. It has the file's bytes in
-// their order, but each BLOCK records, and the rest of them at the end, column after column as in move(). The file's
-// own header tells their number. taken.bin has no columns, as its entries are in many small blocks.
+// A .pack is one zstd frame with a checksum. It has the file's bytes in their order, except the records of a sniff.bin
+// (launch/sniffer/nic_sniffer.c), marks.bin (frameworks/record/sb_marks.c) or pdus.bin (SPDK's pdu_record.h): each
+// BLOCK of them, and the rest at the end, is column after column as in move(). The file's header tells their number.
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
@@ -115,18 +114,19 @@ template<class T> T* column(char*& at, size_t n) {
 }
 
 // Each move() fills a block's columns from its n records to pack, or the records from the columns. What it predicts
-// from starts at 0 in every block. The columns take BASE bytes and WIDTH per record. False: a difference didn't fit.
+// from starts at 0 in every block. The columns take BASE bytes and WIDTH per record.
 struct Frame {
     uint64_t stamp : 48, length : 16;
     uint32_t sequence;
     uint16_t port;
     uint8_t client, flags; // Flag 1: sent
-    static constexpr size_t BASE = 8, WIDTH = 14;
+    static constexpr size_t BASE = 8, WIDTH = 16;
 
-    static bool move(bool pack, Frame* records, size_t n, char* at) {
+    static void move(bool pack, Frame* records, size_t n, char* at) {
         auto base = column<uint64_t>(at, 1); // The first stamp
-        auto stamp = column<uint32_t>(at, n); // From the previous one, modulo 2^48
+        auto low = column<uint32_t>(at, n); // Bits 0 to 31 of the stamp from the previous one's, modulo 2^48
         auto sequence = column<uint32_t>(at, n); // From the end of the port's previous frame in this direction
+        auto high = column<uint16_t>(at, n); // Bits 32 to 47 of the stamp's difference
         auto length = column<uint16_t>(at, n), port = column<uint16_t>(at, n);
         auto client = column<uint8_t>(at, n), flags = column<uint8_t>(at, n);
         std::vector<uint32_t> ends(2 << 16);
@@ -135,15 +135,15 @@ struct Frame {
         for (size_t i = 0; i < n; ++i) {
             Frame& f = records[i];
             if (pack) {
-                const uint64_t step = (f.stamp - last) & ((uint64_t(1) << 48) - 1);
-                if (step > UINT32_MAX) return false;
-                stamp[i] = step;
+                const uint64_t step = f.stamp - last;
+                low[i] = step;
+                high[i] = step >> 32;
                 length[i] = f.length;
                 port[i] = f.port;
                 client[i] = f.client;
                 flags[i] = f.flags;
             } else {
-                f.stamp = last + stamp[i];
+                f.stamp = last + (uint64_t(high[i]) << 32 | low[i]);
                 f.length = length[i];
                 f.port = port[i];
                 f.client = client[i];
@@ -155,7 +155,6 @@ struct Frame {
             else f.sequence = end + sequence[i];
             end = f.sequence + f.length;
         }
-        return true;
     }
 };
 
@@ -163,7 +162,7 @@ struct Event {
     uint64_t word;
     static constexpr size_t BASE = 0, WIDTH = 10;
 
-    static bool move(bool pack, Event* records, size_t n, char* at) {
+    static void move(bool pack, Event* records, size_t n, char* at) {
         auto tsc = column<uint32_t>(at, n); // Bits 0 to 31, from the previous word's, modulo 2^32
         auto count = column<uint32_t>(at, n); // Bits 44 to 63
         auto slot = column<uint16_t>(at, n); // Bits 32 to 43: kind and slot, or more of a burst's TSC
@@ -177,7 +176,6 @@ struct Event {
             } else word = uint64_t(count[i]) << 44 | uint64_t(slot[i]) << 32 | uint32_t(last + tsc[i]);
             last = word;
         }
-        return true;
     }
 };
 
@@ -190,7 +188,7 @@ struct Pdu {
     Unused unused;
     static constexpr size_t BASE = 0, WIDTH = 24;
 
-    static bool move(bool pack, Pdu* records, size_t n, char* at) {
+    static void move(bool pack, Pdu* records, size_t n, char* at) {
         // From the TSC of the type's previous PDU, modulo 2^64, in two halves
         auto low = column<uint32_t>(at, n), high = column<uint32_t>(at, n);
         auto bytes = column<uint32_t>(at, n);
@@ -215,7 +213,6 @@ struct Pdu {
                         type[i], io[i], detail[i], unused[i]};
             tscs[p.type] = p.tsc;
         }
-        return true;
     }
 };
 
@@ -231,10 +228,9 @@ struct Pdus { char magic[8]; uint64_t records; };
 static_assert(sizeof(Frame) == 16 && sizeof(Event) == 8 && sizeof(Pdu) == 24 && sizeof(Sniff) == 56
               && sizeof(Marks) == 96 && sizeof(Pdus) == 16 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
 
-template<class T> T header(Input& in, Output& out, const char* magic) {
+template<class T> T header(Input& in, Output& out) {
     T h;
     in.take(&h, sizeof h);
-    if (memcmp(h.magic, magic, sizeof h.magic)) fail(in.path, std::string("no ") + magic + " header");
     out.write(&h, sizeof h);
     return h;
 }
@@ -246,8 +242,7 @@ template<class Record> void blocks(bool pack, Input& in, Output& out, uint64_t l
         const size_t whole = n * sizeof(Record), split = Record::BASE + n * Record::WIDTH;
         if (pack) in.take(records.get(), whole);
         else in.take(columns.get(), split);
-        if (!Record::move(pack, reinterpret_cast<Record*>(records.get()), n, columns.get()))
-            fail(in.path, "a record's stamp is before the previous one's or 2^32 ticks or more after it");
+        Record::move(pack, reinterpret_cast<Record*>(records.get()), n, columns.get());
         if (pack) out.write(columns.get(), split);
         else out.write(records.get(), whole);
         left -= n;
@@ -256,8 +251,6 @@ template<class Record> void blocks(bool pack, Input& in, Output& out, uint64_t l
 
 void convert(bool pack, const std::string& path) {
     const std::string name = path.substr(path.rfind('/') + 1), packed = path + ".pack";
-    if (name != "sniff.bin" && name != "marks.bin" && name != "pdus.bin" && name != "taken.bin")
-        fail(path, "not a sniff.bin, marks.bin, pdus.bin or taken.bin");
     Input in(pack ? path : packed, !pack);
     Output out(pack ? packed : path, pack);
     const Buffer buffer = allocate(CHUNK);
@@ -270,17 +263,16 @@ void convert(bool pack, const std::string& path) {
         }
     };
     if (name == "sniff.bin") {
-        const auto h = header<Sniff>(in, out, "SBSNIFF");
+        const auto h = header<Sniff>(in, out);
         copy(h.pairs * 24);
         blocks<Frame>(pack, in, out, h.records);
     } else if (name == "marks.bin") {
-        const auto h = header<Marks>(in, out, "SBMARKS");
-        if (h.version != 3 || !h.round_kind || h.round_kind > 4) fail(in.path, "unknown SBMARKS version or round kind");
+        const auto h = header<Marks>(in, out);
         // The peers, then the full TSCs of the first burst and the first call, or of the call alone
         copy((uint64_t(h.slots) + (h.round_kind == 3 ? 2 : h.round_kind == 4)) * 8);
         blocks<Event>(pack, in, out, h.words);
-    } else if (name == "pdus.bin") blocks<Pdu>(pack, in, out, header<Pdus>(in, out, "SBPDUS2").records);
-    while (const size_t n = in.read(buffer.get(), CHUNK)) out.write(buffer.get(), n); // The gaps, or all of taken.bin
+    } else if (name == "pdus.bin") blocks<Pdu>(pack, in, out, header<Pdus>(in, out).records);
+    while (const size_t n = in.read(buffer.get(), CHUNK)) out.write(buffer.get(), n); // The gaps, or any other file
     out.finish();
 }
 } // namespace
