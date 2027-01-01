@@ -53,7 +53,7 @@ let
     , ntcp_poll_record ? false
       # Link the recorder of receive bursts and mux_* calls (frameworks/record), off until SB_MARKS is set.
       # mTCP's network thread and the daemons of TAS and VPP (backendLibs) stamp their bursts themselves.
-      # On Caladan and gVisor it records the mux_* calls alone, and their stacks build as without it.
+      # On Linux, Caladan and gVisor it records the mux_* calls alone, and their stacks build as without it.
     , poll_record ? false
       # -fPIC archives (this one and the executor's), for consumers that link
       # a PIE with another compiler than this one.
@@ -67,8 +67,8 @@ let
         "ntcp_rx_poll_window requires the ntcp backend";
       assert pkgs.lib.assertMsg (!ntcp_poll_record || backend == "ntcp")
         "ntcp_poll_record requires the ntcp backend";
-      assert pkgs.lib.assertMsg (!poll_record || builtins.elem backend [ "caladan" "demikernel" "fstack" "gvisor" "iip" "ix" "mtcp" "seastar" "tas" "vpp" ])
-        "poll_record requires the caladan, demikernel, fstack, gvisor, iip, ix, mtcp, seastar, tas or vpp backend";
+      assert pkgs.lib.assertMsg (!poll_record || builtins.elem backend [ "caladan" "demikernel" "fstack" "gvisor" "iip" "ix" "linux" "mtcp" "seastar" "tas" "vpp" ])
+        "poll_record requires the caladan, demikernel, fstack, gvisor, iip, ix, linux, mtcp, seastar, tas or vpp backend";
       let
         executor = stack-executor.makeStackExecutor ({
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator fixed;

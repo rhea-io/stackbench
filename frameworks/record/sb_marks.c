@@ -25,7 +25,7 @@
 
 enum { PAGE = 4096, SLOTS = 1024, READ_RETURN = 1, BURST_START = 2, OWN_STREAM = 3, NO_ROUNDS = 4 };
 /* These stacks don't mark their receive bursts. On any other one a recording without rounds is an error. */
-#if defined(USE_GVISOR) || defined(USE_CALADAN)
+#if defined(USE_LINUX) || defined(USE_GVISOR) || defined(USE_CALADAN)
 enum { HAS_ROUNDS = 0 };
 #else
 enum { HAS_ROUNDS = 1 };
