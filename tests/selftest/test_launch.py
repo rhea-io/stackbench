@@ -774,8 +774,9 @@ class PlanTest(Host):
     def test_ethdev_recorder_plan(self):
         with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
             import ethdev
+            from record import load_meta
 
-        for on in ("fstack", "iip"):
+        for on in sorted(load_meta()["record"].keys() - {"linux", "ntcp"}):
             def run_delegate(legacy):
                 def native_run(argv, *, input, **_):
                     self.assertEqual(argv, ["launcher"])
