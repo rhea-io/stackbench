@@ -178,6 +178,11 @@ static int init_network_cpu(void)
 		percpu_get(eth_txqs[port])->queue_idx = tx_queue_num[port];
 		percpu_get(eth_txqs[port])->dev = port;
 		rte_eth_tx_buffer_init(percpu_get(eth_txqs[port])->buffer, 64);
+#ifdef NETSTACKBENCH_FIXED
+		/* DPDK's default callback frees the frames the NIC refuses. */
+		rte_eth_tx_buffer_set_err_callback(percpu_get(eth_txqs[port])->buffer,
+						   eth_tx_refused, percpu_get(eth_txqs[port]));
+#endif
 
 		tx_queue_num[port]++;
 	}

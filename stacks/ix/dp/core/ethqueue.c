@@ -284,9 +284,65 @@ bool eth_rx_idle_wait(uint64_t usecs)
 	return false;
 }
 
+#ifdef NETSTACKBENCH_FIXED
+static void eth_tx_retain(struct eth_tx_queue *tx, struct rte_mbuf *mbuf)
+{
+	*MBUF_NEXT(mbuf) = NULL;
+	if (!tx->refused_head)
+		tx->refused_head = mbuf;
+	else
+		*MBUF_NEXT(tx->refused_tail) = mbuf;
+	tx->refused_tail = mbuf;
+}
+
+/**
+ * eth_tx_refused - keeps the frames of a flush that the NIC had no room for
+ *
+ * The error callback of the DPDK TX buffer, which has already emptied itself.
+ */
+void eth_tx_refused(struct rte_mbuf **unsent, uint16_t count, void *txq)
+{
+	uint16_t i;
+
+	for (i = 0; i < count; i++)
+		eth_tx_retain(txq, unsent[i]);
+}
+
+/* Offers the refused frames again, in order, until the NIC is full.
+ * Returns the number of frames sent. */
+static int eth_tx_resend_refused(struct eth_tx_queue *tx)
+{
+	struct rte_mbuf *batch[64], *next;
+	uint16_t n, ret;
+	int sent = 0;
+
+	while (tx->refused_head) {
+		/* NOTE: a sent mbuf can be freed at once, so follow the links first */
+		next = tx->refused_head;
+		for (n = 0; next && n < RTE_DIM(batch); n++) {
+			batch[n] = next;
+			next = *MBUF_NEXT(next);
+		}
+
+		ret = rte_eth_tx_burst(tx->dev, tx->queue_idx, batch, n);
+		sent += ret;
+		if (ret < n) {
+			tx->refused_head = batch[ret];
+			break;
+		}
+		tx->refused_head = next;
+	}
+
+	return sent;
+}
+#endif
+
 int eth_tx_xmit(struct eth_tx_queue *tx)
 {
 	int sent;
+#ifdef NETSTACKBENCH_FIXED
+	tx->sent += eth_tx_resend_refused(tx);
+#endif
 	tx->sent += rte_eth_tx_buffer_flush(tx->dev, tx->queue_idx, tx->buffer);
 	sent = tx->sent;
 	tx->sent = 0;
@@ -321,6 +377,13 @@ int eth_send(struct eth_tx_queue *txq, struct rte_mbuf *mbuf)
 	}
 
 	txq->added += 1;
+#ifdef NETSTACKBENCH_FIXED
+	/* Stay behind the frames the NIC refused; eth_process_send() sends both. */
+	if (unlikely(txq->refused_head)) {
+		eth_tx_retain(txq, mbuf);
+		return 0;
+	}
+#endif
 	txq->sent += rte_eth_tx_buffer(txq->dev, txq->queue_idx, txq->buffer, mbuf);
 
 	return 0;
