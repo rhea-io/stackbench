@@ -307,9 +307,9 @@ BUFFERED_PER_CONNECTION = 2
 TAS_SHARED_GIB, TAS_QUEUES_GIB = 4, 1
 # A connection's receive and send buffer where its window has no scale (tas_buffer()).
 TAS_BUFFER = 64 << 10
-# Demikernel's packet buffers where the configuration sets their number (catnip_sizes()): the authors' 8,191 and more
-# for each connection. SPDK's 4 open requests of 128 KiB on one are 360 segments at MTU 1500.
-CATNIP_BUFFERS, CATNIP_CONNECTION_BUFFERS = 8191, 512
+# Add to the authors' pool three buffers per outstanding push while the card holds them (socket-mux/src/demikernel.c
+# TX_LIMIT) and one per segment of each receive window at Demikernel's advertised MSS (inetstack/consts.rs), at any MTU.
+CATNIP_BUFFERS, CATNIP_MSS, CATNIP_PUSHES = 8191, 1450, 960
 # VPP's rings, in frames each way, and its buffers, one of 2 KiB a descriptor, of which a frame takes as many as its
 # MTU needs (vpp_rings()). VPP's own 1,024 descriptors (512 without an L3 cache to read, plugins/dpdk/device/init.c
 # dpdk_lib_init()) hold 1,024 frames each way at MTU 1500, 128 and 204 at 9000.
@@ -828,7 +828,8 @@ def catnip_sizes(buffers, connections, fixed):
     if buffers != 64 << 10:
         if not (fixed and buffers):
             return {}
-        pool = dict(body_pool_size=CATNIP_BUFFERS + CATNIP_CONNECTION_BUFFERS * connections)
+        per_connection = -(-buffers // CATNIP_MSS)
+        pool = dict(body_pool_size=CATNIP_BUFFERS + 3 * CATNIP_PUSHES + per_connection * connections)
     scale = window_scale(buffers)
     return dict(receive_window_size=-(-buffers >> scale), window_scale=scale, send_buffer_size=buffers) | pool
 
