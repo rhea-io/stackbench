@@ -232,7 +232,6 @@ def launch(cell, text, root=Path("/"), *, privileged_daemon=None):
 
 def main(cell, root="/", daemon=None):
     try:
-        require(daemon in (None, "privileged"), f"the second argument is {daemon!r}, not 'privileged'")
         print(json.dumps(launch(cell, sys.stdin.read(), Path(root), privileged_daemon=True if daemon else None),
                          indent=1))
     except (stacks.StackError, OSError) as error:
