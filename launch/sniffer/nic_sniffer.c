@@ -2,12 +2,12 @@
  *
  * stackbench-nic-sniffer PCI-ADDRESS INTERFACE PORT: has the NIC copy every frame the port receives and sends (mlx5's
  * sniffer flow tables) to a queue of this process, which polls it on the CPU it was started on and keeps a record per
- * copy in memory. PORT is the TCP port the server listens on. SIGTERM ends it with a summary on stdout. A diagnostic.
+ * copy in memory. PORT is the TCP port the server listens on. SIGTERM ends it: a summary on stdout, the records in the
+ * file the environment names as SB_SNIFF.
  *
  * It shares PCIe and the last-level cache with the server: a copy costs a cache line for its slot and one for its CQE,
  * the rest of the frame stays in the NIC if that has a null MR, and the records bypass the caches. */
 #define _GNU_SOURCE
-#include <emmintrin.h>
 #include <errno.h>
 #include <infiniband/verbs.h>
 #include <inttypes.h>
@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <x86intrin.h>
 
 enum {
     PORT = 1,     /* each port of the NIC is a PCI function of its own */
@@ -29,26 +30,49 @@ enum {
 };
 #define RECORDS (UINT64_C(1) << 28) /* 4 GiB: 75 s of 3.5 M frames/s */
 
-/* A frame, in the order of the copies' completions. A frame that isn't TCP of the server's port has OTHER, length and
- * sequence 0, its EtherType as client_port and the first byte of its destination MAC as client (0xff: broadcast, 0x33:
- * IPv6 multicast, 0x01: other multicast), which tells whether the server's queue got it too. */
+/* The file, little endian, its three parts without a gap:
+ *
+ * head, 56 bytes: "SBSNIFF" with its NUL and six u64: the number of pairs, the number of records, the kHz of the NIC's
+ *   clock, the server's TCP port, the copies that completed with an error and have no record, and the frames lost
+ *   meanwhile for want of a receive slot: copies, or the server's own where its queue is on the same counter
+ *   (out_of_buffer).
+ * pairs, 24 bytes each, in the order of time: u64 TSC, u64 the NIC's clock at that TSC, u64 the TSC cycles the reading
+ *   took, whose middle the first is. EDGE_PAIRS before the first record, one about every second, EDGE_PAIRS at the end.
+ * records, 16 bytes each, one per copied frame in the order in which the NIC completed them, from before the server
+ *   opened its port on:
+ *   u64 bits 0 to 47: the NIC's clock when it completed the copy, its low bits (the pairs have all 64); bits 48 to 63:
+ *       the octets of TCP payload, from the IPv4 and TCP headers
+ *   u32 TCP sequence number
+ *   u16 the client's TCP port
+ *   u8  the last byte of the client's IPv4 address
+ *   u8  flags: 1 sent (from our MAC; else received), 2 SYN, 4 FIN, 8 not TCP of the server's port, 16 neither to nor
+ *       from our MAC. With 8, payload and sequence number are 0, the port is the EtherType and the address byte is the
+ *       first one of the destination MAC (0xff broadcast, 0x33 IPv6 multicast, 0x01 other multicast): what tells
+ *       whether the server's queue got the frame too. */
+struct head {
+    char magic[8];
+    uint64_t pairs, records, nic_khz, server_port, cqe_errors, out_of_buffer;
+};
+struct pair {
+    uint64_t tsc, nic, window;
+};
 struct record {
-    uint64_t stamp : 48;  /* the low bits of the NIC's free-running clock when it completed the copy */
-    uint64_t length : 16; /* of the TCP payload, from the IPv4 and TCP headers */
+    uint64_t stamp : 48, length : 16;
     uint32_t sequence;
     uint16_t client_port;
-    uint8_t client; /* the last byte of the client's IPv4 address */
-    uint8_t flags;
+    uint8_t client, flags;
 };
-_Static_assert(sizeof(struct record) == 16, "a cache line holds four");
-enum { SENT = 1 /* from our MAC, else received */, SYN = 2, FIN = 4, OTHER = 8, NEITHER = 16 /* to nor from our MAC */ };
+_Static_assert(sizeof(struct head) == 56 && sizeof(struct pair) == 24 && sizeof(struct record) == 16, "layout");
+enum { SENT = 1, SYN = 2, FIN = 4, OTHER = 8, NEITHER = 16 };
+enum { EDGE_PAIRS = 5, READINGS = 8 /* a pair is the quickest of them */ };
 
-enum { COUNTERS = 4 };
+enum { OUT_OF_BUFFER = 3, COUNTERS };
 static const char *const counter_names[COUNTERS] = {"rx_packets_phy", "tx_packets_phy", "rx_discards_phy",
                                                     "out_of_buffer"};
 
 static uint8_t slots[SLOTS][KEPT] __attribute__((aligned(4096)));
 static uint8_t junk[FRAME - KEPT];
+static struct pair pairs[1 << 16]; /* 18 hours */
 static volatile sig_atomic_t stopped;
 
 static void stop(int signal) {
@@ -74,6 +98,26 @@ static uint64_t now(void) {
     struct timespec time;
     clock_gettime(CLOCK_MONOTONIC, &time);
     return time.tv_sec * UINT64_C(1000000000) + time.tv_nsec;
+}
+
+static uint64_t tsc(void) {
+    _mm_lfence();
+    uint64_t time = __rdtsc();
+    _mm_lfence();
+    return time;
+}
+
+static struct pair read_clocks(struct ibv_context *context) {
+    struct pair best = {.window = UINT64_MAX};
+    for (int i = 0; i < READINGS; i++) {
+        struct ibv_values_ex values = {.comp_mask = IBV_VALUES_MASK_RAW_CLOCK};
+        uint64_t start = tsc();
+        int error = ibv_query_rt_values_ex(context, &values);
+        uint64_t window = tsc() - start;
+        done("ibv_query_rt_values_ex", error);
+        if (window < best.window) best = (struct pair){start + window / 2, values.raw_clock.tv_nsec, window};
+    }
+    return best;
 }
 
 /* The port's own counts from ethtool (the netdev's software ones miss DPDK's frames) and, from sysfs, the frames lost
@@ -149,6 +193,7 @@ int main(int argc, char **argv) {
     FILE *address = made(path, fopen(path, "r"));
     if (fscanf(address, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) != 6)
         fail(path, EINVAL);
+    FILE *file = made("fopen SB_SNIFF", fopen(getenv("SB_SNIFF"), "wb"));
     /* transparent huge pages: mtd needs them too, so the host has them */
     struct record *records = made("aligned_alloc", aligned_alloc(HUGE_PAGE, RECORDS * sizeof *records));
     if (madvise(records, RECORDS * sizeof *records, MADV_HUGEPAGE)) fail("madvise MADV_HUGEPAGE", errno);
@@ -179,15 +224,16 @@ int main(int argc, char **argv) {
     done("ibv_modify_qp to RTR", ibv_modify_qp(qp, &state, IBV_QP_STATE));
     for (uint64_t slot = 0; slot < SLOTS; slot++) post(qp, slot, kept, rest);
 
-    uint64_t before[COUNTERS], after[COUNTERS];
+    uint64_t paired = 0, before[COUNTERS], after[COUNTERS];
+    while (paired < EDGE_PAIRS) pairs[paired++] = read_clocks(context);
     read_counters(interface, name, before);
     struct ibv_flow_attr sniffer = {.type = IBV_FLOW_ATTR_SNIFFER, .size = sizeof sniffer, .port = PORT};
-    made("ibv_create_flow", ibv_create_flow(qp, &sniffer));
+    struct ibv_flow *flow = made("ibv_create_flow", ibv_create_flow(qp, &sniffer));
     printf("sniffing %s port %d (%s, %s)\n", name, PORT, argv[1], interface);
     fflush(stdout);
 
     struct record batch[4] __attribute__((aligned(64))) = {0};
-    uint64_t received = 0, sent = 0, used = 0, errors = 0, gap = 0, start = now(), last = start;
+    uint64_t received = 0, sent = 0, used = 0, errors = 0, gap = 0, start = now(), last = start, last_pair = start;
     enum ibv_wc_status first_error = IBV_WC_SUCCESS;
     uint32_t first_vendor_error = 0;
     struct ibv_poll_cq_attr poll = {0};
@@ -196,7 +242,13 @@ int main(int argc, char **argv) {
         if (time - last > gap) gap = time - last;
         last = time;
         int status = ibv_start_poll(cq, &poll);
-        if (status == ENOENT) continue;
+        if (status == ENOENT) {
+            if (time - last_pair >= 1000000000) {
+                pairs[paired++] = read_clocks(context);
+                last_pair = time;
+            }
+            continue;
+        }
         done("ibv_start_poll", status);
         uint64_t slot = cq->wr_id;
         if (cq->status == IBV_WC_SUCCESS) {
@@ -214,6 +266,8 @@ int main(int argc, char **argv) {
     }
     if (used % 4) stream(&records[used & ~UINT64_C(3)], batch);
     _mm_sfence();
+    for (int i = 0; i < EDGE_PAIRS; i++) pairs[paired++] = read_clocks(context);
+    done("ibv_destroy_flow", ibv_destroy_flow(flow));
     read_counters(interface, name, after);
 
     printf("polled for %.3f s\n", (last - start) / 1e9);
@@ -227,5 +281,12 @@ int main(int argc, char **argv) {
                after[i] - before[i]);
     printf("null MR: %s (errno %d)\n", no_null_mr ? "no, one shared junk buffer" : "yes", no_null_mr);
     printf("time stamp frequency: %" PRIu64 " kHz\n", limits.hca_core_clock);
+    fflush(stdout);
+
+    struct head head = {"SBSNIFF", paired, used, limits.hca_core_clock, server_port, errors,
+                        after[OUT_OF_BUFFER] - before[OUT_OF_BUFFER]};
+    if (fwrite(&head, sizeof head, 1, file) != 1 || fwrite(pairs, sizeof *pairs, paired, file) != paired ||
+        fwrite(records, sizeof *records, used, file) != used || fclose(file))
+        fail("writing SB_SNIFF", errno);
     return 0;
 }
