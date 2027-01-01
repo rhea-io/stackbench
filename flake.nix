@@ -153,10 +153,10 @@
         # Keep Cargo's measured flags and profile as for ntcp. Demikernel's nightly
         # has no Nix rustc wrapper. In Release, override -C strip=debuginfo and keep
         # MIR inlining's no-debug behaviour even while emitting line tables.
-        # With panic=abort, debug info adds CFI to .eh_frame. LLD puts it before
-        # the code, so move it past the data and start the code at the measured
-        # .init. text-identity.py checks this donor (debugBuild) as well as the
-        # measured library with its .debug_* sections and the twin's DPDK path.
+        # Both builds emit unwind tables. The donor script places .eh_frame after
+        # the data and pins .init to the measured address. text-identity.py checks
+        # the donor and the measured library with the donor's .debug_* sections
+        # and the twin's DPDK path.
         demikernelWithDebugInfo = layouts: measured: debug: debug // {
           makeDemikernel = options:
             let
@@ -329,9 +329,8 @@
             # daemons, DPDK with its mlx5 PMD, masstree's jemalloc, SPDK, Knot's core, Rust and Go
             # code) built as this tree's, plus debug info (C/C++: the compiler wrapper's -g, or
             # clangLineTables; Rust: ntcpLineTables and demikernelWithDebugInfo; Go: its DWARF kept),
-            # unstripped, for perf's symbol, srcline and inline views. The code is this tree's: no
-            # optimisation level, frame pointers, sibling-call or profiling switch differs (call
-            # stacks come from LBR, perf record --call-graph lbr, so no frame pointers are needed).
+            # unstripped, for perf's symbol, srcline and inline views. Both builds use the same
+            # optimisation, frame pointer, sibling-call and profiling flags.
             # To match the twin's code generation, measured Clang 19 builds use
             # -gline-tables-only for H2O's picotls.c (Release only) and evalsync's C++
             # library (built as Release for both Release and RelWithDebInfo benchmarks).

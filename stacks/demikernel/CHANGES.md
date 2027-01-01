@@ -192,6 +192,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 ### I1 · Package Catnip for DPDK 26.03
 - **Reason** — The authors supply no list of exact dependency versions, and their Rust code doesn't compile against DPDK 26.03 in ten places. For the changes to DPDK itself, see [Shared DPDK 26.03](../../deps/libs/dpdk/CHANGES.md).
 - **Change:** build with the authors' compiler (nightly of 2025-02-17), lock the dependencies, and use DPDK's new field names.
+- **Unwind tables** — With `panic=abort`, this compiler omits the information that `perf` needs to find the caller of some functions. Both `demikernel` and `demikernel-fixed` use `-C force-unwind-tables=yes` to match the x86-64 Linux defaults of ntcp's Rust compiler, GCC and Clang.
 - **Commit:** [17779ae](https://github.com/rhea-io/stackbench/commit/17779ae93)
 
 ### I2 · Configure the network port and TCP buffer limits

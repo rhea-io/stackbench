@@ -44,7 +44,7 @@ let
         };
         # An explicit Clang driver loses rustc's default LLD selection. The debug
         # twin's linker script relies on LLD's section layout.
-        RUSTFLAGS = libs.native.rustflags + pkgs.lib.optionalString (compiler == "clang") " -Z linker-features=+lld";
+        RUSTFLAGS = libs.native.rustflags + " -C force-unwind-tables=yes" + pkgs.lib.optionalString (compiler == "clang") " -Z linker-features=+lld";
         CARGO_PROFILE_RELEASE_DEBUG = if build_type == "RelWithDebInfo" then "2" else "0";
         buildPhase = ''
           runHook preBuild
