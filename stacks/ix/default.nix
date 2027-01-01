@@ -11,10 +11,20 @@ let
     , compiler ? "gcc"
     , local_dev ? false
     , fixed ? false
+      # Stamps each receive burst (frameworks/record/sb_marks.h); the program that links IX links sb_marks.c.
+    , poll_record ? false
     }:
     let
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       fixedArgs = if fixed then "-DNETSTACKBENCH_FIXED=ON" else "-DNETSTACKBENCH_FIXED=OFF";
+      # The header alone: an edit to its neighbours doesn't rebuild IX.
+      recordFlags = "-DSB_RECORD -I${pkgs.lib.fileset.toSource {
+        root = ../../frameworks/record;
+        fileset = ../../frameworks/record/sb_marks.h;
+      }}";
+      recordArgs = pkgs.lib.optionalString poll_record " -DCMAKE_C_FLAGS='${recordFlags}'";
+      # What the install check's program needs beside IX.
+      recordWriter = pkgs.lib.optionalString poll_record " ${recordFlags} ${../../frameworks/record/sb_marks.c}";
 
       selectedStdenv = libs.selectStdenv {
         inherit compiler profiling build_type sanitizer;
@@ -71,7 +81,7 @@ let
       ];
 
       configurePhase = ''
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${fixedArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${fixedArgs}${recordArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out
       '';
 
       buildPhase = ''
@@ -91,7 +101,7 @@ let
       installCheckPhase = ''
         runHook preInstallCheck
         echo 'int main(void) { return 0; }' > percpu.c
-        $CC -no-pie -T $out/share/ix.ld -o percpu percpu.c -Wl,--whole-archive $out/lib/libix_kernel.a \
+        $CC -no-pie -T $out/share/ix.ld -o percpu percpu.c${recordWriter} -Wl,--whole-archive $out/lib/libix_kernel.a \
           $out/lib/libix_socket.a -Wl,--no-whole-archive $(pkg-config --libs libdpdk) -lconfig -lnuma -lm -lrt -lpthread
         python3 ${./tests/percpu.py} percpu
         runHook postInstallCheck

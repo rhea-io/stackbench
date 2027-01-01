@@ -7,6 +7,8 @@ let
     , profiling ? false
     , sanitizer ? ""
     , fixed ? false
+      # Stamp every receive burst (frameworks/record); the program that links the adapter supplies sb_marks.c.
+    , poll_record ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "iip: build_type must be Debug, Release or RelWithDebInfo";
@@ -32,12 +34,18 @@ let
         cflags = (if build_type == "Debug" then "-O0 -g"
         else if build_type == "Release" then "-O3" else "-O2 -g")
         + pkgs.lib.optionalString fixed " -DNETSTACKBENCH_FIXED"
+        + pkgs.lib.optionalString poll_record " -DSB_RECORD"
         + pkgs.lib.optionalString profiling " -g -fno-omit-frame-pointer -fno-optimize-sibling-calls";
+        # The header alone: an edit to its neighbours doesn't rebuild iip.
+        recordInclude = pkgs.lib.optionalString poll_record " -I${pkgs.lib.fileset.toSource {
+          root = ../../frameworks/record;
+          fileset = ../../frameworks/record/sb_marks.h;
+        }}";
       in
       stdenv.mkDerivation {
         pname = "iip";
         version = "0-unstable-${shortRev}";
-        src = pkgs.lib.cleanSource ./.;
+        src = libs.sourceOf ./.;
         dontConfigure = true;
         dontBuild = true; # Include-based engine; the caller supplies the callback macros.
         propagatedBuildInputs = [ dpdk ];
@@ -57,7 +65,7 @@ let
           Description: Native include-based iip engine and DPDK backend
           Version: 0-${shortRev}
           Requires: libdpdk
-          Cflags: -I\''${includedir} ${cflags} -UNDEBUG
+          Cflags: -I\''${includedir}${recordInclude} ${cflags} -UNDEBUG
           PC
           runHook postInstall
         '';

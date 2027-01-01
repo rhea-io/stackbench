@@ -34,6 +34,9 @@
 #include <rte_errno.h>
 #include <rte_memory.h>
 #endif
+#ifdef SB_RECORD
+#include <sb_marks.h>
+#endif
 
 #include <cinttypes>
 #include <rte_config.h>
@@ -2293,8 +2296,14 @@ bool dpdk_qp<HugetlbfsMemBackend>::poll_rx_once()
     struct rte_mbuf *buf[packet_read_size];
 
     /* read a port */
+#ifdef SB_RECORD
+    uint64_t stamp = sb_marks_begin();
+#endif
     uint16_t rx_count = rte_eth_rx_burst(_dev->port_idx(), _qid,
                                          buf, packet_read_size);
+#ifdef SB_RECORD
+    sb_marks_round(stamp, rx_count);
+#endif
 
     /* Now process the NIC packets read */
     if (likely(rx_count > 0)) {
