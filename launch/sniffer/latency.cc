@@ -453,6 +453,10 @@ struct Report {
     size_t ambiguous_groups = 0, ambiguous_requests = 0; // Left out: mixed and partly repeated or missing
     size_t variable_groups = 0, variable_requests = 0;   // Scored: mixed and the order may change the times
     size_t batches = 0, shared = 0, mixed = 0, multi_read = 0;
+    // Left out: answered by several writes. The marks have the bytes each write took, not those it offered. mtd also
+    // writes when its output buffer is full, before it answers the rest, so the first write may not have offered all.
+    size_t multi_write_groups = 0, multi_write_requests = 0;
+    size_t lifetime_multi_write_groups = 0, lifetime_multi_write_requests = 0; // Also outside the window
     size_t large_groups = 0, affected = 0;
     Phase poll, queue, batch, execution, send, preemption, server;
     Band bands[2] = {{"p50", 495'000, 505'000}, {"p99", 989'000, 991'000}};
@@ -549,6 +553,10 @@ struct Report {
         size_t matched = server.samples.size(), missing = requests - matched;
         fprintf(stderr, "requests=%zu matched=%zu unmatched=%zu batches=%zu shared=%zu mixed_batches=%zu "
                 "multi_read_groups=%zu\n", requests, matched, missing, batches, shared, mixed, multi_read);
+        if (lifetime_multi_write_groups)
+            fprintf(stderr, "multi_write_groups=%zu multi_write_requests=%zu lifetime_multi_write_groups=%zu "
+                    "lifetime_multi_write_requests=%zu\n", multi_write_groups, multi_write_requests,
+                    lifetime_multi_write_groups, lifetime_multi_write_requests);
         fprintf(stderr, "repeated_rx=%zu missing_rx=%zu repeated_tx=%zu missing_tx=%zu "
                 "ambiguous_groups=%zu ambiguous_requests=%zu variable_order_groups=%zu variable_order_requests=%zu\n",
                 repeated_rx, missing_rx, repeated_tx, missing_tx, ambiguous_groups, ambiguous_requests,
@@ -668,7 +676,8 @@ Batch answered(uint64_t first, unsigned input, unsigned output, unsigned slot) {
          slot, first, input, output);
 }
 
-void reply(Slot& s, unsigned slot, unsigned output, double write, Report& report) {
+// Output is of all writes up to the slot's next read, and write the time of the first.
+void reply(Slot& s, unsigned slot, unsigned output, double write, bool multi_write, Report& report) {
     if (!s.reads || write < s.begin) errx(1, "slot %u: write without a preceding read", slot);
     if (!s.rx.bytes) {
         if (s.input != 27 || output != 9) errx(1, "slot %u: expected a 27/9 byte handshake", slot);
@@ -690,6 +699,10 @@ void reply(Slot& s, unsigned slot, unsigned output, double write, Report& report
     s.rx.bytes = in.end;
     s.tx.bytes = out.end;
     s.input -= batch.bytes(); // An incomplete request waits for the next read.
+    if (multi_write) {
+        ++report.lifetime_multi_write_groups;
+        report.lifetime_multi_write_requests += n;
+    }
     if (!s.scored) return;
     bool mixed = batch.gets && batch.replaces;
     report.mixed += mixed;
@@ -697,6 +710,12 @@ void reply(Slot& s, unsigned slot, unsigned output, double write, Report& report
     if (n > 1) {
         ++report.batches;
         report.shared += n;
+    }
+    if (multi_write) {
+        ++report.multi_write_groups;
+        report.multi_write_requests += n;
+        report.requests += n; // Without samples, so unmatched
+        return;
     }
     if (mixed) {
         if (report.exclude(s, in, out, n)) return;
@@ -853,11 +872,18 @@ int main(int argc, char** argv) {
     else rounds.reserve(m.rounds);
     uint64_t count[3] = {}, totals[3] = {};
     Stops stops{gaps, m.hz / 10000}; // 100 us
-    events(m, calls, first, [&](unsigned kind, unsigned, unsigned n, int64_t time) {
+    // mtd writes all replies before it reads again, so a slot's writes between two reads answer one group.
+    // h2o's writes are a reply each and stay out of this.
+    std::vector<uint64_t> wrote(m.slots); // The first write since the slot's last read, counted from 1, or 0
+    std::unordered_map<uint64_t, unsigned> later; // Bytes of a group's further writes, by its first one
+    events(m, calls, first, [&](unsigned kind, unsigned slot, unsigned n, int64_t time) {
         stops.mark(time);
         ++count[kind];
         totals[kind] += n;
         if (kind == ROUND) rounds.push_back({totals[ROUND], time});
+        else if (http || kind == READ) wrote[slot] = 0;
+        else if (wrote[slot]) later[wrote[slot]] += n;
+        else wrote[slot] = count[WRITE];
     });
     if (rounds.size() + idle != m.rounds) // Also a round among the calls
         errx(1, "round count differs from SBMARKS header");
@@ -916,6 +942,7 @@ int main(int argc, char** argv) {
         Slot* fresh = nullptr;
         double previous = 0;
         size_t active = 0, conflicts = 0;
+        uint64_t writes = 0;
         long double covered = 0, conflicts_ns = 0;
         events(m, calls, first, [&](unsigned kind, unsigned slot, unsigned bytes, int64_t time) {
             double now = report.ticks(time), cut = report.taken.within(previous, now);
@@ -950,8 +977,12 @@ int main(int argc, char** argv) {
                 if (http) s.held.push_back({s.rx.bytes + s.input, now, bytes, s.scored});
             } else if (kind == WRITE) {
                 if (s.scored && time > t.end) errx(1, "T ends before the last measured write");
-                if (!http) masstree::reply(s, slot, bytes, now, report);
-                else if (h2o::reply(s, slot, bytes, now, m.server, report)) {
+                if (!http) {
+                    auto rest = later.find(++writes);
+                    if (!s.reads && s.tx.bytes) return; // Its bytes counted at the group's first write.
+                    bool multi_write = rest != later.end();
+                    masstree::reply(s, slot, bytes + (multi_write ? rest->second : 0), now, multi_write, report);
+                } else if (h2o::reply(s, slot, bytes, now, m.server, report)) {
                     fresh = &s; // The next request's turn starts here, so it owns the gap up to any next event.
                     return;
                 }
