@@ -79,12 +79,13 @@ static inline void reply(C* c) {
 
 #include "record_freeing.hh"
 
-// How often staged answers went to the driver so far.
-__attribute__((always_inline)) static inline uint64_t record_flushes() {
+// Both empty turns give the flush count and start the next interval for S.
+__attribute__((always_inline)) static inline uint64_t record_empty_flushes() {
 #ifdef MASSTREE_RECORD_LINUX
     return 0;
 #else
     const uint64_t* bursts = ntcp_mux_record.bursts;
+    ntcp_mux_record.packets = bursts[1];
     return bursts[0] - bursts[8];
 #endif
 }
@@ -111,13 +112,22 @@ __attribute__((always_inline)) static inline void record_request(C* c, bool hand
         | SBL_PUT(SBL_S_KEPT, left != 0) | SBL_PUT(SBL_S_END, end);
     __atomic_store_n(&r.s_at, at + 1, __ATOMIC_RELEASE);
 #else
-    auto* entry = reinterpret_cast<sbl_request*>(r.s + at % NTCP_MUX_RECORD_S);
-    entry->tsc = now;
-    entry->fd = c->fd;
-    entry->flushes = record_flushes();
-    entry->end = end;
-    entry->left = left;
-    __atomic_store_n(&r.s_at, at + 2, __ATOMIC_RELEASE);
+    // Server::opened checks the fd. A burst that flushed anything also advanced the packet count.
+    uint64_t word = SBL_PUT(SBL_S_TSC, now) | uint64_t(c->fd) << 32 | SBL_PUT(SBL_S_END, end);
+    const uint64_t high = now >> 32, packets = r.bursts[1];
+    uint64_t next = at + 1;
+    if (__builtin_expect(left || high != r.s_high || packets != r.packets, 0)) {
+        word |= SBL_PUT(SBL_S_KEPT, left != 0) | SBL_PUT(SBL_S_EXT, 1);
+        const uint64_t flushes = r.bursts[0] - r.bursts[8];
+        r.s[next % NTCP_MUX_RECORD_S] = SBL_PUT(SBL_S_HIGH, high) | SBL_PUT(SBL_S_LEFT, left)
+            | SBL_PUT(SBL_S_FLUSHES, flushes);
+        ++next;
+        ++r.s_extensions;
+        r.s_high = high;
+        r.packets = packets;
+    }
+    r.s[at % NTCP_MUX_RECORD_S] = word;
+    __atomic_store_n(&r.s_at, next, __ATOMIC_RELEASE);
 #endif
 }
 
@@ -141,7 +151,7 @@ static inline void record_nothing(C* c, uint64_t before) {
         return;
     const uint64_t begin = ntcp_mux_record.read_clock ? ntcp_mux_record.read_clock : __rdtsc();
     ntcp_mux_record.read_clock = 0;
-    ntcp_mux_record_rare(SBL_KIND_EMPTY_TURN | SBL_PUT(SBL_TURN_FD, c->fd), begin, record_flushes());
+    ntcp_mux_record_rare(SBL_KIND_EMPTY_TURN | SBL_PUT(SBL_TURN_FD, c->fd), begin, record_empty_flushes());
 }
 
 // Octets of the stream up to the end of the last request.
@@ -156,22 +166,19 @@ template <typename C>
 __attribute__((always_inline)) static inline void record_before_flush(C* c) {
     if (__builtin_expect(c->kvout->n != 0, 0) && ntcp_mux_record.on)
         ntcp_mux_record_rare(SBL_KIND_EMPTY_TURN | SBL_PUT(SBL_TURN_FD, c->fd) | SBL_PUT(SBL_TURN_WROTE_KEPT, 1),
-                             __rdtsc(), record_flushes());
+                             __rdtsc(), record_empty_flushes());
 }
 
 static void record_freed(uint64_t begin, uint64_t end) {
-    if (ntcp_mux_record.on)
-        ntcp_mux_record_rare(SBL_KIND_FREEING, begin, end);
+    ntcp_mux_record_rare(SBL_KIND_FREEING, begin, end);
 }
 
 // Between two rounds: `connections` maps descriptors to conn*.
 template <typename M>
 __attribute__((noinline, cold)) static void record_switch(const M& connections, uint64_t requests) {
-    threadinfo_freed = record_freed;
     ntcp_mux_record_switch(requests);
+    threadinfo_freed = ntcp_mux_record.on ? record_freed : nullptr;
 #ifdef MASSTREE_RECORD_LINUX
-    if (!ntcp_mux_record.on)
-        threadinfo_freed = nullptr;
     (void)connections;
 #else
     for (const auto& entry : connections)
