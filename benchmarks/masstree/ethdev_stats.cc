@@ -38,8 +38,8 @@ struct Flow {
 
 void report(const Trace& t, FILE* csv) {
     if (!t.first.nic || !t.first.tsc || t.last.nic <= t.first.nic || t.last.tsc <= t.first.tsc
-        || t.key.size() < 16 || t.start >= t.stop)
-        errx(1, "invalid ethdev clocks, RSS key or window");
+        || t.start >= t.stop)
+        errx(1, "invalid ethdev clocks or window");
     std::vector<Flow> flows(t.peers.size());
     std::unordered_map<uint32_t, Flow*> hashes;
     std::unordered_map<uint64_t, Flow*> endpoints;

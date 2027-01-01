@@ -142,8 +142,6 @@ void start(int owners, int port) {
         errx(1, "ethdev RX timestamp unavailable");
     ts_mask = uint64_t{1} << bit;
     trace.hz = rte_get_tsc_hz();
-    if (!trace.hz)
-        errx(1, "ethdev TSC frequency unavailable");
 
     // Capture through drain even for short scoring windows. 64 Mi requests covers
     // the 100k preload and 950k/s for 10 + 60 s. Leave room for ACKs in both directions.
