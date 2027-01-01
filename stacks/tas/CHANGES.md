@@ -173,7 +173,7 @@ An ACK is the client's message that data has arrived; it also carries the window
 
 ### I1 · Build with CMake and Nix against shared DPDK
 - **Reason:** the authors build with Make against an old DPDK and its kernel interface (KNI), which newer versions no longer have. Both versions use [Shared DPDK 26.03](../../deps/libs/dpdk/CHANGES.md).
-- **Change:** add CMake and Nix build files, use DPDK's current names, and leave KNI out. Both `tas` and `tas-fixed` keep the authors' `-O3` and drop their `-fno-omit-frame-pointer` because we measure every stack without forcing frame pointers. Assertions are off, as in the release build of every stack here. None of them does work the program needs.
+- **Change:** add CMake and Nix build files, use DPDK's current names, and leave KNI out. Both `tas` and `tas-fixed` keep the authors' `-O3` and drop their `-fno-omit-frame-pointer` because we measure every stack without forcing frame pointers. Both TAS release builds disable assertions. None of those assertions does work TAS needs.
 - **Commit:** [dfde7a5](https://github.com/rhea-io/stackbench/commit/dfde7a559)
 
 ### I2 · Give the network card the same queue capacity as the other stacks

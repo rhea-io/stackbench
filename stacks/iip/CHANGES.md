@@ -262,7 +262,7 @@ We tested the fixes in memory, with the real TCP code, a simulated network ([dfe
 ## Integration
 
 ### I1 · Package the TCP engine and backend for DPDK 26.03
-- **Reason:** the authors' build script fetches an older DPDK (23.07) and installs neither headers nor a package description. With assertions off, as in release builds, startup calls written inside `assert()` disappear.
+- **Reason:** the authors' build script fetches an older DPDK (23.07) and installs neither headers nor a package description. The authors leave assertions on. Disabling them would skip the calls inside `assert()` that configure the network card, set up its queues and start it.
 - **Change** — Install both C files and their Apache 2.0 licences, link against [Shared DPDK 26.03](../../deps/libs/dpdk/CHANGES.md) and keep assertions on for iip.
 - **Commits:** [d88cac3](https://github.com/rhea-io/stackbench/commit/d88cac30b535815ed8e707ca6453007e28dbaea0), [9c24e4a](https://github.com/rhea-io/stackbench/commit/9c24e4a8567ef99fa0e99f604ecb7c12ce83dcdd) (MIT licence header on our build file)
 
