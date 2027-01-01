@@ -713,7 +713,7 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
                admission: str = 'full', gro: bool = True, reschedule: tuple[int, int] | None = None, res_count: int = 1,
                threshold: int = 200_000, gaps: tuple[tuple[int, int], ...] = (), clipped: bool = False,
                full_time: bool = False, freeing: tuple[int, int] | None = None, receive: str = '',
-               syn_words: int | None = None, mixed_edges: bool = False, software_poll: bool = False) -> bytes:
+               syn_words: int | None = None, mixed_edges: bool = False, software_poll: bool = False, count_from: int = -1) -> bytes:
     # One unit = 10 us, 20,000 TSC cycles, 10,002 card ticks. The low words wrap during the file.
     def tsc(t: int) -> int:
         return (8 << 40) + 20000 * t
@@ -938,7 +938,8 @@ def linux_file(fillers: int = 995, slow: int = 6, cork: int = 1, missed: int = 0
         gaps += ((stop[0] * 20000, stop[1] * 20000),)
     for begin, end in gaps:
         raw += words('W', tsc(0) + begin, tsc(0) + end)
-    raw += words('M', mono(-100001), mono(50006), len(s)-len(seq)-reuse, *counts, *counts, len(pairs),
+    # Counting starts one second after M.begin.
+    raw += words('M', mono(count_from - 100000), mono(50006), len(s)-len(seq)-reuse, *counts, *counts, len(pairs),
                  0 if software_poll else len(pairs), missed, len(gaps), threshold, *LINUX_UTC,
                  *([FLAG_SOFTWARE_POLL] if software_poll else []))
     c = [0] * 8243
@@ -1153,6 +1154,21 @@ class TruthTest(Program):
         # C's answer waits through G's 10 us of freeing. That time stays in C's batching share.
         self.assertAlmostEqual(float(edges['check.answer_wait_freeing_ns_per_request']), 10000 / 999)
         self.assertEqual(after[3]['queueing.batching.answer_waits'], data[3]['queueing.batching.answer_waits'])
+
+    def test_linux_gro_warmup(self) -> None:
+        # G is stamped at 19 and H arrived in [19,30]. Including H brings the ranks to 1000,
+        # so p99.9 is the second longest filler (38) instead of the longest (39).
+        for count_from, warmup, exact, bounded, tail in [(19, 4, 999, 1, 380000), (31, 6, 998, 0, 390000)]:
+            with self.subTest(count_from=count_from):
+                table, _ = self.rows(linux_file(fillers=998, count_from=count_from), 0)
+                self.assertEqual(int(table['check.requests_before_count_from']), warmup)
+                self.assertEqual((int(table['requests']), int(table['check.arrival_only_bounded'])), (exact, bounded))
+                self.assertEqual(float(table['p99.9_ns']), tail)
+                accounted = ('requests', 'check.arrival_only_bounded', 'check.requests_before_count_from',
+                             'check.requests_left_out_arrived_before_window', 'check.requests_left_out_answered_after_window',
+                             'check.requests_left_out_octets_without_a_stamp')
+                self.assertEqual(table['check.requests_served'], '1008')
+                self.assertEqual(sum(int(table[k]) for k in accounted), 1008)
 
     def test_linux_admission(self) -> None:
         # With distinct frames both G and H have rows. A second positive send before NET_RX at 62
