@@ -741,16 +741,6 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 						printf("ok\n");
 					} else printf("no\n");
 				}
-#ifdef STACKBENCH_ETHDEV_RECORD
-				const uint64_t required_rx = RTE_ETH_RX_OFFLOAD_TIMESTAMP | RTE_ETH_RX_OFFLOAD_RSS_HASH;
-				if ((dev_info.rx_offload_capa & required_rx) != required_rx ||
-						!(nic_conf[portid].rx_adv_conf.rss_conf.rss_hf & RTE_ETH_RSS_NONFRAG_IPV4_TCP)) {
-					fprintf(stderr, "iip: port %u (%s): recording requires RX timestamps and IPv4 TCP RSS hashes\n",
-							portid, dev_info.driver_name);
-					abort();
-				}
-				nic_conf[portid].rxmode.offloads |= required_rx;
-#endif
 				/* One received frame per descriptor, including at jumbo MTUs. */
 				printf("RX LRO: off\n");
 				{
