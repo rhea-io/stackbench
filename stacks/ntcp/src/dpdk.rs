@@ -320,14 +320,12 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
     // (ENOTSUP), and the mlx5 PMD registers the mbuf timestamp field at
     // queue setup, which each queue's attach() looks up.
     port_config.rx_timestamps = config.residence;
-    // Only a recording can fall back to poll time. Measuring stamps with
-    // the recorder off requires them, and residence requests its own.
     #[cfg(feature = "latency-record")]
-    if config.arrival_stamps && !config.residence {
-        port_config.arrival_stamps = config.latency_record.is_none()
-            || eal
-                .supports_arrival_stamps(&device)
-                .map_err(|e| failed(format!("probe arrival stamps on DPDK port {device}"), e))?;
+    {
+        // The raw floor needs RSS hashes even on one queue. Require hardware
+        // arrival stamps at port setup; there is no poll-time substitute.
+        port_config.rss |= config.latency_record.is_some();
+        port_config.arrival_stamps = config.arrival_stamps && !config.residence;
     }
     check_room(&port_config).map_err(|why| (libc::EINVAL, format!("DPDK port {device}: {why}")))?;
     let port = Port::start(eal, port_config.clone())

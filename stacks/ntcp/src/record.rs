@@ -47,6 +47,10 @@ const RING: usize = 1 << 17;
 const F_RING: usize = 1 << 17;
 const X_RING: usize = X_WORDS << 12;
 
+unsafe extern "C" {
+    fn ntcp_dpdk_raw_rx(words: *mut u64, capacity_frames: u64, published_frames: *mut u64);
+}
+
 const EMPTY_NS: u64 = 100_000;
 const PAIR_NS: u64 = 50_000_000;
 const PAIR_TRIES: usize = 16;
@@ -72,13 +76,20 @@ pub struct Shared {
     pub r_at: AtomicU64,
     pub x_at: AtomicU64,
     pub requests: AtomicU64,
-    apart: [u64; 6],
+    s_last: u64,
+    s_fd: AtomicPtr<AtomicU16>,
+    s_flushes: AtomicPtr<AtomicU16>,
+    s_end: AtomicPtr<AtomicU16>,
+    s_left: AtomicPtr<AtomicU16>,
+    f_at: AtomicU64,
     pub wanted: AtomicU64,
 }
 
 const _: () = assert!(std::mem::offset_of!(Shared, s) == 24);
 const _: () = assert!(std::mem::offset_of!(Shared, r_at) == 56);
 const _: () = assert!(std::mem::offset_of!(Shared, requests) == 72);
+const _: () = assert!(std::mem::offset_of!(Shared, s_fd) == 88);
+const _: () = assert!(std::mem::offset_of!(Shared, f_at) == 120);
 const _: () = assert!(std::mem::offset_of!(Shared, wanted) == 128);
 
 // SAFETY: zeroes are valid integers and a null pointer.
@@ -143,7 +154,7 @@ impl Settings {
 #[derive(Debug)]
 struct Edge {
     tsc: u64,
-    /// F's words so far.
+    /// F's frames so far on the floor, words otherwise.
     place: u64,
     /// The same when the log was taken out, a round after the window's end.
     last: u64,
@@ -169,6 +180,7 @@ struct Middle {
 #[derive(Default)]
 struct Link {
     floor: bool,
+    raw: &'static [AtomicU64],
     middle: OnceLock<Middle>,
     edges: [OnceLock<Edge>; 2],
     /// Why the owner's side can't be used.
@@ -195,15 +207,23 @@ pub struct Server {
 }
 
 impl Server {
-    /// Before a round's first drive: F's place there. Output held back since
-    /// the last round has moved it.
+    #[inline(always)]
+    fn place(&self, net: &dyn Engine) -> u64 {
+        if self.link.floor {
+            self.shared.f_at.load(Relaxed)
+        } else {
+            net.arrival_position()
+        }
+    }
+
+    /// Before a round's first drive: F's place there.
     #[inline(always)]
     pub fn round_begins(&self, net: &dyn Engine) -> u64 {
         if self.shared.on.load(Relaxed) == 0 {
             return 0;
         }
         self.shared.read_clock.store(0, Relaxed);
-        net.arrival_position()
+        self.place(net)
     }
 
     /// After a round that began at TSC `now`, with F at `place`, and received
@@ -297,16 +317,10 @@ impl Server {
         }
     }
 
-    /// In B use the loop's existing request count to notice work between empty rounds.
     #[inline(always)]
     fn entries(&self) -> u64 {
         let shared = self.shared;
-        let activity = if shared.on.load(Relaxed) == 2 {
-            &shared.requests
-        } else {
-            &shared.s_at
-        };
-        activity.load(Relaxed) + shared.r_at.load(Relaxed) + shared.x_at.load(Relaxed)
+        shared.s_at.load(Relaxed) + shared.r_at.load(Relaxed) + shared.x_at.load(Relaxed)
     }
 
     /// The first round after a switch began at TSC `now`.
@@ -315,10 +329,12 @@ impl Server {
     fn edge(&mut self, net: &mut dyn Engine, mut edge: Edge, now: u64) {
         edge.tsc = now;
         let opened = self.shared.on.load(Relaxed) != 0;
-        edge.last = net.arrival_position();
+        edge.last = self.place(net);
         if opened {
             self.quiet = 0;
-        } else if let Err(e) = net.set_arrival_log(None) {
+        } else if !self.link.floor
+            && let Err(e) = net.set_arrival_log(None)
+        {
             // Only now: ntcp shows output it holds back in a drive.
             self.fail(format!("ntcp doesn't give the arrival log back: {e}"));
         }
@@ -334,7 +350,7 @@ impl Server {
         if shared.on.load(Relaxed) == 0 {
             return;
         }
-        let place = net.arrival_position();
+        let place = self.place(net);
         let [s, r, at] = [&shared.s_at, &shared.r_at, &shared.x_at].map(|at| at.load(Relaxed));
         let s = if self.link.floor { s } else { s / S_WORDS };
         let r = r / R_WORDS;
@@ -370,7 +386,7 @@ impl Server {
             let middle = Middle {
                 tsc: tsc(),
                 requests,
-                frames: net.arrival_counts().data_frames,
+                frames: shared.f_at.load(Relaxed),
                 rounds: self.rounds() / R_WORDS,
                 s: shared.s_at.load(Relaxed),
                 x: shared.x_at.load(Relaxed) as usize,
@@ -379,23 +395,39 @@ impl Server {
             self.link.middle.set(middle).expect("one midpoint");
             return;
         }
-        if opening != 0
-            && let Err(e) = net.set_arrival_log(self.log.take())
-        {
-            self.fail(format!("ntcp takes no arrival log: {e}"));
+        let mut counters = [0; 6];
+        if self.link.floor {
+            // SAFETY: the only queue's owner, between rounds. Both leaked
+            // buffers live through detach. Each frame occupies two words.
+            unsafe {
+                if opening != 0 {
+                    ntcp_dpdk_raw_rx(
+                        self.link.raw.as_ptr().cast_mut().cast(),
+                        (F_RING / 2) as u64,
+                        shared.f_at.as_ptr(),
+                    );
+                } else {
+                    ntcp_dpdk_raw_rx(std::ptr::null_mut(), 0, std::ptr::null_mut());
+                }
+            }
+        } else {
+            if opening != 0
+                && let Err(e) = net.set_arrival_log(self.log.take())
+            {
+                self.fail(format!("ntcp takes no arrival log: {e}"));
+            }
+            let frames = net.arrival_counts();
+            counters[COUNTER_DATA_FRAMES] = frames.data_frames;
+            counters[COUNTER_DROPPED] = frames.dropped;
+            counters[COUNTER_UNSTAMPED] = frames.unstamped;
         }
         shared.bursts.store(net.tx_bursts().cast_mut(), Relaxed);
-        let frames = net.arrival_counts();
-        let mut counters = [0; 6];
-        counters[COUNTER_DATA_FRAMES] = frames.data_frames;
-        counters[COUNTER_DROPPED] = frames.dropped;
-        counters[COUNTER_UNSTAMPED] = frames.unstamped;
         counters[COUNTER_RECEIVED] = shared.received.load(Relaxed);
         counters[COUNTER_REQUESTS] = requests;
         counters[COUNTER_FLUSHES] = self.flushes();
         self.edge = Some(Edge {
             tsc: 0,
-            place: net.arrival_position(),
+            place: self.place(net),
             last: 0,
             counters,
             partial_bursts: net.tx_external().map_or(0, |tx| tx.bursts.partial_bursts),
@@ -523,7 +555,7 @@ struct Thread {
     shared: &'static Shared,
     link: &'static Link,
     settings: Settings,
-    file: File,
+    file: Option<File>,
     loader: Option<Child>,
     /// Without a card clock, ntcp stamps each nonempty poll with the TSC.
     clock: Option<CardClock>,
@@ -531,8 +563,11 @@ struct Thread {
     mtu: u16,
     /// The owner's CPU and thread.
     server: (usize, i32),
-    log: ArrivalReader,
+    log: Option<ArrivalReader>,
     f: Vec<u64>,
+    metadata: [&'static [AtomicU16]; 4],
+    metadata_count: u64,
+    metadata_sums: [u64; 4],
     /// S, R, X.
     streams: [Stream; 3],
     pairs: Vec<[u64; ENTRY_WORDS[SECTION_PAIRS]]>,
@@ -654,20 +689,50 @@ impl Thread {
     /// Takes out what is in the rings.
     fn empty(&mut self) -> Result<(), String> {
         self.kept_before = [0, 1].map(|i| self.streams[i].kept.len());
-        let mut words = [0; 1024];
-        let mut count = words.len();
-        while count == words.len() {
-            count = self.log.read(&mut words);
-            keep(&mut self.f, words[..count].iter().copied());
+        if let Some(log) = &mut self.log {
+            let mut words = [0; 1024];
+            let mut count = words.len();
+            while count == words.len() {
+                count = log.read(&mut words);
+                keep(&mut self.f, words[..count].iter().copied());
+            }
+            if !self.stamps_fit {
+                self.check_stamps()?;
+            }
+        } else {
+            let taken = self.f.len() / 2;
+            let at = self.shared.f_at.load(Acquire) as usize;
+            let new = self.f.len()..2 * at;
+            let word = |i: usize| self.link.raw[i % F_RING].load(Relaxed);
+            keep(&mut self.f, new.map(word));
+            fence(Acquire);
+            let waited = self.shared.f_at.load(Relaxed) as usize - taken;
+            // The PMD may already be storing another burst (RX_BURST_MAX).
+            let room = F_RING / 2 - 64;
+            if waited > room {
+                return Err(format!(
+                    "F's ring has room for {room} frames, {waited} waited"
+                ));
+            }
         }
-        if !self.stamps_fit {
-            self.check_stamps()?;
-        }
-        for (name, stream) in ["S", "R", "X"].iter().zip(&mut self.streams) {
+        for (name, stream) in ["S", "R", "X"].into_iter().zip(&mut self.streams) {
             let at = stream.at.load(Acquire);
             let new = stream.taken as usize..at as usize;
             let word = |i: usize| stream.ring[i % stream.ring.len()].load(Relaxed);
             keep(&mut stream.kept, new.map(word));
+            // One publication covers the raw begin and, from the midpoint
+            // ordinal on, all four arrays. A drain can straddle that ordinal.
+            if name == "S"
+                && let Some(mid) = self.link.middle.get()
+            {
+                let records = stream.taken.max(mid.s) as usize..at as usize;
+                self.metadata_count += records.len() as u64;
+                for (sum, field) in self.metadata_sums.iter_mut().zip(self.metadata) {
+                    for i in records.clone() {
+                        *sum += u64::from(field[i % RING].load(Relaxed));
+                    }
+                }
+            }
             // The owner doesn't wait: what it stored meanwhile, and the entry
             // it is storing now, may lie over what was copied.
             fence(Acquire);
@@ -782,7 +847,6 @@ impl Thread {
                 return Err(format!("loader: {status}, {taken:?} present: {present}"));
             }
         }
-        check_frames(start, end)?;
         let times = [active_start, counted_start, counted_end];
         if let Some(middle) = link.middle.get() {
             // Keep the inactive baseline free of file writes, scans and buffer teardown.
@@ -791,6 +855,7 @@ impl Thread {
             }
             return self.floor(start, middle, end, times);
         }
+        check_frames(start, end)?;
         self.write(
             start,
             end,
@@ -809,16 +874,18 @@ impl Thread {
             s_end,
             r.at.load(Relaxed) / R_WORDS,
             x.at.load(Relaxed) / X_WORDS as u64,
+            s_end - mid.s,
         ];
         let drained = [
-            emptied_of_f(self.f.len(), end),
+            (self.f.len() / 2) as u64,
             s.emptied(),
             r.emptied(),
             x.emptied(),
+            self.metadata_count,
         ];
         if produced != drained {
             return Err(format!(
-                "floor F S R X produced {produced:?}, drained {drained:?}"
+                "floor F S R X metadata produced {produced:?}, drained {drained:?}"
             ));
         }
         let [begin, switch, close] = times;
@@ -829,7 +896,7 @@ impl Thread {
             && first < mid.requests
             && mid.requests < last
             && mid.s >= mid.requests - first
-            && mid.s == s_end)
+            && s_end - mid.s >= last - mid.requests)
         {
             return Err(format!(
                 "floor invalid edges {times:?}, requests {first} {} {last}, S {} {s_end}",
@@ -840,32 +907,42 @@ impl Thread {
             "NTCP_RECORDER_FLOOR start_ns={begin} switch_ns={switch} end_ns={close} clock=CLOCK_MONOTONIC requests_start={first} requests_switch={} requests_end={last} s_words_switch={} s_words_end={s_end}",
             mid.requests, mid.s
         );
-        let (a, b) = x.kept.split_at(mid.x);
-        for (phase, requests, frames, rounds, rare) in [
-            (
-                "A",
-                mid.requests - first,
-                mid.frames - start.counters[COUNTER_DATA_FRAMES],
-                mid.rounds,
-                a,
-            ),
+        let (fa, fb) = self.f.split_at(2 * mid.frames as usize);
+        let (xa, xb) = x.kept.split_at(mid.x);
+        for (phase, requests, frames, starts, metadata, rounds, rare) in [
+            ("A", mid.requests - first, fa, mid.s, 0, mid.rounds, xa),
             (
                 "B",
                 last - mid.requests,
-                end.counters[COUNTER_DATA_FRAMES] - mid.frames,
+                fb,
+                s_end - mid.s,
+                self.metadata_count,
                 r.emptied() - mid.rounds,
-                b,
+                xb,
             ),
         ] {
+            // Native x86 order: NIC time, then u32 RSS and u32 packet length.
+            let mut hashes = frames
+                .chunks_exact(2)
+                .map(|f| f[1] as u32)
+                .filter(|h| *h != 0);
+            let first_hash = hashes.next().unwrap_or(0);
+            let distinct = hashes.find(|&h| h != first_hash).unwrap_or(0);
             let freeing = rare
                 .chunks_exact(X_WORDS)
                 .filter(|entry| X_KIND.get(entry) == KIND_FREEING)
                 .count();
             eprintln!(
-                "NTCP_RECORDER_FLOOR phase={phase} requests={requests} f_frames={frames} r_rounds={rounds} freeing={freeing} freeing_per_request={:.9}",
+                "NTCP_RECORDER_FLOOR phase={phase} requests={requests} f_frames={} s_entries={starts} s_metadata={metadata} r_rounds={rounds} x_entries={} freeing={freeing} freeing_per_request={:.9} rss_first_nonzero={first_hash:#x} rss_first_distinct={distinct:#x}",
+                frames.len() / 2,
+                rare.len() / X_WORDS,
                 freeing as f64 / requests as f64
             );
         }
+        let [fd, flushes, end, left] = self.metadata_sums;
+        eprintln!(
+            "NTCP_RECORDER_FLOOR b_fd_sum={fd} b_flushes_sum={flushes} b_end_sum={end} b_left_sum={left}"
+        );
         Ok(())
     }
 
@@ -894,13 +971,14 @@ impl Thread {
         sections[SECTION_CONN_END] = end.table.as_flattened();
         sections[SECTION_PAIRS] = self.pairs.as_flattened();
         sections[SECTION_STOPS] = stops.as_flattened();
+        let file = self.file.as_ref().expect("recording file");
         let failed = |e| format!("write the file: {e}");
         let mut at = HEADER_BYTES;
         let mut rows = [[0; 3]; ENTRY_WORDS.len()];
         for (i, words) in sections.into_iter().enumerate() {
             let size = 8 * ENTRY_WORDS[i] as u64;
             let data = bytes(words);
-            self.file.write_all_at(data, at).map_err(failed)?;
+            file.write_all_at(data, at).map_err(failed)?;
             let written = data.len() as u64;
             rows[i] = entry(&[
                 (SECTION_OFFSET, at),
@@ -909,7 +987,7 @@ impl Thread {
             ]);
             at = (at + written).next_multiple_of(ALIGN);
         }
-        self.file.set_len(at).map_err(failed)?;
+        file.set_len(at).map_err(failed)?;
 
         let [s_at, r_at, x_at] =
             [s, r, x].map(|stream| stream.at.load(Relaxed) / stream.entry as u64);
@@ -958,7 +1036,7 @@ impl Thread {
         beside(&mut header[COUNTS_AT..], [produced, emptied, written]);
         beside(&mut header[READINGS_AT..], readings);
         header[UTC_AT..][..utc.len()].copy_from_slice(&utc);
-        self.file.write_all_at(bytes(&header), 0).map_err(failed)?;
+        file.write_all_at(bytes(&header), 0).map_err(failed)?;
         let name = &self.settings.file;
         std::fs::rename(name.with_added_extension("partial"), name).map_err(failed)
     }
@@ -1162,15 +1240,24 @@ pub fn start(
             "CPU {cpu} is the owner's, or {name:?} is there already"
         ));
     }
-    let file = File::create_new(name.with_added_extension("partial"));
+    let file = (!floor)
+        .then(|| File::create_new(name.with_added_extension("partial")))
+        .transpose()
+        .map_err(|e| format!("create {name:?}.partial: {e}"))?;
     let link = Box::leak(Box::new(Link {
         floor,
+        raw: if floor { ring(F_RING) } else { &[] },
         ..Link::default()
     }));
-    let (mut log, reader) = arrival_ring(ring(F_RING)).map_err(|e| e.to_string())?;
-    if clock.is_none() {
-        log = log.with_poll_clock(tsc);
-    }
+    let (log, reader) = if floor {
+        (None, None)
+    } else {
+        let (mut log, reader) = arrival_ring(ring(F_RING)).map_err(|e| e.to_string())?;
+        if clock.is_none() {
+            log = log.with_poll_clock(tsc);
+        }
+        (Some(log), Some(reader))
+    };
     // Written once, so that the pages are there, and not with zeroes, which
     // the allocator may promise instead.
     let memory = |words| {
@@ -1208,19 +1295,39 @@ pub fn start(
     let [s, r, x] = [0, 1, 2].map(|i| streams[i].ring);
     shared.s.store(s.as_ptr().cast_mut(), Relaxed);
     shared.r.store(r.as_ptr().cast_mut(), Relaxed);
+    let metadata = [
+        &shared.s_fd,
+        &shared.s_flushes,
+        &shared.s_end,
+        &shared.s_left,
+    ]
+    .map(|field| -> &'static [AtomicU16] {
+        if !floor {
+            return &[];
+        }
+        let ring = (0..RING)
+            .map(|_| AtomicU16::new(u16::MAX))
+            .collect::<Vec<_>>()
+            .leak();
+        field.store(ring.as_mut_ptr(), Relaxed);
+        ring
+    });
     let thread = Thread {
         shared,
         link,
         settings: settings.clone(),
         loader: None,
-        file: file.map_err(|e| format!("create {name:?}.partial: {e}"))?,
+        file,
         clock,
         hz,
         mtu,
         // SAFETY: a plain system call.
         server: (server_cpu, unsafe { libc::gettid() }),
         log: reader,
-        f: memory(requests + requests / 4 + spare),
+        f: memory((requests + requests / 4 + spare) * if floor { 2 } else { 1 }),
+        metadata,
+        metadata_count: 0,
+        metadata_sums: [0; 4],
         streams,
         pairs: Vec::new(),
         stamps_fit: false,
@@ -1243,7 +1350,7 @@ pub fn start(
         shared,
         link,
         thread: thread.spawn(run).map_err(|e| e.to_string())?,
-        log: Some(log),
+        log,
         x,
         quiet: usize::MAX,
         empty_at: (0, 0),

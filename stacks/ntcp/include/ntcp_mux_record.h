@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 struct ntcp_mux_record {
-    uint64_t on;           /* 0 off, 1 open, 2 ntcp floor second half (no S) */
+    uint64_t on;           /* 0 off, 1 open, 2 ntcp floor second half (add S metadata) */
     uint64_t read_clock;   /* the TSC at which this turn's first read call began, or at which a round inside a read
                               ended; 0: this turn has read nothing. A round's start and the entry for the turn clear it */
     const uint64_t *bursts; /* ntcp's counts: [0] bursts to the driver, [8] those of them that it refused whole */
@@ -40,6 +40,8 @@ struct ntcp_mux_record {
     uint64_t r_at, x_at;
     uint64_t requests;     /* served so far, handshakes not counted, as of the owner's last loop pass */
     uint64_t s_last;       /* on Linux: the full TSC of the last S entry */
+    uint16_t *s_fd, *s_flushes, *s_end, *s_left; /* B only, indexed and published with s */
+    uint64_t f_at;         /* raw frames published by the owner's RX bursts */
     /* The recorder's thread asks for the window here: `on` follows at the owner's next loop pass. */
     uint64_t wanted __attribute__((aligned(128)));
 } __attribute__((aligned(128)));

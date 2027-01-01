@@ -87,9 +87,6 @@ impl Run {
             return false;
         }
         self.requests += 1;
-        if shared.on.load(Relaxed) == 2 {
-            return true;
-        }
         // record.hh's record_request.
         let at = shared.s_at.load(Relaxed);
         // SAFETY: S's ring, which start() leaked.
@@ -123,7 +120,7 @@ fn a_window_becomes_a_file_with_nothing_missing() {
 }
 
 #[test]
-fn floor_stops_only_s_at_the_midpoint() {
+fn floor_keeps_s_running_at_the_midpoint() {
     let mut run = run_after(0, 100, "floor", Some(card()), None, true);
     run.open();
     while run.pass() {
@@ -132,7 +129,7 @@ fn floor_stops_only_s_at_the_midpoint() {
     let mid = run.server.link.middle.get().unwrap();
     assert!(mid.requests > 0 && mid.requests < run.requests);
     assert_eq!(mid.s, mid.requests);
-    assert_eq!(run.shared.s_at.load(Relaxed), mid.s);
+    assert_eq!(run.shared.s_at.load(Relaxed), run.requests);
     assert_eq!(run.server.rounds() / R_WORDS, run.requests);
     run.server.finish().unwrap();
     assert!(!run.file.exists());
