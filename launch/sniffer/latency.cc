@@ -252,7 +252,11 @@ struct Clock {
 // Whether the server's queue got the frame too, ACKs, SYNs and other non-payload traffic included.
 bool queued(const Frame& f, uint32_t round_kind) {
     bool arp = (f.flags & OTHER) && f.port == 0x0806 && f.client == 0xff;
-    return !(f.flags & SENT) && (!(f.flags & NEITHER) || (round_kind == 1 && arp));
+    // A burst's port also takes broadcast and IPv6 multicast. This is approximate: the sniffer keeps only the
+    // first byte of the destination MAC, so any ff:* counts as broadcast and any IPv6 to 33:* as multicast.
+    bool group = (f.flags & OTHER) && (f.client == 0xff || (f.client == 0x33 && f.port == 0x86dd));
+    return !(f.flags & SENT)
+        && (!(f.flags & NEITHER) || (round_kind == 1 && arp) || (round_kind == 2 && group));
 }
 
 struct Captured { uint64_t eligible = 0, far = 0; }; // Far: half a TSC wrap or more from its drive
