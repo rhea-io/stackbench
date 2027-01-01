@@ -8,14 +8,14 @@ let
   # The stdenv by override: an attribute of overrideAttrs would only be an environment variable.
   makeJemalloc = { stdenv, build_type }: (pkgs.jemalloc.override { inherit stdenv; }).overrideAttrs (old: {
     preConfigure = (old.preConfigure or "") + ''
-      export CFLAGS="${libs.buildType.cflags build_type} -fno-omit-frame-pointer -fno-optimize-sibling-calls${pkgs.lib.optionalString (!stdenv.cc.isClang) " -fno-shrink-wrap"}"
+      export CFLAGS="${libs.buildType.cflags build_type}"
     '';
     dontStrip = (jemallocRecordOf build_type).debug;
     doCheck = false;
   });
   jemallocRecordOf = build_type: libs.buildType.follows {
     inherit build_type;
-    source = "CFLAGS ${libs.buildType.cflags build_type} with frame pointers (benchmarks/masstree jemalloc)";
+    source = "CFLAGS ${libs.buildType.cflags build_type} (benchmarks/masstree jemalloc)";
   };
 
   makeMasstree =
