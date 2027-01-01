@@ -899,7 +899,7 @@ int main(int argc, char** argv) {
     const auto lost = without(t.ranges, stops.kept); // Every phase is already without the stops.
     if (pdus) {
         Report report(clocks, 1e6 / h.khz, cause.empty(), gapped, recorded, false, false, stops.kept, lost, 0);
-        return spdk::split(pdus, m, peers, calls, slots, report, cause, begin, end, t.end);
+        return spdk::split(pdus, m, peers, calls, first, slots, report, cause, begin, end, t.end);
     }
     // One order at a time, as each keeps a sample of every phase per request. h2o has only one.
     for (bool gets_first : {false, true}) {
