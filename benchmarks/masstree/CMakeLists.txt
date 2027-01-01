@@ -14,6 +14,7 @@ set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 option(PROFILING "compile binary for profiling" OFF)
 option(TRACEPOINT "compile lttng tracepoint" OFF)
 set(LATENCY_RECORD "" CACHE PATH "deps/latency-record for mtd on Linux")
+option(NTCP_EXTRA_MARKS "SB_EXTRA_MARKS marks per request in ntcp's recording" OFF)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -103,6 +104,10 @@ if (LATENCY_RECORD)
     target_compile_definitions(mtd PRIVATE MASSTREE_LATENCY_RECORD MASSTREE_RECORD_LINUX)
     target_include_directories(mtd PRIVATE ${LATENCY_RECORD})
     target_link_options(mtd PRIVATE -Wl,--wrap=mux_listen,--wrap=mux_recv,--wrap=mux_epoll_wait)
+endif()
+
+if (NTCP_EXTRA_MARKS)
+    target_compile_definitions(mtd PRIVATE MASSTREE_NTCP_EXTRA_MARKS)
 endif()
 
 if (NOT SANITIZER STREQUAL "")

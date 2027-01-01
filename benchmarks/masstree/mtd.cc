@@ -1632,7 +1632,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
 
     mux_setsockopt(listen_fd, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable));
 
-    tcpfds sloop(listen_fd);
+    tcpfds sloop(listen_fd); RECORD_EXTRA_MARKS
     int listen_error = mux_worker_listen_epoll(worker, listen_fd, sloop.epollfd);
     if (listen_error) {
         mux_worker_guard guard;
@@ -1832,13 +1832,13 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                     continue;
                 }
 
-                RECORD_REQUEST(c); ti->rcu_start();
+                RECORD_REQUEST(c); RECORD_EXTRA(2) ti->rcu_start();
 
 #if defined (TRACEPOINT_ENABLED)
                 start = __rdtsc();
 #endif
                 ret = onego(q, request, c->recent_string(xposition), *ti);
-                transactions++;
+                transactions++; RECORD_EXTRA(4)
 #if defined (TRACEPOINT_ENABLED)
                 end = __rdtsc();
                 if (lttng_ust_tracepoint_enabled(masstree, operation)) {
@@ -1851,7 +1851,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                     ti->rcu_stop();
                 }
 
-                msgpack::unparse(*c->kvout, request); RECORD_REPLY(c)
+                msgpack::unparse(*c->kvout, request); RECORD_REPLY(c) RECORD_EXTRA(2)
                 request.clear();
 #if defined(SOCKET_MUX_USE_COMPLETION)
 #line 1852
@@ -1878,7 +1878,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                         ready.push_back(c);
                     }
 #endif
-                    response++;
+                    response++; RECORD_EXTRA(4)
                     continue;
                 }
                 // char buffer[128];

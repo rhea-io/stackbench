@@ -5,6 +5,48 @@
 // on existing lines in mtd.cc so always_assert's __LINE__ stays the same.
 #pragma once
 
+// makeMasstree { backend = "ntcp"; latency_record = true; }: SB_EXTRA_MARKS marks per request (0, 2, 4 or 8) in ntcp's
+// recording, to measure what a mark costs. tcp_threadfunc has four sites that every request passes once, with work
+// between them: 2 marks one at every other site, 4 one at each, 8 two at each. One layout of the code serves every
+// count.
+#if defined(MASSTREE_NTCP_EXTRA_MARKS)
+#include <ntcp_mux.h>
+#include <stdint.h>
+#include <x86intrin.h>
+
+struct extra_marks {
+    uint64_t** cursor = nullptr; // ntcp's: its own marks advance it too. Before count, which sets it.
+    const int count = ntcp_mux_extra_marks(&cursor);
+
+    extra_marks() {
+        always_assert(count == 0 || count == 2 || count == 4 || count == 8);
+    }
+
+    // As ntcp's own mark (stacks/ntcp/src/poll.rs): the clock, one 8-byte store, the cursor's advance. Volatile: each
+    // mark does all three itself.
+    __attribute__((always_inline)) void mark() const {
+        uint64_t* volatile* at = cursor;
+        uint64_t* word = *at;
+        *static_cast<volatile uint64_t*>(word) = uint32_t(__rdtsc()) | uint64_t(3) << 32;
+        *at = word + 1;
+    }
+
+    // A site of every count from `least` on.
+    __attribute__((always_inline)) void site(int least) const {
+        if (count >= least) {
+            mark();
+            if (count == 8)
+                mark();
+        }
+    }
+};
+#define RECORD_EXTRA_MARKS extra_marks extra;
+#define RECORD_EXTRA(least) extra.site(least);
+#else
+#define RECORD_EXTRA_MARKS
+#define RECORD_EXTRA(least)
+#endif
+
 #if !defined(MASSTREE_LATENCY_RECORD)
 #define RECORD_FIELD
 #define RECORD_OPENED(connection, peer)

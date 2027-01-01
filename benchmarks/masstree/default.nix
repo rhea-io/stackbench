@@ -39,7 +39,8 @@ let
       # alone: mtd compiles as in the plain build.
       poll_record = latency_record
         && builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" "mtcp" "tas" "vpp" "linux" "gvisor" "caladan" ];
-      recordArgs = pkgs.lib.optionalString linux_record " -DLATENCY_RECORD=${../../deps/latency-record}";
+      recordArgs = pkgs.lib.optionalString linux_record " -DLATENCY_RECORD=${../../deps/latency-record}"
+        + pkgs.lib.optionalString (latency_record && backend == "ntcp") " -DNTCP_EXTRA_MARKS=ON";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       record = libs.buildType.follows {
         checked = !profiling;
@@ -64,7 +65,7 @@ let
       } // pkgs.lib.optionalAttrs (backend == "ntcp") {
         # mtd serves on DPDK alone: no Network on ntcp's loopback link.
         inherit ntcp_rx_poll_window;
-        # ntcp records in its socket layer alone: mtd compiles as in the plain build.
+        # ntcp records in its socket layer; mtd adds only SB_EXTRA_MARKS' marks (record.hh).
         ntcp_poll_record = latency_record;
         ntcp_loopback = false;
       });
