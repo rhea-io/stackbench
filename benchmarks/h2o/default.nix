@@ -12,7 +12,8 @@ let
     , backend ? "linux"
     , compiler ? libs.compiler
     , local_dev ? false
-      # The stack and its adapter with the recorder (frameworks/record).
+      # The stack and its adapter with the recorder (frameworks/record), on Linux, gVisor and Caladan the adapter alone.
+      # ntcp has its own. h2o compiles as in the plain build.
     , latency_record ? false
     }:
     let
@@ -21,7 +22,8 @@ let
       };
       socketMuxPkg = socket-mux.makeSocketMux {
         inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
-        poll_record = latency_record;
+        poll_record = latency_record && backend != "ntcp";
+        ntcp_poll_record = latency_record && backend == "ntcp";
         # H2O links jemalloc; keep Seastar's allocator private to Seastar
         # and its adapter (as Knot, HAProxy, ClickHouse and Manticore do).
         seastarPrivateAllocator = backend == "seastar"
