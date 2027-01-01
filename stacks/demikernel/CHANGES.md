@@ -184,9 +184,10 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 ### A3 · Hand over only what the send buffer has room for
 - **Our mistake** — From their first commits on 11 November 2026, [socket-mux](https://github.com/rhea-io/stackbench/commit/aff2d6523) and [libevent-mux](https://github.com/rhea-io/stackbench/commit/d62bb1386) required an ACK before the next send on the same connection. Demikernel allows several pushes at once. The [127 extra slots](https://github.com/rhea-io/stackbench/commit/95f18be1e) we added in December served only the later segments of a single send.
 - **Effect** — Masstree's `kvflush` retries `EAGAIN` in place. Waiting for an ACK on one socket could therefore stop the server from reading the others.
-- **Change** — On `demikernel` and `demikernel-fixed`, both adapters now allow multiple outstanding pushes across successive sends up to the configured byte limit per connection. They hold each buffer until its own push completes.
+- **Byte limit** — On `demikernel` and `demikernel-fixed`, both adapters allow successive sends up to the configured byte limit per connection. Each push releases its buffer and returns its byte credit on completion.
+- **Segment limit** — Both adapters leave 64 of the 1,024 TX ring slots for ACKs. They allow one push per socket for up to 256 active benchmark connections, plus 704 shared extra pushes, for at most 960 outstanding across sockets. A completion that frees a shared slot can make other sockets writable.
 - **Send room checks (I5)** — [18c43ae](https://github.com/rhea-io/stackbench/commit/18c43ae38) (socket-mux), [9e4b187](https://github.com/rhea-io/stackbench/commit/9e4b1879c) (libevent-mux)
-- **Adapter fix** — [0f2b3c493](https://github.com/rhea-io/stackbench/commit/0f2b3c4937ddc623a36bc82f598d5bd30ac16493)
+- **Adapter fix** — [0f2b3c493](https://github.com/rhea-io/stackbench/commit/0f2b3c4937ddc623a36bc82f598d5bd30ac16493), [8f527ab3e](https://github.com/rhea-io/stackbench/commit/8f527ab3e4020727393c0bdfa7454d583a9df57d) (shared transmit limit)
 
 ## Integration
 
@@ -256,7 +257,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 
 Both versions have them.
 
-- **Shared packet buffers.** The send limit applies per connection (A3). Together, connections can still exhaust Demikernel's default pool of 8,191 packet buffers, for example with 64 KiB outstanding on each of 256 connections. A segment waiting to be sent or acknowledged takes 2 buffers, and 3 while the card still holds it. With a simulated card the process ended at the 3,583rd waiting segment, or at the 2,389th if the card had finished none.
+- **Shared packet buffers.** A segment waiting to be sent or acknowledged takes 2 buffers, and 3 while the card still holds it. In the earlier simulation the process ended at the 3,583rd waiting segment, or at the 2,389th if the card had finished none. A3 now caps outstanding pushes at 960, but unread requests can still exhaust Demikernel's default pool of 8,191 buffers.
 - **No abortive close.** Our adapter refuses the option for it (`SO_LINGER`).
 
 ## Known faults of the original
@@ -289,7 +290,7 @@ Both versions have these faults. Our applications can encounter the following fi
 
 - **Overload uses up the packet buffers:** the process ends with "failed to clone mbuf", or it hangs for good, because an ACK that is due can't be sent without a free buffer and Demikernel tries again without end (`Receiver::acknowledger`). The buffers hold requests that have arrived in order and that the application hasn't read yet. A client meets this if it keeps sending faster than the server answers. We have seen it only in a simulation with server and client on one shared CPU, so we can't say at which load it begins on a real card. Stopping the server for a second there took up to 2,900 of the 8,191 buffers, and all requests were still answered.
 - **While the window stays closed, probes follow each other every round trip** if the client takes their bytes although it offers no room. RFC 9293, 3.8.6.1, wants the time between them to double (SHLD-30). SPDK's client closes its window, so it can meet this; it costs small packets, no data.
-- **Full send queue.** If the card refuses a frame, Demikernel neither sends it nor frees its buffer. All connections share the 1,024 slots in this queue and can fill it even within their individual byte limits (A3).
+- **Full send queue.** Even with room left for ACKs (A3), the card can accept fewer frames than offered. Demikernel ignores the short return, losing the unsent frames and leaking their buffers.
 
 None of our applications meets the others:
 
