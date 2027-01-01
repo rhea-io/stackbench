@@ -1,12 +1,17 @@
 /* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
-/* The format of stacks/ntcp/src/poll.rs, read by launch/sniffer/latency.cc. */
+/* The format of stacks/ntcp/src/poll.rs, read by launch/sniffer/latency.cc. With round_kind 3 the rounds are a stream
+ * of their own (sb_rounds.h): after the peers come the full TSCs of the first round and of the first read or write,
+ * then all rounds, then all reads and writes. These rounds have 44 bits of the TSC, in place of a kind and a slot, and
+ * can be from before the header's start or after its stop. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "sb_marks.h"
+#include "sb_rounds.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
 #include <stddef.h>
@@ -17,7 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { PAGE = 4096, SLOTS = 1024, READ_RETURN = 1, BURST_START = 2 };
+enum { PAGE = 4096, SLOTS = 1024, READ_RETURN = 1, BURST_START = 2, OWN_STREAM = 3 };
 #define BYTES ((size_t)3 << 29) /* 1.5 GiB */
 
 /* _exit: exit handlers could wait for stack threads that still run. */
@@ -45,7 +50,9 @@ uint64_t *sb_marks_cursor;
 
 static uint64_t *words;
 static char path[PATH_MAX];
+static char shm[NAME_MAX + 2]; /* with its leading slash, or empty if this thread polls the network itself */
 static struct clocks started;
+static uint64_t accepted; /* TSC of the last accept before any event */
 static struct endpoint server, peers[SLOTS]; /* peers in accept order */
 static uint16_t slot_of[SLOTS];              /* by the fd's low bits, one-based, 0 if never accepted */
 static unsigned slots;
@@ -74,6 +81,11 @@ void sb_marks_start(void)
      * adapter renames this object's free to Seastar's, but not strdup. */
     if (strlen(value) >= sizeof path) FAIL("SB_MARKS is longer than %zu bytes", sizeof path - 1);
     strcpy(path, value);
+    const char *name = getenv("SB_SHM");
+    if (name) {
+        if (!*name || strlen(name) >= sizeof shm) FAIL("SB_SHM is empty or longer than %zu bytes", sizeof shm - 1);
+        strcpy(shm, name);
+    }
     /* Prefault exactly the event pages. The last page stays inaccessible. */
     void *map = mmap(NULL, BYTES + PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (map == MAP_FAILED || mprotect(map, BYTES, PROT_READ | PROT_WRITE)
@@ -93,6 +105,29 @@ void sb_marks_accept(int fd, const struct sockaddr_in *peer)
     if (*slot) FAIL("fd %d reuses or aliases the fd of slot %u", fd, *slot - 1u);
     peers[slots++] = p;
     *slot = slots;
+    if (sb_marks_cursor == words) accepted = __builtin_ia32_rdtsc();
+}
+
+/* Take the rounds published so far. The polling thread can still run or be gone. */
+static const struct sb_rounds *take_rounds(uint64_t *rounds, uint64_t *frames, uint64_t *first)
+{
+    /* Not opened at the start, as the polling thread may create it later than that. */
+    int fd = shm_open(shm, O_RDONLY, 0);
+    if (fd < 0) FAIL("shm_open, SB_SHM=%s: %s", shm, strerror(errno));
+    const struct sb_rounds *shared = mmap(NULL, SB_ROUNDS_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+    if (shared == MAP_FAILED || close(fd) || shm_unlink(shm)) FAIL("SB_SHM=%s: %s", shm, strerror(errno));
+
+    const uint64_t wrap = (uint64_t)1 << SB_ROUNDS_TSC_BITS;
+    uint64_t n = __atomic_load_n(&shared->count, __ATOMIC_ACQUIRE), tsc = shared->start;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t word = shared->words[i], step = (word - tsc) & (wrap - 1);
+        if (step >= wrap / 2) FAIL("round %lu is %lu TSC ticks earlier than the one before", i, wrap - step);
+        tsc += step;
+        if (!i) *first = tsc;
+        *frames += word >> SB_ROUNDS_TSC_BITS;
+    }
+    *rounds = n;
+    return shared;
 }
 
 void sb_marks_finish(void)
@@ -114,27 +149,41 @@ void sb_marks_finish(void)
         words[i] = (word & ~((uint64_t)(SLOTS - 1) << 34)) | (uint64_t)(slot - 1) << 34;
     }
 
+    const struct sb_rounds *network = NULL;
+    uint64_t first[2] = {0};
+    size_t total = n;
+    if (*shm) {
+        if (events[0]) FAIL("%lu rounds from the application's thread, despite SB_SHM", events[0]);
+        network = take_rounds(&events[0], &totals[0], &first[0]);
+        /* The first event is a read soon after an accept: the client sends its handshake once it is connected. */
+        first[1] = accepted + (uint32_t)(words[0] - accepted);
+        total += events[0];
+    }
+
     int64_t ticks = stopped.tsc - started.tsc, ns = stopped.ns - started.ns;
     if (ticks <= 0 || ns <= 0) FAIL("clocks went back: %ld TSC ticks in %ld ns", ticks, ns);
     struct header header = {
-        .magic = "SBMARKS", .version = 3, .round_kind = BURST_START,
+        .magic = "SBMARKS", .version = 3, .round_kind = network ? OWN_STREAM : BURST_START,
         .hz = (unsigned __int128)ticks * 1000000000 / ns,
         .setup = started.tsc, .start = started, .stop = stopped,
-        .rounds = events[0], .words = n, .slots = slots, .first_fd = 0, .server = server,
+        .rounds = events[0], .words = total, .slots = slots, .first_fd = 0, .server = server,
     };
     int valid = events[0] && events[1] && events[2];
     fprintf(stderr, "sb_marks: valid=%s server=%s:%u slots=%u words=%zu rounds=%lu frames=%lu reads=%lu "
             "read_bytes=%lu writes=%lu write_bytes=%lu tsc_hz=%ld start_tsc=%ld SB_MARKS=%s read_clock=return\n",
-            valid ? "true" : "false", inet_ntoa((struct in_addr){server.ip}), ntohs(server.port), slots, n,
+            valid ? "true" : "false", inet_ntoa((struct in_addr){server.ip}), ntohs(server.port), slots, total,
             events[0], totals[0], events[1], totals[1], events[2], totals[2], header.hz, started.tsc, path);
     if (!valid) FAIL("recording without rounds, reads or writes");
 
     FILE *out = fopen(path, "we");
     if (!out || fwrite(&header, sizeof header, 1, out) != 1 || fwrite(peers, sizeof *peers, slots, out) != slots
+        || (network && (fwrite(first, sizeof first, 1, out) != 1
+                        || fwrite(network->words, sizeof *network->words, events[0], out) != events[0]))
         || fwrite(words, sizeof *words, n, out) != n || fclose(out))
         FAIL("%s: %s", path, strerror(errno));
 
     /* The process can outlive the stack's worker. */
-    if (munmap(words, BYTES + PAGE)) FAIL("munmap: %s", strerror(errno));
+    if (munmap(words, BYTES + PAGE) || (network && munmap((void *)network, SB_ROUNDS_BYTES)))
+        FAIL("munmap: %s", strerror(errno));
     words = NULL;
 }

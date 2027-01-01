@@ -1,5 +1,6 @@
 /* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
-/* One SBMARKS v3 stream, written by the single thread that owns the stack and its connections. */
+/* One SBMARKS v3 stream, written by the single thread that owns the stack and its connections. If another thread or
+ * process polls the network, that one has a stream of its own (sb_rounds.h), and finish writes both to one file. */
 #ifndef SB_MARKS_H
 #define SB_MARKS_H
 
@@ -15,7 +16,8 @@ struct sockaddr_in;
 
 /* Without SB_MARKS in the environment start and finish are no-ops. Otherwise it is the full path of the recording, or
  * /dev/null to record and discard, and SB_ADDRESS and SB_PORT are the server's IPv4 address and TCP port. They come
- * from the launcher, as a wildcard listener's sockets may not know their address. Any error ends the process.
+ * from the launcher, as a wildcard listener's sockets may not know their address. SB_SHM, if set, is the name of the
+ * shared memory with the network's stream, which finish removes. Any error ends the process.
  * Start once, before the stack polls, and finish after it stops. */
 void sb_marks_start(void);
 void sb_marks_finish(void);
