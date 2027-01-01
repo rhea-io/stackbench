@@ -115,7 +115,7 @@ let
       passthru.stackbenchBuild = libs.buildType.fixed {
         opt = "-O3";
         debug = profiling || libs.buildType.debug build_type;
-        source = "TAS CMakeLists.txt fixes -O3 -fno-omit-frame-pointer -DNDEBUG (authors' Makefile flags with assertions off); debug info follows CMAKE_BUILD_TYPE=${build_type}";
+        source = "TAS CMakeLists.txt fixes -O3 -DNDEBUG, debug info follows CMAKE_BUILD_TYPE=${build_type}";
       };
     });
 in

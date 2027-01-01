@@ -25,17 +25,13 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/TASConfig.cmake"
 find_package(Threads REQUIRED)
 find_package(hugetlbfs REQUIRED)
 
-# Match authors' Makefile defaults (-std=gnu99 -O3 -g -Wall -fno-omit-frame-pointer;
-# -march=native is supplied by the compiler wrapper; -Werror is omitted because
-# unmodified upstream code emits newer GCC/glibc/DPDK warnings).
-# Compile with -O3 -fno-omit-frame-pointer in every build and keep assertions
-# off (-DNDEBUG) as in a normal release build; all upstream assert() calls were
-# audited and hold no side-effecting work.
+# The wrapper supplies -march. Omit upstream's -Werror for newer GCC/glibc/DPDK
+# warnings and request frame pointers only for profiling and sanitizers.
+# Upstream assert() calls were audited for side effects and can be disabled.
 set(TAS_COMMON_CFLAGS
     -std=gnu99
     -Wall
     -O3
-    -fno-omit-frame-pointer
     -DNDEBUG
 )
 if (NOT CMAKE_BUILD_TYPE)
