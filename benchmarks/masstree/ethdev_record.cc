@@ -1,60 +1,29 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2025-2026 Minhu Wang
 #include "ethdev_record.h"
-#include <err.h>
-#include <errno.h>
-#include <netinet/in.h>
-#include <rte_cycles.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
 
-extern "C" {
-uint64_t *sb_next, *sb_limit;
-uint64_t sb_empty_rx, sb_empty_tx, sb_rx_acks, sb_tx_acks, sb_unlogged_rx;
-void sb_eth_clock(uint64_t*, uint64_t*);
-int __real_mux_accept(int, sockaddr*, socklen_t*);
-int __real_mux_close(int);
-ssize_t __real_mux_recv(int, void*, size_t, int);
-ssize_t __real_mux_send(int, const void*, size_t, int);
-}
-
-static_assert(sizeof(sb_frame) == 16);
-static_assert(sizeof(sb_header) == 128);
 static constexpr size_t bytes = 6ULL << 30;
 static constexpr uint64_t second = 1000000000;
 static uint64_t* events;
-static sb_header header;
-static const char* path;
+uint64_t sb_check_at = 100000;
+bool sb_rx_metadata;
+volatile uint64_t *sb_cursor, *sb_limit;
 
-struct Stream {
-    uint64_t sent, reply_end;
-    uint64_t* pending;
-};
-static Stream streams[UINT16_MAX + 1];
+static uint64_t start_ns, switch_ns, stop_ns;
+static size_t first_words, second_words;
 
-static inline uint64_t checked_fd(int fd) {
-    if (unsigned(fd) > UINT16_MAX)
-        errx(1, "ethdev: fd %d exceeds stream table", fd);
-    return fd;
-}
-
-extern "C" int sb_record_start() {
-    path = getenv("SB_ETHDEV_FILE");
-    if (!path || *path != '/') {
-        warnx("ethdev: SB_ETHDEV_FILE must be an absolute path");
-        return 1;
-    }
+int sb_record_start() {
     void* memory = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (memory == MAP_FAILED) {
-        warn("ethdev: mmap");
+        warn("ethdev floor: mmap");
         return 1;
     }
     memset(memory, 0, bytes); // First touch on the owner before listening.
-    header.magic = SB_MAGIC;
-    events = sb_next = static_cast<uint64_t*>(memory);
+    events = static_cast<uint64_t*>(memory);
     sb_limit = events + bytes / sizeof(*events);
     return 0;
 }
@@ -62,176 +31,55 @@ extern "C" int sb_record_start() {
 static uint64_t now_ns(clockid_t clock) {
     timespec ts;
     if (clock_gettime(clock, &ts))
-        err(1, "ethdev: clock_gettime");
+        err(1, "ethdev floor: clock_gettime");
     return ts.tv_sec * second + ts.tv_nsec;
 }
 
-extern "C" void sb_record_window(uint64_t served) {
-    static uint64_t check = 100000, deadline;
-    if (!sb_next || served < check)
-        return;
-    check = served + 256;
+void sb_record_window(uint64_t served) {
+    static uint64_t deadline;
+    sb_check_at = served + 256;
     uint64_t now = now_ns(CLOCK_MONOTONIC);
     if (!deadline) {
-        header.hz = rte_get_tsc_hz();
-        if (!header.hz)
-            errx(1, "ethdev: missing TSC frequency");
         deadline = now + 10 * second;
+        sb_record_prepare_rx();
     } else if (now >= deadline) {
-        if (!header.start_ns) {
-            header.first = sb_next - events;
-            sb_empty_rx = sb_empty_tx = sb_rx_acks = sb_tx_acks = sb_unlogged_rx = 0;
-            header.start_ns = now_ns(CLOCK_REALTIME);
-            sb_eth_clock(&header.tsc0, &header.card0);
-            deadline = now + 28 * second;
+        if (!start_ns) {
+            start_ns = now;
+            sb_cursor = events;
+            deadline = now + 14 * second;
+        } else if (!switch_ns) {
+            switch_ns = now;
+            first_words = sb_cursor - events;
+            sb_rx_metadata = true;
+            deadline = start_ns + 28 * second;
         } else {
-            header.last = header.count = sb_next - events;
-            sb_next = sb_limit = nullptr;
-            header.empty_rx = sb_empty_rx;
-            header.empty_tx = sb_empty_tx;
-            header.rx_acks = sb_rx_acks;
-            header.tx_acks = sb_tx_acks;
-            header.unlogged_rx = sb_unlogged_rx;
-            header.stop_ns = now_ns(CLOCK_REALTIME);
-            sb_eth_clock(&header.tsc1, &header.card1);
+            stop_ns = now;
+            second_words = sb_cursor - events - first_words;
+            sb_cursor = nullptr;
+            sb_rx_metadata = false;
+            sb_check_at = UINT64_MAX;
         }
     }
 }
 
-extern "C" int sb_record_finish() {
-    sb_next = sb_limit = nullptr;
-    int status = 1;
-    if (!header.stop_ns)
-        warnx("ethdev: stopped before the recording window ended");
-    else if (FILE* file = fopen(path, "wb")) {
-        if (fwrite(&header, sizeof(header), 1, file) != 1
-            || fwrite(events, sizeof(*events), header.count, file) != header.count || ferror(file))
-            warn("ethdev: write %s", path);
-        else
-            status = 0;
-        if (fclose(file)) {
-            warn("ethdev: close %s", path);
-            status = 1;
-        }
-    } else
-        warn("ethdev: open %s", path);
+int sb_record_finish() {
+    int status = 0;
+    if (!stop_ns) {
+        warnx("ethdev floor: stopped before both recording windows ended");
+        status = 1;
+    } else {
+        uint64_t before = now_ns(CLOCK_MONOTONIC);
+        uint64_t realtime = now_ns(CLOCK_REALTIME);
+        uint64_t after = now_ns(CLOCK_MONOTONIC);
+        fprintf(stderr, "ETHDEV_FLOOR_WINDOWS start_monotonic_ns=%lu switch_monotonic_ns=%lu stop_monotonic_ns=%lu"
+                " finish_monotonic_before_ns=%lu finish_realtime_ns=%lu finish_monotonic_after_ns=%lu"
+                " phase1_bytes=%zu phase2_bytes=%zu\n",
+                start_ns, switch_ns, stop_ns, before, realtime, after,
+                first_words * sizeof(*events), second_words * sizeof(*events));
+    }
     if (events && munmap(events, bytes)) {
-        warn("ethdev: munmap");
+        warn("ethdev floor: munmap");
         status = 1;
     }
     return status;
-}
-
-static inline uint64_t* reserve() {
-    if (sb_next == sb_limit)
-        errx(1, "ethdev: event buffer full");
-    return sb_next++;
-}
-
-static enum { idle, application, ended, quiet } batch;
-
-extern "C" void sb_record_pass(uint64_t* first, uint64_t tsc) {
-    *first |= SB_FIRST;
-    *reserve() = SB_PASS | (tsc << 8);
-    // A nested pass returns to the same outer application batch.
-    batch = application;
-}
-
-extern "C" void sb_record_wait_begin() {
-    if (sb_next && batch == application) {
-        *reserve() = SB_END | (rte_rdtsc() << 8);
-        batch = ended;
-    }
-}
-
-extern "C" void sb_record_wait_end(int ready) {
-    if (!sb_next || batch == application) // PASS already opened the batch.
-        return;
-    if (ready) {
-        *reserve() = SB_RESUME | (rte_rdtsc() << 8);
-        batch = application;
-    } else if (batch != quiet) {
-        if (batch == ended) // The first empty wait began at this exact tick.
-            sb_next[-1] = (sb_next[-1] & ~UINT64_C(0xff)) | SB_QUIET;
-        else
-            *reserve() = SB_QUIET | (rte_rdtsc() << 8);
-        batch = quiet;
-    }
-}
-
-extern "C" int __wrap_mux_accept(int listener, sockaddr* addr, socklen_t* len) {
-    int fd = __real_mux_accept(listener, addr, len);
-    if (sb_next && fd >= 0) {
-        if (!addr || !len || *len < sizeof(sockaddr_in) || addr->sa_family != AF_INET)
-            errx(1, "ethdev: missing IPv4 peer for fd %d", fd);
-        const auto* peer = reinterpret_cast<const sockaddr_in*>(addr);
-        streams[checked_fd(fd)] = {};
-        *reserve() = SB_OPEN | (uint64_t(fd) << 8) | (uint64_t(ntohs(peer->sin_port)) << 24);
-        *reserve() = ntohl(peer->sin_addr.s_addr);
-    }
-    return fd;
-}
-
-extern "C" int __wrap_mux_close(int fd) {
-    int rc = __real_mux_close(fd);
-    if (sb_next && !rc)
-        *reserve() = SB_CLOSE | (checked_fd(fd) << 8);
-    return rc;
-}
-
-static inline uint64_t io_word(uint8_t kind, int fd, uint64_t n) {
-    return kind | (checked_fd(fd) << 8) | (n << 24);
-}
-
-extern "C" ssize_t __wrap_mux_recv(int fd, void* buf, size_t size, int flags) {
-    ssize_t n = __real_mux_recv(fd, buf, size, flags);
-    if (sb_next && n > 0 && !(flags & MSG_PEEK))
-        *reserve() = io_word(SB_READ, fd, n);
-    return n;
-}
-
-extern "C" ssize_t __wrap_mux_send(int fd, const void* buf, size_t size, int flags) {
-    if (!sb_next)
-        return __real_mux_send(fd, buf, size, flags);
-    uint64_t* write = reserve(); // TX and entire passes can nest inside send.
-    ssize_t n = __real_mux_send(fd, buf, size, flags);
-    if (n > 0) {
-        *write = io_word(SB_WRITE, fd, n);
-        streams[fd].sent += n;
-    } else {
-        if (sb_next == write + 1)
-            sb_next = write;
-        else
-            *write = SB_SKIP;
-        if (errno != EAGAIN && errno != EWOULDBLOCK)
-            streams[checked_fd(fd)].pending = nullptr; // A growth flush discarded reply bytes.
-    }
-    return n;
-}
-
-static inline uint64_t delta(int fd, uint64_t end, uint64_t previous) {
-    if (end <= previous || end - previous > UINT16_MAX)
-        errx(1, "ethdev: unrepresentable stream delta on fd %d (%lu to %lu)", fd, previous, end);
-    return end - previous;
-}
-
-extern "C" void sb_record_request(int fd, uint64_t end) {
-    if (!sb_next)
-        return;
-    Stream& s = streams[checked_fd(fd)];
-    uint64_t* word = reserve();
-    *word = SB_REQUEST | (uint64_t(fd) << 8) | (uint64_t(uint16_t(end)) << 24);
-    s.pending = word;
-}
-
-extern "C" void sb_record_reply(int fd, uint64_t buffered) {
-    if (!sb_next)
-        return;
-    Stream& s = streams[checked_fd(fd)];
-    if (s.pending) {
-        uint64_t end = s.sent + buffered; // Includes any flush during serialization.
-        *s.pending |= delta(fd, end, s.reply_end) << 40;
-        s.reply_end = end;
-        s.pending = nullptr;
-    }
 }

@@ -17,9 +17,9 @@
 #define RECORD_FIELD
 #define RECORD_OPENED(connection)
 #define RECORD_CLOSED(connection)
-#define RECORD_WINDOW(connections, requests) sb_record_window(requests)
+#define RECORD_WINDOW(connections, requests) if ((requests) >= sb_check_at) sb_record_window(requests)
 #define RECORD_HANDSHAKE(connection)
-#define RECORD_REQUEST(connection) sb_record_request((connection)->fd, (connection)->xposition())
+#define RECORD_REQUEST(connection) if (sb_cursor) sb_record_request((connection)->fd, (connection)->xposition())
 #define RECORD_NOTHING(connection, before)
 #define RECORD_BEFORE_FLUSH(connection)
 #define RECORD_FINISH(status) ((status) | sb_record_finish())
@@ -172,7 +172,7 @@ __attribute__((always_inline)) static inline void record_window(const M& connect
 #endif
 
 #if defined(STACKBENCH_ETHDEV_RECORD)
-#define RECORD_REPLY(connection) sb_record_reply((connection)->fd, (connection)->kvout->n);
+#define RECORD_REPLY(connection) if (sb_cursor && (connection)->is_handshake_done()) sb_record_reply();
 #elif defined(MASSTREE_RECORD_LINUX)
 #define RECORD_REPLY(connection) if ((connection)->kvout->reply_ends) (connection)->kvout->record_reply();
 #else
