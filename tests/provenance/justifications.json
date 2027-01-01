@@ -1599,11 +1599,11 @@
     "native",
     "render"
    ],
-   "text": "SPDK gets 32 MiB each way on demikernel-fixed, as on every stack that can hold them (owner's decision 2026-12-27). An empty pool ends the server, and the authors' pool has one size for any number of connections. 4 open requests of 128 KiB are 360 segments at MTU 1500, so each connection adds 512 buffers. The original and the small applications keep the authors' 8,191.",
+   "text": "SPDK gets 32 MiB each way on demikernel-fixed, as on every stack that can hold them (owner's decision 2026-12-27). An empty pool ends the server, and the authors' pool has one size for any number of connections. Each 32 MiB receive window adds 23,141 buffers, one per full or partial 1,450-byte segment. Each of the 960 pushes allowed across all connections can hold three buffers while the card still holds the segment. The original and the small applications keep the authors' 8,191.",
    "cites": [
     {
      "file": "launch/stacks/native.py",
-     "regex": "^        pool = dict\\(body_pool_size=CATNIP_BUFFERS \\+ CATNIP_CONNECTION_BUFFERS \\* connections\\)$"
+     "regex": "^        pool = dict\\(body_pool_size=CATNIP_BUFFERS \\+ 3 \\* CATNIP_PUSHES \\+ per_connection \\* connections\\)$"
     },
     {
      "file": "stacks/demikernel/src/catnip/runtime/mod.rs",

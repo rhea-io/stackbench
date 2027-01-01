@@ -271,7 +271,7 @@ inetstack_config:
                                     "receive_window_size|window_scale|send_buffer_size|body_pool_size")
 
     def test_the_fixed_version_gives_spdk_its_32_mib(self):
-        for connections, pool in (16, 16383), (64, 40959):
+        for connections, pool in (16, 381327), (64, 1492095):
             with self.subTest(connections=connections), mock.patch.object(self, "cell", SPDK | dict(fixed=True)):
                 self.launch("demikernel", **SPDK_LOAD | dict(connections=connections))
                 self.assertEqual((self.dir / "catnip.yaml").read_text(), self.CONFIG + "  receive_window_size: 32768\n"

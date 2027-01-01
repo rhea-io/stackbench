@@ -204,9 +204,9 @@
    "category": "S",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "^CATNIP_BUFFERS, CATNIP_CONNECTION_BUFFERS = (8191, 512)$",
+    "regex": "^CATNIP_BUFFERS, CATNIP_MSS, CATNIP_PUSHES = (8191, 1450, 960)$",
     "map": {
-     "8191, 512": "8191 and 512 for each connection"
+     "8191, 1450, 960": "8191 plus 3 for each of 960 pushes and 23141 per connection (32 MiB at MSS 1450)"
     }
    },
    "stock": {
