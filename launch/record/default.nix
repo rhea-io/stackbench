@@ -37,7 +37,7 @@ let
   '';
   fill = toString workloads.masstree.client.keys;
   defaultDelayMs = workloads.masstree.run.warmup_s * 1000;
-  scripts = { linux = "linux.py"; ntcp = "record.py"; };
+  scripts = { linux = "linux.py"; ntcp = "record.py"; fstack = "ethdev.py"; iip = "ethdev.py"; };
   benchmarks.masstree = lib.mapAttrs (backend: _: masstree.makeMasstree { inherit backend; latency_record = true; }) scripts;
   layout = layoutFor benchmarks;
   native = import ../. { inherit pkgs evalsync workloads benchmarks layout; };
@@ -56,12 +56,17 @@ let
             inherit (cell) workload;
             recorder = backend;
           };
-          launchScript = ''
-            #!/bin/sh
-            exec ${pkgs.python3}/bin/python3 -IB ${./.}/${script} ${launcher}/bin/stackbench-launch \
-              ${recordTools}/bin/stackbench-linux-record ${recordTools}/bin/stackbench-latency-split \
-              ${fill} ${toString defaultDelayMs} ${../stacks/meta.json}
-          '';
+          launchScript =
+            if script == "ethdev.py" then ''
+              #!/bin/sh
+              exec ${pkgs.python3}/bin/python3 -IB ${./.}/${script} ${launcher}/bin/stackbench-launch \
+                ${backend} ${fill} ${toString defaultDelayMs}
+            '' else ''
+              #!/bin/sh
+              exec ${pkgs.python3}/bin/python3 -IB ${./.}/${script} ${launcher}/bin/stackbench-launch \
+                ${recordTools}/bin/stackbench-linux-record ${recordTools}/bin/stackbench-latency-split \
+                ${fill} ${toString defaultDelayMs} ${../stacks/meta.json}
+            '';
           toolsJson = builtins.toJSON (builtins.toJSON launcher.planTools);
           planScript = ''
             #!${pkgs.python3}/bin/python3 -IB
@@ -80,13 +85,13 @@ let
         assert lib.assertMsg (builtins.attrNames scripts == builtins.attrNames queryLib.meta.record)
           "launch/record: scripts and launch/stacks/meta.json record stacks differ";
         assert lib.assertMsg
-          (lib.all (info: builtins.isInt info.recorder_cpus && info.recorder_cpus >= 1)
+          (lib.all (info: builtins.isInt info.recorder_cpus && info.recorder_cpus >= 0)
             (builtins.attrValues queryLib.meta.record))
-          "launch/record: recorder_cpus in launch/stacks/meta.json must be positive integers";
+          "launch/record: recorder_cpus in launch/stacks/meta.json must be non-negative integers";
         assert lib.assertMsg
           (cell.app == "masstree" && cell.stack == backend && !cell.fixed
             && cell.variant == "${variant}" && (key == null || cell.variant != "${ordinary}")
-            && cell.paths == lib.optionalAttrs (backend == "ntcp") {
+            && cell.paths == lib.optionalAttrs (backend != "linux") {
             backendLibs = "${variant.backendLibs}";
             custom_dpdk = "${variant.custom_dpdk}";
           }) "${name} does not match its launch cell";

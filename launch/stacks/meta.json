@@ -150,6 +150,12 @@
     },
     "ntcp": {
       "recorder_cpus": 2
+    },
+    "fstack": {
+      "recorder_cpus": 0
+    },
+    "iip": {
+      "recorder_cpus": 0
     }
   }
 }
