@@ -2,7 +2,7 @@
 
 Cargo and the flake pin upstream ntcp at [21a12d3](https://github.com/minhuw/ntcp/commit/21a12d33253d6b39b80adfc62307859fc9753536). Selecting Clang leaves the Rust sources unchanged.
 
-The ntcp server [requests TCP segmentation offload (TSO)](src/dpdk.rs#L314-L316) on its DPDK port ([cda9032](https://github.com/rhea-io/stackbench/commit/cda9032d473b78771524168b4861f3bdab2d6390)). It [uses TSO](src/dpdk.rs#L16-L22) only if the NIC supports the required offloads and every queue passes ntcp's check. Rhea's SPDK `tso-off` setting applies only to the client.
+The ntcp server [requests TCP segmentation offload (TSO)](src/dpdk.rs#L311-L313) on its DPDK port ([cda9032](https://github.com/rhea-io/stackbench/commit/cda9032d473b78771524168b4861f3bdab2d6390)). It [uses TSO](src/dpdk.rs#L16-L22) only if the NIC supports the required offloads and every queue passes ntcp's check. Rhea's SPDK `tso-off` setting applies only to the client.
 
 | | Change | In `ntcp` | Commit |
 |---|---|:-:|---|
@@ -11,7 +11,7 @@ The ntcp server [requests TCP segmentation offload (TSO)](src/dpdk.rs#L314-L316)
 | I2 | Link ntcp's own static DPDK 26.03 and the SFC driver's `libatomic` | ✓ | [79f3eb0](https://github.com/rhea-io/stackbench/commit/79f3eb00594a68c0368e17a39bfc89008b154d8c) |
 | I3 | Report failed or unavailable `mlx5` loss counters | ✓ | [6975cc1](https://github.com/rhea-io/stackbench/commit/6975cc1a256b5c17d1ed88cc1431f8af2839b7c5), [2e703ff](https://github.com/rhea-io/stackbench/commit/2e703ff94f02220436ba0a32ba838d1d4dfcf246) |
 | I4 | Leave hardware receive timestamps off by default | ✓ | [2b5c3f3](https://github.com/rhea-io/stackbench/commit/2b5c3f328dc16a0bc0c2ac906c5fa95a9ceec17c) |
-| I5 | Record Masstree request latency on the DPDK port | Optional | [0ff42be](https://github.com/rhea-io/stackbench/commit/0ff42be4c403d148542cc232d7512dccf1b983aa), [1c8c860](https://github.com/rhea-io/stackbench/commit/1c8c860565b8598708aa0fb798ba54d22401e923) |
+| I5 | Measure where Masstree requests spend time | Optional | [4532bc4](https://github.com/rhea-io/stackbench/commit/4532bc460cd9a14341e3ce6af636b3c7bde8aa45), [80a1f4e](https://github.com/rhea-io/stackbench/commit/80a1f4e2980090158a0eecf284fb50eb13db1637) |
 
 ## Integration
 
@@ -35,9 +35,8 @@ The ntcp server [requests TCP segmentation offload (TSO)](src/dpdk.rs#L314-L316)
 - **Reason** — Hardware receive timestamps disable completion queue compression on `mlx5`.
 - **Commit** — [2b5c3f3](https://github.com/rhea-io/stackbench/commit/2b5c3f328dc16a0bc0c2ac906c5fa95a9ceec17c)
 
-### I5 · Record Masstree request latency on the DPDK port
-- **Reason** — To measure where a request spends time inside the server, we match packet arrivals to Masstree's request marks ([8e905c4](https://github.com/rhea-io/stackbench/commit/8e905c48403b6a8d7c5ee3b97201a2024d68b4df)).
-- **Build** — The default shim omits the recorder. `launch-record.masstree.ntcp` passes `latency_record` through `socket-mux` ([6f84d98](https://github.com/rhea-io/stackbench/commit/6f84d98a72b6b34a0d881ae2ea49f141d214ca9b)) to enable the shim's `latency-record` feature and ntcp's arrival log.
-- **Run** — The [launcher](https://github.com/rhea-io/stackbench/commit/4b05389a8) requires one server thread. Recording requires `arrival_stamps=true`. With `record=null` we can turn stamps on or off to measure their cost without writing a recording.
-- **Window** — We [clip stops to the recording window and finish short writes](https://github.com/rhea-io/stackbench/commit/d826808df) to exclude setup time and store complete sections. The recorder [counts the entries it stores](https://github.com/rhea-io/stackbench/commit/247a35a32) so it needs no duplicate counters.
-- **Commits** — [0ff42be](https://github.com/rhea-io/stackbench/commit/0ff42be4c403d148542cc232d7512dccf1b983aa) (shim), [1c8c860](https://github.com/rhea-io/stackbench/commit/1c8c860565b8598708aa0fb798ba54d22401e923) (launcher)
+### I5 · Measure where Masstree requests spend time
+
+The shim records timestamps and counts for each drive that receives frames and each socket call that transfers bytes, so we can match them to packet arrivals and departures recorded by the NIC sniffer.
+Recording is off unless selected at startup with `launch-record.masstree.ntcp`.
+We measure the cost of recording and sniffing together by switching them on and off in the same server binary across five layouts.
