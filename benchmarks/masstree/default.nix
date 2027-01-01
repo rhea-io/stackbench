@@ -36,8 +36,7 @@ let
       ethdev_record = latency_record && (ethdev_daemon || builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" "mtcp" ]);
       recordArgs = if ethdev_record then " -DMASSTREE_RECORD_ETHDEV=ON"
         + pkgs.lib.optionalString ethdev_daemon " -DMASSTREE_RECORD_DAEMON=ON"
-        else pkgs.lib.optionalString latency_record " -DLATENCY_RECORD=${../../deps/latency-record}"
-        + pkgs.lib.optionalString (latency_record && backend == "linux") " -DNTCP_RECORD_INCLUDE=${../../stacks/ntcp/include}";
+        else pkgs.lib.optionalString (latency_record && backend == "linux") " -DLATENCY_RECORD=${../../deps/latency-record}";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       record = libs.buildType.follows {
         checked = !profiling;
@@ -63,7 +62,8 @@ let
       } // pkgs.lib.optionalAttrs (backend == "ntcp") {
         # mtd serves on DPDK alone: no Network on ntcp's loopback link.
         inherit ntcp_rx_poll_window;
-        ntcp_latency_record = latency_record;
+        # ntcp records in its socket layer alone: mtd compiles as in the plain build.
+        ntcp_poll_record = latency_record;
         ntcp_loopback = false;
       });
       # Older stacks expose their actual DPDK as an input rather than passthru
@@ -121,7 +121,7 @@ let
             echo "configure_file($mt/cmake-config.h.in config.h)" > config.cmake
             cmake -DCACHE_LINE_SIZE=64 -DMASSTREE_MAXKEYLEN=255 -P config.cmake
             $CXX -std=c++17 -O2 -include config.h -I$mt -DUSE_LINUX -DSOCKET_MUX_ENABLED \
-              -DMASSTREE_LATENCY_RECORD -DMASSTREE_RECORD_LINUX -I${../../deps/latency-record} -I${../../stacks/ntcp/include} \
+              -DMASSTREE_LATENCY_RECORD -DMASSTREE_RECORD_LINUX -I${../../deps/latency-record} \
               -I${../../frameworks/socket-mux/src/include} -I${../../frameworks/stack-executor/include} \
               ${./tests}/record_sends.cc $mt/kvio.cc -o sends
           '';
@@ -129,18 +129,6 @@ let
             ./sends
             ${pkgs.python3}/bin/python3 -B ${./tests}/record_linux.py ${finalAttrs.finalPackage}/bin/mtd > $out
           '';
-        };
-      } // pkgs.lib.optionalAttrs (latency_record && backend == "ntcp") {
-        # mtd's marks against a stand-in for the port:
-        # nix build .#launch-record.masstree.ntcp.variant.tests.marks
-        tests.marks = selectedStdenv.mkDerivation {
-          name = "masstree-ntcp-record-marks";
-          dontUnpack = true;
-          buildPhase = ''
-            $CXX -std=c++17 -O2 -Wall -Wextra -Werror -DMASSTREE_LATENCY_RECORD -I${./.} -I${socketMuxPkg.backendLibs}/include \
-              -I${../../deps/latency-record} ${./tests/record_marks.cc} -o marks
-          '';
-          installPhase = "./marks > $out";
         };
       } // pkgs.lib.optionalAttrs ethdev_record {
         tests.marks = selectedStdenv.mkDerivation {

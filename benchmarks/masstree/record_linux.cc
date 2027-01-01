@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2025-2026 Minhu Wang
 #include <latency_record.h>
-#include <ntcp_mux_record.h>
 #include <err.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -16,6 +15,7 @@
 #include <unistd.h>
 #include <x86intrin.h>
 #include "kvio.hh"
+#include "record_linux.hh"
 
 // Reserve whole pages for MAP_FIXED. record.hh names the first member directly.
 struct Marks {
@@ -121,7 +121,7 @@ int ntcp_mux_record_finish() {
     return recorder_status;
 }
 
-void ntcp_mux_record_switch(uint64_t) {
+void ntcp_mux_record_switch() {
     uint64_t wanted = __atomic_load_n(&r.wanted, __ATOMIC_ACQUIRE);
     if (!wanted) {
         // SIGINT can arrive while the reader still needs /proc/<owner> for its
@@ -131,7 +131,6 @@ void ntcp_mux_record_switch(uint64_t) {
     }
     __atomic_store_n(&r.on, wanted, __ATOMIC_RELEASE);
 }
-void ntcp_mux_record_row(int, uint64_t) {}
 
 void ntcp_mux_record_rare(uint64_t what, uint64_t time, uint64_t a) {
     uint64_t at = r.x_at;
