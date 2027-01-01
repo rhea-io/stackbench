@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -36,6 +36,9 @@
 #include <seastar/util/log-cli.hh>
 #include <seastar/net/native-stack.hh>
 #include "program_options.hh"
+#ifdef SB_RECORD
+#include <sb_marks.h>
+#endif
 
 namespace seastar {
 
@@ -284,7 +287,14 @@ app_template::run_deprecated(int ac, char ** av, std::function<void ()>&& func) 
             engine().exit(1);
         }
     });
+#ifdef SB_RECORD
+    // run() polls the port before the application's worker starts and after it ends. This thread is already pinned.
+    sb_marks_start();
+#endif
     auto exit_code = engine().run();
+#ifdef SB_RECORD
+    sb_marks_finish();
+#endif
     _smp->cleanup();
     return exit_code;
 }

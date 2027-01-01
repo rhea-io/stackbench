@@ -162,6 +162,8 @@ def launch(launcher, stack, sniffer, text, meta_path=None):
     cell, nic = json.loads(started.stdout), given["nic"]
     server = cell["processes"][-1]
     server["env"]["SB_MARKS"] = output("marks.bin")
+    if stack != "ntcp":  # its own recorder has them from its configuration; frameworks/record has only these
+        server["env"].update(SB_ADDRESS=given["address"], SB_PORT=str(given["port"]))
     server["stop_timeout_s"] = STOP_TIMEOUT_S
     # First: a runner takes the last process for the application, and the copies begin before it opens its port.
     cell["processes"].insert(0, dict(

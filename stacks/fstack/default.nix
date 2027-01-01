@@ -7,6 +7,8 @@ let
     , profiling ? false
     , sanitizer ? ""
     , fixed ? false
+      # Stamp every receive burst (frameworks/record); the program that links the archive supplies sb_marks.c.
+    , poll_record ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "F-Stack: unsupported build_type";
@@ -66,6 +68,8 @@ let
               --eval='ff_ini_parser.o: HOST_CFLAGS += -Wno-error=stringop-truncation' \
               --eval='tcp_output.o: CFLAGS += -Wno-error=uninitialized' \
               --eval='rack.o: CFLAGS += -Wno-error=uninitialized' \
+            ''}${pkgs.lib.optionalString poll_record ''
+              --eval='ff_dpdk_if.o: HOST_CFLAGS += -DSB_RECORD -I${../../frameworks/record}' \
             ''}'${if build_type == "Debug" then "DEBUG" else "CONF_CFLAGS"}=${flags}${pkgs.lib.optionalString fixed fixedFlag}'
           runHook postBuild
         '';

@@ -906,8 +906,8 @@ pub const POLL_GAP_SCHEME: &str = "TSC cycles: one bucket per value below 16, th
 
 /// The TSC, read once per service (`Owner::service`) and per read or write
 /// call on a socket (`Owner::serve_between`), and while recording (poll.rs)
-/// before each further drive of a service; never else on a drive's path: no
-/// clock_gettime, no syscall.
+/// before each further drive of a service and as a read returns bytes; never
+/// else on a drive's path: no clock_gettime, no syscall.
 #[inline(always)]
 pub fn tsc() -> u64 {
     // SAFETY: RDTSC is on every x86_64 CPU, the shim's only target.
@@ -2552,7 +2552,7 @@ impl Owner {
             self.socket_mut(fd)?;
             return Ok(0);
         }
-        let _entry = self.serve_between();
+        self.serve_between();
         loop {
             // The socket, borrowed apart from the network and the probe.
             let socket = Self::socket_in(&mut self.descriptors, fd)?;
@@ -2642,7 +2642,7 @@ impl Owner {
                 !empty && !(drained && Self::level_only(socket, self.probe.is_none()));
             if total > 0 {
                 #[cfg(feature = "poll-record")]
-                self.poll.read(_entry, fd, total);
+                self.poll.read(tsc, fd, total);
                 return Ok(total as isize);
             }
             match failure {

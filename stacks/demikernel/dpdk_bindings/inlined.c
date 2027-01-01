@@ -8,6 +8,9 @@
 #include <rte_ethdev.h>
 #include <rte_ether.h>
 #include <rte_mbuf.h>
+#ifdef SB_RECORD
+#include "sb_marks.h"
+#endif
 
 void rte_pktmbuf_free_(struct rte_mbuf *packet)
 {
@@ -26,7 +29,14 @@ uint16_t rte_eth_tx_burst_(uint16_t port_id, uint16_t queue_id, struct rte_mbuf 
 
 uint16_t rte_eth_rx_burst_(uint16_t port_id, uint16_t queue_id, struct rte_mbuf **rx_pkts, const uint16_t nb_pkts)
 {
+#ifdef SB_RECORD
+    uint64_t stamp = sb_marks_begin();
+    uint16_t n = rte_eth_rx_burst(port_id, queue_id, rx_pkts, nb_pkts);
+    sb_marks_round(stamp, n);
+    return n;
+#else
     return rte_eth_rx_burst(port_id, queue_id, rx_pkts, nb_pkts);
+#endif
 }
 
 uint16_t rte_mbuf_refcnt_read_(const struct rte_mbuf *m)

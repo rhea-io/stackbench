@@ -1,5 +1,6 @@
 //! SBMARKS v3: the sole DPDK owner's productive receive drives and positive I/O calls,
 //! recorded into the file SB_MARKS names. Without SB_MARKS nothing is mapped or written.
+//! A drive and a write are stamped as they start, a read as it returns bytes.
 
 use crate::owner::tsc;
 use std::fs::File;
@@ -141,26 +142,27 @@ impl Recorder {
 
     #[inline(always)]
     pub fn round(&mut self, now: u64, received: usize) {
-        self.append(now, 0, 0, received);
+        self.append(|| now, 0, 0, received);
     }
 
+    /// `now` is called only while recording, after the read's work.
     #[inline(always)]
-    pub fn read(&mut self, now: u64, fd: usize, total: usize) {
+    pub fn read(&mut self, now: impl FnOnce() -> u64, fd: usize, total: usize) {
         self.append(now, 1, fd, total);
     }
 
     #[inline(always)]
     pub fn write(&mut self, now: u64, fd: usize, total: usize) {
-        self.append(now, 2, fd, total);
+        self.append(|| now, 2, fd, total);
     }
 
     #[inline(always)]
-    fn append(&mut self, now: u64, kind: u64, fd: usize, count: usize) {
+    fn append(&mut self, now: impl FnOnce() -> u64, kind: u64, fd: usize, count: usize) {
         if !self.recording() {
             return;
         }
         let slot = fd & (SLOTS - 1);
-        let word = now as u32 as u64 | kind << 32 | (slot as u64) << 34 | (count as u64) << 44;
+        let word = now() as u32 as u64 | kind << 32 | (slot as u64) << 34 | (count as u64) << 44;
         // SAFETY: one owner advances by one aligned word per store. At capacity
         // the x86 store faults on the mapped guard before the cursor advances.
         // No Rust store requires a writable pointer into the guard.
@@ -228,7 +230,7 @@ impl Stream {
             "ntcp: poll-record valid={valid} server={} slots={slots} words={words} \
              rounds={rounds} frames={frames} received={received} reads={reads} read_bytes={read_bytes} \
              writes={writes} write_bytes={write_bytes} \
-             tsc_hz={} start_tsc={} SB_MARKS={:?}",
+             tsc_hz={} start_tsc={} SB_MARKS={:?} read_clock=return",
             self.server, self.hz, self.start[0], self.path
         );
         if !valid {
@@ -246,7 +248,7 @@ impl Stream {
             rounds,
             words,
             slots | (((self.base & (SLOTS - 1)) as u64) << 32),
-            endpoint(self.server),
+            endpoint(self.server) | 1 << 48, // u16 at byte 94: reads stamped at return
         ])
     }
 
@@ -270,15 +272,15 @@ fn marks_v3_two_peers_and_a_split_get() {
     r.round(first, 3);
     r.accept(5, server, "192.0.2.2:4660".parse().unwrap());
     r.accept(6, server, "192.0.2.3:4661".parse().unwrap());
-    r.read(first + 1, 5, 27);
+    r.read(|| first + 1, 5, 27);
     r.write(first + 2, 5, 9);
-    r.read(first + 3, 6, 27);
+    r.read(|| first + 3, 6, 27);
     r.write(first + 4, 6, 9);
     r.round(first + 5, 2);
-    r.read(first + 6, 5, 7);
-    r.read(first + 7, 5, 12);
+    r.read(|| first + 6, 5, 7);
+    r.read(|| first + 7, 5, 12);
     r.write(first + 8, 5, 69);
-    r.read(first + 9, 6, 85);
+    r.read(|| first + 9, 6, 85);
     r.write(first + 10, 6, 4);
 
     let mut data = Vec::new();
@@ -294,7 +296,7 @@ fn marks_v3_two_peers_and_a_split_get() {
     let base = fields[9] >> 32;
     assert_eq!(
         &data[88..112],
-        b"\xc0\x00\x02\x01\x08\x45\0\0\xc0\x00\x02\x02\x12\x34\0\0\xc0\x00\x02\x03\x12\x35\0\0"
+        b"\xc0\x00\x02\x01\x08\x45\x01\0\xc0\x00\x02\x02\x12\x34\0\0\xc0\x00\x02\x03\x12\x35\0\0"
     );
     assert_eq!(data.len(), 112 + 11 * 8);
     let mut requests = Vec::new();

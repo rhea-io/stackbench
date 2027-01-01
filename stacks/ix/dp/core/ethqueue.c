@@ -27,6 +27,10 @@
 
 #include <rte_ethdev.h>
 #include <rte_ip.h>
+#ifdef SB_RECORD
+/* before IX's headers, whose min, max and CACHE_LINE_SIZE are macros */
+#include "sb_marks.h"
+#endif
 #include <ix/cfg.h>
 #include <ix/dpdk.h>
 #include <ix/stddef.h>
@@ -242,7 +246,13 @@ int eth_rx_poll(struct eth_rx_queue *rx)
 
 	/* Drain up to a full RX ring per pass, as the authors' ixgbe driver did. */
 	while (total_recv < ring_limit) {
+#ifdef SB_RECORD
+		uint64_t stamp = sb_marks_begin();
+#endif
 		ret = rte_eth_rx_burst(rx->dev, rx->queue_idx, batch, 32);
+#ifdef SB_RECORD
+		sb_marks_round(stamp, ret);
+#endif
 
 		if (ret == 0)
 			break;
