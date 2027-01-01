@@ -5,7 +5,8 @@ one JSON object: what the server's NIC must be ("nic"), what a stack needs of th
 processes to start, in order ("processes": name, argv, the variables to add to the environment, the CPUs it starts
 on, how to see that it is ready, the signal that stops it), the last one the application. It starts nothing and
 changes nothing else on the host; it reads how many hugepages are free. An error is exit status 1 with the reason
-on stderr. An argument names another root than "/" to read the host under (tests).
+on stderr. An argument names another root than "/" to read the host under (tests). A second one, "privileged", is the
+recorder's alone (record/record.py): root starts the processes, whoever runs this.
 Optional "ring_losses" runs once before load and once after drain. It prints a nonnegative receive-ring loss total
 (since driver load where the kernel counts) or fails with a reason on stderr and no total. Linux and gVisor (ethtool)
 and Caladan DirectPath (Verbs) print a decimal integer. ntcp, DPDK telemetry and VPP print one JSON object with
@@ -229,9 +230,11 @@ def launch(cell, text, root=Path("/"), *, privileged_daemon=None):
     return host | (dict(leftovers=leftovers) if leftovers else {}) | dict(processes=processes)
 
 
-def main(cell, root="/"):
+def main(cell, root="/", daemon=None):
     try:
-        print(json.dumps(launch(cell, sys.stdin.read(), Path(root)), indent=1))
+        require(daemon in (None, "privileged"), f"the second argument is {daemon!r}, not 'privileged'")
+        print(json.dumps(launch(cell, sys.stdin.read(), Path(root), privileged_daemon=True if daemon else None),
+                         indent=1))
     except (stacks.StackError, OSError) as error:
         print(f"stackbench-launch {cell['app']}.{cell['stack']}: {error}", file=sys.stderr)
         return 1

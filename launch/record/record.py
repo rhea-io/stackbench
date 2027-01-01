@@ -165,7 +165,8 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None):
     used = base if mode == "off" else base + recorder_cpus(meta, stack)
     check_cpus(cpus, used, core)
     given["cpus"] = cpus[:base]
-    started = subprocess.run([launcher], input=json.dumps(given), stdout=subprocess.PIPE, text=True)
+    # Root starts the server, as it does the sniffer, even where another user runs this, as a Worker's planner does.
+    started = subprocess.run([launcher, "/", "privileged"], input=json.dumps(given), stdout=subprocess.PIPE, text=True)
     require(started.returncode == 0, f"{launcher} ended with {started.returncode}")
     if mode == "off":
         return started.stdout
