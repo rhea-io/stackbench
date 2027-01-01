@@ -2,7 +2,9 @@
 // Copyright (c) 2025-2026 Minhu Wang
 #include "ethdev_stats.hh"
 #include <algorithm>
+#include <arpa/inet.h>
 #include <err.h>
+#include <inttypes.h>
 #include <numeric>
 #include <unordered_map>
 
@@ -31,7 +33,7 @@ struct Match {
 
 struct Flow {
     std::vector<Match> scored;
-    size_t rx_cursor = 0, tx_cursor = 0;
+    size_t rx_cursor = 0, tx_cursor = 0, rx_no_stamp = 0;
     uint64_t parsed = 0, received = 0, serialized = 0, accepted = 0;
     bool syn = false, rx_valid = true;
 };
@@ -80,6 +82,7 @@ void report(const Trace& t, const Packets& packets, FILE* csv) {
             if (!pkt.rss || it == hashes.end() || !it->second)
                 continue;
             Flow& f = *it->second;
+            f.rx_no_stamp += !pkt.nic;
             if (!f.syn) {
                 f.syn = true;
                 continue;
@@ -124,16 +127,20 @@ void report(const Trace& t, const Packets& packets, FILE* csv) {
     std::vector<double> poll, queue, execution, send, server;
     for (auto* phase : {&poll, &queue, &execution, &send, &server})
         phase->reserve(requests);
-    for (const Flow& f : flows) {
+    for (size_t i = 0; i < flows.size(); ++i) {
+        const Flow& f = flows[i];
         bool rx_ok = f.rx_valid && f.received == f.parsed;
         bool tx_ok = f.accepted == f.serialized;
+        bool failed = !rx_ok || !tx_ok;
         for (const auto& m : f.scored) {
             bool no_rx = !rx_ok || !m.nic;
             bool no_tx = !tx_ok || !m.sent;
             missing_rx += no_rx;
             missing_tx += no_tx;
-            if (no_rx || no_tx)
+            if (no_rx || no_tx) {
+                failed = true;
                 continue;
+            }
             const auto& r = *m.request;
             long double arrival = diff(m.nic, t.first.nic) * slope;
             poll.push_back((diff(m.poll, t.first.tsc) - arrival) * ns);
@@ -141,6 +148,13 @@ void report(const Trace& t, const Packets& packets, FILE* csv) {
             execution.push_back(diff(r.reply, r.begin) * ns);
             send.push_back(diff(m.sent, r.reply) * ns);
             server.push_back((diff(m.sent, t.first.tsc) - arrival) * ns);
+        }
+        if (failed) {
+            const auto& peer = t.peers[i];
+            fprintf(stderr, "ethdev failed peer=%s:%u rss=0x%08x rx=%" PRIu64 "/%" PRIu64
+                    " tx=%" PRIu64 "/%" PRIu64 " rx_no_stamp=%zu\n",
+                    inet_ntoa({htonl(peer.ip)}), peer.port, rss(t.key.data(), peer, t.server),
+                    f.received, f.parsed, f.accepted, f.serialized, f.rx_no_stamp);
         }
     }
     fputs("phase,mean_ns,p50_ns,p99_ns,requests,matched,unmatched,unmatched_fraction,missing_rx,missing_tx,note\n", csv);
