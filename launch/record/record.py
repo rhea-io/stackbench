@@ -1,11 +1,18 @@
-"""bin/stackbench-launch of the recorder beside the NIC sniffer: record.py LAUNCHER STACK SNIFFER [META_JSON [LOADER]]
+"""bin/stackbench-launch of the recorder beside the NIC sniffer:
+record.py LAUNCHER APP STACK SNIFFER [META_JSON [LOADER]]
 
-LAUNCHER is the cell's own (launch). Its input gains "record" in "app", one of meta.json's "record_modes":
+LAUNCHER is the cell's own (launch), of the application APP. Its input gains "record" in "app", one of meta.json's
+"record_modes":
   "off", the default: the cell's own output, unchanged.
   "keep": SNIFFER (launch/sniffer/nic_sniffer.c) starts before the server, on one more CPU at the end of "cpus". The
     server writes its marks to <dir>/marks.bin and the sniffer its records to <dir>/sniff.bin, each once it is stopped.
     SPDK's target also writes a record of each PDU to <dir>/pdus.bin.
   "discard": the same processes, which write to /dev/null.
+mtd on ntcp also takes modes that measure what recording costs (meta.json's "calibration"). Nothing is kept in them:
+  "sniff-only": the sniffer as in "discard", and the server as in "off", without SB_MARKS.
+  "marks-only": the server as in "discard", and no sniffer: the CPUs are those of "off".
+  "discard-2", "discard-4", "discard-8": "discard", whose server makes as many extra marks per request.
+SB_EXTRA_MARKS tells the server that number, 0 in its "discard" and "marks-only". "off" and "keep" don't set it.
 The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
 Where another thread than the server's polls the NIC (POLLERS), it stamps the receive bursts into the shared memory
 SB_SHM, and the server writes them into its marks. On Linux, gVisor and Caladan nothing stamps bursts: the marks are
@@ -64,6 +71,12 @@ def base_cpus(meta, stack):
 
 def recorder_cpus(meta, stack):
     return meta["record"][stack]["recorder_cpus"]
+
+
+def calibration_modes(meta, app, stack):
+    """The modes of <app> on <stack> that measure the recorder's cost: whether the sniffer runs, and the server's extra
+    marks per request (None: it makes no marks at all)."""
+    return meta["record"][stack].get("calibration", {}).get(app, {})
 
 
 def one_thread(app, stack):
@@ -152,7 +165,8 @@ def analyse(server, split, run, recording):
     server["stop_timeout_s"] = 120  # writing and analysing a recording comes after SIGINT
 
 
-def launch(launcher, stack, sniffer, text, meta_path=None, loader=None):
+def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None):
+    """The cell with its recorder. Only the <app> of a calibration has its modes."""
     meta = load_meta(meta_path)
     given = json.loads(text)
     require(type(given) is dict, "the input must be an object")
@@ -160,9 +174,14 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None):
     given = dict(given, app=given["app"].copy())
     one_thread(given["app"], stack)
     mode = given["app"].pop("record", "off")
-    require(mode in meta["record_modes"], f"app: record is {mode!r}, not one of {', '.join(meta['record_modes'])}")
+    calibration = calibration_modes(meta, app, stack)
+    modes = list(dict.fromkeys([*meta["record_modes"], *calibration]))
+    require(mode in modes, f"app: record is {mode!r}, not one of {', '.join(modes)}")
+    measured = calibration.get(mode)
+    sniffs = mode != "off" and (measured is None or measured["sniffer"])
+    marks = mode != "off" and (measured is None or measured["extra_marks"] is not None)
     cpus, base = given.get("cpus"), base_cpus(meta, stack)
-    used = base if mode == "off" else base + recorder_cpus(meta, stack)
+    used = base + recorder_cpus(meta, stack) if sniffs else base
     check_cpus(cpus, used, core)
     given["cpus"] = cpus[:base]
     # Root starts the server, as it does the sniffer, even where another user runs this, as a Worker's planner does.
@@ -176,12 +195,17 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None):
 
     cell, nic = json.loads(started.stdout), given["nic"]
     server = cell["processes"][-1]
-    server["env"]["SB_MARKS"] = output("marks.bin")
+    if marks:
+        server["env"]["SB_MARKS"] = output("marks.bin")
+        server["stop_timeout_s"] = STOP_TIMEOUT_S
+    if measured is not None and marks:
+        server["env"]["SB_EXTRA_MARKS"] = str(measured["extra_marks"])
+    if not sniffs:
+        return json.dumps(cell, indent=1) + "\n"
     if stack != "ntcp":  # its own recorder has them from its configuration; frameworks/record has only these
         server["env"].update(SB_ADDRESS=given["address"], SB_PORT=str(given["port"]))
     if server["name"] == "nvmf_tgt_userspace":  # its PDUs (benchmarks/spdk/src/pdu_record.c)
         server["env"]["SB_PDUS"] = output("pdus.bin")
-    server["stop_timeout_s"] = STOP_TIMEOUT_S
     if stack in POLLERS:
         name = POLLERS[stack] or server["name"]
         poller, = (process for process in cell["processes"] if process["name"] == name)
@@ -206,9 +230,10 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None):
     return json.dumps(cell, indent=1) + "\n"
 
 
-def main(launcher, stack, sniffer, meta_path=None, loader=None):
+def main(launcher, app, stack, sniffer, meta_path=None, loader=None):
     try:
-        sys.stdout.write(launch(launcher, stack, sniffer, sys.stdin.read(), meta_path=meta_path, loader=loader))
+        sys.stdout.write(launch(launcher, stack, sniffer, sys.stdin.read(), meta_path=meta_path, loader=loader,
+                                app=app))
     except (RecordError, OSError, ValueError, KeyError, TypeError) as error:
         print(f"stackbench-launch record {stack}: {error!r}", file=sys.stderr)
         return 1

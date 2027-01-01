@@ -85,8 +85,10 @@ def _sniffed(stack, recorder):
     return (info["ebpf"] if recorder == "ebpf" else info).get("sniffer", False)
 
 
-def _check_record_mode(value):
-    modes = META["record_modes"]
+def _check_record_mode(cell, value):
+    """<value>, one of record_modes or of the cell's calibration modes (launch/record/record.py)."""
+    calibration = META["record"][cell["stack"]].get("calibration", {}).get(cell["app"], {})
+    modes = list(dict.fromkeys([*META["record_modes"], *calibration]))
     require(value in modes, f"options.record is {value!r}, not one of {', '.join(modes)}")
     return value
 
@@ -166,13 +168,14 @@ def _parse_request(cell, text, recorder=False):
     app_keys = set(launch.APP_SETTINGS) | set(app_obj.settings) | ({"record"} if recorder else set())
     stack_keys = set(stack_obj.settings)
     sniffed = recorder and _sniffed(cell["stack"], recorder)
-    check_record = _check_record_mode if sniffed else _check_minimal_record
     app_opts, stack_opts = {}, {}
     for key, value in options.items():
         if key in ("connections", "mtu"):
             continue
         if key in app_keys:
-            app_opts[key] = check_record(value) if key == "record" else value
+            if key == "record":
+                value = _check_record_mode(cell, value) if sniffed else _check_minimal_record(value)
+            app_opts[key] = value
         elif key in stack_keys:
             stack_opts[key] = value
         else:

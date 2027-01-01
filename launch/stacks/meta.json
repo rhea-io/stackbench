@@ -156,7 +156,17 @@
     },
     "ntcp": {
       "recorder_cpus": 1,
-      "sniffer": true
+      "sniffer": true,
+      "calibration": {
+        "masstree": {
+          "sniff-only": { "sniffer": true, "extra_marks": null },
+          "marks-only": { "sniffer": false, "extra_marks": 0 },
+          "discard": { "sniffer": true, "extra_marks": 0 },
+          "discard-2": { "sniffer": true, "extra_marks": 2 },
+          "discard-4": { "sniffer": true, "extra_marks": 4 },
+          "discard-8": { "sniffer": true, "extra_marks": 8 }
+        }
+      }
     },
     "fstack": {
       "recorder_cpus": 1,

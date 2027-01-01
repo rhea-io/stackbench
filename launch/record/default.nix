@@ -88,7 +88,7 @@ let
             if !ebpf then assert queryLib.meta.record.${backend}.sniffer; ''
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/record.py ${launcher}/bin/stackbench-launch \
-                ${backend} ${sniffer app}/bin/stackbench-nic-sniffer ${../stacks/meta.json}${loader}
+                ${app} ${backend} ${sniffer app}/bin/stackbench-nic-sniffer ${../stacks/meta.json}${loader}
             '' else assert app == "masstree" && backend == "linux"; ''
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/linux.py ${launcher}/bin/stackbench-launch \

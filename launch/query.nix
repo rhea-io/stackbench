@@ -16,6 +16,9 @@ let
         else meta.record.${backend};
       # options.record is one of record_modes, not a window of time.
       sniffed = recorder != null && recordMeta.sniffer or false;
+      # The modes that measure the recorder's own cost, of this application on this stack alone.
+      calibration = if sniffed then recordMeta.calibration.${app} or { } else { };
+      recordModes = lib.unique (meta.record_modes ++ builtins.attrNames calibration);
       appBinds = !(builtins.elem app [ "memcached" "knot" ]);
       stackAppPins = builtins.elem backend [ "linux" "rdma" ];
       allowedThreads =
@@ -75,7 +78,7 @@ let
       recordProps = lib.optionalAttrs (recorder != null) {
         record = if sniffed then {
           type = "string";
-          enum = meta.record_modes;
+          enum = recordModes;
           default = "off";
         } else {
           oneOf = [
@@ -178,8 +181,8 @@ let
       recording =
         if recorder == null then false
         else if sniffed then
-          assert lib.assertMsg (builtins.elem recordOpt meta.record_modes)
-            "query: options.record must be one of ${builtins.toJSON meta.record_modes}";
+          assert lib.assertMsg (builtins.elem recordOpt recordModes)
+            "query: options.record must be one of ${builtins.toJSON recordModes}";
           recordOpt != "off"
         else if recordOpt == null || recordOpt == false then false
         else
@@ -198,7 +201,9 @@ let
             "query: options.record.delay_ms must be an integer in 0..${toString uint32Max}";
           true;
       daemon = stackMeta.daemon_base + stackMeta.daemon_per_owner * threads;
-      extraCpus = if recording then recordMeta.recorder_cpus else 0;
+      # A calibration mode without the sniffer has the CPUs of "off".
+      withRecorder = recording && (!sniffed || calibration.${recordOpt}.sniffer or true);
+      extraCpus = if withRecorder then recordMeta.recorder_cpus else 0;
     in
     assert lib.assertMsg (role == "server")
       "query: unsupported role '${role}' (expected \"server\")";
