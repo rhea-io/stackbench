@@ -60,6 +60,11 @@ if(SPDK_NATIVE_EXECUTION)
     endif()
 endif()
 
+if(SPDK_PDU_RECORD)
+    target_sources(nvmf_tgt_userspace PRIVATE pdu_record.c)
+    target_compile_definitions(nvmf_tgt_userspace PRIVATE SPDK_PDU_RECORD)
+endif()
+
 install(TARGETS nvmf_tgt_userspace)
 
 add_executable(spdk_nvmf_perf
@@ -85,10 +90,11 @@ if(BUILD_TESTING)
     add_executable(spdk_nvme_integrity ../tests/nvme_integrity.c)
     target_link_libraries(spdk_nvme_integrity PRIVATE spdk_combined)
     install(TARGETS spdk_external_eal spdk_nvme_integrity RUNTIME DESTINATION libexec/spdk)
-    if(BACKEND STREQUAL "caladan")
+    if(BACKEND STREQUAL "caladan" AND NOT SPDK_PDU_RECORD)
         # SIMULATED: utcp's source on doubles of socket-mux, whose library is
         # not linked, and a clock by --wrap: no runtime, EAL or NIC
-        # (benchmarks.spdk.caladan.tests.receive-between).
+        # (benchmarks.spdk.caladan.tests.receive-between). Without the
+        # recorder, whose symbols are in that library and the NVMe-oF one.
         add_executable(spdk_receive_between ../tests/receive_between.c userspace_tcp/userspace_tcp.c)
         set_source_files_properties(../tests/receive_between.c PROPERTIES COMPILE_OPTIONS "-UNDEBUG;-Wall;-Wextra")
         target_include_directories(spdk_receive_between PRIVATE

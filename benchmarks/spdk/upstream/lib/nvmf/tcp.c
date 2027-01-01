@@ -12,6 +12,7 @@
 #include "spdk/assert.h"
 #include "spdk/thread.h"
 #include "spdk/nvmf_transport.h"
+#include "spdk/pdu_record.h"
 #include "spdk/string.h"
 #include "spdk/trace.h"
 #include "spdk/util.h"
@@ -308,6 +309,10 @@ struct spdk_nvmf_tcp_qpair {
 	spdk_nvmf_transport_qpair_fini_cb	fini_cb_fn;
 	void					*fini_cb_arg;
 
+#ifdef SPDK_CONFIG_PDU_RECORD
+	uint16_t				record_connection;
+#endif
+
 	TAILQ_ENTRY(spdk_nvmf_tcp_qpair)	link;
 };
 
@@ -409,6 +414,77 @@ static void nvmf_tcp_poll_group_destroy(struct spdk_nvmf_transport_poll_group *g
 
 static void _nvmf_tcp_send_c2h_data(struct spdk_nvmf_tcp_qpair *tqpair,
 				    struct spdk_nvmf_tcp_req *tcp_req);
+
+#ifdef SPDK_CONFIG_PDU_RECORD
+struct spdk_pdu_record *g_spdk_pdu_record;
+uint64_t g_spdk_pdu_write_tsc;
+#endif
+
+static inline void
+nvmf_tcp_record_connection(struct spdk_nvmf_tcp_qpair *tqpair)
+{
+#ifdef SPDK_CONFIG_PDU_RECORD
+	static uint16_t connections;
+
+	if (g_spdk_pdu_record == NULL) {
+		return;
+	}
+	tqpair->record_connection = connections++;
+	*g_spdk_pdu_record++ = (struct spdk_pdu_record) {
+		.tsc = __builtin_ia32_rdtsc(),
+		.bytes = inet_addr(tqpair->initiator_addr),
+		.cid = tqpair->initiator_port,
+		.connection = tqpair->record_connection,
+		.type = SPDK_PDU_RECORD_CONNECTION,
+	};
+#endif
+}
+
+/* Once per PDU, in the order of the connection's bytes. */
+static inline void
+nvmf_tcp_record_pdu(struct spdk_nvmf_tcp_qpair *tqpair, struct nvme_tcp_pdu *pdu, bool sent)
+{
+#ifdef SPDK_CONFIG_PDU_RECORD
+	struct spdk_nvmf_tcp_req *tcp_req;
+	struct spdk_pdu_record record;
+
+	if (g_spdk_pdu_record == NULL) {
+		return;
+	}
+	record = (struct spdk_pdu_record) {
+		.tsc = sent ? g_spdk_pdu_write_tsc : __builtin_ia32_rdtsc(),
+		.bytes = pdu->hdr.common.plen,
+		.connection = tqpair->record_connection,
+		.type = pdu->hdr.common.pdu_type,
+		.io = tqpair->qpair.qid != 0,
+	};
+	switch (record.type) {
+	case SPDK_NVME_TCP_PDU_TYPE_CAPSULE_CMD:
+		record.cid = pdu->hdr.capsule_cmd.ccsqe.cid;
+		record.detail = pdu->hdr.capsule_cmd.ccsqe.opc;
+		break;
+	case SPDK_NVME_TCP_PDU_TYPE_H2C_DATA:
+		tcp_req = pdu->req;
+		record.cid = pdu->hdr.h2c_data.cccid;
+		record.detail = pdu->hdr.h2c_data.datao + pdu->hdr.h2c_data.datal == tcp_req->req.length;
+		break;
+	case SPDK_NVME_TCP_PDU_TYPE_C2H_DATA:
+		record.cid = pdu->hdr.c2h_data.cccid;
+		record.detail = (pdu->hdr.common.flags & SPDK_NVME_TCP_C2H_DATA_FLAGS_SUCCESS) != 0;
+		break;
+	case SPDK_NVME_TCP_PDU_TYPE_R2T:
+		record.cid = pdu->hdr.r2t.cccid;
+		break;
+	case SPDK_NVME_TCP_PDU_TYPE_CAPSULE_RESP:
+		record.cid = pdu->hdr.capsule_resp.rccqe.cid;
+		record.detail = spdk_nvme_cpl_is_error(&pdu->hdr.capsule_resp.rccqe);
+		break;
+	default:
+		break;
+	}
+	*g_spdk_pdu_record++ = record;
+#endif
+}
 
 static inline void
 nvmf_tcp_req_set_state(struct spdk_nvmf_tcp_req *tcp_req,
@@ -1240,6 +1316,10 @@ _req_pdu_write_done(void *req, int err)
 	assert(tcp_req->pdu_in_use);
 	tcp_req->pdu_in_use = false;
 
+	if (spdk_likely(err == 0)) {
+		nvmf_tcp_record_pdu(tqpair, pdu, true);
+	}
+
 	/* If the request is in a completed state, we're waiting for write completion to free it */
 	if (spdk_unlikely(tcp_req->state == TCP_REQUEST_STATE_COMPLETED)) {
 		nvmf_tcp_request_free(tcp_req);
@@ -1277,6 +1357,8 @@ _tcp_write_pdu(struct nvme_tcp_pdu *pdu)
 		/* Try to force the send immediately. */
 		rc = spdk_sock_flush(tqpair->sock);
 		if (rc > 0 && (uint32_t)rc == mapped_length) {
+			/* Here and not in _mgmt_pdu_write_done(), which the flush has called too. */
+			nvmf_tcp_record_pdu(tqpair, pdu, true);
 			_pdu_write_done(pdu, 0);
 		} else {
 			SPDK_ERRLOG("Could not write %s to socket: rc=%d, errno=%d\n",
@@ -1544,6 +1626,7 @@ nvmf_tcp_handle_connect(struct spdk_nvmf_transport *transport,
 		return;
 	}
 
+	nvmf_tcp_record_connection(tqpair);
 	spdk_nvmf_tgt_new_qpair(transport->tgt, &tqpair->qpair);
 }
 
@@ -2557,6 +2640,11 @@ nvmf_tcp_sock_process(struct spdk_nvmf_tcp_qpair *tqpair)
 			}
 
 			/* All header(ch, psh, head digist) of this PDU has now been read from the socket. */
+			if (pdu->hdr.common.pdu_type != SPDK_NVME_TCP_PDU_TYPE_H2C_DATA &&
+			    pdu->hdr.common.plen == sizeof(struct spdk_nvme_tcp_common_pdu_hdr) + pdu->psh_len) {
+				/* No payload follows. */
+				nvmf_tcp_record_pdu(tqpair, pdu, false);
+			}
 			nvmf_tcp_pdu_psh_handle(tqpair, ttransport);
 			break;
 		/* Wait for the req slot */
@@ -2598,6 +2686,7 @@ nvmf_tcp_sock_process(struct spdk_nvmf_tcp_qpair *tqpair)
 			}
 
 			/* All of this PDU has now been read from the socket. */
+			nvmf_tcp_record_pdu(tqpair, pdu, false);
 			nvmf_tcp_pdu_payload_handle(tqpair, pdu);
 			break;
 		case NVME_TCP_PDU_RECV_STATE_QUIESCING:

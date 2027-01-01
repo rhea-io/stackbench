@@ -44,6 +44,7 @@ function usage() {
 	echo " --enable-worker-execution Run reactors on an installed poll-mode executor (spdk/worker.h)"
 	echo " --enable-native-execution Launch and end reactors through native hooks (spdk/native_reactor.h)"
 	echo " --enable-dpdk-26-03       Build for exactly DPDK v26.03.0 (accept it, link rte_argparse)"
+	echo " --enable-pdu-record       Record every NVMe/TCP PDU of the target (spdk/pdu_record.h)"
 	echo " --disable-tests           Disable building of functional tests"
 	echo " --disable-unit-tests      Disable building of unit tests"
 	echo " --disable-examples        Disable building of examples"
@@ -330,6 +331,12 @@ for i in "$@"; do
 			;;
 		--disable-dpdk-26-03)
 			CONFIG[DPDK_26_03]=n
+			;;
+		--enable-pdu-record)
+			CONFIG[PDU_RECORD]=y
+			;;
+		--disable-pdu-record)
+			CONFIG[PDU_RECORD]=n
 			;;
 		--enable-asan)
 			CONFIG[ASAN]=y

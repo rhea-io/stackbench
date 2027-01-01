@@ -25,6 +25,10 @@
 #ifdef SPDK_NATIVE_EXECUTION
 int spdk_mux_native_register(struct spdk_app_opts *opts);
 #endif
+#ifdef SPDK_PDU_RECORD
+void pdu_record_start(unsigned owners);
+int pdu_record_finish(void);
+#endif
 
 static struct spdk_app_opts opts;
 static int nvmf_run(int argc, char **argv);
@@ -366,9 +370,17 @@ static int nvmf_run(int argc, char **argv) {
     rc = owner_stats_start();
     if (rc != 0) goto stats_failed;
 #endif
+#ifdef SPDK_PDU_RECORD
+    pdu_record_start(g_owners);
+#endif
     /* Blocks until the application is exiting */
     rc = spdk_app_start(&opts, nvmf_tgt_started, NULL);
     spdk_app_fini();
+#ifdef SPDK_PDU_RECORD
+    if (pdu_record_finish() != 0 && rc == 0) {
+        rc = -1;
+    }
+#endif
 #ifdef SOCKET_MUX
     if (owner_stats_finish() != 0 && rc == 0) {
         rc = -1;

@@ -15,6 +15,7 @@
 
 #include "spdk/env.h"
 #include "spdk/log.h"
+#include "spdk/pdu_record.h"
 #include "spdk/pipe.h"
 #include "spdk/sock.h"
 #include "spdk/string.h"
@@ -27,6 +28,49 @@
 #include "socket_mux.h"
 #include "socket_mux_worker.h"
 #include "utcp_stats.h"
+
+#ifdef SPDK_SOCKET_MARKS
+#include "sb_marks.h"
+#include "stack_exec_backend.h"
+
+/* A recording socket-mux (frameworks/record) marks utcp's calls but for these two: it does not know mux_readv, and one
+ * of its events is too small for the bytes that one call can send, several answers of 128 KiB. Its --wrap=mux_sendmsg
+ * gives the unmarked call the name __real_mux_sendmsg. */
+static ssize_t marked_readv(int fd, const struct iovec *iov, int iovcnt) {
+    ssize_t count = mux_readv(fd, iov, iovcnt);
+
+    if (count > 0 && sb_marks_cursor) {
+        sb_marks_append(__builtin_ia32_rdtsc(), 1, fd, (size_t)count);
+    }
+    return count;
+}
+
+extern __typeof__(mux_sendmsg) __real_mux_sendmsg;
+static ssize_t marked_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    const size_t most = 0xfffff; /* an event's 20 bits */
+    uint64_t start = sb_marks_begin();
+    ssize_t count = __real_mux_sendmsg(fd, msg, flags);
+
+    if (start && count > 0) {
+        size_t left = (size_t)count;
+        for (; left > most; left -= most) {
+            sb_marks_append(start, 2, fd, most);
+        }
+        sb_marks_append(start, 2, fd, left);
+    }
+    return count;
+}
+#define mux_readv marked_readv
+#define mux_sendmsg marked_sendmsg
+#endif
+
+/* ntcp and IX need each owner's end on its own thread (utcp_owner_fini). On
+ * Linux, mTCP and TAS only the marks do. VPP and gVisor end theirs in
+ * native_execution.c and the other stacks in the executor. */
+#if defined(USE_NTCP) || defined(USE_IX) || \
+    (defined(SPDK_SOCKET_MARKS) && (defined(USE_LINUX) || defined(USE_MTCP) || defined(USE_TAS)))
+#define UTCP_OWNER_ENDS
+#endif
 
 #define MAX_TMPBUF 1024
 #define PORTNUMLEN 32
@@ -723,11 +767,19 @@ static struct utcp_thread_state *ensure_thread_init_barrier(void) {
     /* Worker entry has already initialized its native engine context. Native
      * EAL threads still initialize lazily, once per execution owner. */
     if (!mux_worker_active()) {
-        if (mux_thread_init(&state->initializer) < 0) {
+#ifdef SPDK_SOCKET_MARKS
+        /* The same mux_thread_init, in the executor's call that the recording
+         * socket-mux wraps to start the marks. */
+        struct stack_worker_config config = {.index = index, .cpu = -1};
+        int rc = stack_exec_backend_thread_init(&config);
+#else
+        int rc = mux_thread_init(&state->initializer);
+#endif
+        if (rc < 0) {
             errno = mux_errno();
             return NULL;
         }
-#if defined(USE_NTCP) || defined(USE_IX)
+#ifdef UTCP_OWNER_ENDS
         __atomic_add_fetch(&utcp_owners_running, 1, __ATOMIC_RELAXED);
 #endif
     }
@@ -735,19 +787,33 @@ static struct utcp_thread_state *ensure_thread_init_barrier(void) {
     return state;
 }
 
-#if defined(USE_NTCP) || defined(USE_IX)
+#ifdef UTCP_OWNER_ENDS
 /* Ends the calling thread's owner. ntcp's shim records its counters and drops
  * its Network (mux_ntcp_worker_fini), which ntcp_mux_fini needs of every owner.
  * IX gets the owner's last closes only from the owner's own thread (ix_close
  * queues the native close in the thread's batch, which only its polls submit),
  * and closes a connection with unacknowledged data once the peer acknowledged
  * it: mux_ix_worker_fini polls until IX released every socket the owner closed,
- * then ends its context. 0, or -1 with mux_errno(). */
+ * then ends its context. The others take the executor's end, which is wrapped
+ * for the marks as its start is. 0, or -1 with mux_errno(). */
 static int utcp_owner_fini(void) {
 #if defined(USE_NTCP)
     return mux_ntcp_worker_fini();
+#elif defined(USE_IX)
+    int rc = mux_ix_worker_fini();
+#ifdef SPDK_SOCKET_MARKS
+    if (rc == 0) {
+        sb_marks_finish();
+    }
+#endif
+    return rc;
 #else
-    return mux_ix_worker_fini();
+    int error = stack_exec_backend_thread_fini();
+    if (error != 0) {
+        errno = -error;
+        return -1;
+    }
+    return 0;
 #endif
 }
 #endif
@@ -761,7 +827,7 @@ static int utcp_owner_fini(void) {
  * execution ends its own, and the rest have none per thread. */
 static void utcp_owner_release(struct utcp_thread_state *owner, unsigned *count) {
     unsigned left = __atomic_sub_fetch(count, 1, __ATOMIC_RELAXED);
-#if defined(USE_NTCP) || defined(USE_IX)
+#ifdef UTCP_OWNER_ENDS
     unsigned groups = __atomic_load_n(&owner->groups, __ATOMIC_RELAXED);
     unsigned sockets = __atomic_load_n(&owner->sockets, __ATOMIC_RELAXED);
 
@@ -1249,6 +1315,9 @@ static int _sock_flush(struct spdk_sock *sock) {
     msg.msg_iov = iovs;
     msg.msg_iovlen = iovcnt;
 
+#ifdef SPDK_CONFIG_PDU_RECORD
+    g_spdk_pdu_write_tsc = __builtin_ia32_rdtsc();
+#endif
     rc = mux_sendmsg(psock->fd, &msg, flags);
 
     if (psock->owner->is_owner && psock->owner->index >= UTCP_STATS_OWNERS) {
