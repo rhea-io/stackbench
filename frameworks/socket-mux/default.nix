@@ -51,8 +51,8 @@ let
     , ntcp_loopback ? true
       # ntcp's event recorder (stacks/ntcp makeNtcp's poll_record).
     , ntcp_poll_record ? false
-    , mtcp_ethdev_record ? false
       # Link the recorder of receive bursts and mux_* calls (frameworks/record), off until SB_MARKS is set.
+      # mTCP's network thread and the daemons of TAS and VPP (backendLibs) stamp their bursts themselves.
     , poll_record ? false
       # -fPIC archives (this one and the executor's), for consumers that link
       # a PIE with another compiler than this one.
@@ -66,8 +66,8 @@ let
         "ntcp_rx_poll_window requires the ntcp backend";
       assert pkgs.lib.assertMsg (!ntcp_poll_record || backend == "ntcp")
         "ntcp_poll_record requires the ntcp backend";
-      assert pkgs.lib.assertMsg (!poll_record || builtins.elem backend [ "demikernel" "fstack" "iip" "ix" "seastar" ])
-        "poll_record requires the demikernel, fstack, iip, ix or seastar backend";
+      assert pkgs.lib.assertMsg (!poll_record || builtins.elem backend [ "demikernel" "fstack" "iip" "ix" "mtcp" "seastar" "tas" "vpp" ])
+        "poll_record requires the demikernel, fstack, iip, ix, mtcp, seastar, tas or vpp backend";
       let
         executor = stack-executor.makeStackExecutor ({
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator fixed;
@@ -128,7 +128,7 @@ let
           else if backend == "ix" then
             ix.makeIX stackArgs
           else if backend == "mtcp" then
-            mtcp.makeMTCP (stackArgs // { inherit tracepoint; ethdev_record = mtcp_ethdev_record; })
+            mtcp.makeMTCP (stackArgs // { inherit tracepoint; })
           else if backend == "tas" then
             tas.makeTAS (stackArgs // { inherit tracepoint; })
           else
@@ -249,13 +249,12 @@ let
     , ntcp_rx_poll_window ? false
     , ntcp_loopback ? true
     , ntcp_poll_record ? false
-    , mtcp_ethdev_record ? false
     , poll_record ? false
     , pic ? false
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window ntcp_poll_record mtcp_ethdev_record poll_record pic fixed;
+        inherit profiling tracepoint sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window ntcp_poll_record poll_record pic fixed;
       };
     in
     let

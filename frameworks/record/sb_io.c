@@ -5,7 +5,9 @@
  * SB_LIBEVENT_MUX. Link this object into the executable with
  * --wrap=<function> for every function wrapped below. The linker
  * redirects only undefined references, so a call between two functions of one
- * adapter source stays inside the application's call and gets no mark. */
+ * adapter source stays inside the application's call and gets no mark.
+ * On mTCP, whose network thread shares the worker's CPU, it also runs the
+ * program that records who else has that CPU. */
 #define _GNU_SOURCE
 #ifdef SB_LIBEVENT_MUX
 #include "libevent_mux.h"
@@ -27,6 +29,91 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef USE_MTCP
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* SB_RECORD, if set, is the path of stackbench-linux-record (launch/record/linux_record.c).
+ * Without a port it writes only its stream T: when this thread didn't have CPU SB_SERVER.
+ * It runs on CPU SB_READER and writes to SB_OUT. Any error ends the process. */
+static pid_t recorder;
+
+static __attribute__((cold, noreturn)) void recorder_fail(const char *what, const char *why)
+{
+    fprintf(stderr, "sb_io: recorder: %s: %s\n", what, why);
+    if (recorder > 0) {
+        kill(recorder, SIGKILL);
+        waitpid(recorder, NULL, 0);
+    }
+    _exit(1); /* as in sb_marks.c */
+}
+
+static void recorder_start(void)
+{
+    char *program = getenv("SB_RECORD"), tid[16], line[8];
+    if (!program) return;
+    snprintf(tid, sizeof tid, "%d", gettid());
+    char *args[] = {program, tid, getenv("SB_SERVER"), getenv("SB_READER"), getenv("SB_OUT"), NULL};
+
+    /* It gets none of the stack's descriptors or blocked signals, and a process group of its own,
+     * so that a signal to this one's doesn't end it early. */
+    posix_spawn_file_actions_t files;
+    posix_spawnattr_t attr;
+    sigset_t all, none;
+    sigfillset(&all);
+    sigemptyset(&none);
+    int out[2], error;
+    if (pipe2(out, O_CLOEXEC)) recorder_fail("pipe", strerror(errno));
+    if ((error = posix_spawn_file_actions_init(&files)) || (error = posix_spawnattr_init(&attr))
+        || (error = posix_spawn_file_actions_adddup2(&files, out[1], STDOUT_FILENO))
+        || (error = posix_spawn_file_actions_addclosefrom_np(&files, STDERR_FILENO + 1))
+        || (error = posix_spawnattr_setsigdefault(&attr, &all))
+        || (error = posix_spawnattr_setsigmask(&attr, &none))
+        || (error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF
+                                                        | POSIX_SPAWN_SETSIGMASK))
+        || (error = posix_spawn(&recorder, program, &files, &attr, args, environ))) {
+        recorder = 0; /* unspecified after an error */
+        recorder_fail(program, strerror(error));
+    }
+    posix_spawn_file_actions_destroy(&files);
+    posix_spawnattr_destroy(&attr);
+    close(out[1]);
+
+    FILE *ready = fdopen(out[0], "r");
+    if (!ready || !fgets(line, sizeof line, ready) || strcmp(line, "ready\n"))
+        recorder_fail(program, "not ready");
+    fclose(ready);
+}
+
+/* On the worker's thread: the recorder takes that thread's exit for the end. */
+static void recorder_stop(void)
+{
+    if (!recorder) return;
+    int status;
+    if (waitpid(recorder, &status, WNOHANG)) {
+        recorder = 0;
+        recorder_fail("stop", "it had ended before");
+    }
+    if (kill(recorder, SIGTERM)) recorder_fail("SIGTERM", strerror(errno));
+    /* It ends at the next interrupt on this CPU, which these wakeups bring. Waiting in waitpid might bring none. */
+    for (int i = 0; i < 10000; i++) {
+        usleep(1000);
+        pid_t done = waitpid(recorder, &status, WNOHANG);
+        if (!done) continue;
+        recorder = 0;
+        if (done < 0 || status) recorder_fail("stop", "its recording is invalid");
+        return;
+    }
+    recorder_fail("stop", "still running after 10 s");
+}
+#else
+static inline void recorder_start(void) {}
+static inline void recorder_stop(void) {}
+#endif
+
 #ifndef USE_SEASTAR
 /* The executor calls these on the worker's thread, around the application's
  * callback. EAL is up before init, and the stack can still receive during fini.
@@ -39,12 +126,17 @@ extern __typeof__(stack_exec_backend_thread_fini)
 int __wrap_stack_exec_backend_thread_init(const struct stack_worker_config *config)
 {
     int error = __real_stack_exec_backend_thread_init(config);
-    if (!error) sb_marks_start();
+    if (!error) {
+        recorder_start();
+        sb_marks_start();
+    }
     return error;
 }
 
 int __wrap_stack_exec_backend_thread_fini(void)
 {
+    /* The application made its last call. Draining the stack and writing the marks are not its time. */
+    recorder_stop();
     int error = __real_stack_exec_backend_thread_fini();
     if (!error) sb_marks_finish();
     return error;

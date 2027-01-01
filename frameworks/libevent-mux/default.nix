@@ -13,6 +13,7 @@ let
     , sanitizer ? ""
     , compiler ? libs.compiler
       # Link the recorder of receive bursts and lem_* calls (frameworks/record), off until SB_MARKS is set.
+      # mTCP's network thread and the daemons of TAS and VPP (backendLibs) stamp their bursts themselves.
     , poll_record ? false
     }:
     let
@@ -57,8 +58,8 @@ let
         source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (nixpkgs libevent with frameworks/libevent-mux)";
       };
     in
-    assert pkgs.lib.assertMsg (!poll_record || builtins.elem backend [ "demikernel" "fstack" "iip" "ix" "seastar" ])
-      "poll_record requires the demikernel, fstack, iip, ix or seastar backend";
+    assert pkgs.lib.assertMsg (!poll_record || builtins.elem backend [ "demikernel" "fstack" "iip" "ix" "mtcp" "seastar" "tas" "vpp" ])
+      "poll_record requires the demikernel, fstack, iip, ix, mtcp, seastar, tas or vpp backend";
     (pkgs.libevent.override { inherit stdenv; sslSupport = false; static = true; }).overrideAttrs (finalAttrs: old: {
       pname = "libevent-mux-${backend}";
       nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
