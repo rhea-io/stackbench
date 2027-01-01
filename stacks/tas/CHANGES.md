@@ -18,6 +18,7 @@ TAS is a separate process that handles TCP on CPUs of its own. Applications reac
 | F8 | Start a connection's rate control at zero | | ✓ | [ca52207](https://github.com/rhea-io/stackbench/commit/ca5220795) |
 | F9 | Ask again when the ACK that opens a closed window is lost | | ✓ | [7c81399](https://github.com/rhea-io/stackbench/commit/7c813999f) |
 | F10 | Take the window together with the ACK, also after a lost packet | | ✓ | [aa3104a](https://github.com/rhea-io/stackbench/commit/aa3104acd) |
+| F11 | Leave packets in the card's queue until every application queue has room | | ✓ | [bb8f9d7](https://github.com/rhea-io/stackbench/commit/bb8f9d758) |
 | **Integration** | | | | |
 | I1 | Build with CMake and Nix against shared DPDK | ✓ | ✓ | [dfde7a5](https://github.com/rhea-io/stackbench/commit/dfde7a559) |
 | I2 | Give the network card the same queue capacity as the other stacks | ✓ | ✓ | [0020ab3](https://github.com/rhea-io/stackbench/commit/0020ab3ba) |
@@ -169,6 +170,16 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **Upstream:** not fixed.
 - **Commit:** [aa3104a](https://github.com/rhea-io/stackbench/commit/aa3104acd)
 
+### F11 · Leave packets in the card's queue until every application queue has room
+- **Problem:** TAS ends itself when it has to tell an application thread something and the queue to that thread is full.
+- **Who meets it:** Masstree at high load. Measured in one Run of `tas`: it held 1,445,641 requests per second for six seconds, and later in the same Run TAS ended itself with "no space in app rx queue".
+- **Reason:** a packet that brings new data, acknowledges something new or ends the connection takes one entry in this queue, which has 65,536. TAS changes the connection first and looks for a free entry afterwards. The queue can fill although Masstree polls in every round, because packets can arrive faster than Masstree works. With 256 connections it is full when 256 entries wait for each. The receive buffer doesn't prevent that: 256 packets with one request each, 22.3 bytes on average in our mix, take less than 6 KiB of a connection's 64 KiB. A GET has 19 bytes and a REPLACE 85.
+- **Change:** a packet thread leaves all packets in the card's queue until each of its application queues in use has at least 16 free entries, enough for a whole batch. It has acknowledged and counted nothing of them. It stays awake until it has tried to take packets again. As long as no queue is more than half full, this costs at most one more check per batch and one per 32 entries.
+- **Test:** the simulation fills the application's queue. It checks that TAS takes no more packets while the queue is full or has only 15 free entries, then takes one batch when the application frees the 16th entry.
+- **Side effect:** not measured. While one queue lacks room, the packet thread also holds back packets for its other application threads and for new connections. Once the card's queue of 1,024 is full as well, the card drops what follows, and the clients have to send it again.
+- **Upstream:** not fixed in the authors' commit we use.
+- **Commit:** [bb8f9d7](https://github.com/rhea-io/stackbench/commit/bb8f9d758)
+
 ## Integration
 
 ### I1 · Build with CMake and Nix against shared DPDK
@@ -239,6 +250,7 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **A full socket is still reported as writable,** so an application that waits for room is woken in every round and fails to send each time. *An application meets this when an answer doesn't fit beside 64 KiB of unacknowledged ones.* Knot, h2o and memcached do with hundreds of open requests on one connection. Repaired by F5.
 - **An application's connection to TAS can fail at its start,** because TAS reads memory it never set. *Every application could meet this;* the memory was zero in 9 of 9 starts we looked at. Repaired by F4.
 - **The window behind a lost packet.** TAS takes the ACK of a packet that arrives behind a lost one, but not its window, and sends up to a whole window more than the client allows. *An application meets this when a packet of its client is lost while its answers fill the client's window.* SPDK does. Repaired by F10.
+- **A full queue to an application thread.** TAS ends itself when 65,536 entries wait in it. *An application meets this when small packets arrive faster than it works, even if it polls in every round.* Masstree does. Measured in one Run: it held 1,445,641 requests per second for six seconds, and later in the same Run TAS ended itself. Repaired by F11.
 
 ## Known faults we don't repair
 
@@ -256,7 +268,7 @@ Both versions have them, unless we say otherwise. SPDK can meet the first one, a
 - **Outgoing connections.** If one fails, its port stays taken; if it fails while TAS registers it, TAS goes on using freed memory. *Met when* an application opens connections itself.
 - **A repeated SYN without a time stamp ends an open connection.** *Met when* a client sends its SYN again without this option. Ours sends it every time.
 - **Full queue from TAS to an application.** The news that a connection was opened, accepted or closed is lost, and freed connections stay in a list. *Met when* more than 16,384 of them wait at once. We have at most 256 connections.
-- **Full queue of data events.** TAS ends itself. *Met when* an application thread doesn't ask TAS for news until 65,536 events have come. Ours ask in every round.
+- **Full queue of an application that has ended** (`tas-fixed` only). TAS keeps the connections of an application that has ended, and nobody empties its queue. Once that lacks room, the packet thread takes no more packets, not even for another application (F11). `tas` ends itself instead. *Met when* an application ends, its clients go on sending, and another application uses the same TAS. Each of ours has a TAS of its own.
 - **Full queue to TAS's control thread.** A SYN or a reset is dropped. *Met when* 16,384 of these packets wait at once, as with a flood of new connections.
 - **Different lengths of the control thread's two queues.** TAS uses the length of the one for the other, too. *Met when* TAS is started with different values for `--nic-rx-len` and `--nic-tx-len`. We set neither.
 - **More than 65,536 connections.** The packet thread keeps their number in 16 bits and mixes them up. *Met when* an application has more than that open at once.

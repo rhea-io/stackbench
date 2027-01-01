@@ -81,6 +81,12 @@ struct dataplane_context {
   /* send buffer */
   struct network_buf_handle *tx_handles[TXBUF_SIZE];
   uint16_t tx_num;
+#ifdef NETSTACKBENCH_FIXED
+  /* Not 0 while poll_rx() leaves packets in the NIC's queue, because an app rx
+   * queue lacks room for a batch: 2 if the last probe found that, 1 if it found
+   * room again. Here because poll_rx() reads tx_num anyway. */
+  uint16_t arx_hold;
+#endif
 
   /********************************************************/
   /* polling queues */

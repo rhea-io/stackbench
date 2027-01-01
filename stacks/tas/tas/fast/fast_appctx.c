@@ -141,7 +141,12 @@ int fast_actx_rxq_probe(struct dataplane_context *ctx, uint32_t id)
   struct flextcp_pl_arx *parx;
   uint32_t pos, i;
 
+#ifdef NETSTACKBENCH_FIXED
+  /* with >= also for a context that is not in use: both are 0 */
+  if (actx->rx_avail >= actx->rx_len / 2) {
+#else
   if (actx->rx_avail > actx->rx_len / 2) {
+#endif
     return -1;
   }
 
@@ -165,6 +170,13 @@ int fast_actx_rxq_probe(struct dataplane_context *ctx, uint32_t id)
 
     MEM_BARRIER();
   }
+
+#ifdef NETSTACKBENCH_FIXED
+  /* all packets of the next batch may need an entry here */
+  if (actx->rx_avail < BATCH_SIZE * sizeof(*parx)) {
+    ctx->arx_hold = 2;
+  }
+#endif
 
   return 0;
 }
