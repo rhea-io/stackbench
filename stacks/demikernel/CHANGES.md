@@ -130,7 +130,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 
 ### F5 · Give a wake-up to the task it was meant for
 - **Problem:** a connection can stand still for good without any loss. The client has acknowledged every byte, but the server never hears that its write is done, so it sends nothing more.
-- **Who meets it:** SPDK. One answer of 128 KiB opens about 90 writes at once on its connection, more than fit the client's first window. masstree, memcached, h2o and Knot don't: our adapters start a new send on a connection only when the last one is acknowledged, and then no other task can take its wake-up. Only a client window smaller than one send of masstree's, 20 KiB, could change that.
+- **Who meets it** — SPDK opens about 90 writes for one answer of 128 KiB, more than fit the client's first window. Several smaller answers can also leave multiple writes open on one connection now that our adapters allow consecutive sends (A3).
 - **Why we repair it:** it breaks the connection.
 - **Reason:** Demikernel wakes all tasks that wait for an ACK, empties their list and only counts them (`runtime/condition_variable.rs`). Any task that asks takes one from the count, even if it began to wait later and nobody woke it. The start of a write leaves its task marked as ready, so it asks too early; the connection's sending task does so when it runs for something else. The task that was woken then finds the count at 0 and is in no list any more. The scheduler runs 65 ready tasks per turn, of all connections together. As long as no more are ready, each woken task has its turn before another can take its wake-up.
 - **Change:** a task is ready only if it was taken from the list itself, and it looks there only while it waits. The scheduler and its limit are as before.
@@ -141,7 +141,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
   | 128 writes of 100 bytes | 1 never completes | all complete |
   | 100 writes open | 187 of 400 runs stand still | 0 of 400 |
   | 128 writes open | 223 of 400 runs stand still | 0 of 400 |
-  | 256 connections, one send of up to 20 KiB at a time, as our adapter does | 0 of 20 runs stand still | 0 of 20 |
+  | 256 connections, one send of up to 20 KiB at a time per connection | 0 of 20 runs stand still | 0 of 20 |
   | The same with up to 60 writes open, or a client window of 8,000 bytes | 40 of 40 runs stand still | 0 of 40 |
 
   With the whole library, 16 SPDK connections from eight client addresses and 9,600 requests, one connection stood still in 1 of 83 runs without the fix, most likely for this reason, and in 0 of 250 with it. If 1 in 83 were the true rate, that many clean runs would come by chance only once in 20 times.
@@ -182,10 +182,11 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 - **Commit:** [bc7f289](https://github.com/rhea-io/stackbench/commit/bc7f28949) (socket-mux), [6392594](https://github.com/rhea-io/stackbench/commit/63925942f) (libevent-mux)
 
 ### A3 · Hand over only what the send buffer has room for
-- **Fault:** the process ends when it runs out of its 8,191 packet buffers. A segment that waits to be sent or acknowledged takes 2, and 3 while the card still holds it. With a simulated card the end came at the 3,583rd waiting segment, or at the 2,389th if the card had finished none.
-- **Our adapters:** ask for the room (I5) and hand over no more. They also keep at most one send open per connection, socket-mux 127 more in all: at most 383 segments with 256 connections.
-- **Who meets it:** a program with thousands of segments under way, for example 64 KiB on each of 256 connections.
-- **Commit:** [18c43ae](https://github.com/rhea-io/stackbench/commit/18c43ae38) (socket-mux), [9e4b187](https://github.com/rhea-io/stackbench/commit/9e4b1879c) (libevent-mux)
+- **Our mistake** — From their first commits on 11 November 2026, [socket-mux](https://github.com/rhea-io/stackbench/commit/aff2d6523) and [libevent-mux](https://github.com/rhea-io/stackbench/commit/d62bb1386) required an ACK before the next send on the same connection. Demikernel allows several pushes at once. The [127 extra slots](https://github.com/rhea-io/stackbench/commit/95f18be1e) we added in December served only the later segments of a single send.
+- **Effect** — Masstree's `kvflush` retries `EAGAIN` in place. Waiting for an ACK on one socket could therefore stop the server from reading the others.
+- **Change** — On `demikernel` and `demikernel-fixed`, both adapters now allow multiple outstanding pushes across successive sends up to the configured byte limit per connection. They hold each buffer until its own push completes.
+- **Send room checks (I5)** — [18c43ae](https://github.com/rhea-io/stackbench/commit/18c43ae38) (socket-mux), [9e4b187](https://github.com/rhea-io/stackbench/commit/9e4b1879c) (libevent-mux)
+- **Adapter fix** — [0f2b3c493](https://github.com/rhea-io/stackbench/commit/0f2b3c4937ddc623a36bc82f598d5bd30ac16493)
 
 ## Integration
 
@@ -211,7 +212,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 - **Commit:** [9876da2](https://github.com/rhea-io/stackbench/commit/9876da2cf)
 
 ### I5 · Tell C applications the segment size and the room to send
-- **Reason:** our event loops hand over one segment per send. The authors' interface names neither its size nor how much Demikernel is sure to take.
+- **Reason** — Our adapters hand over at most one segment per push. The authors' interface names neither its size nor how much Demikernel is sure to take.
 - **Change:** add `demi_tcp_mss` and `demi_tcp_send_room`: what the send buffer has left, or the send queue if no size is set. Both only read.
 - **Commit:** [da9edfe](https://github.com/rhea-io/stackbench/commit/da9edfed7)
 
@@ -255,7 +256,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 
 Both versions have them.
 
-- **One segment per round trip.** A send is finished only when the client has acknowledged it. memcached's event loop hands over the next segment then, so an answer of several segments takes as many round trips. The other applications have up to 128 segments under way, over all connections.
+- **Shared packet buffers.** The send limit applies per connection (A3). Together, connections can still exhaust Demikernel's default pool of 8,191 packet buffers, for example with 64 KiB outstanding on each of 256 connections. A segment waiting to be sent or acknowledged takes 2 buffers, and 3 while the card still holds it. With a simulated card the process ended at the 3,583rd waiting segment, or at the 2,389th if the card had finished none.
 - **No abortive close.** Our adapter refuses the option for it (`SO_LINGER`).
 
 ## Known faults of the original
@@ -267,14 +268,14 @@ Both versions have them.
 - **Wrong bytes with a right checksum at the end of the client's window (F3):** a client meets this if answers fill its receive window and a packet is lost there, as SPDK's reads of 128 KiB do with a window of 64 KiB.
 - **A write can overtake older bytes that wait (F3),** also with a right checksum. The application has to write on while the client's window has cut a segment, or hand over more than a segment at once.
 - **Lost packets use up the packet buffers (F4):** the client has to have at least four small requests open on a connection and lose the first.
-- **A connection stands still for good without any loss (F5):** a client meets this if it has large answers open on a connection, as SPDK's does, and more than 65 tasks of all connections are ready at once.
+- **A connection can stand still for good without any loss (F5)** when several writes are open on one connection and more than 65 tasks across all connections are ready at once.
 - **The server can send beyond the client's window (F6).** This can happen if a client segment is lost or reordered while replies fill the window, as in the SPDK case.
 - **An ACK for unsent data can make the sender panic (F6).** This requires an invalid ACK, which our client does not send.
 - **At most 1,024 segments are kept behind a lost one (P1):** the client has to have more than about 1.4 MiB under way on one connection. It sends the rest again.
 
 ## Known faults we don't repair
 
-Both versions have them. Our applications can meet these four:
+Both versions have these faults. Our applications can encounter the following five.
 
 - **Demikernel sends without congestion control and never resends early:** the code contains CUBIC, but every connection is opened with `congestion_control::None` (`passive_open.rs`, `active_open.rs`), and nothing tells either of them about ACKs. So a loss doesn't make it send more slowly, although RFC 9293, 3.8.2, demands that, and the client's reports of a gap don't make it send again. Only the timer does: one lost packet costs 0.1 s, or 1 s if it is lost before the connection has measured a round trip, and twice as long each time it is lost again. In our simulation 20 such reports changed nothing. An application meets this with any lost packet. It was never built, so we don't add it. A throughput measured with losses is quoted only with the number of lost frames beside it.
 - **After several segments lost in a row, nothing arrives for a long time:** only the timer sends them again, one by one, and it doubles each time. That follows RFC 6298: an ACK for new data restarts the timer with its current, doubled value (5.3), and only a new measurement of the round trip takes the doubling back (the note at the end of section 5). Slow start and an early resend would go on sooner, but both are missing, as above. SPDK can meet it, because its answers are 90 segments long, and masstree, when it sends the answers to many requests at once, up to 15 segments: a client that is held up for a few milliseconds can overflow its card's receive queue. In the SPDK case, simulated, with 16 reads:
@@ -288,11 +289,11 @@ Both versions have them. Our applications can meet these four:
 
 - **Overload uses up the packet buffers:** the process ends with "failed to clone mbuf", or it hangs for good, because an ACK that is due can't be sent without a free buffer and Demikernel tries again without end (`Receiver::acknowledger`). The buffers hold requests that have arrived in order and that the application hasn't read yet. A client meets this if it keeps sending faster than the server answers. We have seen it only in a simulation with server and client on one shared CPU, so we can't say at which load it begins on a real card. Stopping the server for a second there took up to 2,900 of the 8,191 buffers, and all requests were still answered.
 - **While the window stays closed, probes follow each other every round trip** if the client takes their bytes although it offers no room. RFC 9293, 3.8.6.1, wants the time between them to double (SHLD-30). SPDK's client closes its window, so it can meet this; it costs small packets, no data.
+- **Full send queue.** If the card refuses a frame, Demikernel neither sends it nor frees its buffer. All connections share the 1,024 slots in this queue and can fill it even within their individual byte limits (A3).
 
 None of our applications meets the others:
 
 - **The end of the offered window can move back,** by up to 1,023 bytes for SPDK in `demikernel-fixed` and by 1 for the small applications, by rounding, which RFC 7323 allows. A client meets this if it drops data or resets when that happens. Ours sends such data again, and Demikernel accepts everything up to the furthest end it ever offered.
-- **Frames lost when the card's send queue is full:** Demikernel ignores that the card refused a frame. It is neither sent nor freed, so after some such moments no buffer is left. The server has to have more than 1,024 segments to send at once; our adapters have at most 383 under way.
 - **A reset leaves the connection open:** waiting reads and sends never finish, its buffers aren't freed, its timers go on, and an ACK that arrives late can end the process. A client meets this if it ends a connection while an answer is still on its way, as web browsers do; ours does so only when a run is over. A normal end is right: 256 connections closed by the client, twice, with some of the packets lost.
 - **A reset before the server has accepted the connection isn't noticed:** the server gets a dead connection. A client has to connect and reset at once.
 - **The end of a connection overtakes data:** the server has to close, or finish writing, while its data still waits for the client's window.
