@@ -2,7 +2,8 @@
 /* The format of stacks/ntcp/src/poll.rs, read by launch/sniffer/latency.cc. With round_kind 3 the rounds are a stream
  * of their own (sb_rounds.h): after the peers come the full TSCs of the first round and of the first read or write,
  * then all rounds, then all reads and writes. These rounds have 44 bits of the TSC, in place of a kind and a slot, and
- * can be from before the header's start or after its stop. */
+ * can be from before the header's start or after its stop. With round_kind 4 there are no rounds: after the peers comes
+ * only the full TSC of the first read or write, then all reads and writes. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -22,7 +23,13 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { PAGE = 4096, SLOTS = 1024, READ_RETURN = 1, BURST_START = 2, OWN_STREAM = 3 };
+enum { PAGE = 4096, SLOTS = 1024, READ_RETURN = 1, BURST_START = 2, OWN_STREAM = 3, NO_ROUNDS = 4 };
+/* These stacks don't mark their receive bursts. On any other one a recording without rounds is an error. */
+#if defined(USE_GVISOR) || defined(USE_CALADAN)
+enum { HAS_ROUNDS = 0 };
+#else
+enum { HAS_ROUNDS = 1 };
+#endif
 #define BYTES ((size_t)3 << 29) /* 1.5 GiB */
 
 /* _exit: exit handlers could wait for stack threads that still run. */
@@ -152,9 +159,10 @@ void sb_marks_finish(void)
     const struct sb_rounds *network = NULL;
     uint64_t first[2] = {0};
     size_t total = n;
-    if (*shm) {
-        if (events[0]) FAIL("%lu rounds from the application's thread, despite SB_SHM", events[0]);
-        network = take_rounds(&events[0], &totals[0], &first[0]);
+    uint32_t round_kind = !HAS_ROUNDS ? NO_ROUNDS : *shm ? OWN_STREAM : BURST_START;
+    if (round_kind != BURST_START) {
+        if (events[0]) FAIL("%lu rounds from the application's thread, despite round kind %u", events[0], round_kind);
+        if (HAS_ROUNDS) network = take_rounds(&events[0], &totals[0], &first[0]);
         /* The first event is a read soon after an accept: the client sends its handshake once it is connected. */
         first[1] = accepted + (uint32_t)(words[0] - accepted);
         total += events[0];
@@ -163,22 +171,23 @@ void sb_marks_finish(void)
     int64_t ticks = stopped.tsc - started.tsc, ns = stopped.ns - started.ns;
     if (ticks <= 0 || ns <= 0) FAIL("clocks went back: %ld TSC ticks in %ld ns", ticks, ns);
     struct header header = {
-        .magic = "SBMARKS", .version = 3, .round_kind = network ? OWN_STREAM : BURST_START,
+        .magic = "SBMARKS", .version = 3, .round_kind = round_kind,
         .hz = (unsigned __int128)ticks * 1000000000 / ns,
         .setup = started.tsc, .start = started, .stop = stopped,
         .rounds = events[0], .words = total, .slots = slots, .first_fd = 0, .server = server,
     };
-    int valid = events[0] && events[1] && events[2];
+    int valid = (events[0] || !HAS_ROUNDS) && events[1] && events[2];
     fprintf(stderr, "sb_marks: valid=%s server=%s:%u slots=%u words=%zu rounds=%lu frames=%lu reads=%lu "
             "read_bytes=%lu writes=%lu write_bytes=%lu tsc_hz=%ld start_tsc=%ld SB_MARKS=%s read_clock=return\n",
             valid ? "true" : "false", inet_ntoa((struct in_addr){server.ip}), ntohs(server.port), slots, total,
             events[0], totals[0], events[1], totals[1], events[2], totals[2], header.hz, started.tsc, path);
-    if (!valid) FAIL("recording without rounds, reads or writes");
+    if (!valid) FAIL("recording without %sreads or writes", HAS_ROUNDS ? "rounds, " : "");
 
     FILE *out = fopen(path, "we");
     if (!out || fwrite(&header, sizeof header, 1, out) != 1 || fwrite(peers, sizeof *peers, slots, out) != slots
-        || (network && (fwrite(first, sizeof first, 1, out) != 1
-                        || fwrite(network->words, sizeof *network->words, events[0], out) != events[0]))
+        || (network && fwrite(&first[0], sizeof first[0], 1, out) != 1)
+        || (round_kind != BURST_START && fwrite(&first[1], sizeof first[1], 1, out) != 1)
+        || (network && fwrite(network->words, sizeof *network->words, events[0], out) != events[0])
         || fwrite(words, sizeof *words, n, out) != n || fclose(out))
         FAIL("%s: %s", path, strerror(errno));
 
