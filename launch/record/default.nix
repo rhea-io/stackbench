@@ -1,5 +1,5 @@
-# Wrap the native launcher of each recorder build and layout of Masstree and h2o.
-{ pkgs, evalsync, masstree, fixedMasstree, h2o, fixedH2O, fixedStacks, workloads, layoutFor, shiftedProgram }:
+# Wrap the native launcher of each recorder build and layout of Masstree, h2o and SPDK.
+{ pkgs, evalsync, masstree, fixedMasstree, h2o, fixedH2O, spdk, fixedSpdk, fixedStacks, workloads, layoutFor, shiftedProgram }:
 let
   inherit (pkgs) lib;
   queryLib = import ../query.nix { inherit lib; };
@@ -35,9 +35,11 @@ let
     $CC -O2 -Wall -Wextra -Werror $dir/test_sequence.c -o test-sequence
     ./test-sequence
   '';
-  sniffer = pkgs.runCommandCC "stackbench-nic-sniffer" { buildInputs = [ pkgs.rdma-core ]; } ''
+  # It keeps 2^RECORD_BITS frames. SPDK's 128 KiB requests are about 4.3 M frames/s: 2^28 would be full after 63 s.
+  sniffer = app: pkgs.runCommandCC "stackbench-nic-sniffer" { buildInputs = [ pkgs.rdma-core ]; } ''
     mkdir -p $out/bin
-    $CC -O2 -Wall -Wextra -Werror -DETHTOOL='"${pkgs.ethtool}/bin/ethtool"' ${../sniffer/nic_sniffer.c} \
+    $CC -O2 -Wall -Wextra -Werror -DETHTOOL='"${pkgs.ethtool}/bin/ethtool"' \
+      -DRECORD_BITS=${if app == "spdk" then "29" else "28"} ${../sniffer/nic_sniffer.c} \
       -o $out/bin/stackbench-nic-sniffer -libverbs
   '';
   fill = toString workloads.masstree.client.keys;
@@ -48,6 +50,8 @@ let
   builds = make: lib.mapAttrs (backend: _: make { inherit backend; latency_record = true; }) queryLib.meta.record;
   benchmarks.masstree = builds masstree.makeMasstree // fixedOf fixedMasstree.makeMasstree;
   benchmarks.h2o = builds h2o.makeH2O // fixedOf fixedH2O.makeH2O;
+  # The launcher has no cell of SPDK on the original Demikernel (launch/default.nix).
+  benchmarks.spdk = removeAttrs (builds spdk.makeSpdk) [ "demikernel" ] // fixedOf fixedSpdk.makeSpdk;
   # ebpf: with linux.py, not beside the sniffer.
   recorders = ebpf: benchmarks:
     let
@@ -79,7 +83,7 @@ let
             if !ebpf then assert queryLib.meta.record.${backend}.sniffer; ''
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/record.py ${launcher}/bin/stackbench-launch \
-                ${backend} ${sniffer}/bin/stackbench-nic-sniffer ${../stacks/meta.json}${loader}
+                ${backend} ${sniffer app}/bin/stackbench-nic-sniffer ${../stacks/meta.json}${loader}
             '' else assert app == "masstree" && backend == "linux"; ''
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/linux.py ${launcher}/bin/stackbench-launch \

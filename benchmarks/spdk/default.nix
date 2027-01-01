@@ -11,11 +11,16 @@ let
     , backend ? "linux"
     , compiler ? libs.compiler
     , local_dev ? false
+      # Record each PDU (spdk/pdu_record.h), beside the stack and its adapter with the recorder (frameworks/record) or
+      # ntcp with its own.
+    , latency_record ? false
     }:
     let
       stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
+      poll_record = latency_record && backend != "ntcp";
       socketMuxPkg = socket-mux.makeSocketMux {
-        inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
+        inherit profiling tracepoint sanitizer build_type backend compiler local_dev poll_record;
+        ntcp_poll_record = latency_record && backend == "ntcp";
       };
       nativeBatch = builtins.elem backend [ "iip" "fstack" "demikernel" ];
       nativeExecution = nativeBatch || builtins.elem backend [ "vpp" "gvisor" ];
@@ -80,11 +85,12 @@ let
           ++ pkgs.lib.optional (sanitizer == "thread") "--enable-tsan"
           ++ pkgs.lib.optional greenExecution "--enable-worker-execution"
           ++ pkgs.lib.optional nativeExecution "--enable-native-execution"
-          ++ pkgs.lib.optional (dpdk.stackbenchDpdk.version == "26.03") "--enable-dpdk-26-03";
+          ++ pkgs.lib.optional (dpdk.stackbenchDpdk.version == "26.03") "--enable-dpdk-26-03"
+          ++ pkgs.lib.optional latency_record "--enable-pdu-record";
       };
     in
     stdenv.mkDerivation (finalAttrs: {
-      pname = "spdk-userspace-${backend}";
+      pname = "spdk-userspace-${backend}" + pkgs.lib.optionalString latency_record "-record";
       version = "0.0.1";
       # Without the vendored SPDK tree (only the spdk derivation builds it) and
       # stock's patches (stock.nix).
@@ -140,7 +146,11 @@ let
         "-DSPDK_NATIVE_EXECUTION=${if nativeExecution then "ON" else "OFF"}"
         "-DSPDK_NATIVE_BATCH=${if nativeBatch then "ON" else "OFF"}"
         "-DSPDK_DPDK_FROM_STACK=${if dpdkFromStack then "ON" else "OFF"}"
-      ];
+      ] ++ pkgs.lib.optional latency_record "-DSPDK_PDU_RECORD=ON"
+      ++ pkgs.lib.optional poll_record "-DSPDK_SOCKET_MARKS=${pkgs.lib.fileset.toSource {
+        root = ../../frameworks/record;
+        fileset = ../../frameworks/record/sb_marks.h;
+      }}";
       doCheck = backend == "linux";
       checkPhase = "ctest --output-on-failure";
       # The target's whole-archived SPDK modules (the Malloc bdev, posix sock)

@@ -11,6 +11,8 @@ if((SPDK_WORKER_EXECUTION AND SPDK_NATIVE_EXECUTION) OR
    (SPDK_NATIVE_BATCH AND NOT SPDK_NATIVE_EXECUTION))
     message(FATAL_ERROR "Invalid SPDK execution mode combination")
 endif()
+option(SPDK_PDU_RECORD "Record the target's PDUs, with an SPDK configured --enable-pdu-record" OFF)
+set(SPDK_SOCKET_MARKS "" CACHE PATH "Directory of sb_marks.h, if socket-mux records its calls with it (empty if not)")
 set(SANITIZER "" CACHE STRING "Sanitizer")
 if(SANITIZER)
     add_compile_options(-fsanitize=${SANITIZER} -fno-omit-frame-pointer)

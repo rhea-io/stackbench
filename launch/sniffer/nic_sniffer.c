@@ -28,8 +28,9 @@ enum {
     HUGE_PAGE = 2 << 20,
     FRAME = 2048, /* the longest frame a slot takes: the NIC drops a longer one, it doesn't cut it */
 };
-#define RECORDS (UINT64_C(1) << 28) /* 4 GiB: 75 s of 3.5 M frames/s */
-#define GAP_NS UINT64_C(100000)     /* a longer time between two polls goes to the file */
+/* 16 bytes each: 4 GiB for RECORD_BITS 28, 75 s of 3.5 M frames/s. One more ends the sniffer with an error. */
+#define RECORDS (UINT64_C(1) << RECORD_BITS)
+#define GAP_NS UINT64_C(100000) /* a longer time between two polls goes to the file */
 
 /* The file, little endian, its four parts one right after the other:
  *
@@ -219,7 +220,7 @@ int main(int argc, char **argv) {
     if (fscanf(address, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) != 6)
         fail(path, EINVAL);
     FILE *file = made("fopen SB_SNIFF", fopen(getenv("SB_SNIFF"), "wb"));
-    const struct anchor first_anchor = read_anchor(); /* the second comes after the 4 GiB are populated */
+    const struct anchor first_anchor = read_anchor(); /* the second comes after the records are populated */
     /* transparent huge pages: mtd needs them too, so the host has them */
     struct record *records = made("aligned_alloc", aligned_alloc(HUGE_PAGE, RECORDS * sizeof *records));
     if (madvise(records, RECORDS * sizeof *records, MADV_HUGEPAGE)) fail("madvise MADV_HUGEPAGE", errno);
@@ -268,7 +269,7 @@ int main(int argc, char **argv) {
     enum ibv_wc_status first_error = IBV_WC_SUCCESS;
     uint32_t first_vendor_error = 0;
     struct ibv_poll_cq_attr poll = {0};
-    while (!stopped && used < RECORDS) {
+    while (!stopped) {
         uint64_t time = tsc();
         if (time - last > largest_gap) largest_gap = time - last;
         if (time - last > gap_limit) {
@@ -287,6 +288,7 @@ int main(int argc, char **argv) {
         done("ibv_start_poll", status);
         uint64_t slot = cq->wr_id;
         if (cq->status == IBV_WC_SUCCESS) {
+            if (used == RECORDS) fail("keeping a record (their array is full)", ENOBUFS);
             struct record record = describe(slots[slot], ibv_wc_read_completion_ts(cq), mac, server_port);
             sent += record.flags & SENT;
             received += !(record.flags & (SENT | NEITHER));

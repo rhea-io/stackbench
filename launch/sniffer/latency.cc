@@ -788,17 +788,22 @@ bool reply(Slot& s, unsigned slot, unsigned output, double write, const Endpoint
     return false;
 }
 } // namespace h2o
+#include "spdk.hh"
 } // namespace
 
 int main(int argc, char** argv) {
     const char* program = argv[0];
+    const char* pdus = argc > 2 && !strcmp(argv[1], "spdk") ? argv[2] : nullptr;
     const bool http = argc > 1 && !strcmp(argv[1], "h2o"); // Otherwise Masstree
     if (http) {
         --argc;
         ++argv;
+    } else if (pdus) {
+        argc -= 2;
+        argv += 2;
     }
     if (argc < 6 || argc > 8)
-        errx(1, "usage: %s [h2o] marks.bin sniff.bin measurement_epoch_unix_us duration_secs ring_loss "
+        errx(1, "usage: %s [h2o|spdk pdus.bin] marks.bin sniff.bin measurement_epoch_unix_us duration_secs ring_loss "
                 "[promiscuous|allmulticast [taken.bin]]", program);
     Port port = Port::DEFAULT;
     if (argc > 6) {
@@ -917,6 +922,10 @@ int main(int argc, char** argv) {
     const Taken t = recorded ? taken(argv[7], stops.marks) : Taken{};
     if (t.first > begin) errx(1, "T begins after the start of the measurement window");
     const auto lost = without(t.ranges, stops.kept); // Every phase is already without the stops.
+    if (pdus) {
+        Report report(clocks, 1e6 / h.khz, cause.empty(), gapped, recorded, false, false, stops.kept, lost, 0);
+        return spdk::split(pdus, m, peers, calls, first, slots, report, cause, begin, end, t.end);
+    }
     // One order at a time, as each keeps a sample of every phase per request. h2o has only one.
     for (bool gets_first : {false, true}) {
         if (http && gets_first) break;

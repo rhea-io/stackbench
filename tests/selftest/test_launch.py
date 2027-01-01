@@ -657,6 +657,18 @@ class PlanTest(Host):
         with mock.patch.object(self, "cell", H2OTest.cell):
             self.test_sniffer_plan()
 
+    def test_spdk_sniffer_plan(self):
+        """SPDK's target also writes its PDUs, and is mTCP's poller as mtd is."""
+        with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
+            import record
+        from selftest.test_launch_daemons import SPDK
+
+        with mock.patch.object(self, "cell", SPDK):
+            self.check_sniffer_plan(record, "ntcp", [1, 2], {})
+            self.check_sniffer_plan(record, "iip", [1], dict(SB_ADDRESS="10.10.1.2", SB_PORT="2117"))
+            self.check_sniffer_plan(record, "mtcp", [1], dict(SB_ADDRESS="10.10.1.2", SB_PORT="2117"), True,
+                                    loader="loader")
+
     def test_sniffer_plan(self):
         with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
             import record
@@ -715,6 +727,8 @@ class PlanTest(Host):
                 tasks = expected["tasks"]
                 server = tasks[-1]
                 server["env"] |= dict(SB_MARKS=marks) | address
+                if self.cell["app"] == "spdk":
+                    server["env"]["SB_PDUS"] = marks.replace("marks.bin", "pdus.bin")
                 if loader:
                     server["env"] |= dict(SB_RECORD=loader, SB_SERVER="1", SB_READER=str(recorder_cpus[0]),
                                           SB_OUT=taken)
