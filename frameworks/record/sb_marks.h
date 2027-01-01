@@ -13,13 +13,14 @@ extern "C" {
 /* Native stack sources define their own TCP/IP types, so no socket header here. */
 struct sockaddr_in;
 
-/* Without SB_MARKS in the environment every call is a no-op. Otherwise it is the full path of the recording, or
+/* Without SB_MARKS in the environment start and finish are no-ops. Otherwise it is the full path of the recording, or
  * /dev/null to record and discard, and SB_ADDRESS and SB_PORT are the server's IPv4 address and TCP port. They come
  * from the launcher, as a wildcard listener's sockets may not know their address. Any error ends the process.
  * Start once, before the stack polls, and finish after it stops. */
 void sb_marks_start(void);
 void sb_marks_finish(void);
-/* Every fd with recorded I/O needs one accept. Its low ten bits must be unique for the whole recording. */
+/* Only while recording is on. Every fd with recorded I/O needs one accept. Its low ten bits must be unique for the
+ * whole recording. */
 void sb_marks_accept(int fd, const struct sockaddr_in *peer);
 
 /* For the inline functions only. The cursor is NULL while recording is off. */

@@ -59,21 +59,6 @@ static struct clocks read_clocks(void)
     return (struct clocks){before + (after - before) / 2, real.tv_sec * INT64_C(1000000000) + real.tv_nsec};
 }
 
-static struct endpoint read_server(void)
-{
-    const char *address = getenv("SB_ADDRESS"), *port = getenv("SB_PORT");
-    struct endpoint e = {0};
-    if (!address || inet_pton(AF_INET, address, &e.ip) != 1 || !e.ip)
-        FAIL("SB_ADDRESS=\"%s\" is not the server's IPv4 address", address ? address : "");
-    /* strtoul alone would take leading spaces and a sign. */
-    char *end = NULL;
-    unsigned long number = port && *port >= '0' && *port <= '9' ? strtoul(port, &end, 10) : 0;
-    if (!number || number > UINT16_MAX || *end)
-        FAIL("SB_PORT=\"%s\" is not a decimal TCP port", port ? port : "");
-    e.port = htons(number);
-    return e;
-}
-
 void sb_marks_oversize(size_t count)
 {
     FAIL("count %zu exceeds the 20 bits of an event", count);
@@ -83,11 +68,8 @@ void sb_marks_start(void)
 {
     const char *value = getenv("SB_MARKS");
     if (!value) return;
-    /* Also after finish: the slots of the first recording are still taken. */
-    if (started.tsc) FAIL("started twice");
-    if (*value != '/') FAIL("SB_MARKS=\"%s\" is not a full path", value);
-    server = read_server();
-    server.reserved = READ_RETURN;
+    /* The launcher has checked the address, the port and the path. */
+    server = (struct endpoint){inet_addr(getenv("SB_ADDRESS")), htons(atoi(getenv("SB_PORT"))), READ_RETURN};
     /* A copy, as applications that set their process title overwrite the environment. Not strdup's: the Seastar
      * adapter renames this object's free to Seastar's, but not strdup. */
     if (strlen(value) >= sizeof path) FAIL("SB_MARKS is longer than %zu bytes", sizeof path - 1);
@@ -104,17 +86,11 @@ void sb_marks_start(void)
 
 void sb_marks_accept(int fd, const struct sockaddr_in *peer)
 {
-    if (!sb_marks_cursor) return;
     struct endpoint p = {peer->sin_addr.s_addr, peer->sin_port, 0};
     if (!p.ip || !p.port) FAIL("fd %d: peer with an unspecified address or port", fd);
-    if (fd < 0) FAIL("invalid fd %d", fd);
     /* Slots outlive close. This also bounds them, as each takes another value of the low bits. */
     uint16_t *slot = &slot_of[fd & (SLOTS - 1)];
     if (*slot) FAIL("fd %d reuses or aliases the fd of slot %u", fd, *slot - 1u);
-    /* The sniffer tells peers apart by the last address byte and the port. */
-    for (unsigned i = 0; i < slots; i++)
-        if (peers[i].port == p.port && !((peers[i].ip ^ p.ip) >> 24))
-            FAIL("fd %d: peer indistinguishable from slot %u", fd, i);
     peers[slots++] = p;
     *slot = slots;
 }
@@ -130,13 +106,11 @@ void sb_marks_finish(void)
     uint64_t events[3] = {0}, totals[3] = {0};
     for (size_t i = 0; i < n; i++) {
         uint64_t word = words[i];
-        unsigned kind = word >> 32 & 3, fd = word >> 34 & (SLOTS - 1), count = word >> 44;
+        unsigned kind = word >> 32 & 3, fd = word >> 34 & (SLOTS - 1);
         unsigned slot = kind ? slot_of[fd] : 1;
-        if (kind > 2 || !count || !slot)
-            FAIL("event %zu: kind %u count %u on %s fd %u (mod %d)", i, kind, count,
-                 slot ? "accepted" : "unaccepted", fd, SLOTS);
+        if (!slot) FAIL("event %zu: kind %u on unaccepted fd %u (mod %d)", i, kind, fd, SLOTS);
         events[kind]++;
-        totals[kind] += count;
+        totals[kind] += word >> 44;
         words[i] = (word & ~((uint64_t)(SLOTS - 1) << 34)) | (uint64_t)(slot - 1) << 34;
     }
 

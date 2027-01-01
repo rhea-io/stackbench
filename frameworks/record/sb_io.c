@@ -78,9 +78,7 @@ WRAP_WRITE(sendmsg, (int fd, const struct msghdr *msg, int flags), msg, flags)
 WRAP_WRITE(write, (int fd, const void *buf, size_t len), buf, len)
 #else
 WRAP_READ(recv, flags & MSG_PEEK, (int fd, void *buf, size_t len, int flags), buf, len, flags)
-WRAP_READ(readv, 0, (int fd, const struct iovec *iov, int iovcnt), iov, iovcnt)
 WRAP_WRITE(send, (int fd, const void *buf, size_t len, int flags), buf, len, flags)
-WRAP_WRITE(writev, (int fd, const struct iovec *iov, int iovcnt), iov, iovcnt)
 #endif
 
 DECLARE(accept);
