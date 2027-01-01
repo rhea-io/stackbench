@@ -14,6 +14,9 @@ signal.signal(signal.SIGINT, signal.SIG_IGN)
 try:
     if mtd.wait():
         sys.exit(1)
+    # The ntcp floor emits its summary at shutdown and has no file to split.
+    if "NTCP_MUX_CONFIG" in os.environ:
+        sys.exit(0)
     sys.exit(subprocess.call([split, *(["--taken", taken] if taken else []), recording, table]))
 finally:
     # Also after a refusal: nobody reads raw files on a server, and the next start needs the directory's name.
