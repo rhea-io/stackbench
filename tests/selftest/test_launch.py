@@ -642,40 +642,53 @@ class PlanTest(Host):
             with self.subTest(bad_opts=bad_opts), self.assertRaises(StackError):
                 self.run_plan("linux", delegate=run_delegate, recorder=True, options=bad_opts)
 
-    def test_ntcp_sniffer_plan(self):
+    def test_sniffer_plan(self):
         with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
             import record
 
+        self.check_sniffer_plan(record, "ntcp", [1, 2], {})
+        # frameworks/record takes the server's address from the environment, and these stacks have no housekeeping CPU.
+        for on in ("demikernel", "fstack", "iip", "ix", "seastar"):
+            for fixed in (False, True):
+                with self.subTest(on=on, fixed=fixed), mock.patch.object(self, "cell", self.cell | dict(fixed=fixed)):
+                    self.check_sniffer_plan(record, on, [1], dict(SB_ADDRESS="10.10.1.2", SB_PORT="2117"))
+
+    def check_sniffer_plan(self, record, on, cpus, address):
+        """The plans of <on>, whose server has <cpus>: the native one, and with the sniffer on the next CPU."""
         def run_delegate(legacy):
             def native_run(argv, *, input, **_):
-                return subprocess.CompletedProcess(argv, 0, json.dumps(self.output("ntcp", **json.loads(input))))
+                return subprocess.CompletedProcess(argv, 0, json.dumps(self.output(on, **json.loads(input))))
 
             with mock.patch.object(record, "core", side_effect=lambda n: {n}), \
                     mock.patch("subprocess.run", side_effect=native_run):
-                return json.loads(record.launch("launcher", "ntcp", "sniffer", json.dumps(legacy)))
+                return json.loads(record.launch("launcher", on, "sniffer", json.dumps(legacy)))
 
-        native_plan = json.loads(json.dumps(self.run_plan("ntcp", cpus=[1, 2])))
+        native_plan = json.loads(json.dumps(self.run_plan(on, cpus=cpus)))
+        self.assertEqual(native_plan["tasks"][-1]["cpus"], [1])
         for options in ({}, dict(record="off")):
             with self.subTest(options=options):
-                self.assertEqual(self.run_plan("ntcp", cpus=[1, 2], delegate=run_delegate, recorder=True, options=options),
+                self.assertEqual(self.run_plan(on, cpus=cpus, delegate=run_delegate, recorder=True, options=options),
                                  native_plan)
+        sniffer_cpu = cpus[-1] + 1
         for mode, marks, sniff in (("discard", "/dev/null", "/dev/null"),
                                    ("keep", str(self.dir / "marks.bin"), str(self.dir / "sniff.bin"))):
             with self.subTest(mode=mode):
                 expected = json.loads(json.dumps(native_plan))
                 server = expected["tasks"][-1]
-                server["env"]["SB_MARKS"] = marks
+                server["env"] |= dict(SB_MARKS=marks) | address
                 server["stop"]["timeout_s"] = 120
                 expected["tasks"].insert(-1, dict(
-                    name="nic-sniffer", argv=["sniffer", PCI, "eno1", "2117"], env=dict(SB_SNIFF=sniff), cpus=[3],
+                    name="nic-sniffer", argv=["sniffer", PCI, "eno1", "2117"], env=dict(SB_SNIFF=sniff), cpus=[sniffer_cpu],
                     completion="daemon", ready=dict(kind="stdout", pattern="sniffing "), sync_agents=[],
                     stop=dict(signal="SIGTERM", timeout_s=120), privileged=True))
-                self.assertEqual(self.run_plan("ntcp", cpus=[1, 2, 3], delegate=run_delegate, recorder=True,
+                self.assertEqual(self.run_plan(on, cpus=[*cpus, sniffer_cpu], delegate=run_delegate, recorder=True,
                                                options=dict(record=mode)), expected)
         for bad_opts in (*(dict(record=bad) for bad in (None, False, "on", dict(duration_ms=5000))),
                          dict(arrival_stamps=True)):
             with self.subTest(bad_opts=bad_opts), self.assertRaises(StackError):
-                self.run_plan("ntcp", delegate=run_delegate, recorder=True, options=bad_opts)
+                self.run_plan(on, delegate=run_delegate, recorder=True, options=bad_opts)
+        with self.subTest(threads=2), self.assertRaisesRegex(record.RecordError, "one thread"):
+            self.run_plan(on, delegate=run_delegate, recorder=True, options=dict(threads=2, record="keep"))
 
     def check_hwtstamp_recovery(self, active):
         save = active["tasks"][0]
@@ -762,7 +775,7 @@ class PlanTest(Host):
         record = load_meta()["record"]
         for on in daemons:
             self.assertEqual(record[on]["recorder_cpus"], 0)
-        for on in sorted(record.keys() - {"linux", "ntcp"}):
+        for on in ("mtcp", *daemons):
             def run_delegate(legacy):
                 def native_run(argv, *, input, **_):
                     self.assertEqual(argv, ["launcher"])
