@@ -32,9 +32,10 @@ let
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
-      # These stacks and their adapter hold the recorder (frameworks/record): mtd compiles as in the plain build.
+      # These stacks and their adapter hold the recorder (frameworks/record), on gVisor and Caladan the adapter alone:
+      # mtd compiles as in the plain build.
       poll_record = latency_record
-        && builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" "mtcp" "tas" "vpp" ];
+        && builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" "mtcp" "tas" "vpp" "gvisor" "caladan" ];
       recordArgs = pkgs.lib.optionalString (latency_record && backend == "linux") " -DLATENCY_RECORD=${../../deps/latency-record}";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       record = libs.buildType.follows {
@@ -77,7 +78,7 @@ let
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
     assert pkgs.lib.assertMsg (!latency_record || poll_record || builtins.elem backend [ "linux" "ntcp" ])
-      "latency_record requires linux, ntcp, fstack, iip, seastar, ix, demikernel, mtcp, tas or vpp";
+      "latency_record requires linux, ntcp, fstack, iip, seastar, ix, demikernel, mtcp, tas, vpp, gvisor or caladan";
     selectedStdenv.mkDerivation (finalAttrs: {
       pname = "masstree-${backend}" + pkgs.lib.optionalString latency_record "-record";
       version = "0.0.1";
