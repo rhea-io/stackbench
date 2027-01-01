@@ -16,6 +16,7 @@ VPP is a separate process that handles TCP on CPUs of its own. Applications reac
 | I4 | Look for ready events before waiting | ✓ | [9c72e5b](https://github.com/rhea-io/stackbench/commit/9c72e5bd6) |
 | I5 | Build with Clang as well as GCC | ✓ | [2050edd](https://github.com/rhea-io/stackbench/commit/2050edd6f), [207cdb6](https://github.com/rhea-io/stackbench/commit/207cdb6e6759041d1ad6604c453a30834ebaa8f9) |
 | I6 | Keep source paths and generated API files with the debug symbols | ✓ | [76a59ba](https://github.com/rhea-io/stackbench/commit/76a59ba58ddce6ab5bfc9f8fb10f186f3b94c43f), [bf48ef6](https://github.com/rhea-io/stackbench/commit/bf48ef65f81e600af9687206e2221696ddad96dc), [a94ea84](https://github.com/rhea-io/stackbench/commit/a94ea84ae9fc21767344dfb5f43d8078be340502), [3e5a50e](https://github.com/rhea-io/stackbench/commit/3e5a50e487563776a5509e9623f4ec6353747bf1) |
+| I7 | Record receive bursts and socket calls to pair with NIC captures | Optional | [111ce99](https://github.com/rhea-io/stackbench/commit/111ce9990641c205fef7820be6598b864f8603c9), [b33c70a](https://github.com/rhea-io/stackbench/commit/b33c70af2be431ada79a1979cf165aade77c51ee) |
 | **Improvements** | none | | |
 
 ## Fixes
@@ -73,6 +74,9 @@ None. The code of VPP's TCP and of VCL is the authors', apart from the counting 
 ### I6 · Keep source paths and generated API files with the debug symbols
 - We remove VPP's `-fdebug-prefix-map` so the line tables keep absolute paths under `/build/source/src` ([76a59ba](https://github.com/rhea-io/stackbench/commit/76a59ba58ddce6ab5bfc9f8fb10f186f3b94c43f)).
 - VPP generates some of those files during the build. We save the API's C files and headers from `CMakeFiles` in a separate `apiSources` output and link it at `source/src/build` in the source tree so the debugger sees the files we compiled ([bf48ef6](https://github.com/rhea-io/stackbench/commit/bf48ef65f81e600af9687206e2221696ddad96dc), [a94ea84](https://github.com/rhea-io/stackbench/commit/a94ea84ae9fc21767344dfb5f43d8078be340502)).
+
+### I7 · Record receive bursts and socket calls to pair with NIC captures
+To match socket calls to NIC captures, VPP's worker records the time just before each receive burst that returns frames and how many frames it returned. It writes a stream of its own because VPP polls the card in a separate process from the application. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default.
 
 ## Improvements
 

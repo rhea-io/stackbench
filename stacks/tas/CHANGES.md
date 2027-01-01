@@ -27,6 +27,7 @@ TAS is a separate process that handles TCP on CPUs of its own. Applications reac
 | I5 | Count the CPU time spent on real work | ✓ | ✓ | [514c132](https://github.com/rhea-io/stackbench/commit/514c132af), [4d6b88f](https://github.com/rhea-io/stackbench/commit/4d6b88f3a) |
 | I6 | Build with Clang as well as GCC | ✓ | ✓ | [9266a95](https://github.com/rhea-io/stackbench/commit/9266a9580) |
 | I7 | Use the RSS table size reported by DPDK | ✓ | ✓ | [825e322](https://github.com/rhea-io/stackbench/commit/825e32253) |
+| I8 | Record receive bursts and socket calls to pair with NIC captures | Optional | Optional | [111ce99](https://github.com/rhea-io/stackbench/commit/111ce9990641c205fef7820be6598b864f8603c9), [b33c70a](https://github.com/rhea-io/stackbench/commit/b33c70af2be431ada79a1979cf165aade77c51ee) |
 | **Improvements** | | | | |
 | P1 | Use 32 MiB each way on a connection | | ✓ | [1d70118](https://github.com/rhea-io/stackbench/commit/1d7011824) |
 
@@ -216,6 +217,9 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **Reason** · The authors asked for 512 entries on mlx5 because the default RSS table had one entry per queue. More entries help TAS spread work evenly when the number of active cores changes. The card on hp172 supports 256 entries and rejected 512 at startup.
 - **Change** · DPDK 26.03 reports the usable table size before TAS configures the port. Both versions use that size. Cards that support at least 512 entries keep 512.
 - **Commit** · [825e322](https://github.com/rhea-io/stackbench/commit/825e32253)
+
+### I8 · Record receive bursts and socket calls to pair with NIC captures
+To match socket calls to NIC captures, TAS's packet thread records a timestamp and the number of frames for each receive burst that returns any. The timestamp is the TSC value that TAS already reads at the start of each polling round. The packet thread writes a stream of its own because TAS polls the card in a separate process from the application. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default.
 
 ## Improvements
 

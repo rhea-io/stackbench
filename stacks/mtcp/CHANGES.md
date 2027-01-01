@@ -24,7 +24,7 @@ The authors' gitlink for `mtcp/src/libccp` points to [68cce87a](https://github.c
 | I4 | Add adapter interface for init, context lookup, half-close, abort, and drain | ✓ | ✓ | [823958c](https://github.com/rhea-io/stackbench/commit/823958cdf) |
 | I5 | Ask again for sockets with unread data | ✓ | ✓ | [744fcb0](https://github.com/rhea-io/stackbench/commit/744fcb0a2) |
 | I6 | Build with Clang as well as GCC (Clang tested offline only) | ✓ | ✓ | [591b08c](https://github.com/rhea-io/stackbench/commit/591b08cd4) |
-| I7 | Detach Masstree's ethdev recorder before reporting drain | ✓ | ✓ | |
+| I7 | Record receive bursts and socket calls to pair with NIC captures | Optional | Optional | [111ce99](https://github.com/rhea-io/stackbench/commit/111ce9990641c205fef7820be6598b864f8603c9), [b33c70a](https://github.com/rhea-io/stackbench/commit/b33c70af2be431ada79a1979cf165aade77c51ee) |
 | **Improvements** | | | | |
 | P1 | Let a client have 32 MiB under way to the storage server | | ✓ | [b17039e](https://github.com/rhea-io/stackbench/commit/b17039e87) |
 
@@ -188,9 +188,8 @@ The two adapters between applications and mTCP do this with `mtcp` and with `mtc
 - **Test:** with Clang 19.1.7 in Release, `mtcp` passed 13 of the 23 cases in `tests/spdk-case.py`. The other 10 each exited with status 1 and the expected message. `mtcp-fixed` passed all 23. With stand-ins for mTCP, both adapters passed their tests with GCC and Clang. We tested half-close in `socket-mux` and sockets and `epoll` waits in `libevent-mux`.
 - **Commit:** [591b08c](https://github.com/rhea-io/stackbench/commit/591b08cd4)
 
-### I7 · Detach Masstree's ethdev recorder before reporting drain
-
-In recording builds only, the network thread restores the original RX and TX functions before `CompleteShutdown` wakes the application. The application can then read the trace while mTCP continues polling for the peer's FIN.
+### I7 · Record receive bursts and socket calls to pair with NIC captures
+To match socket calls to NIC captures, mTCP's network thread records the time just before each receive burst that returns frames and how many frames it returned. It writes a stream of its own because the application's socket calls run on another thread. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. Both threads share one CPU, so a third stream records when an interrupt or another thread, such as mTCP's own, has that CPU. The recording launcher leaves this off by default.
 
 ## Improvements
 
