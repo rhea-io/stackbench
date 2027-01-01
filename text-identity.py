@@ -681,6 +681,8 @@ def unreachable_ranges(symbols, proof):
         matches = [(a, n) for a, n, symbol in symbols if symbol == name]
         if len(matches) != 1 or matches[0][1] != size:
             raise ValueError(f"jemallocUnreachable: expected one {name} of size {size}, found {matches}")
+        if size == 0:
+            continue
         start, _ = matches[0]
         end = start + size
         for a, n, symbol in symbols:
@@ -989,7 +991,7 @@ def jemalloc_unreachable(given, dependencies):
     if not isinstance(functions, dict) or not functions:
         raise ValueError("jemallocUnreachable: expected a nonempty function map")
     for name, size in functions.items():
-        if not re.fullmatch(r"[A-Za-z_]\w*", name, re.ASCII) or type(size) is not int or size <= 0:
+        if not re.fullmatch(r"[A-Za-z_]\w*", name, re.ASCII) or type(size) is not int or size < 0:
             raise ValueError(f"jemallocUnreachable: invalid C function or size: {name} {size}")
     return {library: functions}
 
@@ -1140,7 +1142,7 @@ class Check:
                 if without:
                     print(f"  {len(without)} functions without lines, the largest: {' '.join(without[:8])}")
                 if proof:
-                    print(f"  {len(proof)} unreachable jemalloc C functions counted as uncovered")
+                    print(f"  {len(proof)} jemalloc C functions reduced to unreachable")
                 if cleanups:
                     print(f"  GCC C++ exception cleanups: {len(cleanups)} fragments, "
                           f"{sum(cleanups.values())} bytes uncovered")

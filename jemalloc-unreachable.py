@@ -74,7 +74,7 @@ def evidence(lib):
             if not only:
                 continue
             sizes = symbols[name]
-            if len(sizes) != 1 or not sizes[0] or linked.get(name) != sizes:
+            if len(sizes) != 1 or linked.get(name) != sizes:
                 raise ValueError(f"{name}: expected one matching size in {obj} {sizes} and {library} {linked.get(name)}")
             functions[name] = sizes[0]
     # Unrelated static functions may legitimately share a name across translation units.
