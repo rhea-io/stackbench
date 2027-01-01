@@ -653,6 +653,17 @@ class PlanTest(Host):
                 with self.subTest(on=on, fixed=fixed), mock.patch.object(self, "cell", self.cell | dict(fixed=fixed)):
                     self.check_sniffer_plan(record, on, [1], dict(SB_ADDRESS="10.10.1.2", SB_PORT="2117"))
 
+        # Bad options are refused before the native launcher runs, by code that every sniffed stack shares.
+        def refuse(legacy):
+            return record.launch("launcher", "ntcp", "sniffer", json.dumps(legacy))
+
+        for bad_opts in (*(dict(record=bad) for bad in (None, False, "on", dict(duration_ms=5000))),
+                         dict(arrival_stamps=True)):
+            with self.subTest(bad_opts=bad_opts), self.assertRaises(StackError):
+                self.run_plan("ntcp", delegate=refuse, recorder=True, options=bad_opts)
+        with self.subTest(threads=2), self.assertRaisesRegex(record.RecordError, "one thread"):
+            self.run_plan("ntcp", delegate=refuse, recorder=True, options=dict(threads=2, record="keep"))
+
     def check_sniffer_plan(self, record, on, cpus, address):
         """The plans of <on>, whose server has <cpus>: the native one, and with the sniffer on the next CPU."""
         def run_delegate(legacy):
@@ -683,12 +694,6 @@ class PlanTest(Host):
                     stop=dict(signal="SIGTERM", timeout_s=120), privileged=True))
                 self.assertEqual(self.run_plan(on, cpus=[*cpus, sniffer_cpu], delegate=run_delegate, recorder=True,
                                                options=dict(record=mode)), expected)
-        for bad_opts in (*(dict(record=bad) for bad in (None, False, "on", dict(duration_ms=5000))),
-                         dict(arrival_stamps=True)):
-            with self.subTest(bad_opts=bad_opts), self.assertRaises(StackError):
-                self.run_plan(on, delegate=run_delegate, recorder=True, options=bad_opts)
-        with self.subTest(threads=2), self.assertRaisesRegex(record.RecordError, "one thread"):
-            self.run_plan(on, delegate=run_delegate, recorder=True, options=dict(threads=2, record="keep"))
 
     def check_hwtstamp_recovery(self, active):
         save = active["tasks"][0]
