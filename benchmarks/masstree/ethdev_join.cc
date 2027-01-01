@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <vector>
 
 using std::cout;
 
@@ -173,7 +174,7 @@ struct Request { Record event; uint64_t reply; Frame rx; Batch batch; };
 static constexpr std::string_view columns =
     "row,event,fd,reason,start_ns,stop_ns,counted,assigned,unassigned,card_clock,"
     "valid_stamps,missing_stamps,invalid_stamps,mean_fitted_card_to_rx_ns,mean_rx_to_tx_ns,"
-    "empty_rx,empty_tx,rx_acks,tx_acks,words,bytes,active_words,active_bytes,"
+    "p50_rx_to_tx_ns,p99_rx_to_tx_ns,empty_rx,empty_tx,rx_acks,tx_acks,words,bytes,active_words,active_bytes,"
     "rx_bursts,tx_bursts,rx_frames,tx_frames,opens,closes,reads,writes,passes,ends,quiets,resumes,skips,"
     "mark_clocks,unlogged_rx,hot_clocks,estimated_turns,mean_pass_us,mean_estimated_own_turn_us,"
     "mean_estimated_other_turn_us,mean_unassigned_us,mean_unassigned_before_write_lower_bound_us,"
@@ -182,7 +183,8 @@ static constexpr std::string_view columns =
 struct Results {
     const sb_header& h;
     uint64_t counts[SB_SKIP + 1]{}, rx_frames = 0, tx_frames = 0;
-    uint64_t assigned = 0, unassigned = 0, estimated = 0, valid = 0, missing = 0, invalid = 0;
+    uint64_t unassigned = 0, estimated = 0, valid = 0, missing = 0, invalid = 0;
+    std::vector<uint64_t> rx_tx_ticks{};
     long double card_rx = 0, rx_tx = 0, pass = 0, own = 0, other = 0, residual = 0;
     long double before = 0, after = 0, ambiguous = 0, quiet = 0;
 
@@ -216,7 +218,7 @@ struct Results {
             ++estimated;
         } else
             reason_row(req.event, "turn_unassigned", "untimed_turn");
-        ++assigned;
+        rx_tx_ticks.push_back(elapsed);
         rx_tx += elapsed;
         pass += adapter;
         own += mine;
@@ -252,7 +254,8 @@ struct Results {
             cout << "NA";
     }
 
-    void summary() const {
+    void summary() {
+        const auto assigned = rx_tx_ticks.size();
         if (assigned + unassigned != counts[SB_REQUEST])
             errx(1, "incomplete request accounting");
         cout << "summary,,,," << h.start_ns << ',' << h.stop_ns << ',' << counts[SB_REQUEST] << ','
@@ -260,6 +263,15 @@ struct Results {
              << ',' << valid << ',' << missing << ',' << invalid << std::fixed << std::setprecision(3);
         mean(card_rx, valid, 1e9L);
         mean(rx_tx, assigned, 1e9L);
+        for (int pct : {50, 99}) {
+            if (!assigned) {
+                cout << ",NA";
+                continue;
+            }
+            auto nth = rx_tx_ticks.begin() + ((assigned * pct + 99) / 100 - 1);
+            std::nth_element(rx_tx_ticks.begin(), nth, rx_tx_ticks.end());
+            cout << ',' << *nth * 1e9L / h.hz;
+        }
         uint64_t active = h.last - h.first;
         cout << ',' << h.empty_rx << ',' << h.empty_tx << ',' << h.rx_acks << ',' << h.tx_acks
              << ',' << h.count << ',' << 8 * h.count << ',' << active << ',' << 8 * active

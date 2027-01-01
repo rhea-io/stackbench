@@ -82,12 +82,12 @@ with TemporaryDirectory() as tmp:
 assert output == (
     "row,event,fd,reason,start_ns,stop_ns,counted,assigned,unassigned,card_clock,"
     "valid_stamps,missing_stamps,invalid_stamps,mean_fitted_card_to_rx_ns,mean_rx_to_tx_ns,"
-    "empty_rx,empty_tx,rx_acks,tx_acks,words,bytes,active_words,active_bytes,"
+    "p50_rx_to_tx_ns,p99_rx_to_tx_ns,empty_rx,empty_tx,rx_acks,tx_acks,words,bytes,active_words,active_bytes,"
     "rx_bursts,tx_bursts,rx_frames,tx_frames,opens,closes,reads,writes,passes,ends,quiets,resumes,skips,"
     "mark_clocks,unlogged_rx,hot_clocks,estimated_turns,mean_pass_us,mean_estimated_own_turn_us,"
     "mean_estimated_other_turn_us,mean_unassigned_us,mean_unassigned_before_write_lower_bound_us,"
     "mean_unassigned_after_write_lower_bound_us,mean_unassigned_write_ambiguous_us,mean_awaiting_tx_quiet_us\n"
-    "unassigned,376,8,missing_tx_at_end,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,\n"
-    "summary,,,,1000,1900,5,4,1,present,4,0,0,9.000,350.000,11,22,33,44,379,3032,55,440,"
+    "unassigned,376,8,missing_tx_at_end,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,\n"
+    "summary,,,,1000,1900,5,4,1,present,4,0,0,9.000,350.000,240.000,720.000,11,22,33,44,379,3032,55,440,"
     "3,3,5,3,0,0,4,4,4,2,2,1,0,9,5,20,4,0.065,0.060,0.110,0.115,0.020,0.095,0.000,0.055\n"
 ), output
