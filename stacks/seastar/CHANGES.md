@@ -215,7 +215,7 @@ Every byte was compared, and every segment with the highest edge of the client's
 - The tests give `pkg-config` the library directory explicitly because `seastar.pc` adds the installation prefix to a path that already includes it ([7ca53e2](https://github.com/rhea-io/stackbench/commit/7ca53e289c6af608bf86d7efd5bd51f28c63697b)).
 
 ### I7 · Record receive bursts and socket calls to pair with NIC captures
-To match socket calls to NIC captures, Seastar records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default, and five paired Runs will measure its cost.
+To match socket calls to NIC captures, Seastar records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default.
 
 ## Improvements
 

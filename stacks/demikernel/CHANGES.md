@@ -241,7 +241,7 @@ We also ran the whole library of `demikernel-fixed` with our adapter on a virtua
 - **Commit** — [c929e52](https://github.com/rhea-io/stackbench/commit/c929e52ef239005c17a258c88d27b4146ae8d5f9)
 
 ### I10 · Record receive bursts and socket calls to pair with NIC captures
-To match socket calls to NIC captures, Demikernel records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default, and five paired Runs will measure its cost.
+To match socket calls to NIC captures, Demikernel records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default.
 
 ## Improvements
 

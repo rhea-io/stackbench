@@ -190,7 +190,7 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **Commits:** [e5c9f21](https://github.com/rhea-io/stackbench/commit/e5c9f21bc), [01a6207](https://github.com/rhea-io/stackbench/commit/01a620773)
 
 ### I7 · Record receive bursts and socket calls to pair with NIC captures
-To match socket calls to NIC captures, IX records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default, and five paired Runs will measure its cost.
+To match socket calls to NIC captures, IX records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default.
 
 ## Improvements
 

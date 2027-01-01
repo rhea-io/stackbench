@@ -300,7 +300,7 @@ We tested the fixes in memory, with the real TCP code, a simulated network ([dfe
 - **Commit:** [72d9670](https://github.com/rhea-io/stackbench/commit/72d967070e89cf4a5122df1ef7bc430334240643)
 
 ### I8 · Record receive bursts and socket calls to pair with NIC captures
-To match socket calls to NIC captures, iip's DPDK backend records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default, and five paired Runs will measure its cost.
+To match socket calls to NIC captures, iip's DPDK backend records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default.
 
 ## Improvements
 
