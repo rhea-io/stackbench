@@ -197,7 +197,7 @@
                       "${fullOf shift libs.intel-ipsec-mb}/lib/libIPSec_MB.so*";
                     moves = pkgs.writeText "header-moves"
                       (lib.concatMapStrings (package: "${package} ${shift package}\n") moved);
-                    # Shared sources for this layout: component trees plus header links under this layout's store names.
+                    # Rhea collects sources across the selection, so only the application publishes this layout's trees and headers.
                     sources = pkgs.runCommand "${fullApp.name}-sources" { } (''
                       mkdir -p $out/share/rhea/sources
                       cd $out/share/rhea/sources
@@ -230,12 +230,6 @@
                         ln -sT "$package" "$name/nix/store/''${target##*/}"
                       done < ${headers}/store-paths
                     '');
-                    attachSources = pkg:
-                      if !lib.isDerivation pkg then pkg
-                      else pkgs.symlinkJoin {
-                        inherit (pkg) name;
-                        paths = [ pkg sources ];
-                      };
                   in
                   pkgs.symlinkJoin {
                     inherit (fullApp) name;
@@ -248,8 +242,8 @@
                       done
                     '';
                     passthru = removeAttrs (measured.passthru or { }) [ "tests" ] // {
-                      backendLibs = attachSources (fullOf shift measured.backendLibs);
-                      custom_dpdk = attachSources (fullOf shift measured.custom_dpdk);
+                      backendLibs = fullOf shift measured.backendLibs;
+                      custom_dpdk = fullOf shift measured.custom_dpdk;
                     };
                   };
               in
