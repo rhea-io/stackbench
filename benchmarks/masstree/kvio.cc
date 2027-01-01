@@ -41,6 +41,10 @@ extern "C" int masstree_worker_stopping();
 #define RECORD_SENT(kv, sent, cc) \
     if ((cc) > 0 && (kv)->reply_ends) (kv)->record_send(__rdtsc(), sent, cc);
 #define RECORD_FAILED(kv) if ((kv)->reply_ends) (kv)->record_failed("send failed");
+#elif defined(MASSTREE_RECORD_ETHDEV)
+#define RECORD_SENT(kv, sent, cc) \
+    if ((cc) > 0) (kv)->accepted += static_cast<uint64_t>(cc);
+#define RECORD_FAILED(kv)
 #else
 #define RECORD_SENT(kv, sent, cc)
 #define RECORD_FAILED(kv)

@@ -57,6 +57,8 @@ struct kvout {
     void record_send(uint64_t now, size_t sent, size_t count);
     void record_failed(const char* why) const;
     void record_close();
+#elif defined(MASSTREE_RECORD_ETHDEV)
+    uint64_t accepted; // Bytes accepted by mux_send, including flushes during serialization.
 #endif
 #line 45
 

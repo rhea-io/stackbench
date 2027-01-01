@@ -1113,7 +1113,7 @@ main(int argc, char *argv[])
       fprintf(stderr, "mux_controller_run: %s (%d)\n", strerror(-ret), -ret);
       return EXIT_FAILURE;
   }
-  return ret;
+  return RECORD_RESULT(ret);
 }
 
 static int run_server(int, char **)
@@ -1596,7 +1596,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
     uint64_t transactions = 0, response = 0;
     struct linger linger_opt = {0, 0};
 
-    prepare_thread(ti);
+    prepare_thread(ti); RECORD_START(tcpthreads, port)
 
     int listen_fd = mux_socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) { network_error("socket"); exit(EXIT_FAILURE); }
@@ -1784,7 +1784,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                 struct conn *c = new conn(new_fd, ring, slot);
 #else
 #line 1649
-                struct conn *c = new conn(new_fd); RECORD_OPENED(c);
+                struct conn *c = new conn(new_fd); RECORD_OPENED(c, new_addr);
 #endif
                 sloop.add(c->fd, c);
             } else if (c) {

@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025-2026 Minhu Wang
+#include "ethdev_stats.hh"
+#include <algorithm>
+#include <err.h>
+#include <numeric>
+#include <unordered_map>
+
+namespace ethdev {
+
+// Toeplitz on the inbound IPv4/TCP tuple, most significant bit first.
+static uint32_t rss(const uint8_t* key, Endpoint peer, Endpoint server) {
+    uint32_t hash = 0, window = 0;
+    for (int i = 0; i < 4; ++i)
+        window = (window << 8) | key[i];
+    unsigned bit = 32;
+    for (auto word : {peer.ip, server.ip, uint32_t(peer.port) << 16 | server.port}) {
+        for (int i = 31; i >= 0; --i, ++bit) {
+            if ((word >> i) & 1)
+                hash ^= window;
+            window = (window << 1) | ((key[bit / 8] >> (7 - bit % 8)) & 1);
+        }
+    }
+    return hash;
+}
+
+struct Match {
+    const Request* request;
+    uint64_t nic = 0, poll = 0, sent = 0;
+};
+
+struct Flow {
+    std::vector<Match> scored;
+    size_t rx_cursor = 0, tx_cursor = 0;
+    uint64_t parsed = 0, received = 0, serialized = 0, accepted = 0;
+    bool syn = false, rx_valid = true;
+};
+
+void report(const Trace& t, FILE* csv) {
+    if (!t.hz || !t.first.nic || !t.first.tsc || t.last.nic <= t.first.nic || t.last.tsc <= t.first.tsc
+        || t.key.size() < 16 || t.start >= t.stop)
+        errx(1, "invalid ethdev clocks, RSS key or window");
+    std::vector<Flow> flows(t.peers.size());
+    std::unordered_map<uint32_t, Flow*> hashes;
+    std::unordered_map<uint64_t, Flow*> endpoints;
+    hashes.reserve(t.peers.size());
+    endpoints.reserve(t.peers.size());
+    auto endpoint = [](const auto& peer) { return (uint64_t(peer.ip) << 16) | peer.port; };
+    for (size_t i = 0; i < flows.size(); ++i) {
+        auto [it, fresh] = hashes.emplace(rss(t.key.data(), t.peers[i], t.server), &flows[i]);
+        if (!fresh)
+            it->second = nullptr; // Collision or tuple reuse, neither connection is identifiable.
+        auto [ep, unique] = endpoints.emplace(endpoint(t.peers[i]), &flows[i]);
+        if (!unique)
+            ep->second = nullptr; // Reused tuple also makes TX ambiguous.
+    }
+    size_t requests = 0, missing_rx = 0, missing_tx = 0;
+    for (const auto& request : t.requests) {
+        Flow& f = flows[request.slot];
+        if (request.end <= f.parsed)
+            f.rx_valid = false;
+        f.parsed = request.end;
+        if (request.reply_end)
+            f.serialized = request.reply_end;
+        if (request.begin < t.start || request.begin >= t.stop)
+            continue;
+        ++requests;
+        f.scored.push_back({&request});
+    }
+    size_t frame = 0;
+    for (const Burst& burst : t.rx) {
+        for (; frame < burst.end; ++frame) {
+            const auto& pkt = t.frames[frame];
+            auto it = hashes.find(pkt.rss);
+            if (!pkt.rss || it == hashes.end() || !it->second)
+                continue;
+            Flow& f = *it->second;
+            if (!f.syn) {
+                f.syn = true;
+                continue;
+            }
+            // Xylem negotiates TCP timestamps. Ethernet + IPv4 + TCP with TS, excluding FCS.
+            if (pkt.length <= 66)
+                continue;
+            f.received += pkt.length - 66;
+            if (!pkt.nic)
+                f.rx_valid = false;
+            while (f.rx_cursor < f.scored.size() && f.scored[f.rx_cursor].request->end <= f.received) {
+                auto& m = f.scored[f.rx_cursor++];
+                m.nic = pkt.nic;
+                m.poll = burst.poll;
+            }
+        }
+    }
+    frame = 0;
+    for (const Burst& burst : t.tx) {
+        for (; frame < burst.end; ++frame) {
+            const auto& pkt = t.sent[frame];
+            if (!pkt.length)
+                continue;
+            auto it = endpoints.find(endpoint(pkt));
+            if (it == endpoints.end() || !it->second)
+                continue;
+            Flow& f = *it->second;
+            f.accepted += pkt.length;
+            while (f.tx_cursor < f.scored.size() && f.scored[f.tx_cursor].request->reply_end <= f.accepted) {
+                auto& m = f.scored[f.tx_cursor++];
+                if (m.request->reply && m.request->reply_end)
+                    m.sent = burst.poll;
+            }
+        }
+    }
+    const long double ns = 1e9L / t.hz;
+    const long double slope = (t.last.tsc - t.first.tsc) * 1.L / (t.last.nic - t.first.nic);
+    auto diff = [](uint64_t a, uint64_t b) {
+        return a >= b ? static_cast<long double>(a - b) : -static_cast<long double>(b - a);
+    };
+    std::vector<double> poll, queue, execution, send, server;
+    for (auto* phase : {&poll, &queue, &execution, &send, &server})
+        phase->reserve(requests);
+    for (const Flow& f : flows) {
+        bool rx_ok = f.rx_valid && f.received == f.parsed;
+        bool tx_ok = f.accepted == f.serialized;
+        for (const auto& m : f.scored) {
+            bool no_rx = !rx_ok || !m.nic;
+            bool no_tx = !tx_ok || !m.sent;
+            missing_rx += no_rx;
+            missing_tx += no_tx;
+            if (no_rx || no_tx)
+                continue;
+            const auto& r = *m.request;
+            long double arrival = diff(m.nic, t.first.nic) * slope;
+            poll.push_back((diff(m.poll, t.first.tsc) - arrival) * ns);
+            queue.push_back(diff(r.begin, m.poll) * ns);
+            execution.push_back(diff(r.reply, r.begin) * ns);
+            send.push_back(diff(m.sent, r.reply) * ns);
+            server.push_back((diff(m.sent, t.first.tsc) - arrival) * ns);
+        }
+    }
+    fputs("phase,mean_ns,p50_ns,p99_ns,requests,matched,unmatched,unmatched_fraction,missing_rx,missing_tx,note\n", csv);
+    auto row = [&](const char* phase, std::vector<double>& v, const char* note = "") {
+        size_t n = v.size();
+        fprintf(csv, "%s,", phase);
+        if (n) {
+            long double mean = std::accumulate(v.begin(), v.end(), 0.L) / n;
+            auto median = v.begin() + (n - 1) / 2, tail = v.begin() + (99 * n - 1) / 100;
+            std::nth_element(v.begin(), median, v.end());
+            double p50 = *median;
+            std::nth_element(median, tail, v.end());
+            fprintf(csv, "%.6Lf,%.6f,%.6f,", mean, p50, *tail);
+        } else
+            fputs("NA,NA,NA,", csv);
+        fprintf(csv, "%zu,%zu,%zu,", requests, n, requests - n);
+        if (requests)
+            fprintf(csv, "%.9f", double(requests - n) / requests);
+        else
+            fputs("NA", csv);
+        fprintf(csv, ",%zu,%zu,%s\n", missing_rx, missing_tx, note);
+    };
+    row("poll", poll);
+    row("queue", queue);
+    row("execution", execution);
+    row("send", send, "accepted TX burst covering last serialized reply byte");
+    row("server", server);
+}
+
+} // namespace ethdev

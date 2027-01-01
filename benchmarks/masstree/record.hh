@@ -1,19 +1,64 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2025-2026 Minhu Wang
 //
-// mtd's part of the latency recorder on ntcp (stacks/ntcp/include/ntcp_mux_record.h), with MASSTREE_LATENCY_RECORD
-// defined, which only makeMasstree { latency_record = true; } does. In every other build the hooks below are empty,
-// and mtd.cc has them on lines that were there before: always_assert's __LINE__ and so the machine code stay as they
-// were.
-//
-// A turn of tcp_threadfunc serves one request. Its entry S begins with the turn's own read: at that call's clock,
-// which the port keeps, or at a clock read here if the turn found its request in the buffer. It lasts until the next
-// entry. A turn that serves nobody has an entry too, or its time would count for the request before it.
+// makeMasstree { latency_record = true; } selects a recorder. In ordinary builds the hooks are empty,
+// on existing lines in mtd.cc so always_assert's __LINE__ stays the same.
 #pragma once
+
+#if defined(MASSTREE_RECORD_ETHDEV)
+#include "ethdev_stats.hh"
+#include <err.h>
+#include <netinet/in.h>
+#include <x86intrin.h>
+
+namespace ethdev {
+extern Request *next, *limit;
+extern uint64_t after;
+void start(int owners, int port);
+uint32_t opened(const sockaddr_in& peer);
+void window();
+int calibrate_end();
+int finish(int status);
+
+template <typename C>
+static inline void request(C* c) {
+    if (next) {
+        uint64_t begin = __rdtsc();
+        if (__builtin_expect(next == limit, 0))
+            errx(1, "ethdev request buffer full");
+        *next++ = {begin, c->xposition(), 0, c->record_slot, 0};
+    }
+}
+
+template <typename C>
+static inline void reply(C* c) {
+    if (next) {
+        next[-1].reply = __rdtsc();
+        next[-1].reply_end = c->kvout->accepted + c->kvout->n;
+    }
+}
+} // namespace ethdev
+
+#define RECORD_START(owners, port) ethdev::start(owners, port);
+#define RECORD_FIELD uint32_t record_slot;
+#define RECORD_OPENED(connection, peer) (connection)->record_slot = ethdev::opened(peer)
+#define RECORD_CLOSED(connection)
+#define RECORD_WINDOW(connections, requests) if (__builtin_expect((requests) >= ethdev::after, 0)) ethdev::window()
+#define RECORD_HANDSHAKE(connection) ethdev::request(connection)
+#define RECORD_REQUEST(connection) ethdev::request(connection)
+#define RECORD_REPLY(connection) ethdev::reply(connection);
+#define RECORD_NOTHING(connection, before)
+#define RECORD_BEFORE_FLUSH(connection)
+// Calibrate after the worker drain while the port is live. F-Stack can still flush TX in global cleanup.
+#define RECORD_FINISH(status) ((status) | ethdev::calibrate_end())
+#define RECORD_RESULT(status) ethdev::finish(status)
+#else
+#define RECORD_START(owners, port)
+#define RECORD_RESULT(status) status
 
 #if !defined(MASSTREE_LATENCY_RECORD)
 #define RECORD_FIELD
-#define RECORD_OPENED(connection)
+#define RECORD_OPENED(connection, peer)
 #define RECORD_CLOSED(connection)
 #define RECORD_WINDOW(connections, requests)
 #define RECORD_HANDSHAKE(connection)
@@ -23,6 +68,10 @@
 #define RECORD_FINISH(status) (status)
 #else
 
+// Linux and ntcp. A turn of tcp_threadfunc serves one request. Its entry S begins with the turn's own read:
+// at that call's clock, which the port keeps, or at a clock read here if the turn found its request in the
+// buffer. It lasts until the next entry. A turn that serves nobody has an entry too, or its time would count
+// for the request before it.
 #include <latency_record.h>
 #include <ntcp_mux_record.h>
 #include <stdint.h>
@@ -144,7 +193,7 @@ __attribute__((always_inline)) static inline void record_window(const M& connect
 }
 
 #define RECORD_FIELD uint64_t request_end = 0, stopped_at = 0; // record_nothing
-#define RECORD_OPENED(connection) ntcp_mux_record_opened((connection)->fd)
+#define RECORD_OPENED(connection, peer) ntcp_mux_record_opened((connection)->fd)
 #define RECORD_CLOSED(connection) ntcp_mux_record_closed((connection)->fd, record_served(connection))
 #define RECORD_WINDOW(connections, requests) record_window(connections, requests)
 #define RECORD_HANDSHAKE(connection) record_handshake(connection)
@@ -160,4 +209,5 @@ __attribute__((always_inline)) static inline void record_window(const M& connect
 #define RECORD_REPLY(connection) if ((connection)->kvout->reply_ends) (connection)->kvout->record_reply();
 #else
 #define RECORD_REPLY(connection)
+#endif
 #endif

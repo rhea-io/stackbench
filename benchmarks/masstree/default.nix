@@ -32,7 +32,9 @@ let
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
-      recordArgs = pkgs.lib.optionalString latency_record " -DLATENCY_RECORD=${../../deps/latency-record}"
+      ethdev_record = latency_record && builtins.elem backend [ "fstack" "iip" ];
+      recordArgs = if ethdev_record then " -DMASSTREE_RECORD_ETHDEV=ON"
+        else pkgs.lib.optionalString latency_record " -DLATENCY_RECORD=${../../deps/latency-record}"
         + pkgs.lib.optionalString (latency_record && backend == "linux") " -DNTCP_RECORD_INCLUDE=${../../stacks/ntcp/include}";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       record = libs.buildType.follows {
@@ -55,6 +57,8 @@ let
         seastarPrivateAllocator = backend == "seastar"
           && sanitizer == ""
           && builtins.elem build_type [ "Release" "RelWithDebInfo" ];
+      } // pkgs.lib.optionalAttrs ethdev_record {
+        inherit ethdev_record;
       } // pkgs.lib.optionalAttrs (backend == "ntcp") {
         # mtd serves on DPDK alone: no Network on ntcp's loopback link.
         inherit ntcp_rx_poll_window;
@@ -73,7 +77,8 @@ let
         else if nativeDpdkInputs == [ ] then socketMuxPkg.custom_dpdk
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
-    assert pkgs.lib.assertMsg (!latency_record || builtins.elem backend [ "linux" "ntcp" ]) "latency_record requires linux or ntcp";
+    assert pkgs.lib.assertMsg (!latency_record || ethdev_record || builtins.elem backend [ "linux" "ntcp" ])
+      "latency_record requires linux, ntcp, fstack or iip";
     selectedStdenv.mkDerivation (finalAttrs: {
       pname = "masstree-${backend}" + pkgs.lib.optionalString latency_record "-record";
       version = "0.0.1";
@@ -133,6 +138,16 @@ let
           buildPhase = ''
             $CXX -std=c++17 -O2 -Wall -Wextra -Werror -DMASSTREE_LATENCY_RECORD -I${./.} -I${socketMuxPkg.backendLibs}/include \
               -I${../../deps/latency-record} ${./tests/record_marks.cc} -o marks
+          '';
+          installPhase = "./marks > $out";
+        };
+      } // pkgs.lib.optionalAttrs ethdev_record {
+        tests.marks = selectedStdenv.mkDerivation {
+          name = "masstree-ethdev-record-marks";
+          dontUnpack = true;
+          buildPhase = ''
+            $CXX -std=c++17 -O2 -Wall -Wextra -Werror -I${finalAttrs.src} \
+              ${./tests/ethdev_stats.cc} ${finalAttrs.src}/ethdev_stats.cc -o marks
           '';
           installPhase = "./marks > $out";
         };
