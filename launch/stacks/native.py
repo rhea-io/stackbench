@@ -972,6 +972,7 @@ stat_print = {MTCP_PORT}
             # it: with more, tcp_mss() rounds both buffers up to whole segments, and with the scale of 9 that 16 MiB
             # give, every ACK rounds the window up to 512 bytes (tcp_output.c), so that small segments never fill it.
             sendspace, recvspace, auto, maxsockbuf = buffers, buffers, 0, buffers * 9 // 8
+        # Both F-Stack versions deliberately keep the authors' default 100 µs send timer (pkt_tx_delay=100).
         config = write("fstack.ini", f'''[dpdk]
 lcore_mask={1 << target[0]:x}
 channel=4
@@ -2176,16 +2177,11 @@ AUTOCORK_COUNTERS = ("autocorked", "out_segments")
 # sum (tests/guest/agent/observe.py NtcpCounters, receive_memory()); never a problem or a deviation.
 RECEIVE_MEMORY_COUNTERS = ("prune_called", "rcv_pruned", "ofo_pruned", "rcv_collapsed", "rcv_queue_drops",
                            "ofo_drops")
-# ntcp's received-frame counts (ntcp 26a5e79a, n0bw stage 1b), each the owner's own: rx_frames_held, a level, the
-# frames of its DPDK queue's pool ntcp holds by reference now (unread in a receive queue, retained input, a handoff
-# in another owner's inbox); rx_frames_copied, arrivals taken in as heap copies instead of held (past 3/4 of the
-# owner's frame budget F, rx_frame_budgets(), or a scatter chain); and rx_frames_collapsed, held frames copied into
-# heap frames and given back past 3/4 F, to bring the frames out down to 1/2 F; those two cumulative. Only recorded:
-# per measured window as each owner's held at both ends and growth of the other two, and their sum
-# (tests/guest/agent/observe.py NtcpCounters, rx_frames()); a copy or collapse there is flagged, never a problem, a
-# deviation or a mark.
-RX_FRAME_COUNTERS = ("rx_frames_held", "rx_frames_copied", "rx_frames_collapsed")
-RX_FRAME_COPIES = ("rx_frames_copied", "rx_frames_collapsed")
+# Each owner's received frames (since ntcp 26a5e79a). rx_frames_held is the number of frames from its DPDK queue's
+# pool that ntcp holds by reference. rx_frames_copied is cumulative and can include arrivals that needed no copy
+# (see stacks/ntcp/src/status.rs). NtcpCounters in tests/guest/agent/observe.py records the level at both boundaries
+# and the growth of the count per owner and in total. Positive growth is flagged for observation only.
+RX_FRAME_COUNTERS = ("rx_frames_held", "rx_frames_copied")
 # ntcp's ICMP output counts (ntcp 401e56c4: Network::icmp_counters, the ICMP messages an owner's Network originates
 # within Linux's rate limits), cumulative per owner and each the owner's own: Echo Replies and errors queued
 # (icmp_echo_replies, icmp_errors), messages not queued for a full queue or a message past a slot (icmp_dropped), Echo
