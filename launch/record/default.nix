@@ -1,5 +1,5 @@
 # Wrap the native Masstree launcher of each recorder build and layout.
-{ pkgs, evalsync, masstree, fixedMasstree, workloads, layoutFor, shiftedProgram }:
+{ pkgs, evalsync, masstree, fixedMasstree, fixedStacks, workloads, layoutFor, shiftedProgram }:
 let
   inherit (pkgs) lib;
   queryLib = import ../query.nix { inherit lib; };
@@ -38,11 +38,12 @@ let
   fill = toString workloads.masstree.client.keys;
   defaultDelayMs = workloads.masstree.run.warmup_s * 1000;
   specialScripts = { linux = "linux.py"; ntcp = "record.py"; };
-  benchmarks.masstree = lib.mapAttrs (backend: _: masstree.makeMasstree { inherit backend; latency_record = true; }) queryLib.meta.record // {
-    iip-fixed = fixedMasstree.makeMasstree { backend = "iip"; latency_record = true; };
-  };
+  fixed = lib.concatMapAttrs (backend: _: lib.optionalAttrs (lib.elem backend fixedStacks) {
+    "${backend}-fixed" = fixedMasstree.makeMasstree { inherit backend; latency_record = true; };
+  }) queryLib.meta.record;
+  benchmarks.masstree = lib.mapAttrs (backend: _: masstree.makeMasstree { inherit backend; latency_record = true; }) queryLib.meta.record // fixed;
   layout = layoutFor benchmarks;
-  native = import ../. { inherit pkgs evalsync workloads benchmarks layout; fixedNames = [ "iip-fixed" ]; };
+  native = import ../. { inherit pkgs evalsync workloads benchmarks layout; fixedNames = lib.attrNames fixed; };
   recorder = stack: ordinary:
     let
       inherit (ordinary) backend;

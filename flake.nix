@@ -460,7 +460,7 @@
 
             launch = import ./launch { inherit pkgs evalsync layout workloads fixedNames; benchmarks = measuredPrograms; };
             launch-record = import ./launch/record {
-              inherit pkgs evalsync masstree workloads layoutFor shiftedProgram;
+              inherit pkgs evalsync masstree fixedStacks workloads layoutFor shiftedProgram;
               fixedMasstree = fixedPrograms.masstree;
             };
 
