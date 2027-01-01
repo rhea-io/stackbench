@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 
-#define SB_MAGIC UINT64_C(0x5342455448440004)
+#define SB_MAGIC UINT64_C(0x5342455448440005)
 #define SB_FIRST (UINT64_C(1) << 32)
 
 enum {
@@ -13,8 +13,12 @@ enum {
 };
 
 // A burst starts with kind | count << 8 | optional SB_FIRST, then a full TSC.
-// Peer IPv4, sequence and both ports retain wire order. Each RX frame is
-// followed by a raw card tick word, valid when reserved bit 0 is set.
+// Every frame has an entry, including ACK-only and non-TCP frames.
+// RX uses four words [sb_frame (2), raw NIC ticks or 0, rss | pkt_len << 32].
+// TX uses two words [sb_frame] per frame in the accepted prefix.
+// Peer IPv4, sequence and both ports retain wire order when parsed.
+// Bits 0–4 of reserved indicate valid timestamp, valid RSS, parsed IPv4/TCP,
+// TCP SACK blocks and RX_LRO/TX_TCP_SEG, respectively.
 struct sb_frame {
     uint32_t peer, seq;
     uint16_t port, length;
@@ -23,12 +27,13 @@ struct sb_frame {
 };
 
 struct sb_header {
-    // count includes warmup. The counted window spans word offsets [first, last).
+    // v5 count is the number of 64-bit words after this header through shutdown.
+    // first/last are bracketed CLOCK_REALTIME midpoint TSCs paired with start_ns/stop_ns.
     uint64_t magic, count, first, last;
-    uint64_t hz, start_ns, stop_ns;  // TSC frequency and UTC nanoseconds
-    uint64_t tsc0, card0, tsc1, card1;  // bracketed anchors in native ticks, zero without a card clock
-    uint64_t empty_rx, empty_tx, rx_acks, tx_acks;  // counted window only
-    uint64_t unlogged_rx;  // RX clocks without a recorded frame in the counted window
+    uint64_t hz, start_ns, stop_ns;  // TSC frequency and anchor UTC nanoseconds
+    uint64_t tsc0, card0, tsc1, card1;  // NIC anchor pairs in native ticks, zero without a card clock
+    uint64_t empty_rx, empty_tx, rx_acks, tx_acks;  // full-trace counters through shutdown
+    uint64_t unlogged_rx;  // full-trace RX clocks without a recorded frame
 };
 
 #ifdef __cplusplus
@@ -41,9 +46,10 @@ int sb_record_finish(void);
 void sb_record_pass(uint64_t *first, uint64_t tsc);
 void sb_record_wait_begin(void);
 void sb_record_wait_end(int ready);
-// SB_REQUEST bits 24–39 hold the low 16 bits of the absolute parsed end.
-// Bits 40–55 hold the reply delta (zero means incomplete). The first end
-// in each direction includes the handshake.
+// SB_REQUEST word 0 holds kind | fd << 8 | (end & 0xffff) << 24 | reply delta << 40.
+// Words 1–3 hold the absolute parsed end, request entry TSC and reply entry TSC.
+// An incomplete reply leaves both delta and reply TSC zero. The first end in
+// each direction includes the handshake.
 void sb_record_request(int fd, uint64_t end);
 void sb_record_reply(int fd, uint64_t buffered);
 void sb_record_window(uint64_t served);

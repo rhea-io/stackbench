@@ -66,43 +66,59 @@ static uint64_t now_ns(clockid_t clock) {
     return ts.tv_sec * second + ts.tv_nsec;
 }
 
-extern "C" void sb_record_window(uint64_t served) {
-    static uint64_t check = 100000, deadline;
-    if (!sb_next || served < check)
-        return;
-    check = served + 256;
-    uint64_t now = now_ns(CLOCK_MONOTONIC);
-    if (!deadline) {
-        header.hz = rte_get_tsc_hz();
-        if (!header.hz)
-            errx(1, "ethdev: missing TSC frequency");
-        deadline = now + 10 * second;
-    } else if (now >= deadline) {
-        if (!header.start_ns) {
-            header.first = sb_next - events;
-            sb_empty_rx = sb_empty_tx = sb_rx_acks = sb_tx_acks = sb_unlogged_rx = 0;
-            header.start_ns = now_ns(CLOCK_REALTIME);
-            sb_eth_clock(&header.tsc0, &header.card0);
-            deadline = now + 28 * second;
-        } else {
-            header.last = header.count = sb_next - events;
-            sb_next = sb_limit = nullptr;
-            header.empty_rx = sb_empty_rx;
-            header.empty_tx = sb_empty_tx;
-            header.rx_acks = sb_rx_acks;
-            header.tx_acks = sb_tx_acks;
-            header.unlogged_rx = sb_unlogged_rx;
-            header.stop_ns = now_ns(CLOCK_REALTIME);
-            sb_eth_clock(&header.tsc1, &header.card1);
+static void realtime_clock(uint64_t* tsc, uint64_t* ns) {
+    uint64_t best = UINT64_MAX;
+    for (int i = 0; i < 8; ++i) {
+        uint64_t before = rte_rdtsc_precise();
+        uint64_t utc = now_ns(CLOCK_REALTIME);
+        uint64_t span = rte_rdtsc_precise() - before;
+        if (span < best) {
+            best = span;
+            *tsc = before + span / 2;
+            *ns = utc;
         }
     }
 }
 
+extern "C" void sb_record_window(uint64_t served) {
+    static uint64_t check = 100000, deadline;
+    if (!sb_next || header.stop_ns || served < check)
+        return;
+    check = served + 256;
+    if (!header.start_ns) {
+        header.hz = rte_get_tsc_hz();
+        if (!header.hz)
+            errx(1, "ethdev: missing TSC frequency");
+        realtime_clock(&header.first, &header.start_ns);
+        sb_eth_clock(&header.tsc0, &header.card0);
+        deadline = now_ns(CLOCK_MONOTONIC) + 10 * second;
+    } else if (now_ns(CLOCK_MONOTONIC) >= deadline) {
+        realtime_clock(&header.last, &header.stop_ns);
+        sb_eth_clock(&header.tsc1, &header.card1);
+    }
+}
+
 extern "C" int sb_record_finish() {
+    if (sb_next) {
+        header.count = sb_next - events;
+        header.empty_rx = sb_empty_rx;
+        header.empty_tx = sb_empty_tx;
+        header.rx_acks = sb_rx_acks;
+        header.tx_acks = sb_tx_acks;
+        header.unlogged_rx = sb_unlogged_rx;
+    }
     sb_next = sb_limit = nullptr;
+    uint64_t shutdown_ns = now_ns(CLOCK_REALTIME);
+    fprintf(stderr,
+        "ethdev: count=%lu hz=%lu anchor0(tsc=%lu ns=%lu nic_tsc=%lu card=%lu)"
+        " anchor1(tsc=%lu ns=%lu nic_tsc=%lu card=%lu) shutdown_ns=%lu\n",
+        header.count, header.hz,
+        header.first, header.start_ns, header.tsc0, header.card0,
+        header.last, header.stop_ns, header.tsc1, header.card1,
+        shutdown_ns);
     int status = 1;
     if (!header.stop_ns)
-        warnx("ethdev: stopped before the recording window ended");
+        warnx("ethdev: stopped before the second clock anchor");
     else if (FILE* file = fopen(path, "wb")) {
         if (fwrite(&header, sizeof(header), 1, file) != 1
             || fwrite(events, sizeof(*events), header.count, file) != header.count || ferror(file))
@@ -122,10 +138,12 @@ extern "C" int sb_record_finish() {
     return status;
 }
 
-static inline uint64_t* reserve() {
-    if (sb_next == sb_limit)
+static inline uint64_t* reserve(size_t words = 1) {
+    if (size_t(sb_limit - sb_next) < words)
         errx(1, "ethdev: event buffer full");
-    return sb_next++;
+    uint64_t* base = sb_next;
+    sb_next += words;
+    return base;
 }
 
 static enum { idle, application, ended, quiet } batch;
@@ -216,21 +234,27 @@ static inline uint64_t delta(int fd, uint64_t end, uint64_t previous) {
 }
 
 extern "C" void sb_record_request(int fd, uint64_t end) {
+    uint64_t tsc = rte_rdtsc();
     if (!sb_next)
         return;
     Stream& s = streams[checked_fd(fd)];
-    uint64_t* word = reserve();
-    *word = SB_REQUEST | (uint64_t(fd) << 8) | (uint64_t(uint16_t(end)) << 24);
-    s.pending = word;
+    uint64_t* words = reserve(4);
+    words[0] = SB_REQUEST | (uint64_t(fd) << 8) | (uint64_t(uint16_t(end)) << 24);
+    words[1] = end;
+    words[2] = tsc;
+    words[3] = 0;
+    s.pending = words;
 }
 
 extern "C" void sb_record_reply(int fd, uint64_t buffered) {
+    uint64_t tsc = rte_rdtsc();
     if (!sb_next)
         return;
     Stream& s = streams[checked_fd(fd)];
     if (s.pending) {
         uint64_t end = s.sent + buffered; // Includes any flush during serialization.
-        *s.pending |= delta(fd, end, s.reply_end) << 40;
+        s.pending[0] |= delta(fd, end, s.reply_end) << 40;
+        s.pending[3] = tsc;
         s.reply_end = end;
         s.pending = nullptr;
     }
