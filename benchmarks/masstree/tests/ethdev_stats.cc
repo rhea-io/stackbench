@@ -22,8 +22,9 @@ int main() {
     t.start = 150;
     t.stop = 220;
     // SYN, handshake, split request with another request in its last frame, drain.
-    t.frames = {{base, rss, 74}, {base + 3, rss, 76}, {base + 12, rss, 70},
-                {base + 25, rss, 82}, {base + 45, rss, 76}};
+    // After the handshake the next 74-byte frame carries data.
+    t.frames = {{base, rss, 74}, {base + 3, rss, 76}, {base + 12, rss, 74},
+                {base + 25, rss, 78}, {base + 45, rss, 76}};
     t.rx = {{109, 2}, {130, 3}, {145, 4}, {200, 5}};
     t.requests = {{110, 10, 120, 0, 6}, {150, 22, 161, 0, 18},
                   {175, 30, 179, 0, 25}, {220, 40, 225, 0, 28}};
@@ -96,10 +97,11 @@ int main() {
     assert(strstr(csv, "\nserver,NA,NA,NA,NA,NA,2,0,2,1.000000000,2,0,"));
     t.key = key;
 
-    // No TCP timestamps: SYN, padded ACK, 27-byte handshake, 19-byte GET.
+    // No TCP timestamps: SYN, padded ACK, repeated SYN, 27-byte handshake, 19-byte GET.
     t.rx_header = 54;
-    t.frames = {{base, rss, 74}, {base + 1, rss, 60}, {base + 3, rss, 81}, {base + 20, rss, 73}};
-    t.rx = {{109, 3}, {145, 4}};
+    t.frames = {{base, rss, 74}, {base + 1, rss, 60}, {base + 2, rss, 74},
+                {base + 3, rss, 81}, {base + 20, rss, 73}};
+    t.rx = {{109, 4}, {145, 5}};
     t.requests = {{110, 27, 120, 0, 6}, {150, 46, 161, 0, 18}};
     t.sent = {{ip, 2794, 6}, {ip, 2794, 12}};
     t.tx = {{125, 1}, {165, 2}};
@@ -107,7 +109,7 @@ int main() {
     check("\npoll,", 5, 5, 5);
     // The last byte of a split GET during drain is indistinguishable from padding.
     t.frames.insert(t.frames.end(), {{base + 45, rss, 72}, {base + 46, rss, 60}});
-    t.rx.push_back({200, 6});
+    t.rx.push_back({200, 7});
     t.requests.push_back({220, 65, 0, 0, 0});
     report();
     assert(strstr(csv, "\nserver,NA,NA,NA,NA,NA,1,0,1,1.000000000,1,0,"));

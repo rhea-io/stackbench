@@ -35,7 +35,8 @@ struct Flow {
     std::vector<Match> scored;
     size_t rx_cursor = 0, tx_cursor = 0, rx_no_stamp = 0;
     uint64_t parsed = 0, received = 0, serialized = 0, accepted = 0;
-    bool syn = false, rx_valid = true;
+    uint32_t syn_length = 0;
+    bool rx_valid = true;
 };
 
 void report(const Trace& t, const Packets& packets, FILE* csv) {
@@ -83,10 +84,10 @@ void report(const Trace& t, const Packets& packets, FILE* csv) {
                 continue;
             Flow& f = *it->second;
             f.rx_no_stamp += !pkt.nic;
-            if (!f.syn) {
-                f.syn = true;
-                continue;
-            }
+            if (!f.syn_length)
+                f.syn_length = pkt.length;
+            if (!f.received && pkt.length == f.syn_length)
+                continue; // Initial SYN or retransmission before the first payload.
             // Ethernet pads short frames to 60 bytes excluding FCS.
             if (pkt.length <= std::max(60u, t.rx_header))
                 continue;
