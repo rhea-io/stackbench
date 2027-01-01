@@ -1605,9 +1605,8 @@ class MeasureTest(CaseTestBase):
                                                                retained_input=dict(begin=0, end=0),
                                                                buffer_bytes=dict(begin=4096, end=4096),
                                                                rx_frames_held=dict(begin=0, end=0)))
-        # and the received frames: none held, copied or collapsed, none flagged
-        self.assertEqual(fields["rx_frames"]["summed"], dict(rx_frames_held=dict(begin=0, end=0), rx_frames_copied=0,
-                                                             rx_frames_collapsed=0))
+        # No frames held or copied, so no copies flagged.
+        self.assertEqual(fields["rx_frames"]["summed"], dict(rx_frames_held=dict(begin=0, end=0), rx_frames_copied=0))
         self.assertEqual(fields["rx_frames"]["flagged"], [])
         # and the ICMP output: none originated, none not sent
         self.assertEqual(fields["icmp"]["summed"], dict.fromkeys(case.stack_native.ICMP_COUNTERS, 0))

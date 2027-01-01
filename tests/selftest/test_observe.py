@@ -1401,9 +1401,9 @@ class HooksTest(unittest.TestCase):
             self.window(self.hooks(owners), "w5")
 
     def test_received_frames_per_owner_summed_and_their_copies_flagged(self):
-        # ntcp 26a5e79a's frames held by reference (a level) and the arrivals copied or held frames collapsed instead
-        growth = {0: dict(rx_frames_held=3), 1: dict(rx_frames_held=1, rx_frames_copied=5), 2: dict(rx_frames_collapsed=2),
-                  3: {}}
+        # Frames held by reference are a level. Two owners also copy arrivals during the window.
+        growth = {0: dict(rx_frames_held=3), 1: dict(rx_frames_held=1, rx_frames_copied=5),
+                  2: dict(rx_frames_copied=2), 3: {}}
         owners = Owners(self.status, growth=growth)
         for o, held in enumerate((100, 40, 7, 0)):
             owners.counters[o]["rx_frames_held"] = held
@@ -1413,14 +1413,13 @@ class HooksTest(unittest.TestCase):
         frames = fields["rx_frames"]
         # each owner answers once at either boundary: held grows by its step, the copies by theirs
         self.assertEqual(frames["owners"], {
-            "0": dict(rx_frames_held=dict(begin=103, end=106), rx_frames_copied=0, rx_frames_collapsed=0),
-            "1": dict(rx_frames_held=dict(begin=41, end=42), rx_frames_copied=5, rx_frames_collapsed=0),
-            "2": dict(rx_frames_held=dict(begin=7, end=7), rx_frames_copied=0, rx_frames_collapsed=2),
-            "3": dict(rx_frames_held=dict(begin=0, end=0), rx_frames_copied=0, rx_frames_collapsed=0)})
-        self.assertEqual(frames["summed"], dict(rx_frames_held=dict(begin=151, end=155), rx_frames_copied=5,
-                                                rx_frames_collapsed=2))
+            "0": dict(rx_frames_held=dict(begin=103, end=106), rx_frames_copied=0),
+            "1": dict(rx_frames_held=dict(begin=41, end=42), rx_frames_copied=5),
+            "2": dict(rx_frames_held=dict(begin=7, end=7), rx_frames_copied=2),
+            "3": dict(rx_frames_held=dict(begin=0, end=0), rx_frames_copied=0)})
+        self.assertEqual(frames["summed"], dict(rx_frames_held=dict(begin=151, end=155), rx_frames_copied=7))
         self.assertEqual(frames["flagged"], [dict(owner=1, counter="rx_frames_copied", value=5),
-                                             dict(owner=2, counter="rx_frames_collapsed", value=2)])
+                                             dict(owner=2, counter="rx_frames_copied", value=2)])
         # held is a level, recorded at both boundaries, not a count's growth
         self.assertEqual(fields["owners"]["0"]["gauges"]["rx_frames_held"], dict(begin=103, end=106))
         self.assertNotIn("rx_frames_held", fields["owners"]["0"]["counters"])

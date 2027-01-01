@@ -68,12 +68,11 @@ autocorked and out_segments (stacks.native.AUTOCORK_COUNTERS) and their sum with
 linux case's server_tcp gives TcpExtTCPAutoCorking and TcpOutSegs; with the point, the sum per completed request.
 So are the receive memory counts (receive_memory(), as the window's "receive_memory"): each owner's growth of
 stacks.native.RECEIVE_MEMORY_COUNTERS (ntcp 239fc292's prunes, collapses and drops for receive memory) and their sum.
-So are the received frames (rx_frames(), as the window's "rx_frames", beside "buffers"' rx_nombuf and rx_missed): each
-owner's rx_frames_held (ntcp 26a5e79a's frames of its DPDK queue held by reference, a level) at both boundaries and its
-growth of rx_frames_copied and rx_frames_collapsed (stacks.native.RX_FRAME_COPIES), their sum, and "flagged", every
-owner's copy or collapse in the window (frames ntcp copied instead of holding them by reference): an observation,
-never a problem, a deviation or a mark. So is the owners' ICMP output (icmp(), as the window's "icmp"): each
-owner's growth of stacks.native.ICMP_COUNTERS (ntcp 401e56c4's ICMP messages originated, dropped, unsent, rate limited
+So are the received frames (rx_frames(), as the window's "rx_frames", beside "buffers"' rx_nombuf and rx_missed).
+The window records rx_frames_held (frames of a DPDK queue held by reference) at both boundaries and the growth of
+rx_frames_copied per owner and in total. "flagged" lists positive growth of rx_frames_copied by owner. This never
+causes a problem, deviation or mark. The window's "icmp" (icmp()) records each owner's growth of
+stacks.native.ICMP_COUNTERS (ntcp 401e56c4's ICMP messages originated, dropped, unsent, rate limited
 or refused for their route) and their sum; each owner's message not sent (stacks.native.ICMP_DEVIATION_COUNTERS) is a
 deviation of the window of kind "icmp", neither a problem nor a mark. The owners' fast path state
 (stacks.native.FAST_PATH_COUNTERS) is left out: it stays in the status file. The shared-flow handoffs (handed_off,
@@ -1273,21 +1272,19 @@ def icmp(owners):
 
 
 def rx_frames(owners):
-    """The window's received frames from `owners` ({owner: its row of NtcpCounters.end, None without both
-    snapshots}): per owner (None for such an owner) rx_frames_held at both boundaries, {begin, end}, and the growth of
-    each of stack_native.RX_FRAME_COPIES; where every owner has them, their sum (None otherwise); and "flagged",
-    {owner, counter, value} for each owner's copy or collapse above 0, frames ntcp copied instead of holding them by
-    reference (past 3/4 of the owner's frame budget, or a scatter chain). Only recorded."""
+    """Record each owner's rx_frames_held at both boundaries and growth of rx_frames_copied in the window.
+    An owner missing either snapshot has a None row in `owners` (NtcpCounters.end) and here, and prevents a
+    sum. Flag positive growth even when the sum is unavailable."""
     rows = {owner: None if row is None else dict(rx_frames_held=row["gauges"]["rx_frames_held"],
-                                                 **{name: row["counters"][name] for name in stack_native.RX_FRAME_COPIES})
+                                                 rx_frames_copied=row["counters"]["rx_frames_copied"])
             for owner, row in owners.items()}
     summed = None
     if rows and all(row is not None for row in rows.values()):
         summed = dict(rx_frames_held={phase: sum(row["rx_frames_held"][phase] for row in rows.values())
                                       for phase in ("begin", "end")},
-                      **{name: sum(row[name] for row in rows.values()) for name in stack_native.RX_FRAME_COPIES})
-    flagged = [dict(owner=int(owner), counter=name, value=row[name]) for owner, row in rows.items()
-               if row is not None for name in stack_native.RX_FRAME_COPIES if row[name] > 0]
+                      rx_frames_copied=sum(row["rx_frames_copied"] for row in rows.values()))
+    flagged = [dict(owner=int(owner), counter="rx_frames_copied", value=row["rx_frames_copied"])
+               for owner, row in rows.items() if row is not None and row["rx_frames_copied"] > 0]
     return dict(owners=rows, summed=summed, flagged=flagged)
 
 

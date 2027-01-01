@@ -833,14 +833,13 @@ class StatusFileTest(unittest.TestCase):
                                                        r"'rcv_queue_drops', 'ofo_drops'\]"):
             native.status_problems(old, TOKEN)
         # received-frame counts too; copies are only recorded; a snapshot of a shim before ntcp 26a5e79a is refused
-        copied = ntcp_status(finished(rx_frames_held=900, rx_frames_copied=12, rx_frames_collapsed=40))
+        copied = ntcp_status(finished(rx_frames_held=900, rx_frames_copied=12))
         self.assertEqual((native.status_problems(copied, TOKEN), native.status_deviations(copied, TOKEN)), ([], []))
         old = ntcp_status(finished())
         for name in native.RX_FRAME_COUNTERS:
             del old["members"][0]["snapshot"]["counters"][name]
         with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no "
-                                                       r"\['rx_frames_held', 'rx_frames_copied', "
-                                                       r"'rx_frames_collapsed'\]"):
+                                                       r"\['rx_frames_held', 'rx_frames_copied'\]"):
             native.status_problems(old, TOKEN)
         # nor one of a shim before ntcp c703dfa, which counts no memory
         old = ntcp_status(finished())
