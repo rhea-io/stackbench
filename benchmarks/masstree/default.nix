@@ -26,17 +26,20 @@ let
     , backend ? "linux"
     , compiler ? libs.compiler
     , ntcp_rx_poll_window ? false
+      # The marks of mtd's socket calls, read beside the NIC sniffer's records (launch/sniffer).
     , latency_record ? false
+      # Linux's finer view: mtd with hooks of its own (record.hh) for the eBPF recorder (launch/record/linux_record.c).
+    , linux_record ? false
     , local_dev ? false
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
-      # These stacks and their adapter hold the recorder (frameworks/record), on gVisor and Caladan the adapter alone:
-      # mtd compiles as in the plain build.
+      # These stacks and their adapter hold the recorder (frameworks/record), on Linux, gVisor and Caladan the adapter
+      # alone: mtd compiles as in the plain build.
       poll_record = latency_record
-        && builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" "mtcp" "tas" "vpp" "gvisor" "caladan" ];
-      recordArgs = pkgs.lib.optionalString (latency_record && backend == "linux") " -DLATENCY_RECORD=${../../deps/latency-record}";
+        && builtins.elem backend [ "fstack" "iip" "seastar" "ix" "demikernel" "mtcp" "tas" "vpp" "linux" "gvisor" "caladan" ];
+      recordArgs = pkgs.lib.optionalString linux_record " -DLATENCY_RECORD=${../../deps/latency-record}";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       record = libs.buildType.follows {
         checked = !profiling;
@@ -77,10 +80,13 @@ let
         else if nativeDpdkInputs == [ ] then socketMuxPkg.custom_dpdk
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
-    assert pkgs.lib.assertMsg (!latency_record || poll_record || builtins.elem backend [ "linux" "ntcp" ])
+    assert pkgs.lib.assertMsg (!latency_record || poll_record || backend == "ntcp")
       "latency_record requires linux, ntcp, fstack, iip, seastar, ix, demikernel, mtcp, tas, vpp, gvisor or caladan";
+    # Both recorders define __wrap_mux_recv.
+    assert pkgs.lib.assertMsg (!linux_record || (backend == "linux" && !latency_record))
+      "linux_record requires linux, without latency_record";
     selectedStdenv.mkDerivation (finalAttrs: {
-      pname = "masstree-${backend}" + pkgs.lib.optionalString latency_record "-record";
+      pname = "masstree-${backend}" + pkgs.lib.optionalString (latency_record || linux_record) "-record";
       version = "0.0.1";
 
       # Without tests/: a test's edit leaves mtd's build alone.
@@ -109,7 +115,7 @@ let
             dpdk = if custom_dpdk == null then null else libs.buildType.recordOf custom_dpdk;
           };
         };
-      } // pkgs.lib.optionalAttrs (latency_record && backend == "linux") {
+      } // pkgs.lib.optionalAttrs linux_record {
         tests.marks = selectedStdenv.mkDerivation {
           name = "masstree-linux-record-marks";
           nativeBuildInputs = [ pkgs.cmake ];
