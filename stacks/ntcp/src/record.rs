@@ -38,11 +38,10 @@ use latency_record::*;
 pub use latency_record::{CALL_READ, CALL_WRITE};
 
 const X_WORDS: usize = ENTRY_WORDS[SECTION_X];
-const S_WORDS: u64 = ENTRY_WORDS[SECTION_S] as u64;
 const R_WORDS: u64 = ENTRY_WORDS[SECTION_R] as u64;
 
-/// The rings' words. S (NTCP_MUX_RECORD_S) and R last 72 ms at 900,000
-/// entries a second, F as long if every frame took two words.
+/// The rings' words. At 900,000 entries a second R lasts 72 ms and S
+/// (NTCP_MUX_RECORD_S) at least as long, even with every request extended.
 const RING: usize = 1 << 17;
 const F_RING: usize = 1 << 17;
 const X_RING: usize = X_WORDS << 12;
@@ -72,13 +71,20 @@ pub struct Shared {
     pub r_at: AtomicU64,
     pub x_at: AtomicU64,
     pub requests: AtomicU64,
-    apart: [u64; 6],
+    s_last: u64, // Linux only
+    s_high: AtomicU64,
+    packets: AtomicU64,
+    s_extensions: AtomicU64,
+    apart: [u64; 2],
     pub wanted: AtomicU64,
 }
 
 const _: () = assert!(std::mem::offset_of!(Shared, s) == 24);
 const _: () = assert!(std::mem::offset_of!(Shared, r_at) == 56);
 const _: () = assert!(std::mem::offset_of!(Shared, requests) == 72);
+const _: () = assert!(std::mem::offset_of!(Shared, s_high) == 88);
+const _: () = assert!(std::mem::offset_of!(Shared, packets) == 96);
+const _: () = assert!(std::mem::offset_of!(Shared, s_extensions) == 104);
 const _: () = assert!(std::mem::offset_of!(Shared, wanted) == 128);
 
 // SAFETY: zeroes are valid integers and a null pointer.
@@ -173,7 +179,7 @@ pub struct Server {
     /// A round with more frames than this has its entry at once, any other goes
     /// through `quiet_round`: 0 in the window, all but its edges.
     quiet: usize,
-    /// `entries()` and `flushes()` after the last round that found nothing.
+    /// Total words of S, R and X and flushes after the last empty round.
     empty_at: (u64, u64),
     /// Half of STOP_NS: the longest that polling goes untold.
     beat: u64,
@@ -198,7 +204,7 @@ impl Server {
     #[inline(always)]
     pub fn round(&mut self, net: &mut dyn Engine, now: u64, place: u64, received: usize) {
         if received > self.quiet {
-            self.tell(now, place, received);
+            self.tell(now, place, received, self.rounds(), self.flushes());
         } else if self.quiet == 0 || self.edge.is_some() {
             self.quiet_round(net, now, place, received);
         }
@@ -206,10 +212,8 @@ impl Server {
 
     /// The round's entry: ROUND_*, each stored by itself.
     #[inline(always)]
-    fn tell(&self, now: u64, place: u64, received: usize) {
+    fn tell(&self, now: u64, place: u64, received: usize, at: u64, flushes: u64) {
         let shared = self.shared;
-        let at = shared.r_at.load(Relaxed);
-        let flushes = self.flushes();
         // SAFETY: start() leaked R's ring of RING words, a power of two. An
         // entry has two, and the second one's parts are aligned.
         unsafe {
@@ -220,6 +224,7 @@ impl Server {
             (*entry.cast::<AtomicU16>().add(7)).store(flushes as u16, Relaxed);
         }
         shared.r_at.store(at + R_WORDS, Release);
+        self.remember_packets();
         let all = shared.received.load(Relaxed) + received as u64;
         shared.received.store(all, Relaxed);
     }
@@ -227,30 +232,29 @@ impl Server {
     /// A round that received nothing, or any round but the window's own.
     #[inline(never)]
     fn quiet_round(&mut self, net: &mut dyn Engine, now: u64, place: u64, received: usize) {
-        if let Some(edge) = self.edge.take() {
-            self.edge(net, edge, now);
-        }
-        let shared = self.shared;
-        if shared.on.load(Relaxed) == 0 {
+        if let Some(edge) = self.edge.take()
+            && !self.edge(net, edge, now)
+        {
             return;
         }
+        let shared = self.shared;
         // Of empty rounds in a row the first, and then enough of them to show
         // that this CPU ran (`stops`).
-        let told = received != 0
-            || (self.entries(), self.flushes()) != self.empty_at
-            || now - self.last_round() >= self.beat;
-        if told {
-            self.tell(now, place, received);
+        let at = self.rounds();
+        let flushes = self.flushes();
+        if received == 0 {
+            let words = shared.s_at.load(Relaxed) + at + shared.x_at.load(Relaxed);
+            if (words, flushes) == self.empty_at && now - self.last_round(at) < self.beat {
+                return;
+            }
+            self.empty_at = (words + R_WORDS, flushes);
         }
-        self.empty_at = match received {
-            0 => (self.entries(), self.flushes()),
-            _ => (u64::MAX, 0),
-        };
+        self.tell(now, place, received, at, flushes);
     }
 
     /// The TSC of R's last entry.
-    fn last_round(&self) -> u64 {
-        let at = self.shared.r_at.load(Relaxed) - R_WORDS;
+    fn last_round(&self, at: u64) -> u64 {
+        let at = at - R_WORDS;
         // SAFETY: as in `tell`.
         unsafe { &*self.shared.r.load(Relaxed).add(at as usize % RING) }.load(Relaxed)
     }
@@ -264,7 +268,16 @@ impl Server {
         unsafe { bursts.read_volatile() - bursts.add(8).read_volatile() }
     }
 
-    /// The entries of R so far.
+    /// At the window's start and every R, so that S can detect a flush with one load.
+    #[inline(always)]
+    fn remember_packets(&self) {
+        let bursts = self.shared.bursts.load(Relaxed);
+        // SAFETY: as in `flushes`, word 1 counts packets the driver accepted.
+        let packets = unsafe { bursts.add(1).read_volatile() };
+        self.shared.packets.store(packets, Relaxed);
+    }
+
+    /// The words of R so far.
     pub fn rounds(&self) -> u64 {
         self.shared.r_at.load(Relaxed)
     }
@@ -284,21 +297,16 @@ impl Server {
         }
     }
 
-    /// The words of S, R and X so far.
-    #[inline(always)]
-    fn entries(&self) -> u64 {
-        let shared = self.shared;
-        shared.s_at.load(Relaxed) + shared.r_at.load(Relaxed) + shared.x_at.load(Relaxed)
-    }
-
-    /// The first round after a switch began at TSC `now`.
+    /// The first round after a switch began at TSC `now`. Only the opening
+    /// round belongs to the window.
     #[cold]
     #[inline(never)]
-    fn edge(&mut self, net: &mut dyn Engine, mut edge: Edge, now: u64) {
+    fn edge(&mut self, net: &mut dyn Engine, mut edge: Edge, now: u64) -> bool {
         edge.tsc = now;
         let opened = self.shared.on.load(Relaxed) != 0;
         edge.last = net.arrival_position();
         if opened {
+            self.shared.s_high.store(now >> 32, Relaxed);
             self.quiet = 0;
         } else if let Err(e) = net.set_arrival_log(None) {
             // Only now: ntcp shows output it holds back in a drive.
@@ -306,19 +314,18 @@ impl Server {
         }
         let edges = &self.link.edges;
         edges[usize::from(!opened)].set(edge).expect("one window");
+        opened
     }
 
-    /// A rare entry with the first word `what`, if the window is open.
+    /// A rare entry with the first word `what`. All callers have checked `on`.
     #[cold]
     #[inline(never)]
     pub fn rare(&self, net: &dyn Engine, what: u64, tsc: u64, [a, b, c]: [u64; 3]) {
         let shared = self.shared;
-        if shared.on.load(Relaxed) == 0 {
-            return;
-        }
         let place = net.arrival_position();
         let [s, r, at] = [&shared.s_at, &shared.r_at, &shared.x_at].map(|at| at.load(Relaxed));
-        let (s, r) = (s / S_WORDS, r / R_WORDS);
+        // X counts requests, while S's ring and section count words.
+        let (s, r) = (s - shared.s_extensions.load(Relaxed), r / R_WORDS);
         let mut words: [u64; X_WORDS] = entry(&[
             (X_TSC, tsc),
             (X_PLACE, place),
@@ -353,6 +360,9 @@ impl Server {
             self.fail(format!("ntcp takes no arrival log: {e}"));
         }
         shared.bursts.store(net.tx_bursts().cast_mut(), Relaxed);
+        if opening != 0 {
+            self.remember_packets();
+        }
         let frames = net.arrival_counts();
         let mut counters = [0; 6];
         counters[COUNTER_DATA_FRAMES] = frames.data_frames;
@@ -442,7 +452,7 @@ impl Server {
 /// S, R or X, as the recorder's thread sees it.
 struct Stream {
     ring: &'static [AtomicU64],
-    /// The words of an entry.
+    /// Words per section entry. S counts each word separately.
     entry: usize,
     /// The words the owner has stored.
     at: &'static AtomicU64,
@@ -451,6 +461,23 @@ struct Stream {
 }
 
 impl Stream {
+    fn empty(&mut self, name: &str) -> Result<(), String> {
+        let at = self.at.load(Acquire);
+        let new = self.taken as usize..at as usize;
+        let word = |i: usize| self.ring[i % self.ring.len()].load(Relaxed);
+        keep(&mut self.kept, new.map(word));
+        // The owner doesn't wait. Reserve the largest unpublished entry too:
+        // an S extension can wrap and overwrite the first word we copied.
+        fence(Acquire);
+        let waited = self.at.load(Relaxed) - self.taken;
+        let room = self.ring.len() as u64;
+        if waited > room - self.entry.max(2) as u64 {
+            return Err(format!("{name}'s ring holds {room} words, {waited} waited"));
+        }
+        self.taken = at;
+        Ok(())
+    }
+
     /// The entries that were copied out.
     fn emptied(&self) -> u64 {
         (self.kept.len() / self.entry) as u64
@@ -625,22 +652,7 @@ impl Thread {
             self.check_stamps()?;
         }
         for (name, stream) in ["S", "R", "X"].iter().zip(&mut self.streams) {
-            let at = stream.at.load(Acquire);
-            let new = stream.taken as usize..at as usize;
-            let word = |i: usize| stream.ring[i % stream.ring.len()].load(Relaxed);
-            keep(&mut stream.kept, new.map(word));
-            // The owner doesn't wait: what it stored meanwhile, and the entry
-            // it is storing now, may lie over what was copied.
-            fence(Acquire);
-            let words = stream.entry as u64;
-            let waited = (stream.at.load(Relaxed) - stream.taken) / words;
-            let room = stream.ring.len() as u64 / words;
-            if waited >= room {
-                return Err(format!(
-                    "{name}'s ring holds {room} entries, {waited} waited"
-                ));
-            }
-            stream.taken = at;
+            stream.empty(name)?;
         }
         self.next_empty = self.last + cycles_of(EMPTY_NS, self.hz);
         Ok(())
@@ -899,6 +911,9 @@ type Gap = ([u64; 2], [usize; 2]);
 /// counts. `kept`: S, R, X.
 fn stops(gaps: &[Gap], kept: [&[u64]; 3], window: [u64; 2], least: u64) -> Vec<[u64; 2]> {
     let mut stops = Vec::new();
+    // Gaps are in time order. Walk S once so a high half set before a gap
+    // still applies to the short entries in it.
+    let (mut s, mut high) = (0, window[0] >> 32);
     for &([begin, end], before) in gaps {
         let (begin, end) = (begin.max(window[0]), end.min(window[1]));
         if begin >= end || end - begin < least {
@@ -906,12 +921,26 @@ fn stops(gaps: &[Gap], kept: [&[u64]; 3], window: [u64; 2], least: u64) -> Vec<[
         }
         let length = (end - begin) as i64;
         let mut reads = vec![0, length];
-        for (words, before) in kept.iter().zip(before) {
-            // REQUEST_TSC and ROUND_TSC, from shortly before the gap on.
-            let times = words[before..].chunks(S_WORDS as usize);
-            let times = times.map(|entry| entry[0].wrapping_sub(begin) as i64);
-            reads.extend(times.take_while(|t| *t < length).filter(|t| *t > 0));
+        while s < kept[0].len() {
+            let request = &kept[0][s..];
+            let extra = S_EXT.get(request) as usize;
+            if extra != 0 {
+                high = S_HIGH.get(request);
+            }
+            if s >= before[0] {
+                let time = high << 32 | S_TSC.get(request);
+                if time >= end {
+                    break;
+                }
+                if time > begin {
+                    reads.push((time - begin) as i64);
+                }
+            }
+            s += 1 + extra;
         }
+        let rounds = kept[1][before[1]..].chunks(R_WORDS as usize);
+        let times = rounds.map(|r| ROUND_TSC.get(r).wrapping_sub(begin) as i64);
+        reads.extend(times.take_while(|t| *t < length).filter(|t| *t > 0));
         let rare = kept[2].chunks(X_WORDS);
         let times = rare.map(|x| X_TSC.get(x).wrapping_sub(begin) as i64);
         reads.extend(times.filter(|t| (1..length).contains(t)));
@@ -1061,7 +1090,7 @@ pub fn start(
         kept: memory(entries * ENTRY_WORDS[section]),
     };
     let streams = [
-        stream(SECTION_S, RING, &shared.s_at, requests),
+        stream(SECTION_S, RING, &shared.s_at, 2 * requests),
         stream(SECTION_R, RING, &shared.r_at, 2 * requests + 8 * spare),
         stream(SECTION_X, X_RING, &shared.x_at, spare),
     ];

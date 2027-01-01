@@ -13,20 +13,18 @@
 #define SBL_PUT(field, value) SBL_PUT_(field, value)
 #define SBL_PUT_(word, low, bits, value) (((uint64_t)(value) & UINT64_MAX >> (64 - (bits))) << (low))
 
-#define SBL_VERSION 6
+#define SBL_VERSION 8
 #define SBL_LINUX_VERSION 7
 
-/* An entry of S beside ntcp: what stands in registers and memory anyway (REQUEST_* in latency_record.rs). */
-struct sbl_request {
-    uint64_t tsc;
-    uint16_t fd, flushes, end, left;
-};
-
-/* One word, on Linux. */
+/* S shares its first word with Linux. Only ntcp sets S_EXT and writes the second word. */
 #define SBL_S_TSC 0, 0, 32
 #define SBL_S_FD 0, 32, 14
 #define SBL_S_KEPT 0, 46, 1
+#define SBL_S_EXT 0, 47, 1
 #define SBL_S_END 0, 48, 16
+#define SBL_S_HIGH 1, 0, 32
+#define SBL_S_LEFT 1, 32, 16
+#define SBL_S_FLUSHES 1, 48, 16
 
 /* Linux R at a positive send return. */
 #define SBL_R_TSC 0, 0, 32

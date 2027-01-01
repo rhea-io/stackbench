@@ -26,7 +26,7 @@ impl Field {
 
 // The header.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"SBLATREC");
-pub const VERSION: u64 = 6;
+pub const VERSION: u64 = 8;
 pub const LINUX_VERSION: u64 = 7;
 pub const HEADER_BYTES: u64 = 4096;
 pub const ALIGN: u64 = 64;
@@ -80,7 +80,7 @@ pub const SECTION_PAIRS: usize = 6;
 pub const SECTION_STOPS: usize = 7;
 pub const SECTION_UNUSED: usize = 8; // no entries
 
-// What became of each stream's entries (F: words), three words each in the order of LOST_AT: produced, taken out of the
+// What became of each stream's entries (F and S: words), three words each in the order of LOST_AT: produced, taken out of the
 // buffer, written to disk. Each from a counter of its own; all three must be the section's number of entries.
 pub const COUNTS_AT: usize = 64;
 
@@ -102,13 +102,14 @@ pub const READING_ON_CPU: usize = 18; // schedstat, ns: ran
 pub const READINGS: usize = READING_ON_CPU + 1;
 // ntcp: active_start_unix_ns, counted_start_unix_ns, counted_end_unix_ns, each a u64 in nanoseconds since the Unix epoch.
 pub const UTC_AT: usize = READINGS_AT + 2 * READINGS;
-pub const ENTRY_WORDS: [usize; 9] = [1, 2, 2, 8, 5, 5, 3, 2, 3];
+pub const ENTRY_WORDS: [usize; 9] = [1, 1, 2, 8, 5, 5, 3, 2, 3];
 
 // F, frames with data and held answers, as ntcp's arrival log writes them. A short entry is one word; a long one has
 // F_LONG for the slot and F_LONG_WORDS words.
 pub const F_STAMP: Field = Field(0, 0, 32); // NIC clock, or at software capture: ntcp TSC / Linux monotonic ns
 pub const F_SLOT: Field = Field(0, 32, 16); // the connection, as ntcp counts it
-pub const F_END: Field = Field(0, 48, 16); // of the sequence number after the last octet
+pub const F_OCTETS: Field = Field(0, 48, 16); // ntcp short entry: bytes of data beginning at the expected sequence number
+pub const F_END: Field = Field(0, 48, 16); // Linux short entry: low bits of the sequence number after the last octet
 pub const F_LONG: u64 = 0xffff;
 pub const F_LONG_WORDS: usize = 3;
 pub const F_LONG_OCTETS: Field = Field(0, 48, 16);
@@ -125,26 +126,27 @@ pub const F_PRUNED: u64 = 4; // no frame, F_LONG_SEQ begins the discarded suffix
 pub const F_LONG_NEXT: Field = Field(2, 0, 32); // the number ntcp expects after it; 0 if held
 pub const F_LONG_ZERO_TOO: Field = Field(2, 32, 32);
 
-// S, requests served, and R, rounds that received: raw values, stored as they stand in the server's registers and memory.
-// Whatever follows from them is left to the program that reads the file.
-pub const REQUEST_TSC: Field = Field(0, 0, 64); // start of the request's own work
-pub const REQUEST_FD: Field = Field(1, 0, 16);
-pub const REQUEST_FLUSHES: Field = Field(1, 16, 16);
-pub const REQUEST_END: Field = Field(1, 32, 16); // of the request's end in the stream
-pub const REQUEST_LEFT: Field = Field(1, 48, 16); // octets read behind it; more than none: the answer is kept
+// R, rounds recorded by ntcp.
 pub const ROUND_TSC: Field = Field(0, 0, 64); // its start
 pub const ROUND_PLACE: Field = Field(1, 0, 32); // words of F before it
 pub const ROUND_FRAMES: Field = Field(1, 32, 16); // received, those without data included
 pub const ROUND_FLUSHES: Field = Field(1, 48, 16);
 
-// One word for an entry of S or R: what Linux's marks write and what the program makes of the raw ones. The low 32 bits
-// of a time are enough on Linux because a KIND_TIME entry precedes every entry that comes 2^31 cycles or more after the
-// last of its own stream.
+// S, requests served. On disk ntcp uses bit 47 for an extra word whenever input remains, the high TSC bits changed
+// since the last S (initially H_WINDOW_START), or frames went to the driver since the last S, R or KIND_EMPTY_TURN.
+// Otherwise the high bits and flush count carry over and left is zero. The reader replaces S_EXT with S_FLUSHED.
 pub const S_TSC: Field = Field(0, 0, 32); // start of the request's own work
 pub const S_FD: Field = Field(0, 32, 14);
 pub const S_KEPT: Field = Field(0, 46, 1); // input remains buffered, so the application expects to keep the answer
-pub const S_FLUSHED: Field = Field(0, 47, 1); // staged answers went to the driver since the last S, R or KIND_EMPTY_TURN
+pub const S_EXT: Field = Field(0, 47, 1);
 pub const S_END: Field = Field(0, 48, 16); // of the request's end in the stream
+pub const S_HIGH: Field = Field(1, 0, 32); // high bits of the request's TSC
+pub const S_LEFT: Field = Field(1, 32, 16); // octets read behind the request
+pub const S_FLUSHES: Field = Field(1, 48, 16); // low bits of the cumulative flush count
+
+// Linux and unpacked ntcp: one word for each S and R. On Linux a KIND_TIME precedes every entry that comes 2^31 cycles
+// or more after the last of its own stream.
+pub const S_FLUSHED: Field = Field(0, 47, 1); // staged answers went to the driver since the last S, R or KIND_EMPTY_TURN
 pub const R_TSC: Field = Field(0, 0, 32); // its start
 pub const R_PLACE: Field = Field(0, 32, 16); // words of F before it
 pub const R_FRAMES: Field = Field(0, 48, 14); // received, those without data included
@@ -164,7 +166,7 @@ pub const X_KIND: Field = Field(0, 0, 32);
 pub const X_ARG: Field = Field(0, 32, 32);
 pub const X_TSC: Field = Field(1, 0, 64);
 pub const X_PLACE: Field = Field(2, 0, 64); // words of F (as H_PLACE_START counts), S and R entries before it
-pub const X_SERVED: Field = Field(3, 0, 64);
+pub const X_SERVED: Field = Field(3, 0, 64); // requests, including handshakes, regardless of S extensions
 pub const X_ROUNDS: Field = Field(4, 0, 64);
 pub const X_A: Field = Field(5, 0, 64);
 pub const X_B: Field = Field(6, 0, 64);

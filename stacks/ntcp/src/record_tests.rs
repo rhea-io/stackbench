@@ -76,13 +76,25 @@ impl Run {
         if shared.on.load(Relaxed) == 0 {
             return false;
         }
-        // record.hh's record_request.
+        // record.hh's record_request, with one unread byte on alternate turns.
+        if self.requests == 0 {
+            assert_eq!(shared.s_high.load(Relaxed), now >> 32);
+        }
         let at = shared.s_at.load(Relaxed);
+        let time = tsc();
+        let left = (self.requests + 1) % 2;
+        let extra = u64::from(left != 0 || time >> 32 != shared.s_high.load(Relaxed));
+        let word = S_TSC.put(time) | S_FD.put(5) | S_KEPT.put(left) | S_EXT.put(extra);
         // SAFETY: S's ring, which start() leaked.
         let ring = unsafe { std::slice::from_raw_parts(shared.s.load(Relaxed), RING) };
-        ring[at as usize % RING].store(tsc(), Relaxed);
-        ring[at as usize % RING + 1].store(5, Relaxed);
-        shared.s_at.store(at + S_WORDS, Release);
+        ring[at as usize % RING].store(word, Relaxed);
+        if extra != 0 {
+            let high = time >> 32;
+            ring[(at as usize + 1) % RING].store(S_HIGH.put(high) | S_LEFT.put(left), Relaxed);
+            shared.s_high.store(high, Relaxed);
+            shared.s_extensions.fetch_add(1, Relaxed);
+        }
+        shared.s_at.store(at + 1 + extra, Release);
         self.requests += 1;
         true
     }
@@ -117,7 +129,11 @@ fn check_window(name: &str, clock: Option<CardClock>) {
             std::hint::spin_loop();
         }
     }
-    assert!(run.requests > RING as u64 / S_WORDS, "{}", run.requests);
+    assert!(
+        run.shared.s_at.load(Relaxed) > RING as u64,
+        "{}",
+        run.requests
+    );
     run.server.finish().unwrap();
     let data = std::fs::read(&run.file).unwrap();
     let words: Vec<u64> = data
@@ -126,7 +142,7 @@ fn check_window(name: &str, clock: Option<CardClock>) {
         .iter()
         .map(|w| u64::from_le_bytes(*w))
         .collect();
-    assert_eq!(data[..16], *b"SBLATREC\x06\0\0\0\0\x10\0\0");
+    assert_eq!(data[..16], *b"SBLATREC\x08\0\0\0\0\x10\0\0");
     assert_eq!([words[46], words[49]], [40, 40]); // connection rows at both edges
     let (start, end) = (words[4], words[5]);
     let window = (end - start) as f64 / words[2] as f64;
@@ -145,7 +161,9 @@ fn check_window(name: &str, clock: Option<CardClock>) {
         assert_eq!((made, emptied), (emptied, on_disk), "stream {stream}");
         made
     };
-    assert_eq!([0, 1, 6].map(count), [0, run.requests, 0]);
+    let s_words = run.requests + run.shared.s_extensions.load(Relaxed);
+    assert_eq!([0, 1, 6].map(count), [0, s_words, 0]);
+    assert_eq!([words[36], words[37]], [s_words, 8]);
     // A round for each request.
     assert_eq!(count(2), run.requests);
     let pairs = count(4);
@@ -170,14 +188,27 @@ fn check_window(name: &str, clock: Option<CardClock>) {
     }
     assert_eq!(data.len() as u64, at);
     // The first round is the window's start, and rounds and requests alternate.
-    let section =
-        |i: usize| &words[words[32 + 3 * i] as usize / 8..][..words[33 + 3 * i] as usize * 2];
-    let (s, r) = (section(1).as_chunks::<2>().0, section(2).as_chunks::<2>().0);
-    assert_eq!(r[0][0], start);
-    for i in 0..s.len() {
-        assert!(r[i][0] < s[i][0], "request {i}");
-        assert!(i == 0 || s[i - 1][0] < r[i][0], "round {i}");
+    let mut s = &words[words[35] as usize / 8..][..s_words as usize];
+    let r = &words[words[38] as usize / 8..][..run.requests as usize * 2];
+    assert_eq!(r[0], start);
+    let mut last = start;
+    for (i, round) in r.chunks_exact(2).enumerate() {
+        let extra = (s[0] >> 47 & 1) as usize;
+        let left = (i + 1) as u64 % 2;
+        assert_eq!(s[0] >> 32 & 0x7fff, 5 | left << 14);
+        let mut high = last >> 32;
+        if extra != 0 {
+            assert_eq!(s[1] >> 32, left);
+            high = s[1] as u32 as u64;
+        }
+        let time = high << 32 | s[0] as u32 as u64;
+        assert_eq!(extra != 0, left != 0 || high != last >> 32);
+        assert!(round[0] < time, "request {i}");
+        assert!(i == 0 || last < round[0], "round {i}");
+        last = time;
+        s = &s[1 + extra..];
     }
+    assert!(s.is_empty());
     // The readings lie around the window.
     assert!(words[89] <= start && words[90] >= end);
     assert!((0..19).all(|row| words[92 + 2 * row] <= words[93 + 2 * row]));
@@ -228,6 +259,29 @@ fn the_window_needs_the_loaders_ready_success_and_file() {
 }
 
 #[test]
+fn s_wraps_between_words_and_reserves_an_unpublished_extension() {
+    let mut stream = Stream {
+        ring: ring(4),
+        entry: ENTRY_WORDS[SECTION_S],
+        at: Box::leak(Box::new(AtomicU64::new(3))),
+        taken: 3,
+        kept: Vec::new(),
+    };
+    stream.ring[3].store(1 << 47, Relaxed);
+    stream.ring[0].store(42, Relaxed);
+    stream.at.store(5, Release);
+    stream.empty("S").unwrap();
+    assert_eq!(stream.kept, [1 << 47, 42]);
+    // Three published words leave just one slot. The next entry could
+    // already be writing its second word over the oldest one.
+    stream.at.store(8, Release);
+    assert_eq!(
+        stream.empty("S").unwrap_err(),
+        "S's ring holds 4 words, 3 waited"
+    );
+}
+
+#[test]
 fn an_overrun_ring_ends_the_recording_and_not_the_owner() {
     static STUCK: AtomicBool = AtomicBool::new(false);
     let mut run = run(
@@ -243,13 +297,13 @@ fn an_overrun_ring_ends_the_recording_and_not_the_owner() {
     STUCK.store(true, Relaxed);
     // Until the thread takes nothing any more, and then more than fits.
     std::thread::sleep(std::time::Duration::from_millis(120));
-    for _ in 0..RING as u64 / S_WORDS + 1 {
+    for _ in 0..RING {
         assert!(run.pass());
     }
     STUCK.store(false, Relaxed);
     while run.pass() {}
     let why = run.server.finish().unwrap_err();
-    assert!(why.starts_with("S's ring holds 65536 entries, "), "{why}");
+    assert!(why.starts_with("S's ring holds 131072 words, "), "{why}");
     assert!(!run.file.exists());
     std::fs::remove_dir_all(run.file.parent().unwrap()).unwrap();
 }
@@ -273,13 +327,18 @@ fn no_file_without_a_window_a_clock_or_a_connections_positions() {
     let why = clockless.server.finish().unwrap_err();
     assert!(why.starts_with("read the card's clock"), "{why}");
 
+    let invalid = run("invalid-fd", card());
+    invalid.server.opened(&invalid.net, 1 << 14, None);
+    let why = invalid.server.finish().unwrap_err();
+    assert_eq!(why, "descriptor 16384 doesn't fit the entries");
+
     let mut unknown = run("unknown", card());
     unknown.open();
     unknown.server.opened(&unknown.net, 6, None);
     while unknown.pass() {}
     let why = unknown.server.finish().unwrap_err();
     assert!(why.contains("descriptor 6's positions"), "{why}");
-    for file in [stopped.file, clockless.file, unknown.file] {
+    for file in [stopped.file, clockless.file, invalid.file, unknown.file] {
         assert!(!file.exists());
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
@@ -292,7 +351,9 @@ fn empty_rounds_flushes_and_calls_are_told_as_the_format_says() {
     let (server, net, shared) = (&mut run.server, &mut run.net, run.shared);
     // ntcp's counts: 7 bursts, one of them refused whole.
     let bursts: &'static [AtomicU64; 9] = Box::leak(Box::default());
-    (bursts[0].store(7, Relaxed), bursts[8].store(1, Relaxed));
+    bursts[0].store(7, Relaxed);
+    bursts[1].store(13, Relaxed);
+    bursts[8].store(1, Relaxed);
     shared
         .bursts
         .store(bursts.as_ptr().cast_mut().cast(), Relaxed);
@@ -308,15 +369,20 @@ fn empty_rounds_flushes_and_calls_are_told_as_the_format_says() {
         (server.rounds(), last(server)),
         (before + 2, [now, 6 << 48])
     );
+    assert_eq!(shared.packets.load(Relaxed), 13);
+    let empty = server.empty_at;
     server.round(net, now + server.beat - 1, 0, 0);
     assert_eq!(server.rounds(), before + 2);
+    assert_eq!(server.empty_at, empty);
     // An owner that polls shows it before its silence looks like a stop.
     server.round(net, now + server.beat, 0, 0);
     assert_eq!(server.rounds(), before + 4);
     assert_eq!(last(server)[0], now + server.beat);
     // Frames that went to the driver, and an entry of another kind, are told of by the next round.
     bursts[0].store(9, Relaxed);
+    bursts[1].store(27, Relaxed);
     server.round(net, now + server.beat + 1, 0, 0);
+    assert_eq!(shared.packets.load(Relaxed), 27);
     assert_eq!((server.rounds(), last(server)[1]), (before + 6, 8 << 48));
     server.rare(net, KIND_FREEING, now, [0; 3]);
     server.round(net, now + server.beat + 2, 0, 0);
@@ -324,8 +390,11 @@ fn empty_rounds_flushes_and_calls_are_told_as_the_format_says() {
     assert_eq!(server.rounds(), before + 8);
     // A round with frames; it ran inside a read, whose own work goes on at its end.
     let ahead = server.rounds();
+    bursts[0].store(10, Relaxed);
+    bursts[1].store(32, Relaxed);
     server.round(net, now + server.beat + 4, 0x5_1234_5678, 300);
-    assert_eq!(last(server)[1], 8 << 48 | 300 << 32 | 0x1234_5678);
+    assert_eq!(last(server)[1], 9 << 48 | 300 << 32 | 0x1234_5678);
+    assert_eq!(shared.packets.load(Relaxed), 32);
     let x = |back: u64| {
         let at = (shared.x_at.load(Relaxed) - back * X_WORDS as u64) as usize % X_RING;
         server.x[at..][..X_WORDS]
@@ -335,6 +404,9 @@ fn empty_rounds_flushes_and_calls_are_told_as_the_format_says() {
     };
     server.inside(net, CALL_READ, ahead);
     assert_eq!(x(1)[0], KIND_ROUND_END | CALL_READ << 32);
+    assert_eq!(shared.s_at.load(Relaxed), 2);
+    assert_eq!(x(1)[3], 1); // one extended request preceded both rare entries
+    assert_eq!(x(2)[3], 1);
     assert_eq!(
         (x(1)[1], x(1)[4]),
         (shared.read_clock.load(Relaxed), server.rounds() / 2)
@@ -370,8 +442,19 @@ fn a_gap_is_the_machines_only_where_the_owner_read_no_clock() {
     let gap = |kept| [([begin, begin + 100_000], kept)];
     let window = [begin - 5000, begin + 500_000];
     let stops = |gaps: &[Gap], s: &[u64], r: &[u64], x: &[u64]| {
-        let entries = |at: &[u64]| at.iter().flat_map(|t| [begin + t, 0]).collect::<Vec<_>>();
-        super::stops(gaps, [&entries(s), &entries(r), x], window, 40_000)
+        let mut requests = Vec::new();
+        let mut high = window[0] >> 32;
+        for t in s {
+            let time = begin + t;
+            let extra = time >> 32 != high;
+            requests.push(S_TSC.put(time) | S_EXT.put(u64::from(extra)));
+            if extra {
+                high = time >> 32;
+                requests.push(high);
+            }
+        }
+        let rounds = r.iter().flat_map(|t| [begin + t, 0]).collect::<Vec<_>>();
+        super::stops(gaps, [&requests, &rounds, x], window, 40_000)
     };
     let whole = vec![[begin, begin + 100_000]];
     assert_eq!(stops(&gap([0, 0]), &[], &[], &[]), whole);
@@ -389,6 +472,20 @@ fn a_gap_is_the_machines_only_where_the_owner_read_no_clock() {
     // Outside the window.
     let early = [([begin - 90_000, begin - 6000], [0, 0])];
     assert!(stops(&early, &[], &[], &[]).is_empty());
+}
+
+#[test]
+fn short_requests_keep_the_high_half_from_before_the_gap() {
+    let base = 9 << 32;
+    let gaps = [
+        ([base, base + 100], [2, 0]),
+        ([base + 100, base + 200], [3, 0]),
+    ];
+    // The window opened several low-half wraps before the first S. Only
+    // its extension, already copied before either gap, gives the high half.
+    let requests = [1 << 47, 9, 25, 175];
+    let stops = stops(&gaps, [&requests, &[], &[]], [1 << 32, base + 500], 60);
+    assert_eq!(stops, [[base + 25, base + 100], [base + 100, base + 175]]);
 }
 
 #[test]

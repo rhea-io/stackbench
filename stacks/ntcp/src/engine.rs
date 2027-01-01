@@ -51,9 +51,9 @@ pub trait Backend: PacketIo + 'static {
         0
     }
 
-    /// Where the counts of the bursts that went to the driver lie, and eight
-    /// words on that of the bursts it refused whole; they stay there as long as
-    /// the backend. Zeroes for a backend that stages no frames.
+    /// Counts at words 0, 1 and 8: bursts to the driver, packets it accepted
+    /// and bursts it refused whole. They stay there as long as the backend.
+    /// Zeroes for a backend that stages no frames.
     #[cfg(feature = "latency-record")]
     fn tx_bursts(&self) -> *const u64 {
         static NONE: [u64; 9] = [0; 9];
@@ -783,6 +783,7 @@ impl Backend for ntcp_io_dpdk::HostedQueue {
         use std::mem::offset_of;
         type Stats = ntcp_io_dpdk::TxQueueStats;
         const { assert!(offset_of!(Stats, bursts) == 0) };
+        const { assert!(offset_of!(Stats, packets) == 8) };
         const { assert!(offset_of!(Stats, accepted_per_burst) == 64) };
         std::ptr::from_ref(self.dpdk().tx_queue_stats()).cast()
     }

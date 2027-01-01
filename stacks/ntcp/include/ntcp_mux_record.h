@@ -16,8 +16,8 @@
  *
  * The application writes S itself, in line, and tells the port the rest. Every
  * field but `wanted` belongs to the one owner's thread; the recorder's thread
- * reads the positions. An entry is what stands in registers and memory anyway:
- * the marks convert, compare and count nothing.
+ * reads the positions. Each S entry is published once, including its optional
+ * second word.
  */
 #ifndef NTCP_MUX_RECORD_H
 #define NTCP_MUX_RECORD_H
@@ -32,7 +32,7 @@ struct ntcp_mux_record {
     uint64_t on;           /* the window is open */
     uint64_t read_clock;   /* the TSC at which this turn's first read call began, or at which a round inside a read
                               ended; 0: this turn has read nothing. A round's start and the entry for the turn clear it */
-    const uint64_t *bursts; /* ntcp's counts: [0] bursts to the driver, [8] those of them that it refused whole */
+    const uint64_t *bursts; /* [0] bursts to the driver, [1] packets accepted, [8] bursts refused whole */
     uint64_t *s;           /* NTCP_MUX_RECORD_S words */
     uint64_t s_at;         /* words of S stored, raised after each entry */
     uint64_t *r;           /* the port's, as are the next three */
@@ -40,15 +40,18 @@ struct ntcp_mux_record {
     uint64_t r_at, x_at;
     uint64_t requests;     /* served so far, handshakes not counted, as of the owner's last loop pass */
     uint64_t s_last;       /* on Linux: the full TSC of the last S entry */
+    uint64_t s_high;       /* on ntcp: high 32 bits of the last S clock, initially the window's start */
+    uint64_t packets;      /* bursts[1] at the last S, R or empty turn */
+    uint64_t s_extensions; /* s_at minus this is the number of requests before X */
     /* The recorder's thread asks for the window here: `on` follows at the owner's next loop pass. */
     uint64_t wanted __attribute__((aligned(128)));
 } __attribute__((aligned(128)));
 
-#define NTCP_MUX_RECORD_S (1u << 17) /* words of S's ring, a power of two; an entry has two, on Linux one */
+#define NTCP_MUX_RECORD_S (1u << 17) /* words of S's ring, a power of two; Linux uses half the ring */
 
 extern struct ntcp_mux_record ntcp_mux_record;
 
-/* A rare entry (X) whose first word is `what`; the port adds the entries written before it. */
+/* While `on`: a rare entry (X) whose first word is `what`. The port adds the entries written before it. */
 void ntcp_mux_record_rare(uint64_t what, uint64_t tsc, uint64_t a);
 
 /* Connection `fd` was accepted, or is about to be closed after the application took `served` octets out of its buffer
