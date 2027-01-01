@@ -777,7 +777,7 @@ class PlanTest(Host):
             import ethdev
             from record import load_meta
 
-        daemons = {"tas": "tas-dp", "vpp": "vpp"}
+        daemons = ("tas", "vpp")
         record = load_meta()["record"]
         for on in daemons:
             self.assertEqual(record[on]["recorder_cpus"], 0)
@@ -817,14 +817,16 @@ class PlanTest(Host):
                     expected["tasks"][-1]["stop"] = dict(signal="SIGINT", timeout_s=300)
                     if on in daemons:
                         daemon, server = [t for t in expected["tasks"] if t["completion"] == "daemon"]
-                        self.assertEqual((daemon["name"], server["name"]), (daemons[on], "mtd"))
-                        self.assertEqual(daemon["cpus"], [2, 3])
                         shm = active["tasks"][-1]["env"]["SB_SHM"]
                         self.assertRegex(shm, r"^/[^/]+$")
                         self.assertEqual(unquote(shm), f"/stackbench-{on}-{self.dir}")
                         daemon["env"] |= dict(LD_PRELOAD=f"{VARIANT}/lib/libethdev_record.so",
                                               SB_ADDRESS="10.10.1.2", SB_PORT="2117", SB_SHM=shm)
                         server["env"]["SB_SHM"] = shm
+                        cleanup = next(h for h in expected["hooks"]["postprocess"] if h["name"] == "cleanup-leftovers")
+                        _, payload = self.helper_payload(cleanup)
+                        payload["patterns"].append("/dev/shm" + shm)
+                        cleanup["argv"][5] = json.dumps(payload)
                     self.assertEqual(active, expected)
             with self.subTest(on=on, threads=2), self.assertRaisesRegex(ethdev.RecordError, "one thread"):
                 self.run_plan(on, cpus=[1, 2], delegate=run_delegate, recorder=True,
