@@ -35,9 +35,13 @@ let
     $CC -O2 -Wall -Wextra -Werror $dir/test_sequence.c -o test-sequence
     ./test-sequence
   '';
+  sniffer = pkgs.runCommandCC "stackbench-nic-sniffer" { buildInputs = [ pkgs.rdma-core ]; } ''
+    mkdir -p $out/bin
+    $CC -O2 -Wall -Wextra -Werror -DETHTOOL='"${pkgs.ethtool}/bin/ethtool"' ${../sniffer/nic_sniffer.c} \
+      -o $out/bin/stackbench-nic-sniffer -libverbs
+  '';
   fill = toString workloads.masstree.client.keys;
   defaultDelayMs = workloads.masstree.run.warmup_s * 1000;
-  specialScripts = { linux = "linux.py"; ntcp = "record.py"; };
   fixed = lib.concatMapAttrs (backend: _: lib.optionalAttrs (lib.elem backend fixedStacks) {
     "${backend}-fixed" = fixedMasstree.makeMasstree { inherit backend; latency_record = true; };
   }) queryLib.meta.record;
@@ -47,7 +51,6 @@ let
   recorder = stack: ordinary:
     let
       inherit (ordinary) backend;
-      script = specialScripts.${backend} or "ethdev.py";
       launch = native.masstree.${stack};
       wrap = key: launcher:
         let
@@ -61,15 +64,19 @@ let
             recorder = backend;
           };
           launchScript =
-            if script == "ethdev.py" then ''
+            if queryLib.meta.record.${backend}.sniffer or false then ''
               #!/bin/sh
-              exec ${pkgs.python3}/bin/python3 -IB ${./.}/${script} ${launcher}/bin/stackbench-launch \
-                ${backend} ${fill} ${toString defaultDelayMs}
-            '' else ''
+              exec ${pkgs.python3}/bin/python3 -IB ${./.}/record.py ${launcher}/bin/stackbench-launch \
+                ${backend} ${sniffer}/bin/stackbench-nic-sniffer ${../stacks/meta.json}
+            '' else if backend == "linux" then ''
               #!/bin/sh
-              exec ${pkgs.python3}/bin/python3 -IB ${./.}/${script} ${launcher}/bin/stackbench-launch \
+              exec ${pkgs.python3}/bin/python3 -IB ${./.}/linux.py ${launcher}/bin/stackbench-launch \
                 ${recordTools}/bin/stackbench-linux-record ${recordTools}/bin/stackbench-latency-split \
                 ${fill} ${toString defaultDelayMs} ${../stacks/meta.json}
+            '' else ''
+              #!/bin/sh
+              exec ${pkgs.python3}/bin/python3 -IB ${./.}/ethdev.py ${launcher}/bin/stackbench-launch \
+                ${backend} ${fill} ${toString defaultDelayMs}
             '';
           toolsJson = builtins.toJSON (builtins.toJSON launcher.planTools);
           planScript = ''

@@ -144,12 +144,14 @@
       "mtu_max": null
     }
   },
+  "record_modes": ["off", "discard", "keep"],
   "record": {
     "linux": {
       "recorder_cpus": 1
     },
     "ntcp": {
-      "recorder_cpus": 2
+      "recorder_cpus": 1,
+      "sniffer": true
     },
     "fstack": {
       "recorder_cpus": 0

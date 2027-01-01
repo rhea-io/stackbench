@@ -37,6 +37,7 @@ UINT32_MAX = (1 << 32) - 1
 SIOCSHWTSTAMP = 0x89B0
 SIOCGHWTSTAMP = 0x89B1
 RECORD_KEYS = {"delay_ms", "duration_ms"}
+META = json.loads(Path(_HERE, "stacks/meta.json").read_text())
 DEFAULT_TOOLS = dict(ip="ip", ethtool="ethtool", modprobe="modprobe", insmod="insmod", rmmod="rmmod")
 
 
@@ -76,6 +77,17 @@ def _parse_peers(raw_peers):
         require(type(address) is str and address, f"peers.{role}: address must be a non-empty string")
         peers.append(address.partition("/")[0])
     return peers
+
+
+def _sniffed(stack):
+    """Whether options.record of the recorder of <stack> is one of record_modes, not a window of time."""
+    return META["record"][stack].get("sniffer", False)
+
+
+def _check_record_mode(value):
+    modes = META["record_modes"]
+    require(value in modes, f"options.record is {value!r}, not one of {', '.join(modes)}")
+    return value
 
 
 def _check_minimal_record(value):
@@ -152,18 +164,20 @@ def _parse_request(cell, text, recorder=False):
 
     app_keys = set(launch.APP_SETTINGS) | set(app_obj.settings) | ({"record"} if recorder else set())
     stack_keys = set(stack_obj.settings)
+    sniffed = recorder and _sniffed(cell["stack"])
+    check_record = _check_record_mode if sniffed else _check_minimal_record
     app_opts, stack_opts = {}, {}
     for key, value in options.items():
         if key in ("connections", "mtu"):
             continue
         if key in app_keys:
-            app_opts[key] = _check_minimal_record(value) if key == "record" else value
+            app_opts[key] = check_record(value) if key == "record" else value
         elif key in stack_keys:
             stack_opts[key] = value
         else:
             raise StackError(f"options has unknown field {key!r}")
     if recorder and "record" not in app_opts:
-        app_opts["record"] = None
+        app_opts["record"] = "off" if sniffed else None
 
     legacy = dict(
         dir=workdir,

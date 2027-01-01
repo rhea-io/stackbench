@@ -11,6 +11,8 @@ let
     let
       stackMeta = meta.stacks.${backend};
       recordMeta = if recorder == null then null else meta.record.${backend};
+      # options.record is one of record_modes, not a window of time.
+      sniffed = recorder != null && recordMeta.sniffer or false;
       appBinds = !(builtins.elem app [ "memcached" "knot" ]);
       stackAppPins = builtins.elem backend [ "linux" "rdma" ];
       allowedThreads =
@@ -58,7 +60,7 @@ let
           spare = { type = "integer"; minimum = 0; default = 128; };
         };
 
-      recordRequired = recorder != null && !(builtins.elem recorder [ "linux" "ntcp" ]);
+      recordRequired = recorder != null && !sniffed && recorder != "linux";
       recordObject = {
         type = "object";
         additionalProperties = false;
@@ -69,7 +71,11 @@ let
         };
       };
       recordProps = lib.optionalAttrs (recorder != null) {
-        record = if recordRequired then recordObject else {
+        record = if sniffed then {
+          type = "string";
+          enum = meta.record_modes;
+          default = "off";
+        } else if recordRequired then recordObject else {
           oneOf = [
             { type = "null"; }
             { type = "boolean"; const = false; }
@@ -166,9 +172,13 @@ let
       threads = options.threads or 1;
       connections = options.connections or workload.connections;
       mtu = options.mtu or 1500;
-      recordOpt = options.record or null;
+      recordOpt = options.record or (if sniffed then "off" else null);
       recording =
         if recorder == null then false
+        else if sniffed then
+          assert lib.assertMsg (builtins.elem recordOpt meta.record_modes)
+            "query: options.record must be one of ${builtins.toJSON meta.record_modes}";
+          recordOpt != "off"
         else if recordOpt == null || recordOpt == false then false
         else
           assert lib.assertMsg (builtins.isAttrs recordOpt)

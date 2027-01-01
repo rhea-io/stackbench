@@ -5,7 +5,7 @@ import signal
 import subprocess
 import sys
 
-_, split, recording, table, taken, *argv = sys.argv
+_, split, recording, table, *argv = sys.argv
 scratch = os.path.dirname(recording)
 os.makedirs(scratch, exist_ok=True)
 mtd = subprocess.Popen(argv, close_fds=False)
@@ -14,7 +14,7 @@ signal.signal(signal.SIGINT, signal.SIG_IGN)
 try:
     if mtd.wait():
         sys.exit(1)
-    sys.exit(subprocess.call([split, *(["--taken", taken] if taken else []), recording, table]))
+    sys.exit(subprocess.call([split, recording, table]))
 finally:
     # Also after a refusal: nobody reads raw files on a server, and the next start needs the directory's name.
     shutil.rmtree(scratch, ignore_errors=True)

@@ -1,32 +1,30 @@
-"""bin/stackbench-launch of the latency recorder: record.py LAUNCHER LOADER SPLIT FILL DEFAULT_DELAY_MS [META_JSON]
+"""bin/stackbench-launch of the recorder beside the NIC sniffer: record.py LAUNCHER STACK SNIFFER [META_JSON]
 
-LAUNCHER is the cell's own (launch). Its input gains "record" in "app" and extra CPUs at the end of "cpus".
-In the unified minimal interface, "record" is null/false (recorder off, arrival stamps off) or
-{"duration_ms": <int >= 1>, "delay_ms"?: <int >= 0>}, with "delay_ms" defaulting to DEFAULT_DELAY_MS (the
-workload's warmup window in ms), while StackBench supplies the /var/tmp scratch directory, recorder CPUs,
-arrival_stamps, and max_requests internally.
+LAUNCHER is the cell's own (launch). Its input gains "record" in "app", one of meta.json's "record_modes":
+  "off", the default: the cell's own output, unchanged.
+  "keep": SNIFFER (launch/sniffer/nic_sniffer.c) starts before the server, on one more CPU at the end of "cpus". The
+    server writes its marks to <dir>/marks.bin and the sniffer its records to <dir>/sniff.bin, each once it is stopped.
+  "discard": the same processes, which write to /dev/null.
+The server is the same program on the same CPU in each. It takes one thread.
 
-For transition safety on bin/stackbench-launch, the legacy interface ("record" with keys dir, delay_ms,
-window_ms, max_requests, interruptions, and optional "arrival_stamps" in "app") is also accepted.
-bin/stackbench-plan and pkg.query accept only the minimal unified interface.
+linux.py and ethdev.py have a recorder of their own, whose "record" is an object (options()): {"duration_ms": <int >= 1>,
+"delay_ms"?: <int >= 0>}, with "delay_ms" defaulting to the workload's warmup window in ms. Linux also takes null or
+false (off) and, for transition safety on bin/stackbench-launch alone, the legacy object of LEGACY_KEYS.
 
-Raw recording files live outside the input's "dir" (which the runner collects) and are NEVER added to
+Linux's raw recording files live outside the input's "dir" (which the runner collects) and are NEVER added to
 "leftovers" (which legacy runners delete before starting the server): analyse.py ensures the scratch
 directory exists before spawning mtd and removes it in its finally block.
-
-In the table, "around p50" and "around p99" are requests by their time inside the server, not by the client's.
 """
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 
 SCRATCH_ROOT = Path("/var/tmp")
 DEFAULT_META = Path(__file__).resolve().parents[1] / "stacks/meta.json"
-# Generous preallocation bound for ntcp's in-memory recorder buffers (2M req/s, ~2.7x 1-core Masstree peak).
-MAX_REQUESTS_PER_MS = 2000
+# The server and the sniffer write their files, the sniffer up to 4 GiB, after the signal that stops them.
+STOP_TIMEOUT_S = 120
 MINIMAL_REQUIRED = {"duration_ms"}
 MINIMAL_KEYS = {"duration_ms", "delay_ms"}
 LEGACY_KEYS = {"dir", "delay_ms", "window_ms", "max_requests", "interruptions"}
@@ -54,11 +52,15 @@ def recorder_cpus(meta, stack):
     return meta["record"][stack]["recorder_cpus"]
 
 
+def one_thread(app, stack):
+    threads = app.get("threads", 1)
+    require(type(threads) is int and threads == 1, f"app: the {stack} recorder needs one thread")
+
+
 def options(app, stack, default_delay_ms):
     """Parse and pop app['record']; return (parsed_or_None, is_legacy)."""
     require(type(app) is dict, "app must be an object")
-    threads = app.get("threads", 1)
-    require(type(threads) is int and threads == 1, f"app: the {stack} recorder needs one thread")
+    one_thread(app, stack)
     require("record" in app, 'app: "record" is missing; null switches the recorder off')
     record = app.pop("record")
     if record is None or record is False:
@@ -130,90 +132,50 @@ def make_scratch(run, scratch_root=None):
     return scratch
 
 
-def analyse(server, split, run, recording, interruptions=False):
-    taken = str(Path(recording).with_name("taken.rec")) if interruptions else ""
+def analyse(server, split, run, recording):
     server["argv"][:0] = [sys.executable, "-IB", str(Path(__file__).with_name("analyse.py")),
-                          split, recording, str(Path(run) / "latency.csv"), taken]
+                          split, recording, str(Path(run) / "latency.csv")]
     server["stop_timeout_s"] = 120  # writing and analysing a recording comes after SIGINT
 
 
-def launch(launcher, loader, split, fill, default_delay_ms, text, meta_path=None):
+def launch(launcher, stack, sniffer, text, meta_path=None):
     meta = load_meta(meta_path)
-    base, extra = base_cpus(meta, "ntcp"), recorder_cpus(meta, "ntcp")
     given = json.loads(text)
     require(type(given) is dict, "the input must be an object")
     require(type(given.get("app")) is dict, "app must be an object")
     given = dict(given, app=given["app"].copy())
-    record, legacy = options(given["app"], "ntcp", default_delay_ms)
-    if "arrival_stamps" in given["app"]:
-        stamps = given["app"].pop("arrival_stamps")
-        require(type(stamps) is bool, 'app: "arrival_stamps" must be true or false')
-        require(record is None or stamps, 'app: recording requires "arrival_stamps" to be true')
-    else:
-        stamps = record is not None
-    cpus = given.get("cpus")
-    if record is None:
-        used, wanted = base, False
-    elif legacy:
-        wanted = record["interruptions"]
-        require(type(wanted) is bool, f"app: record's interruptions is {wanted!r}, not true or false")
-        used = base + (extra if wanted else extra - 1)
-    else:
-        used, wanted = base + extra, True
+    one_thread(given["app"], stack)
+    mode = given["app"].pop("record", "off")
+    require(mode in meta["record_modes"], f"app: record is {mode!r}, not one of {', '.join(meta['record_modes'])}")
+    cpus, base = given.get("cpus"), base_cpus(meta, stack)
+    used = base if mode == "off" else base + recorder_cpus(meta, stack)
     check_cpus(cpus, used, core)
     given["cpus"] = cpus[:base]
     started = subprocess.run([launcher], input=json.dumps(given), stdout=subprocess.PIPE, text=True)
     require(started.returncode == 0, f"{launcher} ended with {started.returncode}")
-    config = Path(given["dir"]) / "ntcp.json"
-    if record is None:
-        config.write_text(json.dumps(json.loads(config.read_text()) | dict(latency_record=None, arrival_stamps=stamps),
-                                     indent=1))
+    if mode == "off":
         return started.stdout
-    cell = json.loads(started.stdout)
-    cell.pop("anon_huge_pages", None)  # The runner can only supply analyse.py's PID.
-    if legacy:
-        recording = place(record["dir"], given["dir"])
-        ntcp_record = dict(
-            after_requests=int(fill),
-            file=recording,
-            cpu=cpus[base],
-            delay_ms=record["delay_ms"],
-            window_ms=record["window_ms"],
-            max_requests=record["max_requests"],
-            interruptions=dict(program=loader, cpu=cpus[base + 1]) if wanted else None,
-        )
-        config.write_text(json.dumps(json.loads(config.read_text()) | dict(latency_record=ntcp_record, arrival_stamps=stamps),
-                                     indent=1))
-        analyse(cell["processes"][-1], split, given["dir"], recording, wanted)
-        output = json.dumps(cell, indent=1) + "\n"
-        Path(recording).parent.mkdir()
-        return output
-    scratch = make_scratch(given["dir"], SCRATCH_ROOT)
-    try:
-        recording = str(scratch / "latency.rec")
-        ntcp_record = dict(
-            after_requests=int(fill),
-            file=recording,
-            cpu=cpus[base],
-            delay_ms=record["delay_ms"],
-            window_ms=record["duration_ms"],
-            max_requests=record["duration_ms"] * MAX_REQUESTS_PER_MS,
-            interruptions=dict(program=loader, cpu=cpus[base + 1]),
-        )
-        config.write_text(json.dumps(json.loads(config.read_text()) | dict(latency_record=ntcp_record, arrival_stamps=True),
-                                     indent=1))
-        analyse(cell["processes"][-1], split, given["dir"], recording, True)
-        return json.dumps(cell, indent=1) + "\n"
-    except BaseException:
-        shutil.rmtree(scratch, ignore_errors=True)
-        raise
+
+    def output(name):
+        return str(Path(given["dir"]) / name) if mode == "keep" else "/dev/null"
+
+    cell, nic = json.loads(started.stdout), given["nic"]
+    server = cell["processes"][-1]
+    server["env"]["SB_MARKS"] = output("marks.bin")
+    server["stop_timeout_s"] = STOP_TIMEOUT_S
+    # First: a runner takes the last process for the application, and the copies begin before it opens its port.
+    cell["processes"].insert(0, dict(
+        name="nic-sniffer", argv=[sniffer, nic["pci"], nic["interface"], str(given["port"])],
+        env=dict(SB_SNIFF=output("sniff.bin")), cpus=cpus[base:used], ready=dict(log="sniffing "), stop="SIGTERM",
+        stop_timeout_s=STOP_TIMEOUT_S))
+    return json.dumps(cell, indent=1) + "\n"
 
 
-def main(launcher, loader, split, fill, default_delay_ms, meta_path=None):
+def main(launcher, stack, sniffer, meta_path=None):
     try:
-        sys.stdout.write(launch(launcher, loader, split, fill, default_delay_ms, sys.stdin.read(), meta_path=meta_path))
+        sys.stdout.write(launch(launcher, stack, sniffer, sys.stdin.read(), meta_path=meta_path))
     except (RecordError, OSError, ValueError, KeyError, TypeError) as error:
-        print(f"stackbench-launch record masstree.ntcp: {error!r}", file=sys.stderr)
+        print(f"stackbench-launch record masstree.{stack}: {error!r}", file=sys.stderr)
         return 1
     return 0
 
