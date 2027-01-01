@@ -680,14 +680,14 @@ def by_hand(arrivals: list[int], turns: list[int], rounds: list[tuple[int, int, 
     def table(octets: int) -> list[list[int]]:
         return [[3 + i, 1 + i, 1000, 1000 + octets, octets, octets, 1000 + octets] for i in range(n)]
     r = [[start + t, place + sum(frames for _, frames, _ in rounds[:i]), taken, flushes(t)] for i, (t, taken, _) in enumerate(rounds)]
-    header = {"version": 6, "tsc_hz": ghz, "card_hz": ghz, "start": start, "end": start + 2_000_000, "count_from": start, "flags": 6,
+    header = {"version": 8, "tsc_hz": ghz, "card_hz": ghz, "start": start, "end": start + 2_000_000, "count_from": start, "flags": 6,
               "max_data": 1448, "stop_threshold": 20_000, "place_start": place, "place_end": place + n}
     if software_poll:
         header['flags'] |= FLAG_SOFTWARE_POLL
         header['card_hz'] = 0
     return Record(
         header, [[0, n], [0, 0], [0, 0], [0, n], [0, n], [0, 1]], [0] * 7,
-        f=[word(t) | 1 + i << 32 | 1024 << 48 for i, t in enumerate(arrivals)],
+        f=[word(t) | 1 + i << 32 | 24 << 48 for i, t in enumerate(arrivals)],
         s=[[start + t, 3 + i, flushes(t), 24, 0] for i, t in enumerate(turns)], r=r, conn_start=table(0), conn_end=table(24),
         pairs=[] if software_poll else [[start + t, start + t + 5, start + t] for t in (-1000, 1_000_000, 2_001_000)],
         stops=[(start + a, start + b) for a, b in stops],
@@ -1067,7 +1067,7 @@ class TruthTest(Program):
                     [(0, 0, 0), (1997000, 5, 0), (1999000, 0, 1)])
         # One request ends per frame, but the first frame also carries half of the second request.
         r.f[0] += 12 << 48
-        r.f[1] = r.f[1] & 0xffffffff | 1 << 32 | 1048 << 48
+        r.f[1] = r.f[1] & 0xffffffff | 1 << 32 | 12 << 48
         r.s[1][1], r.s[1][3] = 3, 48
         r.conn_end[:2] = [[3, 1, 1000, 1048, 48, 48, 1048], r.conn_start[1]]
         names = ('check.arrival_variance_over_mean_10us', 'check.multi_request_frame_share')
@@ -1566,7 +1566,7 @@ class TruthTest(Program):
                     continue
                 frames += 1
                 if kind == 'S':
-                    r.f.append(stamp | fd << 32 | (seq(b) & 65535) << 48)
+                    r.f.append(stamp | fd << 32 | (b - a) << 48)
                 else:
                     r.f.extend([stamp | 0xffff << 32 | (b - a) << 48,
                                 seq(a) | fd << 32 | (a == at) << 48 | 'ANP'.index(kind) << 50, seq(after)])
@@ -1726,7 +1726,8 @@ class DefinitionTest(unittest.TestCase):
         rust = dict(re.findall(r"^pub const (\w+): \w+ = (?:Field\()?([\d, ]+)\)?;", (directory / "latency_record.rs").read_text(), re.M))
         header = re.findall(r"^#define SBL_(\w+) (.*)$", (directory / "latency_record.h").read_text(), re.M)
         self.assertTrue(header)
-        self.assertLessEqual({'LINUX_VERSION', 'R_TSC', 'R_SEND_FD', 'R_SEND_COUNT', 'R_SEND_MORE', 'R_SEND', 'R_ADMISSION'},
+        self.assertLessEqual({'VERSION', 'LINUX_VERSION', 'S_TSC', 'S_FD', 'S_KEPT', 'S_EXT', 'S_END', 'S_HIGH', 'S_LEFT',
+                              'S_FLUSHES', 'R_TSC', 'R_SEND_FD', 'R_SEND_COUNT', 'R_SEND_MORE', 'R_SEND', 'R_ADMISSION'},
                              dict(header).keys())
         for name, numbers in header:
             with self.subTest(name):
@@ -1813,7 +1814,11 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
         for w, following in zip(r.r, r.r[1:]):
             words = following[1] - w[1]
             slots = [x >> 32 & 0xFFFF for x in r.f[at:at + words]]
-            gone |= {at + i for i, slot in enumerate(slots) if slot in slots[i + 1:] and slot not in slots[:i]}
+            for i, slot in enumerate(slots):
+                if slot in slots[i + 1:] and slot not in slots[:i]:
+                    # The next frame must cover both lengths to hide the gap from the position checks.
+                    r.f[at + slots.index(slot, i + 1)] += r.f[at + i] & (0xFFFF << 48)
+                    gone.add(at + i)
             at += words
         assert len(gone) > 10
         without_words(r, gone)
@@ -1860,11 +1865,6 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
     def clock_jumps(r: Record) -> None:
         for p in r.pairs[len(r.pairs) // 2:]:
             p[1] += CARD_HZ // 1_000_000
-
-    def twice_in_order(r: Record) -> None:
-        first = next(i for i in range(200, len(r.f)) if any(w >> 32 & 0xFFFF == r.f[i] >> 32 & 0xFFFF for w in r.f[i - 60:i]))
-        same = next(w for w in reversed(r.f[:first]) if w >> 32 & 0xFFFF == r.f[first] >> 32 & 0xFFFF)
-        r.f[first] = r.f[first] & 0xFFFFFFFFFFFF | same & 0xFFFF << 48
 
     def twice_in_order_long(r: Record) -> None:
         i = next(i for i, w in enumerate(r.f) if i > 200 and w >> 32 & 0xFFFF == 0xFFFF and r.f[i + 1] >> 48 & 1)
@@ -1961,7 +1961,7 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
         "pairs that end before the window": ("load", wider_window, "don't cover the window"),
         "another rate than the card's": ("load", header(card_hz=1_000_000_000), "clock runs at"),
         "1.5 s without a pair": ("idle", lambda r: r.pairs.__setitem__(slice(20, 50), []), "without a clock pair"),
-        "octets twice in order": ("load", twice_in_order, "accepted twice in order"),
+        "a short frame with no data": ("load", lambda r: r.f.__setitem__(200, r.f[200] & 0xFFFFFFFFFFFF), "0 octets"),
         "octets twice in order, long entry": ("slow", twice_in_order_long, "accepted twice in order"),
         "the mark takes the round's time": ("backlog", old_clock_rule, "its mark took the round's time"),
         "an arrival behind its round": ("load", late_stamp, "after the end of the round that took it"),
@@ -1973,7 +1973,8 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
         "an unknown slot": ("load", lambda r: r.f.__setitem__(70, r.f[70] | 0x7000 << 32), "isn't open"),
         "the end of a round inside a call twice": ("backlog", lambda r: r.x.insert(0, list(next(x for x in r.x if x[0] == 2))),
                                                   "is the end of no round"),
-        "a request of a descriptor above 16,383": ("load", lambda r: r.s[50].__setitem__(1, 1 << 14), "is of fd 16384"),
+        "a descriptor above 16,383": ("load", lambda r: r.conn_start[0].__setitem__(0, 1 << 14), "fd 16384, slot 1 doesn't fit"),
+        "a request of an unopened descriptor": ("load", lambda r: r.s[50].__setitem__(1, 16383), "is of fd 16383, which isn't open"),
         "a round of more than 16,383 frames": ("load", lambda r: r.r[50].__setitem__(2, 1 << 14), "received 16384 frames"),
         "a turn with the program's own bit": ("over frames", lambda r: change("x", next(i for i, x in enumerate(r.x) if x[0] == 4), 1, 1 << 17)(r),
                                               "has unknown bits"),
@@ -1993,7 +1994,8 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
         "version 1": ("load", header(version=1), "version 1 with a header"),
         "version 2": ("load", header(version=2), "version 2 with a header"),
         "version 3": ("load", header(version=3), "version 3 with a header"),
-        "version 5": ("load", header(version=5), "this program reads version 6"),
+        "version 5": ("load", header(version=5), "this program reads version 8"),
+        "version 6": ("load", header(version=6), "this program reads version 8"),
         "no counts per stream": ("load", header(flags=4), "didn't fill in its counts"),
         "no kernel's counts": ("load", header(flags=2), "didn't fill in the kernel's counts"),
         "the first reading in the window": ("load", read_at(0, 1), "read inside the window"),
@@ -2118,6 +2120,25 @@ class DamageTest(Program):
         for delta, reason in [(1, 'arrived after the end of the round'), (1 << 31, 'ambiguous software_poll stamp')]:
             sw.f[0] = sw.f[0] & ~0xffffffff | (sw.s[0][0] + delta) & 0xffffffff
             self.refused(sw, 0, reason)
+
+    def test_request_extensions(self) -> None:
+        r = by_hand([60000], [140000], [(0, 0, 0), (100000, 1, 0), (180000, 0, 1)])
+        raw = bytearray(r.to_bytes())
+        at, count, width = struct.unpack_from('<QQI', raw, 256 + 24)
+        self.assertEqual((count, width), (1, 8))
+        word, = struct.unpack_from('<Q', raw, at)
+        struct.pack_into('<Q', raw, at, word | 1 << 47)
+        self.refused(bytes(raw), 0, 'truncated S extension')
+        struct.pack_into('<Q', raw, at, word | 1 << 46)
+        self.refused(bytes(raw), 0, 'S kept bit disagrees')
+        r.s[0][4] = 3
+        raw = bytearray(r.to_bytes())
+        self.assertEqual(struct.unpack_from('<3Q', raw, 512 + 24), (2, 2, 2))
+        self.assertEqual(struct.unpack_from('<2Q', raw, at), (word | 3 << 46, r.header['start'] >> 32 | 3 << 32))
+        struct.pack_into('<Q', raw, at, word | 1 << 47)
+        self.refused(bytes(raw), 0, 'S kept bit disagrees')
+        struct.pack_into('<Q', raw, at + 8, r.header['start'] >> 32)
+        self.refused(bytes(raw), 0, 'unnecessary S extension')
 
     def test_linux_poll_refusals(self) -> None:
         hw, sw = linux_file(), linux_file(software_poll=True)

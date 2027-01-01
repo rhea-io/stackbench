@@ -108,11 +108,27 @@ class Record:
     reading_times: list[int] = field(default_factory=lambda: [0, 0])
     readings: list[list[int]] = field(default_factory=lambda: [[0, 0] for _ in range(19)])
 
+    def request_words(self) -> list[int]:
+        # A round or an empty turn also reports flushes, but only S advances the high half of the request clock.
+        other = [(t, n) for t, _, _, n in self.r] + [(x[2], x[6]) for x in self.x if x[0] == 4]
+        other.sort(reverse=True)
+        high, seen = self.header["start"] >> 32, self.counters[5][0]
+        words = []
+        for t, fd, flushes, end, left in self.s:
+            while other and other[-1][0] <= t:
+                _, seen = other.pop()
+            ext = left != 0 or t >> 32 != high or flushes != seen
+            high, seen = t >> 32, flushes
+            words.append(t & 0xFFFFFFFF | fd << 32 | (left != 0) << 46 | ext << 47 | (end & 0xFFFF) << 48)
+            if ext:
+                words.append(high | left << 32 | (flushes & 0xFFFF) << 48)
+        return words
+
     def to_bytes(self) -> bytes:
+        s = self.request_words()
         sections = [
             (struct.pack(f"<{len(self.f)}Q", *self.f), 8, len(self.f)),
-            (b"".join(struct.pack("<QHHHH", t, fd, flushes & 0xFFFF, end & 0xFFFF, left) for t, fd, flushes, end, left in self.s),
-             16, len(self.s)),
+            (struct.pack(f"<{len(s)}Q", *s), 8, len(s)),
             (b"".join(struct.pack("<QIHH", t, place & 0xFFFFFFFF, frames, flushes & 0xFFFF) for t, place, frames, flushes in self.r),
              16, len(self.r)),
             (b"".join(struct.pack("<IIQQQQQQQ", *x) for x in self.x), 64, len(self.x)),
@@ -133,7 +149,7 @@ class Record:
             head += struct.pack("<QQII", 4096 + len(body), count, size, 0)
             body += data
         head = head.ljust(512, b"\0")
-        for section, off in zip((self.f, self.s, self.r, self.x, self.pairs, self.stops, self.unused), self.miscounted):
+        for section, off in zip((self.f, s, self.r, self.x, self.pairs, self.stops, self.unused), self.miscounted):
             head += struct.pack("<3Q", *(len(section) + n for n in off))
         head = head.ljust(704, b"\0") + struct.pack("<IIQQQ", 7, 4321, *self.reading_times, h["count_from"])
         head += b"".join(struct.pack("<QQ", *row) for row in self.readings)
@@ -317,11 +333,11 @@ class Server:
         if inside:
             self.rare(2, inside, self.t)
 
-    def write_request(self, c: Connection, start: int, end: int, kept: bool) -> None:
+    def write_request(self, c: Connection, start: int, end: int) -> None:
         self.served += 1
         if not self.rec:
             return
-        self.rec.s.append([start, c.fd, self.flushed(), end, 24 * kept])
+        self.rec.s.append([start, c.fd, self.flushed(), end, c.buffered - end])
         self.last_entry = "request"
 
     def write_empty_turn(self, c: Connection, start: int, wrote: bool) -> None:
@@ -339,7 +355,7 @@ class Server:
         self.data_frames += 1
         stamp = self.clock(f.arrival) & 0xFFFFFFFF
         if in_order and alone and not f.slow and following == f.end:
-            self.write_words(stamp | c.slot << 32 | ((c.first + f.end) & 0xFFFF) << 48)
+            self.write_words(stamp | c.slot << 32 | (f.end - f.begin) << 48)
             return
         mark = 0 if f.room is None else 1 if f.room == f.begin else 2
         self.write_words(stamp | 0xFFFF << 32 | (f.end - f.begin) << 48,
@@ -350,7 +366,7 @@ class Server:
                  (c.first + max(c.early, default=c.accepted - 1) + 1) & 0xFFFFFFFF] for c in self.conns.values()]
 
     def begin_record(self) -> None:
-        self.rec = Record({"version": 6, "tsc_hz": TSC_HZ, "card_hz": CARD_HZ, "start": self.t, "end": 0,
+        self.rec = Record({"version": 8, "tsc_hz": TSC_HZ, "card_hz": CARD_HZ, "start": self.t, "end": 0,
                            "count_from": self.t + self.setup.count_from,
                            "flags": 6, "max_data": MAX_FRAME_DATA, "stop_threshold": 20 * US,
                            "place_start": self.place, "place_end": 0}, self.counts(), [0] * 7, conn_start=self.table())
@@ -538,7 +554,7 @@ class Server:
         c.served = end
         kept = c.buffered > end
         r.work_start = self.t
-        self.write_request(c, self.t, end, kept)
+        self.write_request(c, self.t, end)
         work = self.setup.turn_cost(self.rng)
         self.step("turn", r, work // 2)
         if freeing := self.setup.freeing(self.turns):
