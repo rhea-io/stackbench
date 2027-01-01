@@ -75,19 +75,15 @@ class AnalyseTest(unittest.TestCase):
             time.sleep(0.01)
         self.fail(f"waiting for {expected!r}, status {child.returncode}, output {os.pread(log.fileno(), 4096, 0)!r}")
 
-    def check_analysis(self, server_status, result, interruptions):
+    def check_analysis(self, server_status, result):
         run = self.root / "run"
         run.mkdir()
-        raw, taken, split = (self.root / f for f in ("raw/latency.rec", "raw/taken.rec", "split"))
+        raw, split, table = self.root / "raw/latency.rec", self.root / "split", run / "latency.csv"
         raw.parent.mkdir()
-        table = run / "latency.csv"
-        files = [raw, taken] if interruptions else [raw]
-        for path in files:
-            path.touch()
-        args = (["--taken", str(taken)] if interruptions else []) + [str(raw), str(table)]
+        raw.touch()
         split.write_text(f'''#!{sys.executable} -IB
 import signal, sys
-assert sys.argv[1:] == {args!r}
+assert sys.argv[1:] == {[str(raw), str(table)]!r}
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
 print("analysis", flush=True)
 if {result} < 0:
@@ -98,7 +94,7 @@ with open(sys.argv[-1], "w") as f: f.write("table")
 ''')
         split.chmod(0o700)
         server = dict(argv=[sys.executable, "-IBc", MTD, str(server_status)])
-        analyse(server, str(split), str(run), str(raw), interruptions)
+        analyse(server, str(split), str(run), str(raw))
         # A regular file keeps both output streams readable even if a child never writes a newline or exits.
         with TemporaryFile(dir=self.root) as log:
             child = subprocess.Popen(server["argv"], start_new_session=True, stdin=subprocess.DEVNULL,
@@ -113,7 +109,7 @@ with open(sys.argv[-1], "w") as f: f.write("table")
             self.assertEqual(child.wait(timeout=SECONDS), result, os.pread(log.fileno(), 4096, 0))
             self.assertEqual(os.pread(log.fileno(), 4096, 0), expected)
         # Only a killed analysis leaves its files.
-        for path in [raw.parent, *files]:
+        for path in (raw.parent, raw):
             self.assertEqual(path.exists(), result < 0, path)
         if result:
             self.assertFalse(table.exists())
@@ -121,20 +117,17 @@ with open(sys.argv[-1], "w") as f: f.write("table")
             with table.open() as output:
                 self.assertEqual(output.read(6), "table")
 
-    def test_with_interruptions(self):
-        self.check_analysis(0, 0, True)
-
-    def test_without_interruptions(self):
-        self.check_analysis(0, 0, False)
+    def test_success(self):
+        self.check_analysis(0, 0)
 
     def test_split_failure(self):
-        self.check_analysis(0, 3, True)
+        self.check_analysis(0, 3)
 
     def test_server_failure_skips_analysis(self):
-        self.check_analysis(1, 1, True)
+        self.check_analysis(1, 1)
 
     def test_killed_analysis(self):
-        self.check_analysis(0, -signal.SIGTERM, False)
+        self.check_analysis(0, -signal.SIGTERM)
 
     def test_recreates_missing_scratch_dir(self):
         run = self.root / "run"
@@ -144,7 +137,7 @@ with open(sys.argv[-1], "w") as f: f.write("table")
         split.chmod(0o700)
         server = dict(argv=[sys.executable, "-IBc",
                             f"from pathlib import Path; Path({str(raw)!r}).write_text('rec')"])
-        analyse(server, str(split), str(run), str(raw), False)
+        analyse(server, str(split), str(run), str(raw))
         self.assertFalse(raw.parent.exists())
         done = subprocess.run(server["argv"], capture_output=True, text=True, timeout=SECONDS)
         self.assertEqual(done.returncode, 0, done.stderr)
