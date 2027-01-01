@@ -4,6 +4,7 @@ LAUNCHER is the cell's own (launch). Its input gains "record" in "app", one of m
   "off", the default: the cell's own output, unchanged.
   "keep": SNIFFER (launch/sniffer/nic_sniffer.c) starts before the server, on one more CPU at the end of "cpus". The
     server writes its marks to <dir>/marks.bin and the sniffer its records to <dir>/sniff.bin, each once it is stopped.
+    SPDK's target also writes a record of each PDU to <dir>/pdus.bin.
   "discard": the same processes, which write to /dev/null.
 The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
 Where another thread than the server's polls the NIC (POLLERS), it stamps the receive bursts into the shared memory
@@ -31,9 +32,9 @@ SCRATCH_ROOT = Path("/var/tmp")
 DEFAULT_META = Path(__file__).resolve().parents[1] / "stacks/meta.json"
 # The server and the sniffer write their files, the sniffer up to 4 GiB, after the signal that stops them.
 STOP_TIMEOUT_S = 120
-# The process whose thread polls the NIC, on the stacks where that is not the application's thread: mTCP's network
-# thread is in the server.
-POLLERS = dict(mtcp="mtd", tas="tas-dp", vpp="vpp")
+# The process whose thread polls the NIC, on the stacks where that is not the application's thread. None: mTCP's network
+# thread is in the server, whatever the application.
+POLLERS = dict(mtcp=None, tas="tas-dp", vpp="vpp")
 MINIMAL_REQUIRED = {"duration_ms"}
 MINIMAL_KEYS = {"duration_ms", "delay_ms"}
 LEGACY_KEYS = {"dir", "delay_ms", "window_ms", "max_requests", "interruptions"}
@@ -176,9 +177,12 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None):
     server["env"]["SB_MARKS"] = output("marks.bin")
     if stack != "ntcp":  # its own recorder has them from its configuration; frameworks/record has only these
         server["env"].update(SB_ADDRESS=given["address"], SB_PORT=str(given["port"]))
+    if server["name"] == "nvmf_tgt_userspace":  # its PDUs (benchmarks/spdk/src/pdu_record.c)
+        server["env"]["SB_PDUS"] = output("pdus.bin")
     server["stop_timeout_s"] = STOP_TIMEOUT_S
     if stack in POLLERS:
-        poller, = (process for process in cell["processes"] if process["name"] == POLLERS[stack])
+        name = POLLERS[stack] or server["name"]
+        poller, = (process for process in cell["processes"] if process["name"] == name)
         # The whole run directory, as two runs' can have the same last component.
         shm = f"/stackbench-{stack}-{quote(given['dir'], safe='')}"
         poller["env"]["SB_SHM"] = server["env"]["SB_SHM"] = shm
@@ -204,7 +208,7 @@ def main(launcher, stack, sniffer, meta_path=None, loader=None):
     try:
         sys.stdout.write(launch(launcher, stack, sniffer, sys.stdin.read(), meta_path=meta_path, loader=loader))
     except (RecordError, OSError, ValueError, KeyError, TypeError) as error:
-        print(f"stackbench-launch record masstree.{stack}: {error!r}", file=sys.stderr)
+        print(f"stackbench-launch record {stack}: {error!r}", file=sys.stderr)
         return 1
     return 0
 

@@ -714,12 +714,19 @@ void reply(Slot& s, unsigned slot, unsigned output, double write, Report& report
     }
 }
 } // namespace masstree
+#include "spdk.hh"
 } // namespace
 
 int main(int argc, char** argv) {
+    const char* program = argv[0];
+    const char* pdus = argc > 2 && !strcmp(argv[1], "spdk") ? argv[2] : nullptr; // Otherwise Masstree
+    if (pdus) {
+        argc -= 2;
+        argv += 2;
+    }
     if (argc < 6 || argc > 8)
-        errx(1, "usage: %s marks.bin sniff.bin measurement_epoch_unix_us duration_secs ring_loss "
-                "[promiscuous|allmulticast [taken.bin]]", argv[0]);
+        errx(1, "usage: %s [spdk pdus.bin] marks.bin sniff.bin measurement_epoch_unix_us duration_secs ring_loss "
+                "[promiscuous|allmulticast [taken.bin]]", program);
     Port port = Port::DEFAULT;
     if (argc > 6) {
         if (!strcmp(argv[6], "promiscuous")) port = Port::PROMISCUOUS;
@@ -820,6 +827,10 @@ int main(int argc, char** argv) {
     const Taken t = recorded ? taken(argv[7], stops.marks) : Taken{};
     if (t.first > begin) errx(1, "T begins after the start of the measurement window");
     const auto lost = without(t.ranges, stops.kept); // Every phase is already without the stops.
+    if (pdus) {
+        Report report(clocks, 1e6 / h.khz, cause.empty(), gapped, recorded, false, stops.kept, lost, 0);
+        return spdk::split(pdus, m, peers, calls, slots, report, cause, begin, end, t.end);
+    }
     // One order at a time, as each keeps a sample of every phase per request.
     for (bool gets_first : {false, true}) {
         Report report(clocks, 1e6 / h.khz, cause.empty(), gapped, recorded, gets_first, stops.kept, lost, count[READ]);

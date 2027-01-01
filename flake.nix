@@ -460,16 +460,17 @@
 
             launch = import ./launch { inherit pkgs evalsync layout workloads fixedNames; benchmarks = measuredPrograms; };
             launch-record = import ./launch/record {
-              inherit pkgs evalsync masstree fixedStacks workloads layoutFor shiftedProgram;
+              inherit pkgs evalsync masstree spdk fixedStacks workloads layoutFor shiftedProgram;
               fixedMasstree = fixedPrograms.masstree;
+              fixedSpdk = fixedPrograms.spdk;
             } // {
-              # Reads marks.bin and sniff.bin after a run. Not in launch/record, as every recording launcher
-              # copies that directory and would change with this rule.
+              # Reads marks.bin and sniff.bin after a run, and SPDK's pdus.bin. Not in launch/record, as every
+              # recording launcher copies that directory and would change with this rule.
               reader = pkgs.runCommandCC "stackbench-latency-reader" { } ''
                 mkdir -p $out/bin
                 $CXX -std=c++20 -O2 -Wall -Wextra -Werror ${pkgs.lib.fileset.toSource {
                   root = ./launch;
-                  fileset = pkgs.lib.fileset.unions [ ./launch/sniffer/latency.cc ./launch/record/linux_record.h ];
+                  fileset = pkgs.lib.fileset.unions [ ./launch/sniffer/latency.cc ./launch/sniffer/spdk.hh ./launch/record/linux_record.h ];
                 }}/sniffer/latency.cc -o $out/bin/stackbench-latency-split
               '';
             };

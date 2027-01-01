@@ -1,5 +1,5 @@
-# Wrap the native Masstree launcher of each recorder build and layout.
-{ pkgs, evalsync, masstree, fixedMasstree, fixedStacks, workloads, layoutFor, shiftedProgram }:
+# Wrap the native launcher of each recorder build and layout of Masstree and SPDK.
+{ pkgs, evalsync, masstree, fixedMasstree, spdk, fixedSpdk, fixedStacks, workloads, layoutFor, shiftedProgram }:
 let
   inherit (pkgs) lib;
   queryLib = import ../query.nix { inherit lib; };
@@ -41,25 +41,35 @@ let
       -o $out/bin/stackbench-nic-sniffer -libverbs
   '';
   fill = toString workloads.masstree.client.keys;
-  defaultDelayMs = workloads.masstree.run.warmup_s * 1000;
-  fixed = lib.concatMapAttrs (backend: _: lib.optionalAttrs (lib.elem backend fixedStacks) {
-    "${backend}-fixed" = fixedMasstree.makeMasstree { inherit backend; latency_record = true; };
-  }) queryLib.meta.record;
-  benchmarks.masstree = lib.mapAttrs (backend: _: masstree.makeMasstree { inherit backend; latency_record = true; }) queryLib.meta.record // fixed;
+  fixedBackends = lib.filter (backend: queryLib.meta.record ? ${backend}) fixedStacks;
+  # The recorder builds of an application: on <backends>, and on those of them that have a fixed version.
+  builds = make: makeFixed: backends:
+    lib.mapAttrs (backend: _: make { inherit backend; latency_record = true; }) backends
+    // lib.listToAttrs (map
+      (backend: lib.nameValuePair "${backend}-fixed" (makeFixed { inherit backend; latency_record = true; }))
+      (lib.filter (backend: backends ? ${backend}) fixedBackends));
+  benchmarks = {
+    masstree = builds masstree.makeMasstree fixedMasstree.makeMasstree queryLib.meta.record;
+    # Beside the sniffer alone: linux.py's recorder needs the marks that mtd itself makes (benchmarks/masstree/record.hh).
+    spdk = builds spdk.makeSpdk fixedSpdk.makeSpdk (lib.filterAttrs (_: info: info.sniffer or false) queryLib.meta.record);
+  };
   layout = layoutFor benchmarks;
-  native = import ../. { inherit pkgs evalsync workloads benchmarks layout; fixedNames = lib.attrNames fixed; };
-  recorder = stack: ordinary:
+  native = import ../. {
+    inherit pkgs evalsync workloads benchmarks layout;
+    fixedNames = map (backend: "${backend}-fixed") fixedBackends;
+  };
+  recorder = app: stack: ordinary:
     let
       inherit (ordinary) backend;
-      launch = native.masstree.${stack};
+      launch = native.${app}.${stack};
+      defaultDelayMs = workloads.${app}.run.warmup_s * 1000;
       wrap = key: launcher:
         let
           inherit (launcher) cell;
-          variant = if key == null then ordinary else shiftedProgram (layout "masstree" stack (lib.toInt key)) ordinary;
-          name = "stackbench-launch-record-masstree-${stack}" + lib.optionalString (key != null) "-layout-${key}";
+          variant = if key == null then ordinary else shiftedProgram (layout app stack (lib.toInt key)) ordinary;
+          name = "stackbench-launch-record-${app}-${stack}" + lib.optionalString (key != null) "-layout-${key}";
           query = queryLib.makeQuery {
-            app = "masstree";
-            inherit backend defaultDelayMs;
+            inherit app backend defaultDelayMs;
             inherit (cell) workload fixed;
             recorder = backend;
           };
@@ -70,7 +80,7 @@ let
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/record.py ${launcher}/bin/stackbench-launch \
                 ${backend} ${sniffer}/bin/stackbench-nic-sniffer ${../stacks/meta.json}${loader}
-            '' else assert backend == "linux"; ''
+            '' else assert app == "masstree" && backend == "linux"; ''
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/linux.py ${launcher}/bin/stackbench-launch \
                 ${recordTools}/bin/stackbench-linux-record ${recordTools}/bin/stackbench-latency-split \
@@ -96,7 +106,7 @@ let
             (builtins.attrValues queryLib.meta.record))
           "launch/record: recorder_cpus in launch/stacks/meta.json must be non-negative integers";
         assert lib.assertMsg
-          (cell.app == "masstree" && cell.stack == backend && cell.fixed == (stack != backend)
+          (cell.app == app && cell.stack == backend && cell.fixed == (stack != backend)
             && cell.variant == "${variant}" && (key == null || cell.variant != "${ordinary}")
             && cell.paths == lib.optionalAttrs (backend != "linux") {
             backendLibs = "${variant.backendLibs}";
@@ -116,7 +126,5 @@ let
       layouts = lib.genAttrs (map toString (lib.range 1 5)) (key: wrap key launch.layouts.${key});
     };
 in
-{
-  inherit recordTools;
-  masstree = lib.mapAttrs recorder benchmarks.masstree;
-}
+# Only the cells that the launcher has: SPDK has none on the original Demikernel.
+{ inherit recordTools; } // lib.mapAttrs (app: builds: lib.mapAttrs (recorder app) (builtins.intersectAttrs native.${app} builds)) benchmarks
