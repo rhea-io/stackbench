@@ -65,7 +65,7 @@ struct Kind {
     void score(const Command& c, Report& report) {
         ++requests;
         for (size_t i = 0; i < LOSSES; ++i) losses[i] += c.hit[i];
-        if (std::ranges::count(c.hit, true)) return;
+        if (c.hit[MISSING_RX] || c.hit[MISSING_TX]) return; // Repeated bytes are just counted. Their first time holds.
         double total = 0, stopped = 0, sum = 0;
         for (size_t turn = 0; turn < (write ? 2 : 1); ++turn) {
             const Turn& t = c.turns[turn];

@@ -207,7 +207,7 @@ struct Stops {
     }
 };
 
-struct Edge { int64_t end, nic, poll; };
+struct Edge { int64_t end, nic, poll; }; // When the bytes up to `end` were first complete. A later copy never moves it.
 struct Stream {
     bool syn = false;
     uint32_t base = 0;
@@ -450,7 +450,8 @@ struct Report {
     long double moved = 0; // ns of T from execution to preemption
     size_t requests = 0;
     size_t repeated_rx = 0, missing_rx = 0, repeated_tx = 0, missing_tx = 0; // One request can count in several
-    size_t ambiguous_groups = 0, ambiguous_requests = 0; // Left out: mixed and partly repeated or missing
+    size_t part_repeated_groups = 0, part_repeated_requests = 0; // Mixed: all in repeated_*, but not all need be hit
+    size_t ambiguous_groups = 0, ambiguous_requests = 0; // Left out: mixed and partly missing
     size_t variable_groups = 0, variable_requests = 0;   // Scored: mixed and the order may change the times
     size_t batches = 0, shared = 0, mixed = 0, multi_read = 0;
     // Left out: answered by several writes. The marks have the bytes each write took, not those it offered. mtd also
@@ -481,22 +482,26 @@ struct Report {
         return (a.nic - clocks.front().nic) + double(tsc - a.tsc) * (b.nic - a.nic) / (b.tsc - a.tsc);
     }
     double running(double from, double to) { return to - from - stops.within(from, to); }
-    // Leave out n requests if a request or reply byte was repeated or missing. n > 1 is a group
+    // Leave out n requests if a request or reply byte is missing. Repeated ones are just counted. n > 1 is a group
     // taken as a whole, so a part of its bytes does not tell which requests it hit.
     bool exclude(const Slot& s, Range in, Range out, unsigned n) {
-        unsigned hit[] = {cover(s.rx.repeated, in), 2 - cover(s.rx.seen, in),
-                          cover(s.tx.repeated, out), 2 - cover(s.tx.seen, out)};
-        if (!std::ranges::any_of(hit, [](unsigned h) { return h > 0; })) return false;
+        const unsigned again_rx = cover(s.rx.repeated, in), again_tx = cover(s.tx.repeated, out);
+        repeated_rx += again_rx ? n : 0;
+        repeated_tx += again_tx ? n : 0;
+        if (n > 1 && (again_rx == 1 || again_tx == 1)) {
+            ++part_repeated_groups;
+            part_repeated_requests += n;
+        }
+        const unsigned lost_rx = 2 - cover(s.rx.seen, in), lost_tx = 2 - cover(s.tx.seen, out);
+        if (!lost_rx && !lost_tx) return false;
         requests += n;
-        if (n > 1 && std::ranges::count(hit, 1u)) {
+        if (n > 1 && (lost_rx == 1 || lost_tx == 1)) {
             ++ambiguous_groups;
             ambiguous_requests += n;
             return true;
         }
-        repeated_rx += hit[0] ? n : 0;
-        missing_rx += hit[1] ? n : 0;
-        repeated_tx += hit[2] ? n : 0;
-        missing_tx += hit[3] ? n : 0;
+        missing_rx += lost_rx ? n : 0;
+        missing_tx += lost_tx ? n : 0;
         return true;
     }
     void score(const Edge& rx, const Edge& tx, const Slot& group, double write, unsigned n) {
@@ -558,6 +563,9 @@ struct Report {
                 "ambiguous_groups=%zu ambiguous_requests=%zu variable_order_groups=%zu variable_order_requests=%zu\n",
                 repeated_rx, missing_rx, repeated_tx, missing_tx, ambiguous_groups, ambiguous_requests,
                 variable_groups, variable_requests);
+        if (part_repeated_groups)
+            fprintf(stderr, "part_repeated_mixed_groups=%zu part_repeated_mixed_requests=%zu (counted whole, so "
+                    "repeated_rx and repeated_tx are upper bounds)\n", part_repeated_groups, part_repeated_requests);
         if (matched) {
             long double means = 0;
             for (const Phase* p : {&poll, &queue, &batch, &execution, &send, &preemption}) means += p->sum / matched;
@@ -647,7 +655,8 @@ struct Report {
                             + (http ? "" : " and divided equally among requests")
                             + ". Such time elsewhere stays in the phases above." : "")
             : "Unavailable. The capture has no sniffer poll gaps so the phases above include any stop.");
-        row("server", server, "NIC departure minus NIC arrival at the respective byte ends");
+        row("server", server, "First NIC departure of all reply bytes minus first NIC arrival of all request bytes. "
+                              "Repeated bytes don't move either");
         fputc('\n', stderr);
     }
 };
