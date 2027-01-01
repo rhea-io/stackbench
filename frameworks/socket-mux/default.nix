@@ -64,8 +64,6 @@ let
         "ntcp_rx_poll_window requires the ntcp backend";
       assert pkgs.lib.assertMsg (!ntcp_latency_record || backend == "ntcp")
         "ntcp_latency_record requires the ntcp backend";
-      assert pkgs.lib.assertMsg (!mtcp_ethdev_record || backend == "mtcp")
-        "mtcp_ethdev_record requires the mtcp backend";
       let
         executor = stack-executor.makeStackExecutor ({
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator fixed;
