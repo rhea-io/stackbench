@@ -460,8 +460,9 @@
 
             launch = import ./launch { inherit pkgs evalsync layout workloads fixedNames; benchmarks = measuredPrograms; };
             launch-record = import ./launch/record {
-              inherit pkgs evalsync masstree fixedStacks workloads layoutFor shiftedProgram;
+              inherit pkgs evalsync masstree h2o fixedStacks workloads layoutFor shiftedProgram;
               fixedMasstree = fixedPrograms.masstree;
+              fixedH2O = fixedPrograms.h2o;
             } // {
               # Reads marks.bin and sniff.bin after a run. Not in launch/record, as every recording launcher
               # copies that directory and would change with this rule.

@@ -32,9 +32,9 @@ SCRATCH_ROOT = Path("/var/tmp")
 DEFAULT_META = Path(__file__).resolve().parents[1] / "stacks/meta.json"
 # The server and the sniffer write their files, the sniffer up to 4 GiB, after the signal that stops them.
 STOP_TIMEOUT_S = 120
-# The process whose thread polls the NIC, on the stacks where that is not the application's thread: mTCP's network
-# thread is in the server.
-POLLERS = dict(mtcp="mtd", tas="tas-dp", vpp="vpp")
+# The process whose thread polls the NIC, on the stacks where that is not the application's thread. None: mTCP's network
+# thread is in the server, whatever the application.
+POLLERS = dict(mtcp=None, tas="tas-dp", vpp="vpp")
 MINIMAL_REQUIRED = {"duration_ms"}
 MINIMAL_KEYS = {"duration_ms", "delay_ms"}
 LEGACY_KEYS = {"dir", "delay_ms", "window_ms", "max_requests", "interruptions"}
@@ -179,7 +179,8 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None):
         server["env"].update(SB_ADDRESS=given["address"], SB_PORT=str(given["port"]))
     server["stop_timeout_s"] = STOP_TIMEOUT_S
     if stack in POLLERS:
-        poller, = (process for process in cell["processes"] if process["name"] == POLLERS[stack])
+        name = POLLERS[stack] or server["name"]
+        poller, = (process for process in cell["processes"] if process["name"] == name)
         # The whole run directory, as two runs' can have the same last component.
         shm = f"/stackbench-{stack}-{quote(given['dir'], safe='')}"
         poller["env"]["SB_SHM"] = server["env"]["SB_SHM"] = shm
@@ -205,7 +206,7 @@ def main(launcher, stack, sniffer, meta_path=None, loader=None):
     try:
         sys.stdout.write(launch(launcher, stack, sniffer, sys.stdin.read(), meta_path=meta_path, loader=loader))
     except (RecordError, OSError, ValueError, KeyError, TypeError) as error:
-        print(f"stackbench-launch record masstree.{stack}: {error!r}", file=sys.stderr)
+        print(f"stackbench-launch record {stack}: {error!r}", file=sys.stderr)
         return 1
     return 0
 

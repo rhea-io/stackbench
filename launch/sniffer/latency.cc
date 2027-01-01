@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <err.h>
 #include <fcntl.h>
 #include <span>
@@ -248,6 +249,7 @@ struct Stream {
         return edges[cursor];
     }
 };
+struct Held { int64_t end; double time; unsigned bytes; bool scored; };
 struct Slot {
     Stream rx, tx;
     double begin = 0, visible = 0, taken = 0; // NIC ticks. Visible is without taken.
@@ -255,6 +257,8 @@ struct Slot {
     unsigned reads = 0, input = 0;
     unsigned carried = 0; // Input from before the latest read
     uint64_t ordinal = 0;
+    std::deque<Held> held{}; // h2o: the reads with input not answered yet, by the RX byte each ends at
+    unsigned turn = 0;       // h2o: scored replies since the latest reads
 };
 
 // The NIC's clock and the TSC, on the line between the two pairs around a time.
@@ -440,6 +444,7 @@ struct Report {
     int64_t server_ticks = 0;
     double ns;
     bool split, gapped, recorded; // Recorded: with T
+    bool http;       // h2o, whose requests are all alike and answered in order
     bool gets_first; // Order assumed in mixed groups: all GETs first or all REPLACEs first
     Cuts stops, taken; // Taken is T outside the stops.
     long double moved = 0; // ns of T from execution to preemption
@@ -453,15 +458,15 @@ struct Report {
     Band bands[2] = {{"p50", 495'000, 505'000}, {"p99", 989'000, 991'000}};
     double residual = 0;
 
-    Report(std::span<const Pair> clocks, double ns, bool split, bool gapped, bool recorded, bool gets_first,
+    Report(std::span<const Pair> clocks, double ns, bool split, bool gapped, bool recorded, bool http, bool gets_first,
            std::span<const Range> kept, std::span<const Range> lost, size_t reads)
-        : clocks(clocks), ns(ns), split(split), gapped(gapped), recorded(recorded), gets_first(gets_first) {
+        : clocks(clocks), ns(ns), split(split), gapped(gapped), recorded(recorded), http(http), gets_first(gets_first) {
         for (const auto& r : kept) stops.cuts.push_back({ticks(r.first), ticks(r.end)});
         for (const auto& r : lost) taken.cuts.push_back({ticks(r.first), ticks(r.end)});
         for (Phase* p : {&poll, &queue, &batch, &execution, &send, &preemption, &server})
             if ((p != &poll || split) && (p != &preemption || gapped)) p->samples.reserve(reads);
     }
-    const char* order() const { return gets_first ? "get_first" : "replace_first"; }
+    const char* order() const { return http ? "in_order" : gets_first ? "get_first" : "replace_first"; }
     // Service and I/O marks can move backwards across a clock pair. Only these
     // marks need interpolation. Frame times stay in ticks since the first pair.
     double ticks(int64_t tsc) {
@@ -606,9 +611,12 @@ struct Report {
         const std::string read = returned ? "read return" : "read entry";
         row(split ? "queue" : "poll+queue", queue, (split ? "Poll to " : cause + ". NIC arrival to ") + read);
         row("batch", batch, "Estimate. Time from " + read + " to write entry outside each request's execution share. "
-                            + std::to_string(affected - 2 * large_groups) + " unmarked middle turns count here in "
-                            + std::to_string(large_groups) + " groups of more than two with "
-                            + std::to_string(affected) + " requests");
+                            + (http ? "A pipelined request waits here for the replies before its own. Its execution "
+                                      "starts at the write entry of the last one and includes that call"
+                                    : std::to_string(affected - 2 * large_groups)
+                                      + " unmarked middle turns count here in "
+                                      + std::to_string(large_groups) + " groups of more than two with "
+                                      + std::to_string(affected) + " requests"));
         row("execution", execution, (returned ? "application" : "read call plus application")
             + (". Gaps after " + read) + " and before write entry counted once and divided equally among requests. "
               "Unmarked middle turns count as batch. "
@@ -715,12 +723,65 @@ void reply(Slot& s, unsigned slot, unsigned output, double write, Report& report
     }
 }
 } // namespace masstree
+
+namespace h2o {
+// The only place that knows the bytes of h2o's load (workloads/h2o.toml). Returns whether another whole request waits.
+// Poisson arrivals don't wait for replies, so one read can return several requests and a part of the next. h2o answers
+// them in order with a write each, and reads again once no whole one is left (lib/http1.c reqread_start()).
+bool reply(Slot& s, unsigned slot, unsigned output, double write, const Endpoint& server, Report& report) {
+    // Xylem's request. Its Host is the target, as the load sets none.
+    static const unsigned request = snprintf(nullptr, 0,
+        "GET /small HTTP/1.1\r\nHost: %u.%u.%u.%u:%u\r\nConnection: keep-alive\r\n\r\n",
+        server.ip[0], server.ip[1], server.ip[2], server.ip[3], ntohs(server.port));
+    // The head (lib/http1.c flatten_headers()) and the 64-byte file. The dates and the ETag vary but keep their width.
+    constexpr unsigned answer = sizeof "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 64\r\n"
+        "Server: h2o/2.3.0-DEV\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\n"
+        "content-type: application/octet-stream\r\nlast-modified: Thu, 01 Jan 1970 00:00:00 GMT\r\n"
+        "etag: \"00000000-40\"\r\naccept-ranges: bytes\r\n\r\n" - 1 + 64;
+    static_assert(answer == 316); // As measured
+
+    if (output != answer)
+        errx(1, "slot %u request %lu: wrote %u bytes, not a reply's %u", slot, s.ordinal, output, answer);
+    if (s.input < request)
+        errx(1, "slot %u request %lu: a reply to %u of its %u bytes", slot, s.ordinal, s.input, request);
+    Range in{s.rx.bytes, s.rx.bytes + request}, out{s.tx.bytes, s.tx.bytes + answer};
+    while (s.held.front().end < in.end) s.held.pop_front();
+    const Held read = s.held.front(); // It returned the request's last byte.
+    if (write < read.time) errx(1, "slot %u request %lu: write before its read", slot, s.ordinal);
+    // h2o offers each read at least 4096 bytes and reads on at once only after a full one (evloop.c.h on_read_core()).
+    if (s.held.size() > 1 && read.bytes < 4096)
+        errx(1, "slot %u request %lu: read again with a whole request unanswered", slot, s.ordinal);
+    ++s.ordinal;
+    s.rx.bytes = in.end;
+    s.tx.bytes = out.end;
+    s.input -= request;
+    if (read.scored) {
+        // Requests answered from the same reads are a batch.
+        ++s.turn;
+        report.multi_read += s.turn == 1 && s.reads > 1;
+        report.batches += s.turn == 2;
+        report.shared += s.turn == 2 ? 2 : s.turn > 2;
+        s.begin = read.time;
+        if (!report.exclude(s, in, out, 1)) report.score(s.rx.through(in.end), s.tx.through(out.end), s, write, 1);
+    }
+    s.visible = s.taken = 0; // The next request's execution begins here.
+    if (s.input >= request) return true;
+    s.turn = 0;
+    return false;
+}
+} // namespace h2o
 } // namespace
 
 int main(int argc, char** argv) {
+    const char* program = argv[0];
+    const bool http = argc > 1 && !strcmp(argv[1], "h2o"); // Otherwise Masstree
+    if (http) {
+        --argc;
+        ++argv;
+    }
     if (argc < 6 || argc > 8)
-        errx(1, "usage: %s marks.bin sniff.bin measurement_epoch_unix_us duration_secs ring_loss "
-                "[promiscuous|allmulticast [taken.bin]]", argv[0]);
+        errx(1, "usage: %s [h2o] marks.bin sniff.bin measurement_epoch_unix_us duration_secs ring_loss "
+                "[promiscuous|allmulticast [taken.bin]]", program);
     Port port = Port::DEFAULT;
     if (argc > 6) {
         if (!strcmp(argv[6], "promiscuous")) port = Port::PROMISCUOUS;
@@ -831,9 +892,11 @@ int main(int argc, char** argv) {
     const Taken t = recorded ? taken(argv[7], stops.marks) : Taken{};
     if (t.first > begin) errx(1, "T begins after the start of the measurement window");
     const auto lost = without(t.ranges, stops.kept); // Every phase is already without the stops.
-    // One order at a time, as each keeps a sample of every phase per request.
+    // One order at a time, as each keeps a sample of every phase per request. h2o has only one.
     for (bool gets_first : {false, true}) {
-        Report report(clocks, 1e6 / h.khz, cause.empty(), gapped, recorded, gets_first, stops.kept, lost, count[READ]);
+        if (http && gets_first) break;
+        Report report(clocks, 1e6 / h.khz, cause.empty(), gapped, recorded, http, gets_first, stops.kept, lost,
+                      count[http ? WRITE : READ]);
         fprintf(stderr, "order=%s\n", report.order());
         for (auto& s : slots) { // Keep only what the frames gave.
             s = Slot{std::move(s.rx), std::move(s.tx)};
@@ -873,14 +936,16 @@ int main(int argc, char** argv) {
                 if (s.reads) active -= s.scored;
                 fresh = &s;
                 s.begin = now;
-                s.scored = s.rx.bytes && begin <= time && time < end;
+                s.scored = (http || s.rx.bytes) && begin <= time && time < end; // Masstree's first is a handshake.
                 active += s.scored;
                 ++s.reads;
                 s.carried = s.input;
                 s.input += bytes;
+                if (http) s.held.push_back({s.rx.bytes + s.input, now, bytes, s.scored});
             } else if (kind == WRITE) {
                 if (s.scored && time > t.end) errx(1, "T ends before the last measured write");
-                masstree::reply(s, slot, bytes, now, report);
+                if (!http) masstree::reply(s, slot, bytes, now, report);
+                else if (h2o::reply(s, slot, bytes, now, m.server, report)) return; // Its turn goes on.
                 active -= s.scored;
                 s.reads = 0; // reply() leaves the bytes of an incomplete request in s.input.
             }

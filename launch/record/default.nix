@@ -1,5 +1,5 @@
-# Wrap the native Masstree launcher of each recorder build and layout.
-{ pkgs, evalsync, masstree, fixedMasstree, fixedStacks, workloads, layoutFor, shiftedProgram }:
+# Wrap the native launcher of each recorder build and layout of Masstree and h2o.
+{ pkgs, evalsync, masstree, fixedMasstree, h2o, fixedH2O, fixedStacks, workloads, layoutFor, shiftedProgram }:
 let
   inherit (pkgs) lib;
   queryLib = import ../query.nix { inherit lib; };
@@ -42,30 +42,34 @@ let
   '';
   fill = toString workloads.masstree.client.keys;
   defaultDelayMs = workloads.masstree.run.warmup_s * 1000;
-  fixed = lib.concatMapAttrs (backend: _: lib.optionalAttrs (lib.elem backend fixedStacks) {
-    "${backend}-fixed" = fixedMasstree.makeMasstree { inherit backend; latency_record = true; };
+  fixedOf = make: lib.concatMapAttrs (backend: _: lib.optionalAttrs (lib.elem backend fixedStacks) {
+    "${backend}-fixed" = make { inherit backend; latency_record = true; };
   }) queryLib.meta.record;
-  benchmarks.masstree = lib.mapAttrs (backend: _: masstree.makeMasstree { inherit backend; latency_record = true; }) queryLib.meta.record // fixed;
+  builds = make: lib.mapAttrs (backend: _: make { inherit backend; latency_record = true; }) queryLib.meta.record;
+  benchmarks.masstree = builds masstree.makeMasstree // fixedOf fixedMasstree.makeMasstree;
+  benchmarks.h2o = builds h2o.makeH2O // fixedOf fixedH2O.makeH2O;
   # ebpf: with linux.py, not beside the sniffer.
   recorders = ebpf: benchmarks:
     let
       layout = layoutFor benchmarks;
-      native = import ../. { inherit pkgs evalsync workloads benchmarks layout; fixedNames = lib.attrNames fixed; };
+      native = import ../. {
+        inherit pkgs evalsync workloads benchmarks layout;
+        fixedNames = lib.attrNames (fixedOf (_: null));
+      };
     in
-    lib.mapAttrs (recorder { inherit ebpf layout native; }) benchmarks.masstree;
-  recorder = { ebpf, layout, native }: stack: ordinary:
+    lib.mapAttrs (app: lib.mapAttrs (recorder { inherit ebpf layout native; } app)) benchmarks;
+  recorder = { ebpf, layout, native }: app: stack: ordinary:
     let
       inherit (ordinary) backend;
-      launch = native.masstree.${stack};
+      launch = native.${app}.${stack};
       wrap = key: launcher:
         let
           inherit (launcher) cell;
-          variant = if key == null then ordinary else shiftedProgram (layout "masstree" stack (lib.toInt key)) ordinary;
-          name = "stackbench-launch-record-masstree-${stack}" + lib.optionalString ebpf "-ebpf"
+          variant = if key == null then ordinary else shiftedProgram (layout app stack (lib.toInt key)) ordinary;
+          name = "stackbench-launch-record-${app}-${stack}" + lib.optionalString ebpf "-ebpf"
             + lib.optionalString (key != null) "-layout-${key}";
           query = queryLib.makeQuery {
-            app = "masstree";
-            inherit backend defaultDelayMs;
+            inherit app backend defaultDelayMs;
             inherit (cell) workload fixed;
             recorder = if ebpf then "ebpf" else backend;
           };
@@ -76,7 +80,7 @@ let
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/record.py ${launcher}/bin/stackbench-launch \
                 ${backend} ${sniffer}/bin/stackbench-nic-sniffer ${../stacks/meta.json}${loader}
-            '' else assert backend == "linux"; ''
+            '' else assert app == "masstree" && backend == "linux"; ''
               #!/bin/sh
               exec ${pkgs.python3}/bin/python3 -IB ${./.}/linux.py ${launcher}/bin/stackbench-launch \
                 ${recordTools}/bin/stackbench-linux-record ${recordTools}/bin/stackbench-latency-split \
@@ -103,7 +107,7 @@ let
             (builtins.attrValues queryLib.meta.record ++ [ queryLib.meta.record.linux.ebpf ]))
           "launch/record: recorder_cpus in launch/stacks/meta.json must be non-negative integers";
         assert lib.assertMsg
-          (cell.app == "masstree" && cell.stack == backend && cell.fixed == (stack != backend)
+          (cell.app == app && cell.stack == backend && cell.fixed == (stack != backend)
             && cell.variant == "${variant}" && (key == null || cell.variant != "${ordinary}")
             && cell.paths == lib.optionalAttrs (backend != "linux") {
             backendLibs = "${variant.backendLibs}";
@@ -124,14 +128,14 @@ let
     };
   sniffed = recorders false benchmarks;
 in
-{
+sniffed // {
   inherit recordTools;
-  masstree = sniffed // {
+  masstree = sniffed.masstree // {
     # Linux's finer view: mtd's own marks and the kernel's events between them.
-    linux = sniffed.linux // {
+    linux = sniffed.masstree.linux // {
       ebpf = (recorders true {
         masstree.linux = masstree.makeMasstree { backend = "linux"; linux_record = true; };
-      }).linux;
+      }).masstree.linux;
     };
   };
 }
