@@ -660,7 +660,7 @@
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep: untouched",
+   "differs_note": "Every server stack gets the same receive capacity per queue, 1,024 frames, matching the mlx5e default. With SPDK's 32 MiB TCP windows, a client can have more frames in flight than the ring holds, so a server at full CPU can drop frames when it cannot replenish descriptors fast enough.",
    "observation": "no runtime observation",
    "rhea": {
     "setting": "ethtool -G rx",
