@@ -45,15 +45,21 @@ __attribute__((always_inline)) static inline uint64_t record_flushes() {
 template <typename C>
 __attribute__((always_inline)) static inline void record_request(C* c, bool handshake = false) {
     struct ntcp_mux_record& r = ntcp_mux_record;
+#ifdef MASSTREE_RECORD_LINUX
     if (!__builtin_expect(r.on, 1))
+#else
+    (void)c;
+    (void)handshake;
+    if (__builtin_expect(r.on != 1, 0)) // A alone records requests
+#endif
         return;
     uint64_t now = r.read_clock;
     if (__builtin_expect(!now, 0))
         now = __rdtsc();
     r.read_clock = 0;
     const uint64_t at = r.s_at;
-    const uint32_t end = c->xposition(), left = handshake ? 0 : c->check(0);
 #ifdef MASSTREE_RECORD_LINUX
+    const uint32_t end = c->xposition(), left = handshake ? 0 : c->check(0);
     // 32 bits of time are enough only within half a turn of the last entry of S.
     if (__builtin_expect((now - r.s_last) >> 31, 0))
         ntcp_mux_record_rare(SBL_KIND_TIME, now, 0);
@@ -62,13 +68,8 @@ __attribute__((always_inline)) static inline void record_request(C* c, bool hand
         | SBL_PUT(SBL_S_KEPT, left != 0) | SBL_PUT(SBL_S_END, end);
     __atomic_store_n(&r.s_at, at + 1, __ATOMIC_RELEASE);
 #else
-    auto* entry = reinterpret_cast<sbl_request*>(r.s + at % NTCP_MUX_RECORD_S);
-    entry->tsc = now;
-    entry->fd = c->fd;
-    entry->flushes = record_flushes();
-    entry->end = end;
-    entry->left = left;
-    __atomic_store_n(&r.s_at, at + 2, __ATOMIC_RELEASE);
+    r.s[at % NTCP_MUX_RECORD_S] = now;
+    __atomic_store_n(&r.s_at, at + 1, __ATOMIC_RELEASE);
 #endif
 }
 
@@ -90,7 +91,13 @@ static inline void record_nothing(C* c, uint64_t before) {
     c->stopped_at = c->xposition();
     if (!ntcp_mux_record.on)
         return;
+#ifdef MASSTREE_RECORD_LINUX
     const uint64_t begin = ntcp_mux_record.read_clock ? ntcp_mux_record.read_clock : __rdtsc();
+#else
+    // B doesn't consume the preceding request's clock. Date the empty turn here.
+    const uint64_t begin = ntcp_mux_record.on == 2 || !ntcp_mux_record.read_clock
+        ? __rdtsc() : ntcp_mux_record.read_clock;
+#endif
     ntcp_mux_record.read_clock = 0;
     ntcp_mux_record_rare(SBL_KIND_EMPTY_TURN | SBL_PUT(SBL_TURN_FD, c->fd), begin, record_flushes());
 }
@@ -120,11 +127,13 @@ template <typename M>
 __attribute__((noinline, cold)) static void record_switch(const M& connections, uint64_t requests) {
     threadinfo_freed = record_freed;
     ntcp_mux_record_switch(requests);
-#ifdef MASSTREE_RECORD_LINUX
     if (!ntcp_mux_record.on)
         threadinfo_freed = nullptr;
+#ifdef MASSTREE_RECORD_LINUX
     (void)connections;
 #else
+    if (ntcp_mux_record.on == 2)
+        return; // same open log, no connection table at the midpoint
     for (const auto& entry : connections)
         ntcp_mux_record_row(entry.second->fd, record_served(entry.second));
 #endif
