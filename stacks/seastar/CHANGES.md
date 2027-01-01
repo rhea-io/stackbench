@@ -22,6 +22,7 @@ There are two versions, built from the same files. `seastar` is the authors' net
 | I4 | Use the application's own limit for waiting connections | ✓ | ✓ | [efb294b](https://github.com/rhea-io/stackbench/commit/efb294b12) |
 | I5 | Build with Clang as well as GCC (Clang tested offline only) | ✓ | ✓ | [49c668a](https://github.com/rhea-io/stackbench/commit/49c668ab1), [591b08c](https://github.com/rhea-io/stackbench/commit/591b08cd4) |
 | I6 | Run the simulated tests of the repairs on both versions | ✓ | ✓ | [7ca53e2](https://github.com/rhea-io/stackbench/commit/7ca53e289c6af608bf86d7efd5bd51f28c63697b) |
+| I7 | Record receive bursts and socket calls to pair with NIC captures | Optional | Optional | [cc1155a](https://github.com/rhea-io/stackbench/commit/cc1155a8241cff5c0bc5c402f7f4997b891ec8d5), [14e2c35](https://github.com/rhea-io/stackbench/commit/14e2c35ed5e72312e6ede04583f27cf450b257d2) |
 | **Improvements** | | | | |
 | P1 | Set the size of both buffers at the start | | ✓ | [6cd55bf](https://github.com/rhea-io/stackbench/commit/6cd55bf2a) |
 
@@ -212,6 +213,9 @@ Every byte was compared, and every segment with the highest edge of the client's
 ### I6 · Run the simulated tests of the repairs on both versions
 - To check that the tests catch the original faults, `tests.simulated` runs `stackbench_mlx5_test` and `stackbench_tcp_test` against each installed library. Each test must exit with a failure message and a nonzero status on `seastar` and pass on `seastar-fixed`. Neither needs a network card, huge pages or `/sys`.
 - The tests give `pkg-config` the library directory explicitly because `seastar.pc` adds the installation prefix to a path that already includes it ([7ca53e2](https://github.com/rhea-io/stackbench/commit/7ca53e289c6af608bf86d7efd5bd51f28c63697b)).
+
+### I7 · Record receive bursts and socket calls to pair with NIC captures
+To match socket calls to NIC captures, Seastar records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default, and five paired Runs will measure its cost.
 
 ## Improvements
 

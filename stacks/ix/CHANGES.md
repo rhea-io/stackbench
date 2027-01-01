@@ -22,6 +22,7 @@ Authors' version: commit [550bf28](https://github.com/ix-project/ix/tree/550bf28
 | I4 | Drive the network card through DPDK | ✓ | ✓ | [36d5266](https://github.com/rhea-io/stackbench/commit/36d52660b), [ca554a1](https://github.com/rhea-io/stackbench/commit/ca554a164) |
 | I5 | Give C applications sockets and `epoll` | ✓ | ✓ | [f2478ff](https://github.com/rhea-io/stackbench/commit/f2478ff82) |
 | I6 | Build with Clang as well as GCC (built, not yet run on a network card) | ✓ | ✓ | [e5c9f21](https://github.com/rhea-io/stackbench/commit/e5c9f21bc), [01a6207](https://github.com/rhea-io/stackbench/commit/01a620773) |
+| I7 | Record receive bursts and socket calls to pair with NIC captures | Optional | Optional | [cc1155a](https://github.com/rhea-io/stackbench/commit/cc1155a8241cff5c0bc5c402f7f4997b891ec8d5), [14e2c35](https://github.com/rhea-io/stackbench/commit/14e2c35ed5e72312e6ede04583f27cf450b257d2) |
 | **Improvements** | | | | |
 | P1 | Use 32 MiB each way on a connection | | ✓ | [3c6e41d](https://github.com/rhea-io/stackbench/commit/3c6e41d35) |
 
@@ -187,6 +188,9 @@ An ACK is the client's message that data has arrived; it also carries the window
 - **Change:** the linker script (`dp/ix.ld`) takes the section under both names. The build links a program with all of IX and stops if one of these variables lies elsewhere. In the simulated tests GCC checks array bounds with `-fsanitize=bounds-strict` and Clang with `-fsanitize=bounds -fstrict-flex-arrays=3`. We turn off Clang's check of function types only where IX dispatches its system calls (`bsys_dispatch_one()`). The IX code itself is unchanged, and a program linked from GCC's build is the same, byte for byte, with the old script and the new one.
 - **Test:** All 26 variables are in the section with both compilers. The simulated tests give the same results with both. With both compilers, both versions answered all 256,000 small requests. In the SPDK test with packet loss, `ix-fixed` answered all 14,400 requests. In `ix`, all 24 connections opened and 16 finished within 60 seconds.
 - **Commits:** [e5c9f21](https://github.com/rhea-io/stackbench/commit/e5c9f21bc), [01a6207](https://github.com/rhea-io/stackbench/commit/01a620773)
+
+### I7 · Record receive bursts and socket calls to pair with NIC captures
+To match socket calls to NIC captures, IX records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default, and five paired Runs will measure its cost.
 
 ## Improvements
 
