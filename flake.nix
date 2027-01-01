@@ -459,6 +459,8 @@
             clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux build_type; };
 
             launch = import ./launch { inherit pkgs evalsync layout workloads fixedNames; benchmarks = measuredPrograms; };
+            # A diagnostic: nix build .#machines.broadwell.release.launch-sniffer.masstree.ntcp
+            launch-sniffer.masstree.ntcp = import ./launch/sniffer { inherit pkgs; launcher = launch.masstree.ntcp; };
             launch-record = import ./launch/record {
               inherit pkgs evalsync masstree workloads layoutFor shiftedProgram;
               fixedMasstree = fixedPrograms.masstree;
@@ -561,7 +563,7 @@
               caladan-fixed = measuredPrograms.masstree.caladan-fixed.backendLibs.tests.faults;
             };
             # nix build .#launch.masstree.linux: how a cell starts on a server (launch)
-            inherit launch launch-record;
+            inherit launch launch-record launch-sniffer;
 
             lib = {
               inherit measuredPrograms stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot haproxy;
