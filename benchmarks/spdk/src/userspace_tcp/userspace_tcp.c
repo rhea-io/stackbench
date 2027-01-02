@@ -42,18 +42,16 @@
 static size_t utcp_flush_bytes = 256u << 10;
 #endif
 #ifdef UTCP_SETTING_MAX_EVENTS
-_Static_assert(MAX_EVENTS_PER_POLL >= 32,
-               "SB_SET_MAX_EVENTS_PER_POLL upper bound must fit events[]");
 static int utcp_max_events_per_poll = MAX_EVENTS_PER_POLL;
 #endif
 #if defined(UTCP_SETTING_FLUSH_BYTES) || defined(UTCP_SETTING_MAX_EVENTS)
 static void __attribute__((constructor)) utcp_settings_init(void) {
 #ifdef UTCP_SETTING_FLUSH_BYTES
-    utcp_flush_bytes = (size_t)sb_setting_u64("SB_SET_FLUSH_BYTES", 262144, 131072, 524288);
+    utcp_flush_bytes = (size_t)sb_setting_u64("SB_SET_FLUSH_BYTES", 262144);
     sb_setting_print("flush_bytes", (uint64_t)utcp_flush_bytes);
 #endif
 #ifdef UTCP_SETTING_MAX_EVENTS
-    utcp_max_events_per_poll = (int)sb_setting_u64("SB_SET_MAX_EVENTS_PER_POLL", MAX_EVENTS_PER_POLL, 16, 32);
+    utcp_max_events_per_poll = (int)sb_setting_u64("SB_SET_MAX_EVENTS_PER_POLL", MAX_EVENTS_PER_POLL);
     sb_setting_print("max_events_per_poll", (uint64_t)utcp_max_events_per_poll);
 #endif
 }
@@ -188,8 +186,9 @@ static int utcp_poller_put(struct utcp_poller *poller) {
 static int utcp_poller_poll(struct utcp_poller *poller, int max_events) {
     EPOLL_EVENT_TYPE events[MAX_EVENTS_PER_POLL];
 #ifdef UTCP_SETTING_MAX_EVENTS
-    /* Every caller bounds max_events to <= utcp_max_events_per_poll <= MAX_EVENTS_PER_POLL
-     * (utcp_sock_group_impl_poll clamps to it; utcp_sock_accept passes 16). */
+    /* utcp_sock_group_impl_poll() takes the minimum of SPDK's max_events
+     * (at most MAX_EVENTS_PER_POLL, lib/sock/sock.c) and utcp_max_events_per_poll;
+     * utcp_sock_accept() passes 16. */
     assert(max_events <= MAX_EVENTS_PER_POLL);
     int count = mux_epoll_wait(poller->fd, events, max_events, 0);
 #else
