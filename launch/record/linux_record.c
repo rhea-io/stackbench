@@ -27,17 +27,22 @@
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
+#include <infiniband/verbs.h>
 #include "linux_record.h"
 #include "linux_record.skel.h"
 
 #define WORDS (1U << 18)
 #define TAKEN (1U << 17)
+#define BUF_SIZE ((size_t)64 << 20)
 _Static_assert(sizeof(struct lr_marks) == 17 * 8, "lr_marks size");
 static struct lr_counters record;
 static struct linux_record *skel;
 static struct lr_taken *taken;
 static __u64 *frames;
 static int out;
+static struct ibv_context *card;
+static char *buf;
+static size_t used;
 static clockid_t phc;
 static int control = -1;
 static bool software_poll;
@@ -142,6 +147,16 @@ static void attach(void)
 static void block(unsigned tag, void *data, unsigned bytes)
 {
 	struct lr_block h = { tag, bytes };
+	if (buf) {
+		size_t need = sizeof(h) + bytes;
+		if (need > BUF_SIZE - used)
+			errx(1, "output buffer full (%zu bytes)", BUF_SIZE);
+		memcpy(buf + used, &h, sizeof(h));
+		memcpy(buf + used + sizeof(h), data, bytes);
+		used += need;
+		written[tag] += bytes;
+		return;
+	}
 	struct iovec v[] = { { &h, sizeof(h) }, { data, bytes } };
 	ssize_t n = writev(out, v, 2);
 	if (n < 0)
@@ -149,6 +164,35 @@ static void block(unsigned tag, void *data, unsigned bytes)
 	if ((size_t)n != sizeof(h) + bytes)
 		errx(1, "short write of %c", tag);
 	written[tag] += bytes;
+}
+
+static void flush_buf(void)
+{
+	for (size_t off = 0; off < used; ) {
+		ssize_t n = write(out, buf + off, used - off);
+		if (n < 0 && errno == EINTR) continue;
+		if (n < 0) err(1, "write output");
+		if (!n) errx(1, "short write of output");
+		off += (size_t)n;
+	}
+}
+
+static struct ibv_context *open_card(const char *pci)
+{
+	struct ibv_device **list = ibv_get_device_list(NULL);
+	if (!list)
+		err(1, "ibv_get_device_list");
+	struct ibv_context *ctx = NULL;
+	for (struct ibv_device **d = list; *d && !ctx; d++) {
+		char link[PATH_MAX], path[PATH_MAX];
+		snprintf(link, sizeof(link), "%s/device", (*d)->ibdev_path);
+		if (realpath(link, path) && !strcmp(basename(path), pci) && !(ctx = ibv_open_device(*d)))
+			err(1, "ibv_open_device %s", pci);
+	}
+	ibv_free_device_list(list);
+	if (!ctx)
+		errx(1, "no InfiniBand device at %s", pci);
+	return ctx;
 }
 
 static int restore(void)
@@ -310,6 +354,27 @@ static unsigned long long sample(void)
 	return c.ns;
 }
 
+/* Without the fences a TSC read can pass the card's answer: 0.3 to 0.6 us of error. */
+static void sample_card(void)
+{
+	struct lr_clock best = {}, c;
+	for (int i = 0; i < 4; i++) {
+		struct ibv_values_ex v = { .comp_mask = IBV_VALUES_MASK_RAW_CLOCK };
+		_mm_lfence();
+		c.tsc_before = __rdtsc();
+		_mm_lfence();
+		int e = ibv_query_rt_values_ex(card, &v);
+		_mm_lfence();
+		c.tsc_after = __rdtsc();
+		if (e) errx(1, "ibv_query_rt_values_ex: %s", strerror(e));
+		if (!(v.comp_mask & IBV_VALUES_MASK_RAW_CLOCK)) errx(1, "card has no raw clock");
+		c.ns = (unsigned long long)v.raw_clock.tv_nsec;
+		if (!i || c.tsc_after - c.tsc_before < best.tsc_after - best.tsc_before)
+			best = c;
+	}
+	block('N', &best, sizeof(best));
+}
+
 static int drain(unsigned tag, void *ring, unsigned size, unsigned count,
 		 unsigned long long *tail, unsigned long long *head)
 {
@@ -437,6 +502,7 @@ static void finish(void)
 		block('T', &last, sizeof(last));
 	}
 	sample();
+	if (card) sample_card();
 	if (c->lost || c->too_deep || c->unmatched > 1)
 		errx(1, "T lost %llu, too_deep %u, unmatched %u", c->lost, c->too_deep, c->unmatched);
 	for (unsigned i = 0; i < record.cpus; i++) {
@@ -499,6 +565,14 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_signal);
 	if (marks)
 		stamps(argv[7]);
+	const char *pci = !marks ? getenv("SB_CARD") : NULL;
+	if (pci && *pci) {
+		card = open_card(pci);
+		buf = mmap(NULL, BUF_SIZE, PROT_READ | PROT_WRITE,
+			   MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+		if (buf == MAP_FAILED)
+			err(1, "map buffer");
+	}
 	struct lr_clock a = tightest(CLOCK_MONOTONIC);
 	attach();
 	struct lr_clock b = tightest(CLOCK_MONOTONIC);
@@ -518,13 +592,15 @@ int main(int argc, char **argv)
 		pending = discard ? NULL : argv[4];
 		snapshot('A');
 	}
-	unsigned long long last = sample();
+	unsigned long long last = sample(), last_card = last;
+	if (card) sample_card();
 	skel->bss->cpu.since = record.begin = now(CLOCK_MONOTONIC);
 	/* Until the first switch the server is taken to run: one that polls may see none at all. */
 	skel->bss->cpu.running = record.tid;
 	skel->bss->active = 1;
 	if (puts("ready") < 0 || fflush(stdout))
 		err(1, "ready");
+	__u64 prev = card ? __rdtsc() : 0;
 	while (!stop) {
 		__u64 t = now(CLOCK_MONOTONIC);
 		if (marks && !window.begin && load(&marks[REQUESTS]) >= after)
@@ -548,23 +624,34 @@ int main(int argc, char **argv)
 				err(1, "%s/stat", path);
 			}
 			last = sample();
+		} else if (card && t - last_card >= 1000000000) {
+			sample_card();
+			last_card = t;
 		}
 		pass();
 		if (marks) drain_marks();
 		/* Spin for 1 ms. Never count the time spent writing a block. */
-		for (__u64 prev = __rdtsc(), end = prev + 10 * gap; prev < end;) {
+		if (!card)
+			prev = __rdtsc();
+		for (__u64 end = prev + 10 * gap; prev < end;) {
 			__u64 next = __rdtsc();
-			if (marks && next - prev >= gap) {
+			if ((marks || card) && next - prev >= gap) {
 				window.stops++;
 				block('W', (__u64[]){ prev, next }, 16);
-				next = __rdtsc();
+				if (!card)
+					next = __rdtsc();
 			}
 			prev = next;
 		}
 	}
+	if (card) {
+		__u64 next = __rdtsc();
+		if (next - prev >= gap) block('W', (__u64[]){ prev, next }, 16);
+	}
 	if (marks && (stop || !window.end))
 		errx(1, "stopped before the end");
 	finish();
+	if (buf) flush_buf();
 	if (close(out)) {
 		int error = errno;
 		if (!pending && !discard) unlink(argv[4]);

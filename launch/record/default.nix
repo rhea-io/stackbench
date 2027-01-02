@@ -18,7 +18,7 @@ let
   recordTools = pkgs.runCommandCC "stackbench-latency-record"
     {
       nativeBuildInputs = [ pkgs.bpftools pkgs.rustc ];
-      buildInputs = [ pkgs.libbpf pkgs.elfutils pkgs.zlib ];
+      buildInputs = [ pkgs.libbpf pkgs.elfutils pkgs.zlib pkgs.rdma-core ];
     } ''
     dir=${source}/launch/record
     mkdir -p $out/bin
@@ -28,8 +28,8 @@ let
       -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 -I${pkgs.libbpf}/include -I${pkgs.linuxHeaders}/include \
       -c $dir/linux_record.bpf.c -o linux_record.bpf.o
     bpftool gen skeleton linux_record.bpf.o name linux_record > linux_record.skel.h
-    $CC -O2 -Wall -Wextra -Werror -I. $dir/linux_record.c -o $out/bin/stackbench-linux-record -lbpf -lelf -lz
-    $CC -O2 -Wall -Wextra -Werror -I. $dir/test_softirqs.c -o test-softirqs -lbpf -lelf -lz
+    $CC -O2 -Wall -Wextra -Werror -I. $dir/linux_record.c -o $out/bin/stackbench-linux-record -lbpf -lelf -lz -libverbs
+    $CC -O2 -Wall -Wextra -Werror -I. $dir/test_softirqs.c -o test-softirqs -lbpf -lelf -lz -libverbs
     ./test-softirqs
 
     $CC -O2 -Wall -Wextra -Werror $dir/test_sequence.c -o test-sequence
@@ -82,8 +82,9 @@ let
             inherit (cell) workload fixed;
             recorder = if ebpf then "ebpf" else backend;
           };
-          # mTCP's network thread shares the application's CPU; ntcp's marks-set modes on masstree also record who had it.
-          loader = lib.optionalString (backend == "mtcp" || (backend == "ntcp" && app == "masstree"))
+          # mTCP's network thread shares the application's CPU; on masstree ntcp's marks-set modes and F-Stack's keep-frames
+          # also record who had it.
+          loader = lib.optionalString (backend == "mtcp" || (lib.elem backend [ "ntcp" "fstack" ] && app == "masstree"))
             " ${recordTools}/bin/stackbench-linux-record";
           launchScript =
             if !ebpf then assert queryLib.meta.record.${backend}.sniffer; ''

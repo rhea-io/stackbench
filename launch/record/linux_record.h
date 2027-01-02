@@ -123,7 +123,9 @@ struct lr_cpu {
 /* File: each lr_block is followed by bytes of payload, all little-endian.
  * 'T' lr_taken entries, 'F' frame words, 'K' one lr_clock (CLOCK_MONOTONIC in ns on the reader CPU).
  * The first and last K bracket recording. Only a complete file ends with
- * 'C', one lr_counters. cpu.head excludes the loader's final T piece. */
+ * 'C', one lr_counters. cpu.head excludes the loader's final T piece.
+ * With SB_CARD (without MARKS_FD): 'N' one lr_clock with the card's raw clock in ns (first and last
+ * bracket recording), and 'W' two u64 TSC values for each gap of at least 100 us across the reader loop. */
 struct lr_block {
 	unsigned int tag, bytes;
 };
@@ -140,7 +142,7 @@ struct lr_clock {
  * Kinds as in deps/latency-record/latency_record.rs: 1 time for next S or R, 3 freeing (a=end TSC),
  * 4 turn (fd|wrote_kept<<16), 5 open (fd|peer_port<<16, a=IPv4 pair, b=local port, wire order, c=7), 6 close (fd, c=served).
  * P (one lr_clock): the card's clock in ns between two TSC reads; omitted with LR_FLAG_SOFTWARE_POLL.
- * W (two words per block): begin TSC, end TSC of a gap of at least 100 us in the reader spin.
+ * W (two words per block): begin TSC, end TSC of a gap of at least 100 us in the reader spin (also with SB_CARD).
  * A before ready, B after end: one block per file, absolute path, NUL, then raw text to the block end.
  * M (one lr_marks before C, with an optional 18th u64 flags word): begin, end (CLOCK_MONOTONIC ns, score from
  * begin + 1 s), requests since startup excluding handshakes, made S/R/X, emptied S/R/X, K count, P count, total
