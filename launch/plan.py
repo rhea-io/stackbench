@@ -711,6 +711,18 @@ def _vpp_no_multi_seg(text):
     return "no-multi-seg"
 
 
+def _vpp_tcp_offload(hw_text, tcp_text):
+    rx = _parse_vpp_offloads(hw_text, "rx offload active")
+    tx = _parse_vpp_offloads(hw_text, "tx offload active")
+    tso = re.search(r"^tso: (allowed|disallowed)\b", tcp_text, re.M)
+    require(rx is not None and tx is not None and tso,
+            f"vpp misses active offloads or TCP's tso: {hw_text[:200]!r}, {tcp_text[:200]!r}")
+    state = len(rx & {"tcp-cksum", "udp-cksum"}), "tcp-tso" in tx, tso[1] == "allowed"
+    # Half of a step is none of the setting's values.
+    return {(0, False, False): "off", (2, False, False): "checksum", (2, True, True): "checksum-tso"}.get(
+        state, "rx-cksums={},nic-tso={},tcp-tso={}".format(*state))
+
+
 def _write_readable(path, text):
     Path(path).write_text(text)
     os.chmod(path, 0o644)
@@ -733,8 +745,10 @@ def _helper_read_settings(payload):
                 continue
             lines.append(f"sb: setting {name}={value}\n")
     elif stack == "vpp":
-        out = _run([*payload["cli"], "show", "hardware-interfaces", "native0"]).stdout
-        lines.append(f"sb: setting no_multi_seg={_vpp_no_multi_seg(out)}\n")
+        hw = _run([*payload["cli"], "show", "hardware-interfaces", "native0"]).stdout
+        tcp = _run([*payload["cli"], "show", "tcp", "config"]).stdout
+        lines.append(f"sb: setting no_multi_seg={_vpp_no_multi_seg(hw)}\n")
+        lines.append(f"sb: setting tcp_offload={_vpp_tcp_offload(hw, tcp)}\n")
     else:
         raise StackError(f"read-settings unsupported for stack {stack!r}")
     _write_readable(workdir / SETTINGS_READY_LOG, "".join(lines))

@@ -1188,6 +1188,10 @@ net.inet.tcp.hpts.maxsleep=51200
         # VPP names its MTU twice: TCP's own (tcp_configuration_init()) is MTU, an Ethernet port's 9000.
         options = [] if server.mtu == MTU else [f"mtu {server.mtu}"]
         options += [f"{name} {seconds}" for name, seconds in (timers or {}).items()]
+        tcp_offload = tuning.get("tcp_offload", "off")
+        tso = tcp_offload == "checksum-tso"
+        if tso:
+            options.append("tso")
         rings = vpp_rings(server.mtu)
         ring_options = " num-rx-desc {} num-tx-desc {}".format(*rings)
         # as many again as the rings take, for the frames between them and the threads' caches
@@ -1211,13 +1215,17 @@ net.inet.tcp.hpts.maxsleep=51200
         no_multi_seg = tuning.get("no_multi_seg", "off")
         require(no_multi_seg == "off" or server.mtu == MTU,
                 f"vpp: no_multi_seg={no_multi_seg!r} runs at MTU {MTU}, not {server.mtu}")
+        # A segment for the card to cut is a chain of buffers.
+        require(no_multi_seg == "off" or not tso, f"vpp: tcp_offload={tcp_offload!r} needs no_multi_seg='off'")
         dpdk_extra = ("" if no_multi_seg == "off"
                       else " no-multi-seg" if no_multi_seg == "no-multi-seg"
                       else " no-multi-seg enable-mbuf-fast-free")
+        if tcp_offload != "off":
+            dpdk_extra += " enable-tcp-udp-checksum"
         startup = write("startup.conf", f'''unix {{ nodaemon runtime-dir /run/vpp log {out}/vpp.log cli-listen {out}/cli.sock }}
 cpu {{ main-core {server.daemon[0]} corelist-workers {cpu_list(server.daemon[1:])} }}
 plugins {{ path {runtime}/lib/vpp_plugins plugin dpdk_plugin.so {{ enable }} }}
-dpdk {{ dev {server.pci} {{ name native0 num-rx-queues {workers} num-tx-queues {workers}{ring_options}{devargs_opt} }}{dpdk_extra} }}
+dpdk {{ dev {server.pci} {{ name native0 num-rx-queues {workers} num-tx-queues {workers}{ring_options}{devargs_opt}{' tso on' if tso else ''} }}{dpdk_extra} }}
 session {{ enable }}
 ''' + tail)
         native.env["VCL_CONFIG"] = write("vcl.conf", "vcl {\n  app-socket-api " + VPP_APP_SOCKET + "\n" + fifos + "}\n")

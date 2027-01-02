@@ -237,6 +237,11 @@
           "type": "string",
           "default": "off",
           "values": ["off", "no-multi-seg", "no-multi-seg-fast-free"]
+        },
+        "tcp_offload": {
+          "type": "string",
+          "default": "off",
+          "values": ["off", "checksum", "checksum-tso"]
         }
       }
     },
