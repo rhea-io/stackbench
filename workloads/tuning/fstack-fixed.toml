@@ -1,0 +1,84 @@
+# Class 3 tuning list for fstack-fixed (shared DPDK 26.03, mlx5 ConnectX-4 Lx).
+# Workload: 1 application thread (in-process single-core F-Stack via ff_init_single
+# and ff_run_once); Masstree (256 connections, small requests) and SPDK (16
+# connections x 4 requests up to 128 KiB).
+# Each setting is tried alone from its current value, halved or doubled until
+# it no longer improves.
+# Owner decision (excluded): pkt_tx_delay stays 100 us.
+# Adapter note: frameworks/socket-mux/src/fstack.c has no numeric waiting or
+# batching constants.
+
+[stack]
+name = "fstack-fixed"
+driver = "dpdk (26.03, mlx5)"
+
+[settings.mlx5_txqs_min_inline]
+name = "txqs_min_inline (mlx5 devarg via fstack.ini extra_eal_args=--allow=...)"
+value = 8
+today_source = "launch/stacks/native.py:993 (allow=<pci>, devargs omitted)"
+authors_default = 8
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:369-370)"
+how_changed = "config file (omit allow= because stacks/fstack/lib/ff_config.c:1231-1239 splits allow= on commas, and pass extra_eal_args=--allow=<pci>,txqs_min_inline=0 per stacks/fstack/config.ini:133-134); no C rebuild, requires updating launch/stack_fstack.py:17-21 eal_argv() and launch/parts.py:338-340 check_eal_devices guard"
+needs_rebuild = false
+reason = "Sets the minimum TX queue count before mlx5 copies small outgoing packets (up to txq_inline_max, default 290 B) directly into the TX WQE instead of DMA-reading them by pointer; with 1 core today full TX data inlining is off."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:377-379,444)"
+quote = "The copying data into WQE improves latency and can improve PPS performance when PCI back pressure is detected and may be useful for scenarios involving heavy traffic on many queues."
+neighbors = [0]
+hard_limit = "at 1 TX queue, txqs_min_inline=0 (or 1) enables inlining and >1 disables it; follow-up txq_inline_max defaults to 290 B with hard cap 930 B (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:446-447)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2 and fstack.ini extra_eal_args"
+
+[settings.mlx5_rxq_cqe_comp_en]
+name = "rxq_cqe_comp_en (mlx5 devarg via fstack.ini extra_eal_args=--allow=...)"
+value = 1
+today_source = "launch/stacks/native.py:993 (omitted, uses DPDK 26.03 default)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+how_changed = "config file (omit allow= and pass extra_eal_args=--allow=<pci>,rxq_cqe_comp_en=0 per stacks/fstack/config.ini:133-134); no C rebuild, requires updating launch/stack_fstack.py:17-21 eal_argv() and launch/parts.py:338-340 check_eal_devices guard"
+needs_rebuild = false
+reason = "Enables or disables hardware compression of consecutive RX completion queue entries on ConnectX-4 Lx, trading PCIe write bandwidth against software mini-CQE decompression work."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+quote = "A nonzero value enables the compression of CQE on RX side. This feature allows to save PCI bandwidth and improve performance. Enabled by default."
+neighbors = [0]
+hard_limit = "0 (off) or 1 (on) on ConnectX-4 Lx; lower 3 bits accept formats 2..4 when DevX is supported (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:219-226)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2 and fstack.ini extra_eal_args"
+
+[settings.mlx5_sq_db_nc]
+name = "sq_db_nc (mlx5 devarg via fstack.ini extra_eal_args, or MLX5_SHUT_UP_BF env)"
+value = 1
+today_source = "launch/stacks/native.py:993 (omitted, defaults to 1 on x86_64)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:704-706)"
+how_changed = "config file (omit allow= and pass extra_eal_args=--allow=<pci>,sq_db_nc=0|2, requiring launch/stack_fstack.py:17-21 and launch/parts.py:338-340 updates) or env MLX5_SHUT_UP_BF=0 for mode 0; no rebuild"
+needs_rebuild = false
+reason = "Controls whether the ConnectX-4 Lx TX doorbell is mapped as write-combining cached memory with a write barrier (0), non-cached memory without a barrier (1), or a 64-packet burst barrier-skipping heuristic (2)."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:685-692)"
+quote = "If sq_db_nc is set to zero, the doorbell is forced to be mapped to regular memory (with write combining), the PMD will perform the extra write memory barrier after writing to doorbell, it might increase the needed CPU clocks per packet to send, but latency might be improved."
+neighbors = [0, 2]
+hard_limit = "integer enum {0, 1, 2} (https://doc.dpdk.org/guides-26.03/platform/mlx5.html, platform/mlx5.rst:685-702)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2, fstack.ini extra_eal_args, or /proc/<pid>/environ for MLX5_SHUT_UP_BF"
+
+[undecided.delayed_ack]
+name = "net.inet.tcp.delayed_ack (today 1 at launch/stacks/native.py:1034; authors' default 1 at stacks/fstack/freebsd/netinet/tcp_input.c:152)"
+class_2_side = "TCP delayed ACK (RFC 1122 / RFC 9293) is a TCP protocol behavior that changes wire ACK cadence."
+class_3_side = "F-Stack's release notes and tuning guide explicitly present it as a throughput-vs-latency batching switch (stacks/fstack/doc/F-Stack_Release_Note.md:296; stacks/fstack/docs/F-Stack_Knowledge_Base_Summary.md:575)."
+
+[excluded]
+items = [
+  "pkt_tx_delay (100 us, launch/stacks/native.py:987; stacks/fstack/config.ini:105): owner decision — stays 100 us.",
+  "idle_sleep (0, launch/stacks/native.py:986; stacks/fstack/config.ini:98): rejected with -EINVAL by ff_init_single() if non-zero (stacks/fstack/lib/ff_init.c:67-68).",
+  "idle_loop_interval (100 us, launch/stacks/native.py:988; stacks/fstack/config.ini:113): no-op under ff_run_once() because lr.loop is NULL (stacks/fstack/lib/ff_dpdk_if.c:4129,4236).",
+  "net.inet.tcp.hpts.minsleep, net.inet.tcp.hpts.maxsleep (launch/stacks/native.py:1046-1047): no-op under net.inet.tcp.functions_default=freebsd (only used by RACK/BBR pacing).",
+  "lcore_mask, channel, lro, jumbo_frame, mtu, kern.ipc.maxsockbuf, net.inet.tcp.sendspace/recvspace/sendbuf_max/recvbuf_max (launch/stacks/native.py:984,1018-1027): class 1 — CPUs, LRO, MTU, TCP buffer limits.",
+  "tso, tx_csum_offoad_skip, net.inet.tcp.cc.algorithm, net.inet.tcp.sack.enable, net.inet.tcp.rfc1323, net.inet.tcp.functions_default (launch/stacks/native.py:982-983,1025-1045): class 2 — TCP features as the authors have them.",
+  "txq_mpw_en, txq_inline_mpw: unsupported on ConnectX-4 Lx; mprq_en: class 1 (multiplies effective RX ring packet capacity beyond 1,024).",
+]
+
+[no_source]
+items = [
+  "hz (100 today, launch/stacks/native.py:1008): FreeBSD timer tick frequency; no F-Stack doc claims changing hz improves throughput or latency (note: halving to 50 also rounds persmin to a multiple of 20 ms, breaking the exact persmin == 230 check at frameworks/socket-mux/src/fstack.c:66-69).",
+  "net.inet.tcp.delacktime (40 ms default, stacks/fstack/freebsd/netinet/tcp_timer.h:119, tcp_timer.c:101-103): no F-Stack doc claims tuning delacktime improves speed or latency.",
+  "net.inet.tcp.soreceive_stream (0 default, stacks/fstack/freebsd/netinet/tcp_subr.c:292-294,1492-1497): no F-Stack doc claims enabling it improves speed or latency.",
+]

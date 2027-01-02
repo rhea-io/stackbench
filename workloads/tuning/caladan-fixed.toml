@@ -1,0 +1,111 @@
+# Class 3 tuning list for caladan-fixed (iokerneld + DirectPath qs over rdma-core mlx5).
+# Workload: 1 application thread (+ 2 iokerneld CPUs: control and dataplane);
+# Masstree (256 connections, small requests) and SPDK (16 connections x 4
+# requests up to 128 KiB).
+# Each setting is tried alone from its current value, halved or doubled until
+# it no longer improves.
+
+[stack]
+name = "caladan-fixed"
+driver = "rdma-core verbs (DirectPath qs on mlx5)"
+
+[settings.runtime_spinning_kthreads]
+name = "runtime_spinning_kthreads"
+value = 0
+today_source = "launch/stacks/native.py:1109-1115 (omitted)"
+authors_default = 0
+authors_default_source = "stacks/caladan/runtime/kthread.c:27; stacks/caladan/runtime/cfg.c:122-138"
+how_changed = "config file (runtime.config: runtime_spinning_kthreads <n>); no rebuild"
+needs_rebuild = false
+reason = "Sets how many runtime kthreads busy-spin continuously instead of parking into ksched after 2 us idle and paying a wakeup IPI on the next packet."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput"]
+source = "https://www.usenix.org/system/files/nsdi19-ousterhout.pdf (Shenango NSDI '19, p. 372, Section 7.3); stacks/caladan/apps/dpdk_netperf/README.md:19-26; stacks/caladan/apps/bench/tbench.config:7"
+quote = "Figure 6 shows that the runtime and the IOKernel add little latency over using raw packets in DPDK. Waking sleeping kthreads and preempting running kthreads, however, do incur some overhead, due to the use of Linux system calls (§6.1)."
+neighbors = [1]
+hard_limit = ">= 0 (stacks/caladan/runtime/cfg.c:131); effectively capped at runtime_kthreads (1) because parking checks atomic_read(&runningks) <= spinks (stacks/caladan/runtime/kthread.c:233)"
+readback = "startup log line 'cfg: provisioned 1 cores (1 guaranteed, 0 burstable, <spinks> spinning)' (stacks/caladan/runtime/cfg.c:494-496)"
+
+[settings.disable_watchdog]
+name = "disable_watchdog"
+value = false
+today_source = "launch/stacks/native.py:1109-1115 (omitted)"
+authors_default = false
+authors_default_source = "stacks/caladan/runtime/sched.c:34; stacks/caladan/runtime/cfg.c:253-257"
+how_changed = "config file (runtime.config: 'disable_watchdog 1' — dummy value required by stacks/caladan/runtime/cfg.c:429-434); no rebuild"
+needs_rebuild = false
+reason = "Disables the 50 us softirq watchdog in the runtime scheduler and our adapter's thread_yield_due() call (frameworks/socket-mux/src/caladan.c:664), polling RX only at epoll waits instead of mid-batch."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "stacks/caladan/CHANGES.md:196-200; stacks/caladan/apps/bench/tbench.config:8"
+quote = "| One open request per connection, three starts: answers per second | 514,642 | 502,530 (2.4 % fewer) |"
+neighbors = [true]
+hard_limit = "boolean flag; any second token in runtime.config sets disable_watchdog = true (stacks/caladan/runtime/cfg.c:253-257)"
+readback = "not printed by cfg_load() (stacks/caladan/runtime/cfg.c:493-509); read back from the generated runtime.config passed via --config"
+
+[settings.flush_bytes]
+name = "FLUSH_BYTES"
+value = 262144
+today_source = "benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1260"
+authors_default = "none (SPDK posix sock has no byte cap, only IOV_BATCH_SIZE = 32 iovecs)"
+authors_default_source = "benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1256-1260"
+why_differs = "Added in our SPDK userspace_tcp adapter for USE_CALADAN and USE_NTCP so one mux_sendmsg() flush does not leave the 1,024-frame RX ring unpolled for more than 0.5 ms."
+how_changed = "adapter constant (#define FLUSH_BYTES) in benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1260; needs rebuild of benchmarks/spdk"
+needs_rebuild = true
+reason = "Caps how many bytes SPDK's _sock_flush() passes to a single mux_sendmsg() call before returning to the reactor loop to poll RX."
+may_move = ["SPDK peak throughput"]
+source = "benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1257-1259"
+quote = "These adapters copy and send all that one call offers and receive only between calls: 32 answers of 128 KiB (IOV_BATCH_SIZE) take longer than a receive ring of 1,024 frames lasts at 25 Gb/s (0.5 ms)."
+neighbors = [131072, 524288]
+hard_limit = "none in code (practical range: 1 PDU up to IOV_BATCH_SIZE * max_io = 4 MiB)"
+readback = "not logged at runtime; verify compiled benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1260"
+
+[settings.mlx5_shut_up_bf]
+name = "MLX5_SHUT_UP_BF (rdma-core libmlx5 env)"
+value = "unset (0: write-combining BlueFlame doorbell)"
+today_source = "launch/stacks/native.py:1108-1124 (unset in application environment); stacks/caladan/runtime/net/directpath/mlx5/mlx5_init_verbs.c:434,447-448; mlx5_rxtx.c:283-285"
+authors_default = "unset (0: write-combining BlueFlame doorbell)"
+authors_default_source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:671-676); https://github.com/linux-rdma/rdma-core/blob/master/providers/mlx5/mlx5.c#L696-L700"
+how_changed = "environment variable (MLX5_SHUT_UP_BF=1 on the application process using DirectPath libmlx5); no rebuild"
+needs_rebuild = false
+reason = "Switches rdma-core libmlx5's TX doorbell UAR mapping for Caladan DirectPath queues between write-combining cached memory (0, default) and non-cached memory (1)."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:681-683)"
+quote = "The type of mapping may slightly affect the send queue performance, the optimal choice strongly relied on the host architecture and should be deduced practically."
+neighbors = ["1 (non-cached doorbell)"]
+hard_limit = "unset/'0' (WC BlueFlame) vs any nonzero value (non-cached) in rdma-core providers/mlx5/mlx5.c:696-700,2584"
+readback = "/proc/<app-pid>/environ"
+
+[undecided.directpath_strided_rx]
+name = "directpath_strided_rx (default false, stacks/caladan/runtime/net/directpath/mlx5/mlx5_init_common.c:11,29-41)"
+class_1_side = "It switches the DirectPath RX ring from 1,024 frames to 128 * 64 = 8,192 strides (stacks/caladan/inc/iokernel/directpath.h:11-24), expanding NIC RX ring buffering past the fixed 1,024-frame limit."
+class_3_side = "It selects mlx5 Multi-Packet RQ (strided RQ) descriptor packing and doorbell amortization inside the DirectPath driver."
+
+[undecided.runtime_watchdog_us]
+name = "RUNTIME_WATCHDOG_US (50 us, stacks/caladan/runtime/defs.h:40)"
+build_option_side = "It is an upstream compile-time #define in stacks/caladan/runtime/defs.h:40 rather than a runtime config option."
+adapter_constant_side = "Our I9 adapter change (stacks/caladan/CHANGES.md:179-205, frameworks/socket-mux/src/caladan.c:664) explicitly wires socket-mux reads/writes to yield on this 50 us interval."
+
+[undecided.iokerneld_scheduler_policy]
+name = "iokerneld scheduler policy (ias vs simple, stacks/caladan/iokernel/main.c:248-275)"
+class_3_side = "It is a runtime daemon CLI switch where simple skips IAS time-sharing and interference subcontrollers on the single-app dataplane."
+excluded_side = "The authors' own CLI help explicitly marks simple as 'a simplified scheduler policy intended for testing' (stacks/caladan/iokernel/main.c:249)."
+
+[undecided.enable_transparent_hugepages]
+name = "enable_transparent_hugepages (default false, stacks/caladan/runtime/cfg.c:389)"
+class_1_side = "It changes OS memory backing page size for application heap memory."
+class_3_side = "It reduces TLB misses inside the runtime without changing memory capacity."
+
+[excluded]
+items = [
+  "enable_directpath qs vs iokernel/fs/ext (launch/stacks/native.py:1115; stacks/caladan/README.md:88-90): already runs DirectPath qs (fastest supported mode; iokernel is slower, fs requires patched rdma-core not built here).",
+  "runtime_kthreads, runtime_guaranteed_kthreads, host_mtu, noht, iokcores, CALADAN_RECEIVE_WINDOW, RQ_NUM_DESC/SQ_NUM_DESC (1024) (launch/stacks/native.py:1109-1124; tests/provenance/spec/caladan.json): class 1 — CPUs, MTU, TCP receive window, NIC ring length.",
+  "runtime_ht_punish_us, runtime_priority, nobw, no_hw_qdel, mutualpair: multi-tenant / HT / PMU / HW-timestamp controls inert with 1 app, noht, CALADAN_NO_PMU, and CALADAN_NO_HW_TIMESTAMP.",
+  "RUNTIME_RX_BATCH_SIZE (32, runtime/defs.h:41), RUNTIME_SCHED_MIN_POLL_US (2, runtime/defs.h:39), RUNTIME_SCHED_POLL_ITERS (0, runtime/defs.h:38), SQ_CLEAN_THRESH/SQ_CLEAN_MAX (32, runtime/net/directpath/defs.h:16-17), IOKERNEL_RX_BURST_SIZE/IOKERNEL_TX_BURST_SIZE (64, iokernel/defs.h:77-79), IAS_POLL_INTERVAL_US (10, iokernel/ias.h:16): build options (compile-time #defines).",
+  "DPDK mlx5 devargs (txqs_min_inline, rxq_cqe_comp_en, sq_db_nc): not applicable to DirectPath qs, which drives mlx5 queues directly via rdma-core Verbs (stacks/caladan/runtime/net/directpath/mlx5/mlx5_init_verbs.c), not DPDK's mlx5 PMD.",
+]
+
+[no_source]
+items = [
+  "runtime_quantum_us (default 100 us, stacks/caladan/runtime/ioqueues.c:60, iokernel/ias_ts.c:28-40): controls forced SIGUSR2 preemption quantum (0 disables), but neither the Caladan OSDI '20 paper, the Shenango NSDI '19 paper, nor local docs claim tuning it improves single-app speed or latency.",
+  "runtime_qdelay_us (default 10 us, stacks/caladan/runtime/ioqueues.c:59): Caladan OSDI '20 Appendix A tunes THRESH_QD only for multi-tenant LC-vs-BE core allocation, not single-app speed or latency.",
+  "iokerneld noidlefastwake (default off, stacks/caladan/iokernel/main.c:350): default already uses the fast wake path; no doc claims disabling it improves performance.",
+]

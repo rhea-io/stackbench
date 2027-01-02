@@ -1,0 +1,133 @@
+# Class 3 tuning list for vpp (shared DPDK 26.03, mlx5 ConnectX-4 Lx).
+# Workload: 1 application thread (+ 1 VPP main core + 1 VPP worker core);
+# Masstree (256 connections, small requests) and SPDK (16 connections x 4
+# requests up to 128 KiB).
+# Each setting is tried alone from its current value, halved or doubled until
+# it no longer improves.
+
+[stack]
+name = "vpp"
+driver = "dpdk (26.03, mlx5)"
+
+[settings.no_multi_seg]
+name = "dpdk { no-multi-seg }"
+value = false
+today_source = "launch/stacks/native.py:1155 (omitted)"
+authors_default = false
+authors_default_source = "stacks/vpp/src/plugins/dpdk/device/dpdk.h:137; stacks/vpp/src/plugins/dpdk/device/init.c:1220-1221"
+how_changed = "config file (startup.conf dpdk { no-multi-seg ... }); no rebuild"
+needs_rebuild = false
+reason = "Disables multi-segment DPDK TX/RX scatter offloads and per-packet buffer-chain checks so VPP can select single-segment vectorized mlx5 PMD burst paths (compatible with MTU 1500)."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "stacks/vpp/docs/configuration/reference.rst:745"
+quote = "Disable multi-segment buffers, improves performance but disables Jumbo MTU support"
+neighbors = [true]
+hard_limit = "boolean; caps max_supported_frame_size to buf_sz (2048 B) at stacks/vpp/src/plugins/dpdk/device/common.c:225-226 (safe for MTU 1500, incompatible with jumbo MTU)"
+readback = "vppctl -s <out>/cli.sock show hardware-interfaces native0 (stacks/vpp/src/plugins/dpdk/device/format.c:434,506-517): flags omits maybe-multiseg, tx offload active omits multi-segs, and tx/rx burst mode shows the active burst function"
+
+[settings.enable_mbuf_fast_free]
+name = "dpdk { enable-mbuf-fast-free }"
+value = false
+today_source = "launch/stacks/native.py:1155 (omitted)"
+authors_default = false
+authors_default_source = "stacks/vpp/src/plugins/dpdk/device/dpdk.h:144; stacks/vpp/src/plugins/dpdk/device/init.c:1222-1223"
+how_changed = "config file (startup.conf dpdk { no-multi-seg enable-mbuf-fast-free ... }); no rebuild. Note: stacks/vpp/src/plugins/dpdk/device/common.c:188-189 ignores enable-mbuf-fast-free unless no-multi-seg is also enabled, so it has no effect alone and must be tested on top of no-multi-seg."
+needs_rebuild = false
+reason = "Enables DPDK RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE so the mlx5 PMD frees single-segment TX mbufs in bulk without per-mbuf pool or refcnt checks."
+may_move = ["Masstree peak throughput", "SPDK peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/nics/features.html (nics/features.rst:128-129); https://github.com/FDio/vpp/commit/d9891fab4c6534ae871a17d75e1883c5a05cb6ed"
+quote = "Supports optimization for fast release of mbufs following successful Tx. Requires that per queue, all mbufs come from the same mempool and has refcnt = 1."
+neighbors = [true]
+hard_limit = "boolean; requires disable_multi_seg == 1 (stacks/vpp/src/plugins/dpdk/device/common.c:188) and is masked by dev_info.tx_offload_capa (common.c:193)"
+readback = "vppctl -s <out>/cli.sock show hardware-interfaces native0 (stacks/vpp/src/plugins/dpdk/device/format.c:506-507): tx offload active includes mbuf-fast-free"
+
+[settings.mlx5_txqs_min_inline]
+name = "dpdk { dev <pci> { devargs txqs_min_inline=<val> } }"
+value = 8
+today_source = "launch/stacks/native.py:1155 (devargs omitted)"
+authors_default = 8
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:369-370); stacks/vpp/src/plugins/dpdk/device/init.c:1069"
+how_changed = "config file (startup.conf dpdk { dev <pci> { ... devargs txqs_min_inline=0 } }); no rebuild"
+needs_rebuild = false
+reason = "Sets the minimum TX queue count before mlx5 copies small outgoing packets (up to txq_inline_max, default 290 B) directly into the TX WQE instead of DMA-reading them by pointer; with 1 worker queue today full TX data inlining is off."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:377-379,444)"
+quote = "The copying data into WQE improves latency and can improve PPS performance when PCI back pressure is detected and may be useful for scenarios involving heavy traffic on many queues."
+neighbors = [0]
+hard_limit = "at 1 TX queue, txqs_min_inline=0 (or 1) enables inlining and >1 disables it; follow-up txq_inline_max defaults to 290 B with hard cap 930 B (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:446-447)"
+readback = "vppctl -s <out>/cli.sock show hardware-interfaces native0 (stacks/vpp/src/plugins/dpdk/device/format.c:435-437) prints 'Devargs: ...'"
+
+[settings.mlx5_rxq_cqe_comp_en]
+name = "dpdk { dev <pci> { devargs rxq_cqe_comp_en=<val> } }"
+value = 1
+today_source = "launch/stacks/native.py:1155 (devargs omitted)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+how_changed = "config file (startup.conf dpdk { dev <pci> { ... devargs rxq_cqe_comp_en=0 } }); no rebuild"
+needs_rebuild = false
+reason = "Enables or disables hardware compression of consecutive RX completion queue entries on ConnectX-4 Lx, trading PCIe write bandwidth against software mini-CQE decompression work."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+quote = "A nonzero value enables the compression of CQE on RX side. This feature allows to save PCI bandwidth and improve performance. Enabled by default."
+neighbors = [0]
+hard_limit = "0 (off) or 1 (on) on ConnectX-4 Lx; lower 3 bits accept formats 2..4 when DevX is supported (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:219-226)"
+readback = "vppctl -s <out>/cli.sock show hardware-interfaces native0 (stacks/vpp/src/plugins/dpdk/device/format.c:435-437) prints 'Devargs: ...'"
+
+[settings.mlx5_sq_db_nc]
+name = "dpdk { dev <pci> { devargs sq_db_nc=<val> } } (or MLX5_SHUT_UP_BF env on vpp)"
+value = 1
+today_source = "launch/stacks/native.py:1155 (omitted, defaults to 1 on x86_64)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:704-706)"
+how_changed = "config file (startup.conf dpdk { dev <pci> { ... devargs sq_db_nc=0|2 } }) or env MLX5_SHUT_UP_BF=0 on the vpp daemon for mode 0; no rebuild"
+needs_rebuild = false
+reason = "Controls whether the ConnectX-4 Lx TX doorbell is mapped as write-combining cached memory with a write barrier (0), non-cached memory without a barrier (1), or a 64-packet burst barrier-skipping heuristic (2)."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:685-692)"
+quote = "If sq_db_nc is set to zero, the doorbell is forced to be mapped to regular memory (with write combining), the PMD will perform the extra write memory barrier after writing to doorbell, it might increase the needed CPU clocks per packet to send, but latency might be improved."
+neighbors = [0, 2]
+hard_limit = "integer enum {0, 1, 2} (https://doc.dpdk.org/guides-26.03/platform/mlx5.html, platform/mlx5.rst:685-702)"
+readback = "vppctl -s <out>/cli.sock show hardware-interfaces native0 (stacks/vpp/src/plugins/dpdk/device/format.c:435-437) prints 'Devargs: ...', or /proc/<vpp-pid>/environ for MLX5_SHUT_UP_BF"
+
+[undecided.tcp_no_tx_pacing]
+name = "tcp { no-tx-pacing } (default enable_tx_pacing = 1, stacks/vpp/src/vnet/tcp/tcp.c:1731)"
+class_2_side = "TX pacing is part of TCP congestion and transmission rate control driven by the congestion-control algorithm."
+class_3_side = "It directly controls whether the session layer delays and paces outgoing packet transmission bursts."
+
+[undecided.dpdk_enable_tcp_udp_checksum]
+name = "dpdk { enable-tcp-udp-checksum } (default off, stacks/vpp/src/plugins/dpdk/device/common.c:156-157)"
+class_2_side = "Hardware L4 RX checksum offload is a NIC/TCP offload feature like TSO/GRO/LRO."
+class_3_side = "It moves RX L4 checksum validation from the VPP worker CPU to the NIC without changing wire behavior, and VPP's own host-stack perf script enables it (stacks/vpp/extras/scripts/host-stack/perf-tests/vpp_dpdk:28)."
+
+[undecided.dpdk_no_tx_checksum_offload]
+name = "dpdk { no-tx-checksum-offload } (default off, stacks/vpp/src/plugins/dpdk/device/init.c:1214)"
+class_2_side = "It disables standard NIC hardware TCP/UDP TX checksum offload."
+class_3_side = "VPP's official reference ties it to selecting faster DPDK vector PMDs alongside no-multi-seg (stacks/vpp/docs/configuration/reference.rst:764-765)."
+
+[undecided.dpdk_max_simd_bitwidth]
+name = "dpdk { max-simd-bitwidth <256|512> } (stacks/vpp/src/plugins/dpdk/device/init.c:1226)"
+class_1_side = "It restricts the host CPU ISA vector width (AVX2 vs AVX-512) rather than a stack queueing or polling policy."
+class_3_side = "It selects DPDK vector PMD width, trading per-packet SIMD throughput against AVX-512 frequency scaling."
+
+[undecided.vcl_huge_page]
+name = "vcl { huge_page } (default off, stacks/vpp/src/vcl/vcl_cfg.c:357)"
+class_1_side = "It changes OS memory backing (hugepages vs 4 KiB memfd) for VPP-VCL shared-memory FIFOs."
+class_3_side = "It lowers TLB misses in internal VPP-VCL IPC without changing TCP FIFO capacity."
+
+[excluded]
+items = [
+  "set interface rx-mode native0 [polling|interrupt|adaptive] (stacks/vpp/src/plugins/dpdk/device/driver.c:94-97, common.c:369): unsupported on mlx5_pci in VPP v26.10 (.enable_rxq_int is not set).",
+  "unix { poll-sleep-usec <n> } (stacks/vpp/src/vlib/file.c:123): sleeps only the VPP main thread (thread 0), never workers, and is already 0.",
+  "VLIB_FRAME_SIZE (256, src/vlib/node.h:394), DPDK_RX_BURST_SZ (dpdk/device/node.c:363), SESSION_NODE_FRAME_SIZE (128, src/vnet/session/session_types.h:55): build options (compile-time macros).",
+  "buffers { buffers-per-numa }, dpdk { num-rx-desc, num-tx-desc, socket-mem }, vcl { rx-fifo-size, tx-fifo-size, segment-size, add-segment-size }, cpu { main-core, corelist-workers }, ethernet { default-mtu } (launch/stacks/native.py:1149-1158): class 1 — memory, NIC ring length 1,024, TCP buffers, CPUs, MTU.",
+  "tcp { cc-algo, tso, rack/no-rack, no-dsack, max-gso-size, initial-cwnd-multiplier, no-csum-offload }, dpdk { enable-lro, tso on }: class 2 — TCP features as the authors have them.",
+  "txq_mpw_en, txq_inline_mpw: unsupported on ConnectX-4 Lx; mprq_en: class 1 (multiplies effective RX ring packet capacity beyond 1,024).",
+]
+
+[no_source]
+items = [
+  "vcl { use-mq-eventfd } (default off, stacks/vpp/src/vcl/vcl_cfg.c:362-366): enabled in VPP's vcl_perf.conf:14, but VPP docs only describe it as avoiding high idle CPU usage (stacks/vpp/docs/aboutvpp/releasenotes/v20.09.rst:127), not improving speed or latency.",
+  "vcl { event-queue-size } (default 2048, stacks/vpp/src/vcl/vcl_cfg.c:31) and session { wrk-mq-length } / event-queue-length (default 2048, stacks/vpp/src/vnet/session/session.c:1741): raised in VPP perf scripts (vcl_perf.conf:15, vpp_dpdk:45) without any doc or comment stating they improve speed or latency.",
+  "session { use-private-rx-mqs }, session { no-adaptive } (stacks/vpp/src/vnet/session/session.c:2061-2062,2284-2285): internal session MQ polling switches with no doc claiming speed or latency gains.",
+  "dpdk { link-state-poll-interval }, dpdk { stats-poll-interval } (stacks/vpp/src/plugins/dpdk/device/init.c:1229-1240), session { preallocated-sessions }, vcl { preallocated-fifo-pairs }: no doc links them to steady-state throughput or latency.",
+]

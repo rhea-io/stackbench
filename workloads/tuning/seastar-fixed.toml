@@ -1,0 +1,143 @@
+# Class 3 tuning list for seastar-fixed (shared DPDK 26.03, mlx5 ConnectX-4 Lx).
+# Workload: 1 application thread (1 shard); Masstree (256 connections, small
+# requests) and SPDK (16 connections x 4 requests up to 128 KiB).
+# Each setting is tried alone from its current value, halved or doubled until
+# it no longer improves.
+
+[stack]
+name = "seastar-fixed"
+driver = "dpdk (26.03, mlx5)"
+
+[settings.idle_poll_time_us]
+name = "--idle-poll-time-us (and --poll-mode for infinite max_poll_time)"
+value = 200
+today_source = "launch/stacks/native.py:950-962 (omitted; uses reactor::calculate_poll_time() = 200 us on bare metal, 2000 us if /sys/hypervisor/type exists, stacks/seastar/src/core/reactor.cc:5058-5071)"
+authors_default = 200
+authors_default_source = "stacks/seastar/src/core/reactor.cc:4087-4089,5060-5071"
+how_changed = "command line (--idle-poll-time-us <us> or --poll-mode, which sets the same reactor_config::max_poll_time to nanoseconds::max() at stacks/seastar/src/core/reactor.cc:4672-4679) or SEASTAR_OPTIONS env var; no rebuild"
+needs_rebuild = false
+reason = "Sets how long the reactor polls while idle before calling pollers_enter_interrupt_mode() on every empty iteration (under --dpdk-pmd the reactor never sleeps, so finite values trigger idle membarrier/timerfd/sigmask syscalls once exceeded, which --poll-mode avoids)."
+may_move = ["Masstree p50 at low load"]
+source = "stacks/seastar/src/core/reactor.cc:5063-5068"
+quote = "In a non-virtualized environment, select a poll time that is competitive with halt/unhalt. In a virutalized environment, IPIs are slow and dominate sleep/wake (mprotect/tgkill), so increase poll time to reduce so we don't sleep in a request/reply workload"
+neighbors = [100, 400, "--poll-mode (infinite)"]
+hard_limit = "unsigned microseconds (0..UINT_MAX, stacks/seastar/src/core/reactor.cc:4678); forced to 0 if kernel sched_wakeup_granularity >= 15000000 (reactor.cc:4698-4707)"
+readback = "/proc/<pid>/cmdline (check startup stderr for the sched_wakeup_granularity override warning at stacks/seastar/src/core/reactor.cc:4705-4707)"
+
+[settings.task_quota_ms]
+name = "--task-quota-ms"
+value = 0.5
+today_source = "launch/stacks/native.py:950-962 (omitted)"
+authors_default = 0.5
+authors_default_source = "stacks/seastar/src/core/reactor.cc:4092; stacks/seastar/include/seastar/core/reactor_config.hh:87-89"
+how_changed = "command line (--task-quota-ms <ms>) or SEASTAR_OPTIONS env var; no rebuild"
+needs_rebuild = false
+reason = "Sets the preemption timer period and maximum time a reactor executes tasks before preempting to poll I/O."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "stacks/seastar/doc/io-tester.md:11-12"
+quote = "For instance, one may adjust the `--task-quota-ms` option to see if that affects higher percentile latencies."
+neighbors = [0.25, 1.0]
+hard_limit = "positive double > 0 ms (converted via duration_cast<sched_clock::duration>(val * 1ms) at stacks/seastar/src/core/reactor.cc:4671 and passed to timerfd_settime; 0 disarms the timer)"
+readback = "/proc/<pid>/cmdline and /proc/<pid>/fdinfo/<timerfd> it_interval"
+
+[settings.native_send_queue_space]
+name = "native_send_queue_space"
+value = 212992
+today_source = "frameworks/socket-mux/src/seastar.cc:64,311"
+authors_default = 212992
+authors_default_source = "stacks/seastar/include/seastar/net/tcp.hh:345 (_snd.max_queue_space = 212992; on seastar-fixed SPDK raises TCP's own _snd.max_queue_space to 32 MiB via --tcpv4-buffer-size at tcp.hh:1006, while the adapter stays at 212992)"
+how_changed = "adapter constant (constexpr size_t native_send_queue_space) in frameworks/socket-mux/src/seastar.cc:64; needs rebuild of socket-mux"
+needs_rebuild = true
+reason = "Caps how many bytes each mux_write()/mux_sendmsg() call copies into one Seastar sink->put() buffer before returning a short write."
+may_move = ["SPDK peak throughput"]
+source = "frameworks/socket-mux/src/seastar.cc:307-309"
+quote = "One owned copy per socket, bounded by the native send queue's space (tcp.hh, _snd.max_queue_space): a write of one NVMe/TCP PDU (header and 128 KiB of data) is one native put, so TCP segments it whole."
+neighbors = [106496, 425984]
+hard_limit = "must stay <= _snd.max_queue_space (212992 B on Masstree, 33554432 B on SPDK via --tcpv4-buffer-size at stacks/seastar/include/seastar/net/tcp.hh:1006) and within shard --memory"
+readback = "not logged at runtime; verify compiled frameworks/socket-mux/src/seastar.cc:64"
+
+[settings.force_poll_cadence]
+name = "mux_epoll_wait(timeout=0) force_poll() cadence"
+value = 1
+today_source = "frameworks/socket-mux/src/seastar.cc:721 (calls ss::engine().force_poll() on every 1 zero-timeout mux_epoll_wait)"
+authors_default = "none (socket-mux adapter behavior)"
+authors_default_source = "tests/provenance/spec/seastar.json (Shim: epoll_wait(timeout 0) forces a reactor poll)"
+why_differs = "Added in our socket-mux adapter so zero-timeout pollers (SPDK and busy Masstree) force a reactor I/O poll instead of waiting for --task-quota-ms preemption; under linux-aio each force_poll() issues timerfd_settime/io_submit/io_getevents syscalls."
+how_changed = "adapter code in frameworks/socket-mux/src/seastar.cc:721 (gate force_poll() to every N zero-timeout calls); needs rebuild of socket-mux"
+needs_rebuild = true
+reason = "Controls how many zero-timeout mux_epoll_wait() calls execute before forcing a Seastar reactor preemption poll via ss::engine().force_poll()."
+may_move = ["SPDK peak throughput", "Masstree peak throughput", "Masstree p50 at low load"]
+source = "frameworks/socket-mux/src/seastar.cc:717-720"
+quote = "Even continuously-ready application workers must service native TCP/timers. A zero-timeout caller (SPDK's poller) re-queues this thread every pass, so a bare yield leaves the reactor polling only on task-quota preemption; request one poll first, as check_for_io_immediately does."
+neighbors = ["every 2 zero-timeout calls (then 4, 8, ...)", "off (rely on --task-quota-ms)"]
+hard_limit = "integer >= 1 calls per force_poll(), or 0 to disable (adapter code)"
+readback = "not logged at runtime; verify compiled frameworks/socket-mux/src/seastar.cc:721"
+
+[settings.mlx5_txqs_min_inline]
+name = "txqs_min_inline (mlx5 devarg via --dpdk-allow)"
+value = 8
+today_source = "launch/stacks/native.py:955 (--dpdk-allow <pci>, devargs omitted)"
+authors_default = 8
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:369-370)"
+how_changed = "command line (--dpdk-allow <pci>,txqs_min_inline=0); no C++ rebuild, requires updating launch/parts.py:338-340 check_eal_devices guard"
+needs_rebuild = false
+reason = "Sets the minimum TX queue count before mlx5 copies small outgoing packets (up to txq_inline_max, default 290 B) directly into the TX WQE instead of DMA-reading them by pointer; with 1 shard today full TX data inlining is off."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:377-379,444)"
+quote = "The copying data into WQE improves latency and can improve PPS performance when PCI back pressure is detected and may be useful for scenarios involving heavy traffic on many queues."
+neighbors = [0]
+hard_limit = "at 1 TX queue, txqs_min_inline=0 (or 1) enables inlining and >1 disables it; follow-up txq_inline_max defaults to 290 B (max 930 B, auto-shrunk if constrained by seastar-fixed's 2,048-descriptor TX ring under --hugepages, stacks/seastar/src/net/dpdk.cc:2038-2040)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2 and /proc/<pid>/cmdline"
+
+[settings.mlx5_rxq_cqe_comp_en]
+name = "rxq_cqe_comp_en (mlx5 devarg via --dpdk-allow)"
+value = 1
+today_source = "launch/stacks/native.py:955 (omitted, uses DPDK 26.03 default)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+how_changed = "command line (--dpdk-allow <pci>,rxq_cqe_comp_en=0); no C++ rebuild, requires updating launch/parts.py:338-340 check_eal_devices guard"
+needs_rebuild = false
+reason = "Enables or disables hardware compression of consecutive RX completion queue entries on ConnectX-4 Lx, trading PCIe write bandwidth against software mini-CQE decompression work."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+quote = "A nonzero value enables the compression of CQE on RX side. This feature allows to save PCI bandwidth and improve performance. Enabled by default."
+neighbors = [0]
+hard_limit = "0 (off) or 1 (on) on ConnectX-4 Lx; lower 3 bits accept formats 2..4 when DevX is supported (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:219-226)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2 and /proc/<pid>/cmdline"
+
+[settings.mlx5_sq_db_nc]
+name = "sq_db_nc (mlx5 devarg via --dpdk-allow, or MLX5_SHUT_UP_BF env)"
+value = 1
+today_source = "launch/stacks/native.py:955 (omitted, defaults to 1 on x86_64)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:704-706)"
+how_changed = "command line (--dpdk-allow <pci>,sq_db_nc=0|2, requiring launch/parts.py:338-340 guard update) or env MLX5_SHUT_UP_BF=0 for mode 0; no rebuild"
+needs_rebuild = false
+reason = "Controls whether the ConnectX-4 Lx TX doorbell is mapped as write-combining cached memory with a write barrier (0), non-cached memory without a barrier (1), or a 64-packet burst barrier-skipping heuristic (2)."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:685-692)"
+quote = "If sq_db_nc is set to zero, the doorbell is forced to be mapped to regular memory (with write combining), the PMD will perform the extra write memory barrier after writing to doorbell, it might increase the needed CPU clocks per packet to send, but latency might be improved."
+neighbors = [0, 2]
+hard_limit = "integer enum {0, 1, 2} (https://doc.dpdk.org/guides-26.03/platform/mlx5.html, platform/mlx5.rst:685-702)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2, /proc/<pid>/cmdline, or /proc/<pid>/environ for MLX5_SHUT_UP_BF"
+
+[undecided.hw_fc]
+name = "--hw-fc (default 'on', stacks/seastar/src/net/dpdk.cc:2431-2433)"
+class_1_side = "It controls IEEE 802.3x Ethernet PAUSE frames on the wire, which are fixed off across hosts on our test bed (stacks/linux/CHANGES.md:86-88)."
+class_3_side = "It governs NIC RX queue backpressure vs drop behavior under congestion (note: may return -ENOTSUP on mlx5 VFs, stacks/seastar/src/net/dpdk.cc:1765)."
+
+[excluded]
+items = [
+  "--reactor-backend io_uring (launch/stacks/native.py:943-947; stacks/seastar/CHANGES.md:294): correctness bug — drops timer wakeups under --dpdk-pmd; asymmetric_io_uring requires extra CPUs (class 1).",
+  "--reactor-backend epoll (stacks/seastar/src/core/reactor.cc:4075,4797; stacks/seastar/CHANGES.md:291): correctness bug — ends on an assertion on user-change or similar signals (and no Seastar doc claims epoll improves speed or latency over linux-aio).",
+  "--lro, --hugepages, --tcpv4-buffer-size, --mtu, --smp, --cpuset, --memory, --lock-memory, --thread-affinity (launch/stacks/native.py:950-962): class 1 — resources, buffers, MTU, LRO (--hugepages is also required by seastar-fixed's zero-copy fix).",
+  "--poll-aio, --max-networking-io-control-blocks, --reserve-io-control-blocks, --aio-fsync, --linux-aio-nowait, --io-latency-goal-ms (stacks/seastar/src/core/reactor.cc:4090-4131): disk AIO or POSIX-socket only, unused under --network-stack native --dpdk-pmd.",
+  "--hw-queue-weight (stacks/seastar/src/net/native-stack.cc:125,363): software proxy-queue weight, no-op at 1 shard.",
+  "--max-task-backlog (default 1000, stacks/seastar/src/core/reactor.cc:4096): runaway-backlog safety cap, never reached with 256/16 connections.",
+  "packet_read_size (32, dpdk.cc:224), rx_gc_thresh (64, dpdk.cc:139), tx_buf_factory::gc_count (1, dpdk.cc:1127), mbuf_cache_size (512, dpdk.cc:147), default_ring_size (1024, dpdk.cc:132): build options (compile-time C++ constants; ring size is also class 1).",
+  "TSO, TX/RX checksum offload, delayed ACK, TCP congestion control (stacks/seastar/include/seastar/net/tcp.hh): class 2 — TCP features as the authors have them.",
+  "txq_mpw_en, txq_inline_mpw: unsupported on ConnectX-4 Lx; mprq_en: class 1 and incompatible with seastar-fixed dpdk_qp::from_mbuf.",
+]
+
+[no_source]
+items = []

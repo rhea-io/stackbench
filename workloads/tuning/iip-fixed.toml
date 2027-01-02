@@ -1,0 +1,111 @@
+# Class 3 tuning list for iip-fixed (shared DPDK 26.03, mlx5 ConnectX-4 Lx).
+# Workload: 1 application thread (in-process iip-dpdk engine driven by
+# socket-mux); Masstree (256 connections, small requests) and SPDK (16
+# connections x 4 requests up to 128 KiB).
+# Each setting is tried alone from its current value, halved or doubled until
+# it no longer improves.
+
+[stack]
+name = "iip-fixed"
+driver = "dpdk (26.03, mlx5)"
+
+[settings.sync_rx_budget]
+name = "SYNC_RX_BUDGET"
+value = 300
+today_source = "frameworks/socket-mux/src/iip.c:100,549-552"
+authors_default = 32
+authors_default_source = "stacks/iip/main.c:68,486 (lcore_thread_fn calls iip_dpdk_poll once per loop, taking at most one ETH_RX_BATCH = 32 burst)"
+why_differs = "Our socket-mux adapter loops iip_dpdk_poll() up to SYNC_RX_BUDGET = 300 frames per mux_sync() (mirroring Linux's netdev_budget) so bursty RX backlogs move into TCP receive queues instead of overflowing the 1,024-descriptor NIC ring while the application runs."
+how_changed = "adapter constant (#define SYNC_RX_BUDGET in frameworks/socket-mux/src/iip.c:100); needs rebuild of socket-mux"
+needs_rebuild = true
+reason = "Caps how many received frames one mux_sync() drains from the NIC RX ring in ETH_RX_BATCH (32-packet) polls before returning control to the application."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "frameworks/socket-mux/src/iip.c:92-98"
+quote = "A backlog so moves into the connections' receive queues, which TCP's window bounds, instead of overflowing the ring while the caller runs or waits for TX capacity."
+neighbors = [150, 600]
+hard_limit = "values <= ETH_RX_BATCH (32, stacks/iip/main.c:68) stop after one poll; values > NUM_RX_DESC (1024, stacks/iip/main.c:49) exceed one full RX ring"
+readback = "not logged at runtime; verify compiled frameworks/socket-mux/src/iip.c:100"
+
+[settings.sync_gap_ns]
+name = "SYNC_GAP_NS"
+value = 200000
+today_source = "frameworks/socket-mux/src/iip.c:110,546,586-589,619,984,1034"
+authors_default = "none (socket-mux adapter behavior)"
+authors_default_source = "stacks/iip/main.c:484-486 (upstream iip-dpdk runs a callback loop rather than polling between POSIX recv/send calls)"
+why_differs = "Added in our socket-mux adapter so long bursts of mux_recv()/mux_send() calls still poll the NIC periodically instead of letting the 1,024-descriptor RX ring overflow."
+how_changed = "adapter constant (#define SYNC_GAP_NS in frameworks/socket-mux/src/iip.c:110, nanoseconds); needs rebuild of socket-mux"
+needs_rebuild = true
+reason = "Sets the minimum elapsed time (in nanoseconds via TSC) between mux_sync() calls before a mux_recv() or mux_send() triggers an intermediate NIC poll."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "frameworks/socket-mux/src/iip.c:101-109"
+quote = "A recv or send syncs first once this long passed since the last sync's start: a caller that runs long on what one sync handed out (mtd on many pipelined requests a segment, ~1 us each, one reply flushed per request) would otherwise leave the RX ring unpolled for milliseconds."
+neighbors = [100000, 400000]
+hard_limit = "must convert to >= 1 TSC cycle (assert(sync_gap) at frameworks/socket-mux/src/iip.c:619-620; >= 1 ns on a >= 1 GHz TSC)"
+readback = "not logged at runtime; verify compiled frameworks/socket-mux/src/iip.c:110"
+
+[settings.mlx5_txqs_min_inline]
+name = "txqs_min_inline (mlx5 devarg via EAL -a)"
+value = 8
+today_source = "launch/stacks/native.py:932 (-a <pci>, devargs omitted)"
+authors_default = 8
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:369-370)"
+how_changed = "command line (-a <pci>,txqs_min_inline=0 before --); no C rebuild, requires updating launch/parts.py:338-340 check_eal_devices guard"
+needs_rebuild = false
+reason = "Sets the minimum TX queue count before mlx5 copies small outgoing packets (up to txq_inline_max, default 290 B) directly into the TX WQE instead of DMA-reading them by pointer; with 1 core today full TX data inlining is off."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:377-379,444)"
+quote = "The copying data into WQE improves latency and can improve PPS performance when PCI back pressure is detected and may be useful for scenarios involving heavy traffic on many queues."
+neighbors = [0]
+hard_limit = "at 1 TX queue, txqs_min_inline=0 (or 1) enables inlining and >1 disables it; follow-up txq_inline_max defaults to 290 B with hard cap 930 B (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:446-447)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2 and /proc/<pid>/cmdline"
+
+[settings.mlx5_rxq_cqe_comp_en]
+name = "rxq_cqe_comp_en (mlx5 devarg via EAL -a)"
+value = 1
+today_source = "launch/stacks/native.py:932 (omitted, uses DPDK 26.03 default)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+how_changed = "command line (-a <pci>,rxq_cqe_comp_en=0 before --); no C rebuild, requires updating launch/parts.py:338-340 check_eal_devices guard"
+needs_rebuild = false
+reason = "Enables or disables hardware compression of consecutive RX completion queue entries on ConnectX-4 Lx, trading PCIe write bandwidth against software mini-CQE decompression work."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+quote = "A nonzero value enables the compression of CQE on RX side. This feature allows to save PCI bandwidth and improve performance. Enabled by default."
+neighbors = [0]
+hard_limit = "0 (off) or 1 (on) on ConnectX-4 Lx; lower 3 bits accept formats 2..4 when DevX is supported (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:219-226)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2 and /proc/<pid>/cmdline"
+
+[settings.mlx5_sq_db_nc]
+name = "sq_db_nc (mlx5 devarg via EAL -a, or MLX5_SHUT_UP_BF env)"
+value = 1
+today_source = "launch/stacks/native.py:932 (omitted, defaults to 1 on x86_64)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:704-706)"
+how_changed = "command line (-a <pci>,sq_db_nc=0|2 before --, requiring launch/parts.py:338-340 guard update) or env MLX5_SHUT_UP_BF=0 for mode 0; no rebuild"
+needs_rebuild = false
+reason = "Controls whether the ConnectX-4 Lx TX doorbell is mapped as write-combining cached memory with a write barrier (0), non-cached memory without a barrier (1), or a 64-packet burst barrier-skipping heuristic (2)."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:685-692)"
+quote = "If sq_db_nc is set to zero, the doorbell is forced to be mapped to regular memory (with write combining), the PMD will perform the extra write memory barrier after writing to doorbell, it might increase the needed CPU clocks per packet to send, but latency might be improved."
+neighbors = [0, 2]
+hard_limit = "integer enum {0, 1, 2} (https://doc.dpdk.org/guides-26.03/platform/mlx5.html, platform/mlx5.rst:685-702)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2, /proc/<pid>/cmdline, or /proc/<pid>/environ for MLX5_SHUT_UP_BF"
+
+[undecided.rx_hold_mbufs]
+name = "RX_HOLD_MBUFS (1024 today, frameworks/socket-mux/src/iip.c:42-43)"
+class_1_side = "It adds RX_HOLD_MBUFS mbufs directly to the DPDK packet mempool (IIP_DPDK_APP_MBUFS), changing memory allocation."
+class_3_side = "It is an adapter threshold controlling when unread RX segments stay zero-copy in DPDK mbufs versus being copied to the heap."
+
+[excluded]
+items = [
+  "-e <ms> (launch/stacks/native.py:933; stacks/iip/main.c:496,556): no-op in socket-mux because frameworks/socket-mux/src/iip.c drives iip_dpdk_poll() directly and never enters lcore_thread_fn().",
+  "ETH_RX_BATCH, ETH_TX_BATCH (32, stacks/iip/main.c:68,71), IIP_CONF_TCP_CONN_HT_SIZE (829, stacks/iip/iip/main.c:58), II_CONF_TCP_RING_SLOT_LEN (8, stacks/iip/iip/main.c:40): build options (compile-time macros; ring slot count is also TCP send-buffer capacity).",
+  "-l, --main-lcore, -m, IIP_SOCKET_BUFFERS, NUM_RX_DESC, NUM_TX_DESC (launch/stacks/native.py:932-938; stacks/iip/main.c:49-52): class 1 — CPUs, MTU, TCP buffer limits, NIC ring length 1,024.",
+  "II_CONF_TCP_OPT_SACK_OK, II_CONF_TCP_OPT_TS_OK (stacks/iip/iip/main.c:52,55): class 2 (and build options) — TCP features as the authors have them.",
+  "txq_mpw_en, txq_inline_mpw: unsupported on ConnectX-4 Lx; mprq_en: class 1 (multiplies effective RX ring packet capacity beyond 1,024).",
+]
+
+[no_source]
+items = [
+  "rx_vec_en (mlx5 devarg, default 1): already enabled by default in DPDK 26.03, and no DPDK doc claims disabling vectorized RX improves speed or latency.",
+]

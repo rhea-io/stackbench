@@ -1,0 +1,106 @@
+# Class 3 tuning list for gvisor-fixed (Go Netstack over AF_PACKET on kernel mlx5e).
+# Workload: 1 application thread (GOMAXPROCS=1); Masstree (256 connections,
+# small requests, mux_epoll_wait timeout 1 ms when idle else 0) and SPDK
+# (16 connections x 4 requests up to 128 KiB, mux_epoll_wait timeout 0).
+# Each setting is tried alone from its current value, halved or doubled until
+# it no longer improves.
+
+[stack]
+name = "gvisor-fixed"
+driver = "kernel (AF_PACKET on mlx5_core)"
+
+[settings.gvisor_yield_cadence]
+name = "polled() -> gvisor_yield() cadence on empty timeout=0 epoll_wait"
+value = 1
+today_source = "frameworks/socket-mux/src/gvisor.c:185-189 (yields on every 1 empty timeout=0 poll)"
+authors_default = "none (no C/socket-mux shim in stock runsc)"
+authors_default_source = "tests/provenance/spec/gvisor.json:640"
+why_differs = "Added in our socket-mux shim so a non-blocking zero-timeout poller (SPDK) hands Go's sole P (GOMAXPROCS=1) to Netstack goroutines instead of holding it until sysmon retakes it after 10+ ms."
+how_changed = "adapter code in frameworks/socket-mux/src/gvisor.c:185-189 (calling runtime.Gosched() at stacks/gvisor/bridge/abi.go:468); needs rebuild of socket-mux"
+needs_rebuild = true
+reason = "Controls how many empty zero-timeout mux_epoll_wait() calls run before yielding Go's processor slot via runtime.Gosched() so Netstack goroutines can execute."
+may_move = ["SPDK peak throughput", "Masstree peak throughput", "Masstree p50 at low load"]
+source = "frameworks/socket-mux/src/gvisor.c:178-184"
+quote = "An owner that polls with timeout 0 and never waits (SPDK's reactor, userspace_tcp.c utcp_poller_poll()) otherwise keeps Go's P, one per owner, between its calls until sysmon takes it, which is 10 ms or more: a 64-byte round trip took 50 ms (tests/gvisor_poll_veth.c), and takes 0.15 ms with the yield, which costs 5 us per empty poll."
+neighbors = ["yield every 2 empty polls (then 4, 8, ...)", "off (0; caveat: causes 10-50 ms SPDK stalls at GOMAXPROCS=1)"]
+hard_limit = "integer >= 1 empty polls per yield, or 0 to disable (adapter code)"
+readback = "not logged at runtime; verify compiled frameworks/socket-mux/src/gvisor.c:187"
+
+[settings.packet_dispatch_mode]
+name = "fdbased.Options.PacketDispatchMode"
+value = "RecvMMsg"
+today_source = "stacks/gvisor/bridge/lifecycle.go:258"
+authors_default = "RecvMMsg"
+authors_default_source = "tests/provenance/upstream/gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/network.go:7 (in stock runsc; zero-value of fdbased.Options is Readv at stacks/gvisor/upstream/pkg/tcpip/link/fdbased/endpoint.go:79-80)"
+how_changed = "bridge constant in stacks/gvisor/bridge/lifecycle.go:258; needs rebuild of stacks/gvisor (unless exposed via env var)"
+needs_rebuild = true
+reason = "Selects the AF_PACKET receive mechanism between batched recvmmsg() (RecvMMsg), mmap PACKET_RX_RING (PacketMMap), and single-packet readv() (Readv)."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "tests/provenance/upstream/gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/network.go:5-6; stacks/gvisor/upstream/pkg/tcpip/link/fdbased/endpoint.go:81-83"
+quote = "Testing has shown that RecvMMsg is the fastest. Attempts to use the PacketMMap dispatcher have failed to result in higher throughput."
+neighbors = ["PacketMMap", "Readv"]
+hard_limit = "enum of 3 modes: Readv, RecvMMsg, PacketMMap (stacks/gvisor/upstream/pkg/tcpip/link/fdbased/endpoint.go:80-93)"
+readback = "not logged at runtime; verify compiled stacks/gvisor/bridge/lifecycle.go:258 (PacketMMap also maps a PACKET_RX_RING region visible in /proc/<pid>/maps)"
+
+[settings.qdisc]
+name = "NIC egress QDisc (QDiscFIFO vs nil/QDiscNone; qdiscQueueLen)"
+value = "QDiscFIFO (queueLen = 1000)"
+today_source = "stacks/gvisor/bridge/lifecycle.go:47,52,85 (qdiscQueueLen = 1000)"
+authors_default = "QDiscFIFO (queueLen = 1000)"
+authors_default_source = "tests/provenance/upstream/gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/config/flags.go:11; runsc/boot/network.go:25-31"
+how_changed = "bridge code in stacks/gvisor/bridge/lifecycle.go:47,50-53,82-85 (pass nil qdisc for QDiscNone or change qdiscQueueLen); needs rebuild of stacks/gvisor (unless exposed via env var)"
+needs_rebuild = true
+reason = "Controls whether outbound frames queue through an async FIFO goroutine that batches up to 47 packets for sendmmsg() (QDiscFIFO) or write synchronously on the sending goroutine (nil / QDiscNone)."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
+source = "stacks/gvisor/upstream/pkg/tcpip/link/qdisc/fifo/fifo.go:54-56; stacks/gvisor/bridge/lifecycle.go:82-83"
+quote = "queueDispatcher is responsible for dispatching all outbound packets in its queue. It will also smartly batch packets when possible and write them through the lower LinkWriter."
+neighbors = ["nil (QDiscNone, synchronous write on sending goroutine)", "under QDiscFIFO: qdiscQueueLen 500 or 2000"]
+hard_limit = "QDiscFIFO or nil; under QDiscFIFO queueLen > 0 (stacks/gvisor/upstream/pkg/tcpip/link/qdisc/fifo/fifo.go:76)"
+readback = "not logged at startup; verify compiled stacks/gvisor/bridge/lifecycle.go:47,52 (at shutdown lifecycle.go:376 logs qdisc_full_dropped=<n>)"
+
+[settings.packet_buf_size]
+name = "packetBufSize (AF_PACKET SO_RCVBUFFORCE / SO_SNDBUFFORCE)"
+value = 4194304
+today_source = "stacks/gvisor/bridge/lifecycle.go:212"
+authors_default = 4194304
+authors_default_source = "tests/provenance/upstream/gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/sandbox/network.go:85"
+how_changed = "bridge constant packetBufSize in stacks/gvisor/bridge/lifecycle.go:212; needs rebuild of stacks/gvisor (unless exposed via env var)"
+needs_rebuild = true
+reason = "Sizes the internal kernel-to-Netstack AF_PACKET raw socket receive and send queues buffering frames between mlx5e and fdbased."
+may_move = ["SPDK peak throughput", "Masstree peak throughput"]
+source = "tests/provenance/upstream/gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/sandbox/network.go:82-85"
+quote = "wmem_max/rmem_max default to a unusually low value of 208KB. This is too low for gVisor to be able to receive packets at high throughputs without incurring packet drops."
+neighbors = [2097152, 8388608]
+hard_limit = "SO_RCVBUFFORCE/SO_SNDBUFFORCE require CAP_NET_ADMIN (otherwise falls back to SO_RCVBUF/SO_SNDBUF clamped by net.core.rmem_max/wmem_max at stacks/gvisor/bridge/lifecycle.go:224-229; kernel doubles and caps at INT_MAX)"
+readback = "startup stderr lines 'gvisor: packet socket SO_RCVBUF=<n>' and 'gvisor: packet socket SO_SNDBUF=<n>' (stacks/gvisor/bridge/lifecycle.go:236); teardown logs tp_drops=<n> (lifecycle.go:376)"
+
+[undecided.gomaxprocs]
+name = "GOMAXPROCS (today 1 at launch/stacks/native.py:1089)"
+class_1_side = "Launcher sets GOMAXPROCS equal to the owner thread count (1), corresponding to the single allocated CPU (stacks/gvisor/CHANGES.md:175)."
+class_3_side = "Because the process stays pinned to 1 CPU, raising GOMAXPROCS does not add CPUs and instead adds Go scheduler P slots so a goroutine blocked in ppoll does not stall other Netstack goroutines."
+
+[undecided.gogc]
+name = "GOGC (Go runtime env var, default 100)"
+class_1_side = "Raising GOGC trades higher heap memory usage for fewer garbage-collection cycles."
+class_3_side = "It tunes the internal Go runtime GC scheduling cadence without changing TCP buffers or protocol behavior."
+
+[undecided.tcp_delayed_ack]
+name = "TCPDelayedACKEnabled (default false, stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go)"
+class_2_side = "Delayed ACK is a TCP protocol feature kept at gVisor's default (tests/provenance/spec/gvisor.json:222-234)."
+class_3_side = "It controls whether Netstack waits before transmitting pure ACKs."
+
+[excluded]
+items = [
+  "Host NIC ethtool -C (adaptive-rx) (stacks/gvisor/CHANGES.md:179): owner decision — gVisor keeps the NIC's default adaptive RX interrupt moderation.",
+  "Host NIC ethtool -G (rx/tx 1024), LRO off (launch/stacks/platform.py:24,209), MTU 1500, GVISOR_SEND_BUFFER/GVISOR_RECEIVE_BUFFER (launch/stacks/native.py:1091-1097), TCP_NODELAY, CPU pinning: class 1 — resources, buffers, ring length, LRO.",
+  "GSO (host/software), fdbased.Options.GRO, RXChecksumOffload, TXChecksumOffload, TCP SACK, congestion control, RACK/recovery, moderateReceiveBuffer (tests/provenance/spec/gvisor.json): class 2 — TCP and NIC offload features as the authors have them.",
+  "rawfile.BlockingPollUntilStopped -> BlockingPoll (stacks/gvisor/upstream/pkg/rawfile/rawfile_unsafe.go:219; stacks/gvisor/CHANGES.md:173): upstream source patch / build change, not a runtime setting or adapter constant (measured +7.9%/+8.1% Masstree throughput on 1 core in CHANGES.md:173).",
+  "MaxMsgsPerRecv (8, fdbased/endpoint.go), fifo.BatchSize (47, qdisc/fifo/fifo.go:35), fdbased.BatchSize (47, fdbased/endpoint.go:74), tpFrameNR (32, fdbased/mmap.go): build options (upstream Go compile-time constants).",
+  "mux_epoll_timeout clamp 10 ms (frameworks/socket-mux/src/gvisor.c:159): non-binding under our workloads (Masstree passes timeout <= 1 ms, SPDK passes 0).",
+  "ProcessorsPerChannel (default 0 -> GOMAXPROCS/channels = 1) and FDs count (1) (tests/provenance/spec/gvisor.json:552-555): inert at GOMAXPROCS=1 and 1 NIC queue.",
+]
+
+[no_source]
+items = [
+  "PACKET_IGNORE_OUTGOING on AF_PACKET socket (tests/provenance/spec/gvisor.json:606-615): neither stock runsc nor our bridge sets it, and no gVisor doc states it improves throughput or latency.",
+]

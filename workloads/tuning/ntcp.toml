@@ -1,0 +1,178 @@
+# Class 3 tuning list for ntcp (ntcp rev 66fed010, static DPDK 26.03, mlx5 ConnectX-4 Lx).
+# Workload: 1 application thread; Masstree (256 connections, small requests)
+# and SPDK (16 connections x 4 requests up to 128 KiB).
+# Each setting is tried alone from its current value, halved or doubled until
+# it no longer improves.
+
+[stack]
+name = "ntcp"
+driver = "dpdk (26.03, mlx5)"
+
+[settings.service_receive_budget]
+name = "SERVICE_RECEIVE_BUDGET"
+value = 300
+today_source = "stacks/ntcp/src/owner.rs:163"
+authors_default = 64
+authors_default_source = "upstream ntcp 66fed010 crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs:53 (single 64-frame drive per loop, no multi-drive service loop)"
+why_differs = "Our shim loops 64-frame drives up to >= 300 frames (five drives, 320 frames), matching Linux's netdev_budget, to drain RX backlogs out of the 1,024-descriptor NIC ring into TCP receive queues while the application runs."
+how_changed = "adapter constant in stacks/ntcp/src/owner.rs:163; needs rebuild of stacks/ntcp (unless exposed in ntcp.json)"
+needs_rebuild = true
+reason = "Caps how many received frames one Owner::serve() call drains across consecutive 64-frame Network::drive() calls before returning events to the application."
+may_move = ["Masstree peak throughput", "SPDK peak throughput"]
+source = "stacks/ntcp/src/owner.rs:154-161"
+quote = "The frames one service (`Owner::service`) receives before it hands the events to the caller, as Linux's net_rx_action polls NAPI until netdev_budget (300) is spent: drives of WORK_BUDGET.receive frames, again while the last received its whole budget (ntcp then reports more work), so the last may pass it (five drives, 320 frames). A backlog so moves from the NIC's RX ring into the connections' receive queues, which TCP's window bounds, instead of overflowing the ring while the caller runs."
+neighbors = [150, 600]
+hard_limit = "usize; loop runs at least one WORK_BUDGET.receive (64) drive and checks received >= SERVICE_RECEIVE_BUDGET after each drive (stacks/ntcp/src/owner.rs:1812-1826), so effective floor is 64 and effective cap rounds up to a multiple of 64"
+readback = "not recorded in ntcp-status.json; verify compiled stacks/ntcp/src/owner.rs:163 (realized counts appear in ntcp-status.json members[].shim.drives_service and received_per_drive)"
+
+[settings.call_receive_gap_ns]
+name = "CALL_RECEIVE_GAP_NS"
+value = 200000
+today_source = "stacks/ntcp/src/owner.rs:176"
+authors_default = "none (upstream dpdk_echo.rs drives once per loop iteration)"
+authors_default_source = "upstream ntcp 66fed010 crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs:52-55"
+why_differs = "Shim-only safeguard on busy-polled DPDK ports so long application processing of a received batch does not leave the 1,024-descriptor NIC RX ring unpolled for milliseconds."
+how_changed = "adapter constant in stacks/ntcp/src/owner.rs:176; needs rebuild of stacks/ntcp (unless exposed in ntcp.json)"
+needs_rebuild = true
+reason = "Sets the elapsed nanoseconds since the last service start after which a socket read or write triggers an inline RX service poll."
+may_move = ["Masstree peak throughput", "SPDK peak throughput"]
+source = "stacks/ntcp/src/owner.rs:165-173"
+quote = "The time since the last service's start from which a read or write call on a socket of a busy-polled backend (DPDK's) serves first, with a whole service's drives (`Owner::serve_between`): a caller that runs long on what one service handed out (mtd on ~45 pipelined requests a frame, ~1 µs each) would otherwise leave the NIC's RX ring unpolled for milliseconds, and a 1024-descriptor ring fills in ~2.3 ms at the rate that overflowed it. 200 µs is under a tenth of that."
+neighbors = [100000, 400000]
+hard_limit = "u64 nanoseconds converted to TSC cycles via cycles_of(CALL_RECEIVE_GAP_NS, hz) at stacks/ntcp/src/owner.rs:1437 (0 polls every read/write; u64::MAX disables mid-call polling)"
+readback = "not recorded in ntcp-status.json; verify compiled stacks/ntcp/src/owner.rs:176 (realized inter-service gaps appear in ntcp-status.json members[].poll_gap)"
+
+[settings.work_budget]
+name = "WORK_BUDGET"
+value = "WorkBudget::new(64, 64, 64, 64)"
+today_source = "stacks/ntcp/src/owner.rs:152"
+authors_default = "WorkBudget::new(64, 64, 64, 64)"
+authors_default_source = "upstream ntcp 66fed010 crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs:53"
+how_changed = "adapter constant in stacks/ntcp/src/owner.rs:152 (also update the compile-time assert at owner.rs:670 if receive != 64); needs rebuild of stacks/ntcp"
+needs_rebuild = true
+reason = "Caps packets received, frames transmitted (a TSO aggregate counts as one), timers serviced, and buffers reclaimed in a single Network::drive() call (and FLUSH_BUDGET.transmit at owner.rs:180)."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "upstream ntcp 66fed010 crates/io/ntcp-io-dpdk/src/native.rs:34-35; stacks/ntcp/src/owner.rs:151-152"
+quote = "A direct fast-path burst polls whole groups of 8 descriptors, as vector RX takes them; a smaller one is served from the RX_BURST_LEN prefetch."
+neighbors = ["receive: 32 (16, 8); transmit/timers/reclaim: 32 or 128"]
+hard_limit = "receive hard ceiling is upstream RX_BURST_MAX = 64 (upstream ntcp 66fed010 crates/io/ntcp-io/src/lib.rs:340) and direct_burst_len() rounds >= 8 down to multiples of 8 (crates/io/ntcp-io-dpdk/src/native.rs:37); raising receive > 64 stops Owner::serve() after 1 drive (owner.rs:1822) and trips assert!(WORK_BUDGET.receive == 64) at owner.rs:670"
+readback = "not recorded in ntcp-status.json; verify compiled stacks/ntcp/src/owner.rs:152 (realized per-drive distributions appear in ntcp-status.json members[].shim.received_per_drive, transmitted_per_service_drive, transmitted_per_flush_drive)"
+
+[settings.tx_flush_threshold]
+name = "tx_flush_threshold (FAST_PATH_TX_AUTO_FLUSH_THRESHOLD)"
+value = 8
+today_source = "stacks/ntcp/src/lib.rs (never calls Network::set_fast_path_tx_flush_threshold; inherits upstream default)"
+authors_default = 8
+authors_default_source = "upstream ntcp 66fed010 crates/adapters/ntcp-native/src/fast_path.rs:57"
+how_changed = "upstream runtime setter Network::set_fast_path_tx_flush_threshold() (crates/adapters/ntcp-native/src/fast_path.rs:2725), not yet wired in stacks/ntcp/src/config.rs; needs rebuild of stacks/ntcp to expose"
+needs_rebuild = true
+reason = "Sets how many staged fast-path TX reply frames trigger an automatic NIC TX doorbell while other connections from the current RX burst still remain unread or unreplied."
+may_move = ["Masstree peak throughput", "Masstree p50 at low load"]
+source = "upstream ntcp 66fed010 crates/adapters/ntcp-native/src/fast_path.rs:7852-7859"
+quote = "Unrelated sends with `active_fast_rx_live == 0` flush immediately, as does the last replied connection in the burst (`B = 1` adds zero latency), every `tx_flush_threshold` frames, or the next `drive`."
+neighbors = [4, 16]
+hard_limit = "clamped to 1..=RX_BURST_MAX (1..=64) at crates/adapters/ntcp-native/src/fast_path.rs:2727; effective ceiling is NTCP_TX_STAGE = 32 (crates/io/ntcp-io-dpdk/src/shim.h:16), where the DPDK TX stage auto-flushes"
+readback = "not recorded in ntcp-status.json today; realized TX burst sizes appear in ntcp-status.json members[].shim.tx.accepted_per_burst and bursts"
+
+[settings.flush_bytes]
+name = "FLUSH_BYTES"
+value = 262144
+today_source = "benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1260"
+authors_default = "none (SPDK posix sock has no byte cap, only IOV_BATCH_SIZE = 32 iovecs)"
+authors_default_source = "benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1256-1260"
+why_differs = "Added in our SPDK userspace_tcp adapter for USE_NTCP and USE_CALADAN so one mux_sendmsg() flush does not keep the thread away from polling the 1,024-frame RX ring for more than 0.5 ms."
+how_changed = "adapter constant (#define FLUSH_BYTES) in benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1260; needs rebuild of benchmarks/spdk"
+needs_rebuild = true
+reason = "Caps how many bytes SPDK's _sock_flush() passes to a single mux_sendmsg() call before returning to the reactor loop to poll RX."
+may_move = ["SPDK peak throughput"]
+source = "benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1257-1259"
+quote = "These adapters copy and send all that one call offers and receive only between calls: 32 answers of 128 KiB (IOV_BATCH_SIZE) take longer than a receive ring of 1,024 frames lasts at 25 Gb/s (0.5 ms)."
+neighbors = [131072, 524288]
+hard_limit = "none in code (practical range: 1 PDU up to IOV_BATCH_SIZE * max_io = 4 MiB)"
+readback = "not logged at runtime; verify compiled benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1260"
+
+[settings.mlx5_txqs_min_inline]
+name = "txqs_min_inline (mlx5 devarg, gating txq_inline_max)"
+value = 8
+today_source = "stacks/ntcp/src/config.rs:458; launch/stacks/native.py:1084 (devargs='dv_flow_en=1', txqs_min_inline omitted)"
+authors_default = 8
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:369-370)"
+how_changed = "config file (ntcp.json devargs='dv_flow_en=1,txqs_min_inline=0'); no C/Rust rebuild, requires updating launch/stack_ntcp.py:84 check_eal_devices guard"
+needs_rebuild = false
+reason = "Sets the minimum TX queue count before mlx5 copies small outgoing packets (up to txq_inline_max, default 290 B) directly into the TX WQE instead of DMA-reading them by pointer; with 1 queue today full TX data inlining is off."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:377-379,444)"
+quote = "The copying data into WQE improves latency and can improve PPS performance when PCI back pressure is detected and may be useful for scenarios involving heavy traffic on many queues."
+neighbors = [0]
+hard_limit = "at 1 TX queue, txqs_min_inline=0 (or 1) enables inlining and >1 disables it; follow-up txq_inline_max defaults to 290 B with hard cap 930 B (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:446-447)"
+readback = "ntcp-status.json field 'eal_args' (stacks/ntcp/src/status.rs:488); with eal_args '--log-level=pmd.net.mlx5:debug', mlx5 logs exact txqs_min_inline and txq_inline_max"
+
+[settings.mlx5_rxq_cqe_comp_en]
+name = "rxq_cqe_comp_en (mlx5 devarg)"
+value = 1
+today_source = "stacks/ntcp/src/config.rs:458; launch/stacks/native.py:1084 (omitted, uses DPDK 26.03 default)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+how_changed = "config file (ntcp.json devargs='dv_flow_en=1,rxq_cqe_comp_en=0'); no C/Rust rebuild, requires updating launch/stack_ntcp.py:84 check_eal_devices guard"
+needs_rebuild = false
+reason = "Enables or disables hardware compression of consecutive RX completion queue entries on ConnectX-4 Lx, trading PCIe write bandwidth against software mini-CQE decompression work."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+quote = "A nonzero value enables the compression of CQE on RX side. This feature allows to save PCI bandwidth and improve performance. Enabled by default."
+neighbors = [0]
+hard_limit = "0 (off) or 1 (on) on ConnectX-4 Lx; lower 3 bits accept formats 2..4 when DevX is supported (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:219-226)"
+readback = "ntcp-status.json field 'eal_args' (stacks/ntcp/src/status.rs:488); '--log-level=pmd.net.mlx5:debug' prints active rxq_cqe_comp_en"
+
+[settings.mlx5_sq_db_nc]
+name = "sq_db_nc (mlx5 devarg / MLX5_SHUT_UP_BF env)"
+value = 1
+today_source = "stacks/ntcp/src/config.rs:458; launch/stacks/native.py:1084 (omitted, defaults to 1 on x86_64)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:704-706)"
+how_changed = "config file (ntcp.json devargs='dv_flow_en=1,sq_db_nc=0|2', requiring launch/stack_ntcp.py:84 guard update) or env MLX5_SHUT_UP_BF=0 for mode 0; no rebuild"
+needs_rebuild = false
+reason = "Controls whether the ConnectX-4 Lx TX doorbell is mapped as write-combining cached memory with a write barrier (0), non-cached memory without a barrier (1), or a 64-packet burst barrier-skipping heuristic (2)."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:685-692)"
+quote = "If sq_db_nc is set to zero, the doorbell is forced to be mapped to regular memory (with write combining), the PMD will perform the extra write memory barrier after writing to doorbell, it might increase the needed CPU clocks per packet to send, but latency might be improved."
+neighbors = [0, 2]
+hard_limit = "integer enum {0, 1, 2} (https://doc.dpdk.org/guides-26.03/platform/mlx5.html, platform/mlx5.rst:685-702)"
+readback = "ntcp-status.json field 'eal_args' (stacks/ntcp/src/status.rs:488) or /proc/<pid>/environ for MLX5_SHUT_UP_BF; '--log-level=common.mlx5:debug' prints the active value"
+
+[undecided.autocorking]
+name = "autocorking (ntcp.json)"
+class_2_side = "It mirrors Linux's net.ipv4.tcp_autocorking TCP segmentation/coalescing feature (stacks/ntcp/src/config.rs:62-66; launch/stacks/__init__.py:89-92)."
+class_3_side = "It controls whether a write call holds a small segment to batch while an earlier frame of the flow is still in the DPDK device."
+
+[undecided.mbufs_per_queue]
+name = "mbufs_per_queue (ntcp.json, default 16383)"
+class_1_side = "It directly sizes DPDK hugepage packet-buffer memory allocation per queue (stacks/ntcp/src/config.rs:57-61)."
+class_3_side = "It sets the internal rx_frame_budget threshold (3/4 of pool) above which ntcp copies received frames instead of holding mbufs zero-copy."
+
+[undecided.delayed_ack_us]
+name = "delayed_ack_us (200000) and adaptive_ack (true)"
+class_2_side = "Delayed and adaptive ACK are TCP protocol features kept at the authors' defaults (upstream ntcp 66fed010 crates/adapters/ntcp-native/src/config.rs:265-266)."
+class_3_side = "delayed_ack_us is an internal timer controlling how long the stack waits before sending an ACK."
+
+[undecided.fast_free_tx]
+name = "PortConfig::fast_free_tx (default false)"
+class_3_side = "It enables DPDK RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE for faster TX completion freeing (upstream ntcp 66fed010 crates/io/ntcp-io-dpdk/src/host.rs:273,285)."
+class_2_side = "Upstream shim.c:1791 requires !config->tcp_segmentation && !large, which would force disabling TSO (a class 2 TCP feature)."
+
+[excluded]
+items = [
+  "rx_desc (1024), tx_desc (1024) (upstream ntcp 66fed010 crates/io/ntcp-io-dpdk/src/host.rs:280): class 1 — NIC ring length fixed at 1,024.",
+  "mtu (1500), send_capacity, receive_capacity, rmem_max, wmem_max, cpus, owners, TCP_NODELAY, tcp_lro=false (launch/stacks/native.py:1074-1085; stacks/ntcp/src/dpdk.rs): class 1 — resources, buffers, MTU, LRO.",
+  "tcp_segmentation (TSO, stacks/ntcp/src/dpdk.rs:311), checksum_offload, congestion_algorithm (Cubic), sack, rack, tlp, prr, timestamps, ecn, pacing, rto_min_us (upstream ntcp 66fed010 crates/adapters/ntcp-native/src/config.rs): class 2 — TCP features as the authors have them.",
+  "rx_timestamps=false (stacks/ntcp/CHANGES.md:35-37): diagnostic — enabling disables mlx5 CQE compression and fast-path bursts.",
+  "lcores (main vs owners), housekeeping_cpus (launch/stacks/native.py:88,1073-1076): harness/workload topology (SPDK requires owners on EAL lcores).",
+  "Cargo features residence, poll-record, rx-poll-window (stacks/ntcp/Cargo.toml:26-30): build options / diagnostics.",
+  "txq_mpw_en, txq_inline_mpw: unsupported on ConnectX-4 Lx; mprq_en: class 1 (multiplies effective RX ring packet capacity beyond 1,024).",
+]
+
+[no_source]
+items = [
+  "tx_copybreak (DEFAULT_TX_COPYBREAK = 512 B, upstream ntcp 66fed010 crates/io/ntcp-io-dpdk/src/native.rs:25): internal zero-copy vs copy TX threshold, but no upstream doc or comment claims tuning 512 matters for speed or latency.",
+  "RX_BURST_LEN (32), TX_STAGE_LEN (32), TX_ALLOC_CACHE_LEN (32) (upstream ntcp 66fed010 crates/io/ntcp-io-dpdk/src/native.rs:27-30, shim.h:16-17): upstream build-time constants with no doc saying changing 32 improves speed or latency.",
+  "EVENT_BATCH (64, stacks/ntcp/src/owner.rs:182), PUSH_FRAMES (64, types.rs:304), MAX_DUE_DELACKS_PER_DRIVE (32, fast_path.rs:63), MAX_TIMEOUT_PROMOTIONS_PER_BURST (32, fast_path.rs:60): internal batch caps with no speed/latency source.",
+]

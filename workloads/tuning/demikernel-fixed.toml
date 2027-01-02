@@ -1,0 +1,124 @@
+# Class 3 tuning list for demikernel-fixed (Catnip on shared DPDK 26.03, mlx5
+# ConnectX-4 Lx).
+# Workload: 1 application thread (in-process Catnip LibOS driven by
+# socket-mux); Masstree (256 connections, small requests) and SPDK (16
+# connections x 4 requests up to 128 KiB).
+# Each setting is tried alone from its current value, halved or doubled until
+# it no longer improves.
+
+[stack]
+name = "demikernel-fixed"
+driver = "dpdk (26.03, mlx5)"
+
+[settings.batch]
+name = "BATCH"
+value = 256
+today_source = "frameworks/socket-mux/src/demikernel.c:30,561-563"
+authors_default = "caller-chosen (qr_out_size argument to demi_wait_next_n)"
+authors_default_source = "stacks/demikernel/src/demikernel/bindings.rs:613"
+why_differs = "demi_wait_next_n() takes a caller-supplied qr_out_size; our socket-mux adapter picks 256 to match Masstree's 256 connections."
+how_changed = "adapter constant (#define BATCH in frameworks/socket-mux/src/demikernel.c:30); needs rebuild of socket-mux"
+needs_rebuild = true
+reason = "Sets the maximum number of completed queue-token results drained by one demi_wait_next_n() call inside mux_sync()."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "frameworks/socket-mux/src/demikernel.c:29"
+quote = "Most results one poll takes; the rest wait natively for the next one."
+neighbors = [128, 512]
+hard_limit = "integer > 0 (qr_out_size <= 0 returns EINVAL at stacks/demikernel/src/demikernel/bindings.rs:613-615)"
+readback = "not logged at runtime; verify compiled frameworks/socket-mux/src/demikernel.c:30"
+
+[settings.tx_extra_limit]
+name = "TX_EXTRA_LIMIT"
+value = 704
+today_source = "frameworks/socket-mux/src/demikernel.c:34 (TX_LIMIT - 256 = 704)"
+authors_default = "none (socket-mux adapter TX pacing cap)"
+authors_default_source = "stacks/demikernel/CHANGES.md:189"
+why_differs = "Our socket-mux adapter reserves 1 push per connection for up to 256 connections and shares TX_EXTRA_LIMIT = 704 extra pushes across connections; on SPDK (16 connections), raising it toward TX_LIMIT lifts the in-flight segment cap from 720 to 960."
+how_changed = "adapter constant (#define TX_EXTRA_LIMIT in frameworks/socket-mux/src/demikernel.c:34); needs rebuild of socket-mux"
+needs_rebuild = true
+reason = "Caps how many additional in-flight TX pushes beyond one per connection all sockets may share concurrently before send returns EAGAIN."
+may_move = ["SPDK peak throughput", "Masstree peak throughput"]
+source = "stacks/demikernel/CHANGES.md:189"
+quote = "They allow one push per socket for up to 256 active benchmark connections, plus 704 shared extra pushes, for at most 960 outstanding across sockets. A completion that frees a shared slot can make other sockets writable."
+neighbors = [352, 944]
+hard_limit = "0..=TX_LIMIT (0..=960); doubling 704 to 1408 exceeds TX_LIMIT (960), while 944 (TX_LIMIT - 16) is the maximum usable headroom for SPDK's 16 connections"
+readback = "not logged at runtime; verify compiled frameworks/socket-mux/src/demikernel.c:34"
+
+[settings.tx_limit]
+name = "TX_LIMIT"
+value = 960
+today_source = "frameworks/socket-mux/src/demikernel.c:33 (1024 - 64 = 960)"
+authors_default = "unbounded (Demikernel ignores short TX returns and leaks mbufs when the 1,024-descriptor TX ring fills)"
+authors_default_source = "stacks/demikernel/CHANGES.md:298"
+why_differs = "Our socket-mux adapter caps total outstanding pushes at 960 (leaving 64 of the 1,024 TX ring descriptors for ACKs), mirrored by CATNIP_PUSHES = 960 in launch/stacks/native.py:312 for mbuf pool sizing."
+how_changed = "adapter constant (#define TX_LIMIT in frameworks/socket-mux/src/demikernel.c:33); needs rebuild of socket-mux"
+needs_rebuild = true
+reason = "Caps total concurrent in-flight TX pushes across all sockets to leave TX ring headroom for ACKs and avoid silent frame drops on a full 1,024-descriptor ring."
+may_move = ["SPDK peak throughput", "Masstree peak throughput"]
+source = "frameworks/socket-mux/src/demikernel.c:31-32"
+quote = "Leave 64 of the 1024 TX descriptors for ACKs. Reserve a first push for each of the workloads' 256 connections before sharing the rest."
+neighbors = [480]
+hard_limit = "must stay strictly below the 1,024 TX ring descriptors (approaching 1,024 drops/leaks frames per stacks/demikernel/CHANGES.md:298) and <= CATNIP_PUSHES (960, launch/stacks/native.py:312) unless mbuf pool sizing changes; lowering below 256 requires decoupling TX_EXTRA_LIMIT = TX_LIMIT - 256"
+readback = "not logged at runtime; verify compiled frameworks/socket-mux/src/demikernel.c:33"
+
+[settings.mlx5_txqs_min_inline]
+name = "txqs_min_inline (mlx5 devarg via catnip.yaml dpdk.eal_init)"
+value = 8
+today_source = "launch/stacks/native.py:1061 (\"-a\", \"<pci>\", devargs omitted)"
+authors_default = 8
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:369-370)"
+how_changed = "config file (catnip.yaml dpdk.eal_init \"-a\", \"<pci>,txqs_min_inline=0\"); no Rust/C rebuild, requires updating launch/parts.py:338-340 check_eal_devices guard"
+needs_rebuild = false
+reason = "Sets the minimum TX queue count before mlx5 copies small outgoing packets (up to txq_inline_max, default 290 B) directly into the TX WQE instead of DMA-reading them by pointer; with 1 core today full TX data inlining is off."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:377-379,444)"
+quote = "The copying data into WQE improves latency and can improve PPS performance when PCI back pressure is detected and may be useful for scenarios involving heavy traffic on many queues."
+neighbors = [0]
+hard_limit = "at 1 TX queue, txqs_min_inline=0 (or 1) enables inlining and >1 disables it; follow-up txq_inline_max defaults to 290 B with hard cap 930 B (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:446-447)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/<dir.name>/dpdk_telemetry.v2 (file-prefix at launch/stack_demikernel.py:26-27) and catnip.yaml"
+
+[settings.mlx5_rxq_cqe_comp_en]
+name = "rxq_cqe_comp_en (mlx5 devarg via catnip.yaml dpdk.eal_init)"
+value = 1
+today_source = "launch/stacks/native.py:1061 (omitted, uses DPDK 26.03 default)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+how_changed = "config file (catnip.yaml dpdk.eal_init \"-a\", \"<pci>,rxq_cqe_comp_en=0\"); no Rust/C rebuild, requires updating launch/parts.py:338-340 check_eal_devices guard"
+needs_rebuild = false
+reason = "Enables or disables hardware compression of consecutive RX completion queue entries on ConnectX-4 Lx, trading PCIe write bandwidth against software mini-CQE decompression work."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+quote = "A nonzero value enables the compression of CQE on RX side. This feature allows to save PCI bandwidth and improve performance. Enabled by default."
+neighbors = [0]
+hard_limit = "0 (off) or 1 (on) on ConnectX-4 Lx; lower 3 bits accept formats 2..4 when DevX is supported (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:219-226)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/<dir.name>/dpdk_telemetry.v2 and catnip.yaml"
+
+[settings.mlx5_sq_db_nc]
+name = "sq_db_nc (mlx5 devarg via catnip.yaml dpdk.eal_init)"
+value = 1
+today_source = "launch/stacks/native.py:1061 (omitted; stacks/demikernel/src/catnip/runtime/mod.rs:104 also hardcodes MLX5_SHUT_UP_BF=1 before rte_eal_init)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:704-706); stacks/demikernel/src/catnip/runtime/mod.rs:104"
+how_changed = "config file (catnip.yaml dpdk.eal_init \"-a\", \"<pci>,sq_db_nc=0|2\" overrides MLX5_SHUT_UP_BF=1 set by mod.rs:104; env MLX5_SHUT_UP_BF alone is overwritten at startup); no Rust/C rebuild, requires updating launch/parts.py:338-340 check_eal_devices guard"
+needs_rebuild = false
+reason = "Controls whether the ConnectX-4 Lx TX doorbell is mapped as write-combining cached memory with a write barrier (0), non-cached memory without a barrier (1), or a 64-packet burst barrier-skipping heuristic (2)."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:685-692)"
+quote = "If sq_db_nc is set to zero, the doorbell is forced to be mapped to regular memory (with write combining), the PMD will perform the extra write memory barrier after writing to doorbell, it might increase the needed CPU clocks per packet to send, but latency might be improved."
+neighbors = [0, 2]
+hard_limit = "integer enum {0, 1, 2} (https://doc.dpdk.org/guides-26.03/platform/mlx5.html, platform/mlx5.rst:685-702)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/<dir.name>/dpdk_telemetry.v2 and catnip.yaml"
+
+[excluded]
+items = [
+  "tcp_checksum_offload, udp_checksum_offload (launch/stacks/native.py:1056): class 2 — and disabled because hardware checksum offload is broken/unverified in Catnip.",
+  "MAX_BATCH_SIZE_NUM_PACKETS (20, stacks/demikernel/src/inetstack/consts.rs:42), MAX_RECV_ITERS (2, consts.rs:53), TCP_ACK_DELAY_TIMEOUT (500 ms, consts.rs:30), TIMER_RESOLUTION (64, stacks/demikernel/src/runtime/mod.rs:66): build options (Rust compile-time constants).",
+  "mtu, enable_jumbo_frames, receive_window_size, send_buffer_size, body_pool_size, rx_ring_size, tx_ring_size, QLIMIT, EP_COUNT (launch/stacks/native.py:1055-1063; frameworks/socket-mux/src/demikernel.c:27-28): class 1 — MTU, TCP buffers, mempool memory, NIC ring length 1,024, descriptor table limits.",
+  "arp_request_retries, arp_request_timeout, arp_cache_ttl (launch/stacks/native.py:1057): cold-path ARP resolution timers, not steady-state data path.",
+  "txq_mpw_en, txq_inline_mpw: unsupported on ConnectX-4 Lx; mprq_en: class 1 (multiplies effective RX ring packet capacity beyond 1,024).",
+]
+
+[no_source]
+items = [
+  "rx_vec_en (mlx5 devarg, default 1): already enabled by default in DPDK 26.03, and no DPDK doc claims disabling vectorized RX improves speed or latency.",
+]

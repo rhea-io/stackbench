@@ -1,0 +1,77 @@
+# Class 3 tuning list for tas-fixed (shared DPDK 26.03, mlx5 ConnectX-4 Lx).
+# Workload: 1 application thread (+ 1 tas-dp slow-path core + 1 tas-dp fast-path
+# core); Masstree (256 connections, small requests) and SPDK (16 connections x 4
+# requests up to 128 KiB).
+# Each setting is tried alone from its current value, halved or doubled until
+# it no longer improves.
+# Adapter note: frameworks/socket-mux/src/tas.c has no numeric waiting or
+# batching constants.
+
+[stack]
+name = "tas-fixed"
+driver = "dpdk (26.03, mlx5)"
+
+[settings.mlx5_txqs_min_inline]
+name = "txqs_min_inline (mlx5 devarg via tas-dp --dpdk-extra)"
+value = 8
+today_source = "launch/stacks/native.py:1105 (--dpdk-extra=-a --dpdk-extra=<pci>, devargs omitted)"
+authors_default = 8
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:369-370)"
+how_changed = "command line on tas-dp (replace --dpdk-extra=<pci> with --dpdk-extra=<pci>,txqs_min_inline=0 at launch/stacks/native.py:1105); no rebuild"
+needs_rebuild = false
+reason = "Sets the minimum TX queue count before mlx5 copies small outgoing packets (up to txq_inline_max, default 290 B) directly into the TX WQE instead of DMA-reading them by pointer; with 1 fast-path core today full TX data inlining is off."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:377-379,444)"
+quote = "The copying data into WQE improves latency and can improve PPS performance when PCI back pressure is detected and may be useful for scenarios involving heavy traffic on many queues."
+neighbors = [0]
+hard_limit = "at 1 TX queue, txqs_min_inline=0 (or 1) enables inlining and >1 disables it; follow-up txq_inline_max defaults to 290 B with hard cap 930 B (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:446-447)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2 and /proc/<tas-dp-pid>/cmdline"
+
+[settings.mlx5_rxq_cqe_comp_en]
+name = "rxq_cqe_comp_en (mlx5 devarg via tas-dp --dpdk-extra)"
+value = 1
+today_source = "launch/stacks/native.py:1105 (omitted, uses DPDK 26.03 default)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+how_changed = "command line on tas-dp (replace --dpdk-extra=<pci> with --dpdk-extra=<pci>,rxq_cqe_comp_en=0 at launch/stacks/native.py:1105); no rebuild"
+needs_rebuild = false
+reason = "Enables or disables hardware compression of consecutive RX completion queue entries on ConnectX-4 Lx, trading PCIe write bandwidth against software mini-CQE decompression work."
+may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
+quote = "A nonzero value enables the compression of CQE on RX side. This feature allows to save PCI bandwidth and improve performance. Enabled by default."
+neighbors = [0]
+hard_limit = "0 (off) or 1 (on) on ConnectX-4 Lx; lower 3 bits accept formats 2..4 when DevX is supported (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:219-226)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2 and /proc/<tas-dp-pid>/cmdline"
+
+[settings.mlx5_sq_db_nc]
+name = "sq_db_nc (mlx5 devarg via tas-dp --dpdk-extra, or MLX5_SHUT_UP_BF env)"
+value = 1
+today_source = "launch/stacks/native.py:1105 (omitted, defaults to 1 on x86_64)"
+authors_default = 1
+authors_default_source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:704-706)"
+how_changed = "command line on tas-dp (--dpdk-extra=<pci>,sq_db_nc=0|2) or env MLX5_SHUT_UP_BF=0 on tas-dp for mode 0; no rebuild"
+needs_rebuild = false
+reason = "Controls whether the ConnectX-4 Lx TX doorbell is mapped as write-combining cached memory with a write barrier (0), non-cached memory without a barrier (1), or a 64-packet burst barrier-skipping heuristic (2)."
+may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
+source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:685-692)"
+quote = "If sq_db_nc is set to zero, the doorbell is forced to be mapped to regular memory (with write combining), the PMD will perform the extra write memory barrier after writing to doorbell, it might increase the needed CPU clocks per packet to send, but latency might be improved."
+neighbors = [0, 2]
+hard_limit = "integer enum {0, 1, 2} (https://doc.dpdk.org/guides-26.03/platform/mlx5.html, platform/mlx5.rst:685-702)"
+readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2, /proc/<tas-dp-pid>/cmdline, or /proc/<tas-dp-pid>/environ for MLX5_SHUT_UP_BF"
+
+[excluded]
+items = [
+  "--fp-no-autoscale (stacks/tas/tas/config.c:501-503,612): disables flexnic_loadmon() (stacks/tas/tas/slow/kernel.c:161-168), breaking STACKBENCH_USEFUL_CPU accounting (stacks/tas/tas/tas.c:304-312), and autoscale already never scales cores with --fp-cores-max=1.",
+  "--cc-control-granularity (default 50, stacks/tas/tas/config.c:591): dead-coded behind 'if (0 && ...)' at stacks/tas/tas/slow/cc.c:95.",
+  "--fp-cores-max, --nic-rx-descriptor, --nic-tx-descriptor, --tcp-rxbuf-len, --tcp-txbuf-len, --shm-len, --mtu, --fp-no-hugepages (launch/stacks/native.py:1100-1107; stacks/tas/tas/config.c:575-613): class 1 — CPUs, NIC ring length 1,024, TCP buffer limits, memory, MTU.",
+  "--cc, --cc-control-interval, --cc-rexmit-ints, --cc-dctcp-*, --cc-timely-*, --cc-const-rate, --tcp-link-bw, --fp-no-xsumoffload (stacks/tas/tas/config.c:585-611): class 2 — congestion control and TX checksum offload as the authors have them.",
+  "BATCH_SIZE (16), BUFCACHE_SIZE (128), TXBUF_SIZE (32) (stacks/tas/tas/include/fastpath.h:36-38): build options (compile-time macros).",
+  "txq_mpw_en, txq_inline_mpw: unsupported on ConnectX-4 Lx; mprq_en: class 1 (multiplies effective RX ring packet capacity beyond 1,024).",
+]
+
+[no_source]
+items = [
+  "--fp-no-ints (default off / fp_interrupts=1, stacks/tas/tas/config.c:494-497,610): stacks/tas/doc/user/parameters.rst:28-31 states only 'Disable receive interrupts in the NIC driver, switches over to just polling' without claiming throughput or latency improvements.",
+  "--fp-poll-interval-tas (default 10000 us, stacks/tas/tas/config.c:615) and --fp-poll-interval-app (default 10000 us, config.c:616): TAS EuroSys '19 (https://people.mpi-sws.org/~antoinek/documents/19eurosys_tas.pdf, p. 7, Section 3.4) describes the 10 ms idle blocking timeout only for CPU proportionality, not throughput or latency (note also an upstream switch fallthrough bug at stacks/tas/tas/config.c:510-520 where --fp-poll-interval-tas overwrites fp_poll_interval_app unless --fp-poll-interval-app follows it).",
+  "--nic-rx-len, --nic-tx-len (16 KiB, config.c:576-577), --app-kin-len, --app-kout-len (1 MiB, config.c:580-581): slow-path exception and control queues; no TAS doc or paper claims sizing them affects steady-state throughput or latency.",
+]
