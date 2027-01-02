@@ -340,7 +340,6 @@ fd_reserve=1024
 kern.ipc.maxsockets=262144
 net.inet.tcp.syncache.hashsize=4096
 net.inet.tcp.syncache.bucketlimit=100
-net.inet.tcp.tcbhashsize=65536
 kern.ncallout=262144
 kern.features.inet6=1
 [freebsd.sysctl]

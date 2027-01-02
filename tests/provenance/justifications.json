@@ -1642,6 +1642,23 @@
   }
  },
  "fstack": {
+  "[freebsd.boot] net.inet.tcp.tcbhashsize": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "F-Stack's boot entries never reach a read-only integer: its loader searches kernel tables that F-Stack leaves empty. TCP sizes the table from the socket limit, with or without the entry.",
+   "cites": [
+    {
+     "file": "stacks/fstack/freebsd/kern/kern_sysctl.c",
+     "regex": "case CTLTYPE_INT:\\n\\t\\tif \\(getenv_array\\(path \\+ rem"
+    },
+    {
+     "file": "stacks/fstack/freebsd/netinet/tcp_subr.c",
+     "regex": "hashsize = maketcp_hashsize\\(maxsockets / 4\\);"
+    }
+   ]
+  },
   "NIC RX descriptors per queue (RX_QUEUE_SIZE)": {
    "modes": [
     "native",

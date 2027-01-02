@@ -656,7 +656,7 @@
    "category": "H",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.tcbhashsize=([\\w.]+)(?=\\\\n|$)"
+    "absent": "(?:^|\\\\n)net\\.inet\\.tcp\\.tcbhashsize="
    },
    "stock": {
     "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
