@@ -5,6 +5,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <inttypes.h>
 #include <fcntl.h>
 #include <string.h>
 #include <limits.h>
@@ -49,6 +50,8 @@ struct interest {
 static _Thread_local struct interest *interests; /* by descriptor */
 static _Thread_local int interest_count;
 static _Thread_local int reported[MAX_EVENTS], reported_count;
+/* Polls of this worker with a wait of 0, and those for which mTCP had nothing. */
+static _Thread_local uint64_t zero_polls, empty_zero_polls;
 
 /* An empty or full buffer (EAGAIN) is reported by the engine when it changes. */
 static inline void event_used(int fd, uint32_t event, ssize_t rc) {
@@ -165,6 +168,10 @@ int mux_close(int sockfd) {
         free(interests);
         interests = NULL;
         interest_count = reported_count = 0;
+        fprintf(stderr,
+                "mtcp: worker %d polled %" PRIu64 " times with a wait of 0, "
+                "mTCP had nothing %" PRIu64 " times\n",
+                mux_context_index(), zero_polls, empty_zero_polls);
         rc = 0;
         goto out;
     }
@@ -480,6 +487,7 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
     LIKWID_SWITCH_TO_STACK_REGION;
     if (ask_again(epfd)) { LIKWID_EXIT_FROM_STACK_REGION; return -1; }
     int rc = mtcp_epoll_wait(mtcp_context, epfd, batch, maxevents, timeout);
+    if (timeout == 0) ++zero_polls;
     /* An empty poll hands the core to mTCP's engine, a thread on this core
      * that never sleeps: wait for it in mtcp_epoll_wait(), at most 1 ms, its
      * shortest wait. The engine ends the wait when it has published events,
@@ -490,6 +498,7 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
      * The caller asked for no wait, so a signal that ends this one is an
      * empty poll to it, not EINTR. */
     if (rc == 0 && timeout == 0) {
+        ++empty_zero_polls;
         rc = mtcp_epoll_wait(mtcp_context, epfd, batch, maxevents, 1);
         if (rc < 0 && errno == EINTR) rc = 0;
     }
