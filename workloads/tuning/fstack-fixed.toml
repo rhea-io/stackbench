@@ -18,7 +18,7 @@ items = [
   "net.inet.tcp.hpts.minsleep and maxsleep govern pacing. The freebsd TCP stack uses ordinary callouts here (launch/stacks/native.py render()).",
   "net.isr.dispatch must stay direct. Incoming packets bypass the worker queues (stacks/fstack/lib/ff_freebsd_init.c ff_freebsd_init()).",
   "symmetric_rss has only one RX queue to choose from. rss_check speeds up outbound connects, while both servers accept connections.",
-  "net.inet.tcp.tcbhashsize sets table memory (class 1). The boot lookup misses the requested 65536, so TCP sizes the table automatically (stacks/fstack/freebsd/netinet/tcp_subr.c:1525-1539).",
+  "net.inet.tcp.tcbhashsize sets table memory (class 1). We don't set it: the boot lookup would miss it, and TCP sizes the table automatically (stacks/fstack/freebsd/netinet/tcp_subr.c:1525-1539).",
   "net.inet.tcp.syncache.hashsize and bucketlimit set capacity for handshakes (class 1). kern.ipc.somaxconn limits the accept backlog before steady traffic.",
   "lcore_mask, channel, memory, MTU, ring sizes, LRO, TCP_NODELAY, kern.ncallout, socket counts and TCP buffer limits are fixed resources or behavior (class 1).",
   "tso, tx_csum_offoad_skip, functions_default, cc.algorithm, sack.enable and rfc1323 keep the authors' TCP and offload choices (class 2).",
