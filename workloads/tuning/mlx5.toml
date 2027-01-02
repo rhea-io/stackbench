@@ -1,0 +1,74 @@
+# Shared mlx5 settings for nine stacks with one RX and one TX queue on a 25 GbE ConnectX-4 Lx.
+# Listed in trial order. These do not count toward a stack's five settings.
+
+[driver]
+name = "DPDK mlx5"
+version = "26.03"
+stacks = ["demikernel-fixed", "fstack-fixed", "iip-fixed", "ix-fixed", "mtcp-fixed", "ntcp", "seastar-fixed", "tas-fixed", "vpp"]
+build = "Eight stacks use five patches (deps/libs/dpdk/default.nix:53-75). ntcp uses its nixpkgs recipe with only mlx5-stats-fail-loud.patch (stacks/ntcp/default.nix:46-80). None changes these settings."
+today = "All nine omit these arguments. Only ix-fixed and ntcp pass dv_flow_en=1, the default here (launch/stacks/__init__.py:438, drivers/net/mlx5/linux/mlx5_os.c:3549-3557)."
+how_changed = "Replace k=v with one startup argument. First update the expected arguments for check_eal_devices() (launch/parts.py:338-339, launch/stack_ntcp.py:84, launch/stacks/native.py:559-598). The TAS and VPP daemons bypass this check."
+readback = "The planned mlx5 startup line must show RX 0 cqe_comp_en and TX 0 inlen_send, queue path, UAR mapping, db_nc and db_heu after creation, since /eal/params and the command line only show requests."
+
+# The launcher writes these arguments in launch/stacks/native.py.
+[driver.set]
+demikernel-fixed = 'catnip.yaml dpdk.eal_init entries "-a", "<pci>,k=v" (1060-1061)'
+fstack-fixed = 'In fstack.ini replace allow= with extra_eal_args=-a <pci>,k=v (993). Update launch/stack_fstack.py:17-21 eal_argv() too. Only allow= splits on commas (stacks/fstack/lib/ff_config.c:1231-1239,1330-1342).'
+iip-fixed = '-a <pci>,k=v before -- (932)'
+ix-fixed = 'ix.cfg devices="<pci>,dv_flow_en=1,k=v" (893-898)'
+mtcp-fixed = 'mtcp.conf eal_allow = <pci>,k=v (928)'
+ntcp = 'ntcp.json "devargs": "dv_flow_en=1,k=v" (1084)'
+seastar-fixed = '--dpdk-allow <pci>,k=v (955)'
+tas-fixed = '--dpdk-extra=-a --dpdk-extra=<pci>,k=v (1105)'
+vpp = 'startup.conf dpdk { dev <pci> { ... devargs k=v } } (1155, stacks/vpp/src/plugins/dpdk/device/init.c:1069,1500-1504)'
+
+[settings.txqs_min_inline]
+name = "txqs_min_inline"
+value = 8
+authors_default = 8
+neighbors = [0]
+how_changed = "Set txqs_min_inline=0. With one TX queue, 1 does the same, and today's 8 leaves only the L2 header inline (drivers/net/mlx5/mlx5_txq.c:795-804,858-895)."
+readback = "Print TX inlen_send in bytes. Expect 18 today and 290 with full inlining (txq_inline_max). Both show INLINE in /ethdev/tx_queue (drivers/net/mlx5/mlx5_tx.c:539-553,742-743)."
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (doc/guides/nics/mlx5.rst:377-383)"
+quote = "The copying data into WQE improves latency and can improve PPS performance when PCI back pressure is detected and may be useful for scenarios involving heavy traffic on many queues. Because additional software logic is necessary to handle this mode, this option should be used with care, as it may lower performance when back pressure is not expected."
+reason = "Inlining small Masstree replies saves a PCIe read and may lower p50 at low load, but copying costs CPU cycles at peak."
+
+[settings.rxq_cqe_comp_en]
+name = "rxq_cqe_comp_en"
+value = 1
+value_by_stack = { fstack-fixed = 0 }
+authors_default = 1
+neighbors = [0]
+how_changed = "Set rxq_cqe_comp_en=0 on eight stacks, including ntcp. Skip fstack-fixed: it requests RX timestamps (stacks/fstack/lib/ff_dpdk_if.c:1360-1363), and the driver then leaves compression off whatever the argument says (drivers/net/mlx5/mlx5_devx.c:445-446)."
+readback = "Print the created RX CQ's cq_attr.cqe_comp_en on DevX or the MLX5DV_CQ_INIT_ATTR_MASK_COMPRESSED_CQE bit in cq_attr.mlx5.comp_mask on Verbs."
+source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (doc/guides/nics/mlx5.rst:212-213)"
+quote = "A nonzero value enables the compression of CQE on RX side. This feature allows to save PCI bandwidth and improve performance. Enabled by default."
+reason = "At 25 GbE on PCIe 3.0 x8, skipping decompression may save enough CPU time to raise Masstree peak throughput despite the extra PCIe writes."
+
+[settings.sq_db_nc]
+name = "sq_db_nc"
+value = 0
+authors_default = "0 in effect for DevX queues: unset asks for write combining (BF), only 1 for a non-cached mapping (NC) (drivers/common/mlx5/mlx5_common.c:354,1359-1360). The guide's x86 default of 1 holds only for Verbs queues (doc/guides/platform/mlx5.rst:704-706). Read from source, not yet measured."
+neighbors = [1]
+how_changed = "Set sq_db_nc=1. The environment variable MLX5_SHUT_UP_BF doesn't work here: DPDK overwrites it (drivers/common/mlx5/linux/mlx5_common_os.c:758-772), also where demikernel-fixed sets it."
+readback = "Print the TX path and the TX UAR mapping (BF or NC) after mlx5_devx_alloc_uar() fallbacks, with db_nc and db_heu. db_nc alone can't tell: Linux 6.8 numbers dynamic UAR mappings from 9 (drivers/infiniband/hw/mlx5/mlx5_ib.h:119) and DPDK takes only 3 as NC (drivers/common/mlx5/mlx5_common.h:465-473), so it should read 0 for both."
+source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (doc/guides/platform/mlx5.rst:681-683)"
+quote = "The type of mapping may slightly affect the send queue performance, the optimal choice strongly relied on the host architecture and should be deduced practically."
+reason = "At low load almost every answer rings the doorbell, so its cost may show in Masstree's p50. The guide gives no direction for our case, since the write barrier stays with both mappings."
+
+[other_drivers]
+kernel = "Linux 6.8 mlx5e (linux, gvisor-fixed) uses ethtool --set-priv-flags <if> rx_cqe_compress on|off and reports it with ethtool --show-priv-flags <if>. It defaults off here because link speed must exceed twice the PCIe bandwidth. No switch changes minimum header inlining or enables doorbell write combining (en_main.c:5026-5032, en/params.c:573-586, en_ethtool.c:2096,2149-2154, en_tx.c:73-94, en_common.c:166)."
+rdma_core = "Caladan DirectPath (enable_directpath qs) uses rdma-core 57.0 Verbs. MLX5_SHUT_UP_BF unset or 0 selects write combining and 1 selects NC. Caladan leaves MLX5DV_CQ_INIT_ATTR_MASK_COMPRESSED_CQE clear (off) and fixes max_inline_data at 18 bytes (mlx5_init_common.c:200-214, mlx5_init_verbs.c:254-257,389, providers/mlx5/mlx5.c:681-690, verbs.c:371-377,1086-1091)."
+
+[recording]
+sniffer = "The global RX timestamp patch was dropped in d9502eba8 and the separate sniffer timestamps its own CQ (launch/sniffer/nic_sniffer.c:242-248), so confirm any unrecorded DPDK win with recording on."
+ntcp = "Keep ntcp residence runs separate because this diagnostic enables server RX timestamps and disables compression (stacks/ntcp/src/config.rs:420-422, dpdk.rs:319, stacks/ntcp/CHANGES.md:34-35)."
+linux = "Keep Linux eBPF runs separate because SIOCSHWTSTAMP sets HWTSTAMP_FILTER_ALL on the port (launch/record/linux_record.c:195-197), where mlx5e's PTP_RX profile keeps compression if enabled and opens a separate PTP queue (en_main.c:4443-4477,5558)."
+
+[excluded]
+items = [
+  "sq_db_nc=2 skips the barrier for requested bursts divisible by 64 and can delay transmission until the next burst (drivers/net/mlx5/mlx5_tx.h:3773-3776, mlx5_defs.h:82, doc/guides/platform/mlx5.rst:694-700).",
+  "mprq_en (with rxqs_min_mprq=1) isn't one of the three agreed switches, though the guide says it 'can improve throughput for small-packet traffic'. It gives stacks external RX buffers, so each receive path would need a check first (doc/guides/nics/mlx5.rst:285-351).",
+  "txq_mpw_en and txq_inline_mpw: the guide promises a gain only for Enhanced MPW, which needs ConnectX-5 or newer (doc/guides/nics/mlx5.rst:504-515).",
+  "rx_vec_en defaults to 1 and the guide gives no performance reason to disable vector RX (doc/guides/nics/mlx5.rst:586-591).",
+]

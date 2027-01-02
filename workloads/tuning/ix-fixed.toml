@@ -1,103 +1,29 @@
-# Class 3 tuning list for ix-fixed (shared DPDK 26.03, mlx5 ConnectX-4 Lx).
-# Workload: 1 application thread (in-process IX dataplane on 1 CPU); Masstree
-# (256 connections, small requests) and SPDK (16 connections x 4 requests up
-# to 128 KiB).
-# Each setting is tried alone from its current value, halved or doubled until
-# it no longer improves.
+# Class 3 tuning for IX on one CPU. The sample sets batch=64 (stacks/ix/ix.conf.sample:46-48).
+# See workloads/tuning/mlx5.toml for driver settings.
 
 [stack]
 name = "ix-fixed"
-driver = "dpdk (26.03, mlx5)"
 
 [settings.batch]
-name = "batch (ix.cfg)"
+name = "batch (maximum RX packets processed per pass)"
 value = 64
-today_source = "launch/stacks/native.py:900 (batch=64)"
 authors_default = 64
-authors_default_source = "stacks/ix/dp/core/ethqueue.c:79 (unsigned int eth_rx_max_batch = 64); https://files.usenix.org/s3fs-public/cdn/osdi14-paper-belay.pdf (p. 57, Section 5.1)"
-how_changed = "config file (ix.cfg batch=<n>, parsed at stacks/ix/dp/core/cfg.c:257-266); no rebuild"
-needs_rebuild = false
-reason = "Bounds the maximum number of received packets IX processes in one adaptive batch iteration before running application logic."
-may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
-source = "https://files.usenix.org/s3fs-public/cdn/osdi14-paper-belay.pdf (OSDI '14, p. 60, Section 6)"
-quote = "At higher load, larger values of B improve throughput, by 29% between B =1 to B = 16."
 neighbors = [32, 128]
-hard_limit = "integer > 0 (stacks/ix/dp/core/cfg.c:262); each eth_rx_poll() drains at most CFG.rx_descriptor = 1024 frames (stacks/ix/dp/core/ethqueue.c:244) into a software rxq capped at ETH_RX_MAX_DEPTH = 32768 (stacks/ix/inc/ix/ethqueue.h:42)"
-readback = "ix.cfg, case.json native.ix.config.batch (launch/stacks/native.py:907-909), and runtime EMA in /dev/shm/ix cp_shmem->cpu_metrics[cpu].batch_size (stacks/ix/dp/core/ethqueue.c:177)"
-
-[settings.batch_depth]
-name = "batch_depth (ix_init_thread command batch array length)"
-value = 1024
-today_source = "frameworks/socket-mux/src/stack_exec_backend.c:19 (Masstree) and benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:765 (SPDK)"
-authors_default = 4096
-authors_default_source = "stacks/ix/libix/ixev.c:37 (#define CMD_BATCH_SIZE 4096)"
-why_differs = "Our socket-mux and SPDK adapters initialize ix_init_thread(batch_depth, index) with 1024 instead of libix's 4096 because neither workload emits more than ~356 commands per round; doubling above 1024 is a no-op on our workloads, while halving down can trigger mid-round flushes."
-how_changed = "adapter constant in frameworks/socket-mux/src/stack_exec_backend.c:19 (Masstree) and benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:765 (SPDK), passed to ix_init_thread() at frameworks/socket-mux/src/ix.c:60; needs rebuild of socket-mux / spdk"
-needs_rebuild = true
-reason = "Sets the capacity of IX's per-thread command batch array (karr->max_len) holding outstanding application-to-dataplane requests before flushing."
-may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
-source = "stacks/ix/libix/main.c:97"
-quote = "@batch_depth: the maximum number of outstanding requests to the kernel"
-neighbors = [512, 2048]
-hard_limit = "integer > 0 (validated at frameworks/socket-mux/src/ix.c:50; allocates sizeof(struct bsys_desc) * batch_depth at stacks/ix/sockets/kern.c:373-379)"
-readback = "not logged at runtime; verify compiled frameworks/socket-mux/src/stack_exec_backend.c:19 and benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:765"
-
-[settings.mlx5_txqs_min_inline]
-name = "txqs_min_inline (mlx5 devarg via ix.cfg devices)"
-value = 8
-today_source = "launch/stacks/native.py:893-898 (devices=\"<pci>,dv_flow_en=1\" from launch/stacks/__init__.py:438, txqs_min_inline omitted)"
-authors_default = 8
-authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:369-370)"
-how_changed = "config file (ix.cfg devices=\"<pci>,dv_flow_en=1,txqs_min_inline=0\", passed to EAL -a at stacks/ix/dp/core/dpdk.c:148); no C rebuild, requires updating launch/parts.py:338-340 check_eal_devices guard"
-needs_rebuild = false
-reason = "Sets the minimum TX queue count before mlx5 copies small outgoing packets (up to txq_inline_max, default 290 B) directly into the TX WQE instead of DMA-reading them by pointer; with 1 core today full TX data inlining is off."
-may_move = ["Masstree p50 at low load", "Masstree peak throughput"]
-source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:377-379,444)"
-quote = "The copying data into WQE improves latency and can improve PPS performance when PCI back pressure is detected and may be useful for scenarios involving heavy traffic on many queues."
-neighbors = [0]
-hard_limit = "at 1 TX queue, txqs_min_inline=0 (or 1) enables inlining and >1 disables it; follow-up txq_inline_max defaults to 290 B with hard cap 930 B (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:446-447); devices string cap is 128 bytes (stacks/ix/inc/ix/cfg.h:61; stacks/ix/dp/core/dpdk.c:145)"
-readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2 and ix.cfg devices"
-
-[settings.mlx5_rxq_cqe_comp_en]
-name = "rxq_cqe_comp_en (mlx5 devarg via ix.cfg devices)"
-value = 1
-today_source = "launch/stacks/native.py:893-898 (omitted, uses DPDK 26.03 default)"
-authors_default = 1
-authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
-how_changed = "config file (ix.cfg devices=\"<pci>,dv_flow_en=1,rxq_cqe_comp_en=0\"); no C rebuild, requires updating launch/parts.py:338-340 check_eal_devices guard"
-needs_rebuild = false
-reason = "Enables or disables hardware compression of consecutive RX completion queue entries on ConnectX-4 Lx, trading PCIe write bandwidth against software mini-CQE decompression work."
-may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
-source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
-quote = "A nonzero value enables the compression of CQE on RX side. This feature allows to save PCI bandwidth and improve performance. Enabled by default."
-neighbors = [0]
-hard_limit = "0 (off) or 1 (on) on ConnectX-4 Lx; lower 3 bits accept formats 2..4 when DevX is supported (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:219-226)"
-readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2 and ix.cfg devices"
-
-[settings.mlx5_sq_db_nc]
-name = "sq_db_nc (mlx5 devarg via ix.cfg devices, or MLX5_SHUT_UP_BF env)"
-value = 1
-today_source = "launch/stacks/native.py:893-898 (omitted, defaults to 1 on x86_64)"
-authors_default = 1
-authors_default_source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:704-706)"
-how_changed = "config file (ix.cfg devices=\"<pci>,dv_flow_en=1,sq_db_nc=0|2\", requiring launch/parts.py:338-340 guard update) or env MLX5_SHUT_UP_BF=0 for mode 0; no rebuild"
-needs_rebuild = false
-reason = "Controls whether the ConnectX-4 Lx TX doorbell is mapped as write-combining cached memory with a write barrier (0), non-cached memory without a barrier (1), or a 64-packet burst barrier-skipping heuristic (2)."
-may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
-source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:685-692)"
-quote = "If sq_db_nc is set to zero, the doorbell is forced to be mapped to regular memory (with write combining), the PMD will perform the extra write memory barrier after writing to doorbell, it might increase the needed CPU clocks per packet to send, but latency might be improved."
-neighbors = [0, 2]
-hard_limit = "integer enum {0, 1, 2} (https://doc.dpdk.org/guides-26.03/platform/mlx5.html, platform/mlx5.rst:685-702)"
-readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2, ix.cfg devices, or /proc/<pid>/environ for MLX5_SHUT_UP_BF"
+how_changed = "Change batch in the ix.cfg template at launch/stacks/native.py:900. No IX rebuild."
+readback = "ix.cfg gives the requested cap. At runtime /dev/shm/ix reports only a moving average of packets processed per pass."
+source = "https://files.usenix.org/s3fs-public/cdn/osdi14-paper-belay.pdf (OSDI '14, §6, p. 60, USR memcached)"
+quote = "At higher load, larger values of B improve throughput, by 29% between B = 1 to B = 16. For this workload, B ≥ 16 maximizes throughput."
+reason = "Under load, a smaller cap can keep more data in cache and refill the transmit queue sooner, while a larger one takes a whole 128 KiB write of SPDK (about 90 frames at MTU 1500) in one pass."
 
 [excluded]
 items = [
-  "cpu, mtu, rx_descriptor, tx_descriptor, maximum_flow, tcp_buffer (launch/stacks/native.py:899-906): class 1 — CPUs, MTU, NIC ring length 1,024, flow tables, TCP buffer limits.",
-  "dv_flow_en=1 (launch/stacks/__init__.py:438): required for mlx5 RSS/flow steering on ConnectX-4 Lx.",
-  "eth_rx_poll() local burst array batch[32] (stacks/ix/dp/core/ethqueue.c:245) and DPDK_MBUF_CAPACITY / DPDK_POOL_CACHE_SIZE (stacks/ix/dp/core/dpdk.c:150,219): build options (compile-time constants).",
-  "lwIP TCP features (congestion control, delayed ACK, window scaling, checksum offload, stacks/ix/dp/lwip/): class 2 — TCP features as the authors have them.",
-  "txq_mpw_en, txq_inline_mpw: unsupported on ConnectX-4 Lx; mprq_en: class 1 (multiplies effective RX ring packet capacity beyond 1,024).",
+  "batch_depth reserves 1024 commands. IX submits them every poll, and 512 slots already fit one read report and one send per socket at 256 connections.",
+  "SPDK polls up to 32 events per group and 16 before accept. Both cover the 16 I/O sockets.",
+  "SPDK flushes each socket before polling. Four requests per socket fall well below IOV_BATCH_SIZE of 64 vectors.",
+  "FLUSH_BYTES applies only to ntcp and Caladan.",
+  "IX ignores the size passed to epoll_create. The caller sets the event count and timeout.",
+  "The executor's 1 µs sleeps run outside the IX worker loop. The 10 s close timeout applies only at shutdown.",
+  "IX fixes the 32-packet RX burst, 64-packet TX buffer and pool cache in its source.",
+  "CPU, MTU, RX and TX descriptors, maximum_flow, packet pool size and TCP buffer limits are fixed resources.",
+  "Delayed ACKs, window scaling and congestion control follow the authors' TCP settings. Checksum offloads are fixed in IX.",
 ]
-
-[no_source]
-items = []

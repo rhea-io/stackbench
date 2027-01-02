@@ -1,91 +1,24 @@
-# Class 3 tuning list for mtcp-fixed (shared DPDK 26.03, mlx5 ConnectX-4 Lx).
-# Workload: 1 application thread (+ 1 mTCP engine thread sharing the same CPU);
-# Masstree (256 connections, small requests) and SPDK (16 connections x 4
-# requests up to 128 KiB).
-# Each setting is tried alone from its current value, halved or doubled until
-# it no longer improves.
-# Note: mtcp.conf exposes no runtime Class 3 knobs (all 19 config keys in
-# stacks/mtcp/mtcp/src/config.c:597-689 are Class 1 resources, TCP timers,
-# logging, or disabled/no-op).
+# No mTCP-specific class 3 trials on one shared CPU.
+# Shared driver settings are in workloads/tuning/mlx5.toml.
 
 [stack]
 name = "mtcp-fixed"
-driver = "dpdk (26.03, mlx5)"
 
-[settings.empty_poll_timeout_ms]
-name = "empty-poll mtcp_epoll_wait() timeout (ms)"
-value = 1
-today_source = "frameworks/socket-mux/src/mtcp.c:492-495 (when mtcp_epoll_wait(..., timeout=0) returns 0, retries with timeout=1 ms)"
-authors_default = 0
-authors_default_source = "stacks/mtcp/mtcp/src/eventpoll.c:315 (mtcp_epoll_wait honors the caller's timeout=0 directly without retrying)"
-why_differs = "Added in our socket-mux adapter so zero-timeout pollers (SPDK and busy Masstree) yield to mTCP's engine thread via mtcp_epoll_wait(1) instead of spinning on stream buffer locks or starving the co-located engine."
-how_changed = "adapter constant (timeout argument 1 ms in frameworks/socket-mux/src/mtcp.c:493, or removing the lines 492-495 retry for 0 ms); needs rebuild of socket-mux"
-needs_rebuild = true
-reason = "Sets how long the application thread sleeps in mtcp_epoll_wait() waiting for mTCP's co-located engine thread to publish events after a zero-timeout poll returns empty."
-may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
-source = "frameworks/socket-mux/src/mtcp.c:483-489"
-quote = "An empty poll hands the core to mTCP's engine, a thread on this core that never sleeps: wait for it in mtcp_epoll_wait(), at most 1 ms, its shortest wait. The engine ends the wait when it has published events, with no stream's buffer lock held."
-neighbors = [0, 2]
-hard_limit = "integer milliseconds (mtcp_epoll_wait takes int timeout; 1 ms is the shortest positive wait, 0 disables the retry)"
-readback = "not logged at runtime; verify compiled frameworks/socket-mux/src/mtcp.c:492-495"
-
-[settings.mlx5_txqs_min_inline]
-name = "txqs_min_inline (mlx5 devarg via mtcp.conf eal_allow)"
-value = 8
-today_source = "launch/stacks/native.py:928 (eal_allow = <pci>, devargs omitted)"
-authors_default = 8
-authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:369-370)"
-how_changed = "config file (mtcp.conf eal_allow = <pci>,txqs_min_inline=0; parsed verbatim into CONFIG.eal_allow at stacks/mtcp/mtcp/src/config.c:677-686 and passed to EAL -a at stacks/mtcp/mtcp/src/io_module.c:327-330); no C rebuild, requires updating launch/parts.py:338-340 check_eal_devices guard"
-needs_rebuild = false
-reason = "Sets the minimum TX queue count before mlx5 copies small outgoing packets (up to txq_inline_max, default 290 B) directly into the TX WQE instead of DMA-reading them by pointer; with 1 core today full TX data inlining is off."
-may_move = ["Masstree p50 at low load", "Masstree peak throughput"]
-source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:377-379,444)"
-quote = "The copying data into WQE improves latency and can improve PPS performance when PCI back pressure is detected and may be useful for scenarios involving heavy traffic on many queues."
-neighbors = [0]
-hard_limit = "at 1 TX queue, txqs_min_inline=0 (or 1) enables inlining and >1 disables it; follow-up txq_inline_max defaults to 290 B with hard cap 930 B (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:446-447); CONFIG.eal_allow buffer is 256 bytes (stacks/mtcp/mtcp/src/include/mtcp.h:231)"
-readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2 and mtcp.conf eal_allow"
-
-[settings.mlx5_rxq_cqe_comp_en]
-name = "rxq_cqe_comp_en (mlx5 devarg via mtcp.conf eal_allow)"
-value = 1
-today_source = "launch/stacks/native.py:928 (omitted, uses DPDK 26.03 default)"
-authors_default = 1
-authors_default_source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
-how_changed = "config file (mtcp.conf eal_allow = <pci>,rxq_cqe_comp_en=0); no C rebuild, requires updating launch/parts.py:338-340 check_eal_devices guard"
-needs_rebuild = false
-reason = "Enables or disables hardware compression of consecutive RX completion queue entries on ConnectX-4 Lx, trading PCIe write bandwidth against software mini-CQE decompression work."
-may_move = ["Masstree peak throughput", "SPDK peak throughput", "Masstree p50 at low load"]
-source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (nics/mlx5.rst:212-213)"
-quote = "A nonzero value enables the compression of CQE on RX side. This feature allows to save PCI bandwidth and improve performance. Enabled by default."
-neighbors = [0]
-hard_limit = "0 (off) or 1 (on) on ConnectX-4 Lx; lower 3 bits accept formats 2..4 when DevX is supported (https://doc.dpdk.org/guides-26.03/nics/mlx5.html, nics/mlx5.rst:219-226)"
-readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2 and mtcp.conf eal_allow"
-
-[settings.mlx5_sq_db_nc]
-name = "sq_db_nc (mlx5 devarg via mtcp.conf eal_allow, or MLX5_SHUT_UP_BF env)"
-value = 1
-today_source = "launch/stacks/native.py:928 (omitted, defaults to 1 on x86_64)"
-authors_default = 1
-authors_default_source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:704-706)"
-how_changed = "config file (mtcp.conf eal_allow = <pci>,sq_db_nc=0|2, requiring launch/parts.py:338-340 guard update) or env MLX5_SHUT_UP_BF=0 for mode 0; no rebuild"
-needs_rebuild = false
-reason = "Controls whether the ConnectX-4 Lx TX doorbell is mapped as write-combining cached memory with a write barrier (0), non-cached memory without a barrier (1), or a 64-packet burst barrier-skipping heuristic (2)."
-may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
-source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (platform/mlx5.rst:685-692)"
-quote = "If sq_db_nc is set to zero, the doorbell is forced to be mapped to regular memory (with write combining), the PMD will perform the extra write memory barrier after writing to doorbell, it might increase the needed CPU clocks per packet to send, but latency might be improved."
-neighbors = [0, 2]
-hard_limit = "integer enum {0, 1, 2} (https://doc.dpdk.org/guides-26.03/platform/mlx5.html, platform/mlx5.rst:685-702)"
-readback = "DPDK telemetry /eal/params on /var/run/dpdk/rte/dpdk_telemetry.v2, mtcp.conf eal_allow, or /proc/<pid>/environ for MLX5_SHUT_UP_BF"
+[settings]
 
 [excluded]
 items = [
-  "num_cores, core_mask, max_concurrency, max_num_buffers, rcvbuf, sndbuf, mtu, rx_descriptor, tx_descriptor (launch/stacks/native.py:914-924): class 1 — CPUs, memory, TCP buffers, MTU, NIC ring length 1,024.",
-  "num_mem_ch (launch/stacks/native.py:916; stacks/mtcp/mtcp/src/io_module.c:289-294,314-315): DPDK EAL -n memory-channel hint, only affects mempool object padding across DRAM channels (no-op for power-of-2 object alignment).",
-  "tcp_timeout, tcp_timewait (launch/stacks/native.py:925-926; stacks/mtcp/mtcp/src/config.c:626-635): idle-connection and TIME_WAIT lifetimes, not steady-state throughput/latency.",
-  "cc (stacks/mtcp/mtcp/src/config.c:661-669): class 2 — TCP congestion control (and USE_CCP is disabled at build time).",
-  "MAX_PKT_BURST (64, stacks/mtcp/mtcp/src/dpdk_module.c:83), ENFORCE_RX_IDLE (dpdk_module.c:59), SPIN_BEFORE_SLEEP (stacks/mtcp/mtcp/src/eventpoll.c:18): build options (compile-time macros).",
-  "txq_mpw_en, txq_inline_mpw: unsupported on ConnectX-4 Lx; mprq_en: class 1 (multiplies effective RX ring packet capacity beyond 1,024).",
+  "empty_poll_timeout_ms = 1 (frameworks/socket-mux/src/mtcp.c:492-495). Zero leaves SPDK and the engine spinning on one CPU. Events wake either wait, so 2 ms can delay other work only after 1 ms without events (stacks/mtcp/mtcp/src/core.c:492-502).",
+  "MAX_EVENTS = 512. Masstree asks for at most 100 events per poll. SPDK caps polls at 32 (MAX_EVENTS_PER_POLL) for 16 data connections.",
+  "The epoll queue capacity of 3 × max_concurrency gives 30,000 slots per queue for at most 256 data connections.",
+  "SPDK's IOV_BATCH_SIZE of 64 covers four replies per connection. FLUSH_BYTES applies only to ntcp and Caladan.",
+  "num_cores, core_mask, mtu, rx_descriptor, tx_descriptor, TCP_NODELAY and LRO are fixed (class 1).",
+  "max_concurrency sizes the stream tables as well as job queues. max_num_buffers, rcvbuf and sndbuf set the socket memory budget (class 1).",
+  "num_mem_ch = 4 tells DPDK the memory channel count. Socket pools disable spreading. Both 2 and 8 leave packet buffer spacing unchanged.",
+  "tcp_timeout and tcp_timewait change how long idle and closed connections last.",
+  "Congestion control (cc), SACK, TSO and ACK policy stay as shipped (class 2). This build omits CCP.",
+  "mTCP hard-codes event and job batching once per loop and sends control packets, ACKs and data in that order (stacks/mtcp/mtcp/src/core.c:765-780,972-987).",
+  "The 1 ms TCP timer tick and RTO_HASH are internal constants.",
+  "MAX_PKT_BURST (64) and the RX and TX queue thresholds are constants in mTCP's DPDK module.",
+  "ENFORCE_RX_IDLE is off, so RX_IDLE_THRESH and RX_IDLE_TIMEOUT are inactive. SPIN_BEFORE_SLEEP and BLOCKING_SUPPORT are also off at compile time.",
 ]
-
-[no_source]
-items = []
