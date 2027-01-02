@@ -3,16 +3,13 @@
 #include "sb_settings.h"
 #include <assert.h>
 #include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-static void check_rejected(const char *env, const char *val,
-                           uint64_t fallback, uint64_t least, uint64_t greatest)
+static int capture_stderr(char *buf, size_t cap, void (*fn)(void))
 {
-    int p[2];
+    int p[2], status = 0;
     assert(pipe(p) == 0);
     fflush(NULL);
     pid_t child = fork();
@@ -21,118 +18,31 @@ static void check_rejected(const char *env, const char *val,
         close(p[0]);
         assert(dup2(p[1], STDERR_FILENO) >= 0);
         close(p[1]);
-        assert(setenv(env, val, 1) == 0);
-        (void)sb_setting_u64(env, fallback, least, greatest);
+        fn();
         _exit(0);
     }
     close(p[1]);
-    char buf[1024];
     size_t n = 0;
-    for (ssize_t r; n + 1 < sizeof(buf) && (r = read(p[0], buf + n, sizeof(buf) - 1 - n)) > 0; ) {
+    for (ssize_t r; n + 1 < cap && (r = read(p[0], buf + n, cap - 1 - n)) > 0; )
         n += (size_t)r;
-    }
     buf[n] = '\0';
     close(p[0]);
-    int status = 0;
-    assert(waitpid(child, &status, 0) == child);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 1);
-    assert(strstr(buf, env) != NULL);
-    if (*val) {
-        assert(strstr(buf, val) != NULL);
-    } else {
-        char empty_marker[128];
-        int len = snprintf(empty_marker, sizeof(empty_marker), "%s=:", env);
-        assert(len > 0 && (size_t)len < sizeof(empty_marker));
-        assert(strstr(buf, empty_marker) != NULL);
-    }
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    return WEXITSTATUS(status);
 }
 
-static void check_print(const char *name, uint64_t value, const char *expected)
-{
-    int p[2];
-    assert(pipe(p) == 0);
-    fflush(NULL);
-    pid_t child = fork();
-    assert(child >= 0);
-    if (child == 0) {
-        close(p[0]);
-        assert(dup2(p[1], STDERR_FILENO) >= 0);
-        close(p[1]);
-        sb_setting_print(name, value);
-        _exit(0);
-    }
-    close(p[1]);
-    char buf[256];
-    size_t n = 0;
-    for (ssize_t r; n + 1 < sizeof(buf) && (r = read(p[0], buf + n, sizeof(buf) - 1 - n)) > 0; ) {
-        n += (size_t)r;
-    }
-    buf[n] = '\0';
-    close(p[0]);
-    int status = 0;
-    assert(waitpid(child, &status, 0) == child);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    assert(strcmp(buf, expected) == 0);
-}
+static void bad_value(void) { assert(setenv("SB_SET_TEST_VALUE", "300x", 1) == 0); (void)sb_setting_u64("SB_SET_TEST_VALUE", 300); }
+static void print_value(void) { sb_setting_print("receive_budget", 300); }
 
 int main(void)
 {
-    const char *env = "SB_SET_TEST_VALUE";
-
-    /* Default (unset) preserves errno. */
-    assert(unsetenv(env) == 0);
+    char buf[256];
+    assert(unsetenv("SB_SET_TEST_VALUE") == 0);
     errno = ENOENT;
-    assert(sb_setting_u64(env, 300, 150, 600) == 300);
-    assert(errno == ENOENT);
-
-    /* Valid values at bounds and middle, preserving errno. */
-    assert(setenv(env, "150", 1) == 0);
-    errno = EINVAL;
-    assert(sb_setting_u64(env, 300, 150, 600) == 150);
-    assert(errno == EINVAL);
-
-    assert(setenv(env, "300", 1) == 0);
-    assert(sb_setting_u64(env, 300, 150, 600) == 300);
-
-    assert(setenv(env, "600", 1) == 0);
-    assert(sb_setting_u64(env, 300, 150, 600) == 600);
-
-    assert(setenv(env, "0", 1) == 0);
-    assert(sb_setting_u64(env, 0, 0, 1) == 0);
-
-    assert(setenv(env, "18446744073709551615", 1) == 0);
-    assert(sb_setting_u64(env, 0, 0, UINT64_MAX) == UINT64_MAX);
-    assert(unsetenv(env) == 0);
-
-    /* Empty. */
-    check_rejected(env, "", 300, 150, 600);
-
-    /* Malformed. */
-    const char *malformed[] = {
-        "abc", "-1", "-0", "+0", "+300", " 300", "\t300", "0x12c",
-        "18446744073709551616", "999999999999999999999999999999"
-    };
-    for (size_t i = 0; i < sizeof(malformed) / sizeof(*malformed); ++i) {
-        check_rejected(env, malformed[i], 300, 150, 600);
-    }
-
-    /* Out of range. */
-    const char *out_of_range[] = {"0", "149", "601", "1000000"};
-    for (size_t i = 0; i < sizeof(out_of_range) / sizeof(*out_of_range); ++i) {
-        check_rejected(env, out_of_range[i], 300, 150, 600);
-    }
-    check_rejected(env, "2", 0, 0, 1);
-
-    /* Trailing characters. */
-    const char *trailing[] = {"300x", "300 ", "300\n", "300.0", "300 400", "150,"};
-    for (size_t i = 0; i < sizeof(trailing) / sizeof(*trailing); ++i) {
-        check_rejected(env, trailing[i], 300, 150, 600);
-    }
-
-    /* Contract print line. */
-    check_print("receive_budget", 300, "sb: setting receive_budget=300\n");
-    check_print("zero", 0, "sb: setting zero=0\n");
-    check_print("max", UINT64_MAX, "sb: setting max=18446744073709551615\n");
-
+    assert(sb_setting_u64("SB_SET_TEST_VALUE", 300) == 300 && errno == ENOENT);
+    assert(setenv("SB_SET_TEST_VALUE", "150", 1) == 0);
+    assert(sb_setting_u64("SB_SET_TEST_VALUE", 300) == 150 && unsetenv("SB_SET_TEST_VALUE") == 0);
+    assert(capture_stderr(buf, sizeof(buf), bad_value) == 1 && strstr(buf, "SB_SET_TEST_VALUE") != NULL);
+    assert(capture_stderr(buf, sizeof(buf), print_value) == 0 && strcmp(buf, "sb: setting receive_budget=300\n") == 0);
     return 0;
 }

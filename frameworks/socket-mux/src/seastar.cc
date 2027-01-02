@@ -401,11 +401,10 @@ int mux_init(mux_initializer* init) {
     if (selections != 1) return fail(EPROTONOSUPPORT);
 #ifdef NETSTACKBENCH_FIXED
     force_poll_cadence = static_cast<unsigned>(
-        sb_setting_u64("SB_SET_FORCE_POLL_CADENCE", 1, 1, 4));
+        sb_setting_u64("SB_SET_FORCE_POLL_CADENCE", 1));
     native_send_queue_space = static_cast<size_t>(
         sb_setting_u64("SB_SET_NATIVE_SEND_QUEUE_SPACE",
-                       default_native_send_queue_space,
-                       default_native_send_queue_space, 425984));
+                       default_native_send_queue_space));
     sb_setting_print("force_poll_cadence", force_poll_cadence);
     sb_setting_print("native_send_queue_space", native_send_queue_space);
 #endif

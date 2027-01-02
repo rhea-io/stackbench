@@ -45,7 +45,7 @@ static int global_init(int argc)
     char *address = getenv("GVISOR_ADDRESS");
     if (!device || !*device || !address || !*address) return fail(EINVAL);
 #ifdef NETSTACKBENCH_FIXED
-    unsigned cadence = (unsigned)sb_setting_u64("SB_SET_YIELD_CADENCE", 1, 1, 4);
+    unsigned cadence = (unsigned)sb_setting_u64("SB_SET_YIELD_CADENCE", 1);
 #endif
     if (result(gvisor_set_send_buffer(getenv("GVISOR_SEND_BUFFER"))) < 0) return -1;
     if (result(gvisor_set_receive_buffer(getenv("GVISOR_RECEIVE_BUFFER"))) < 0) return -1;

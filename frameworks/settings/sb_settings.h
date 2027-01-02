@@ -13,8 +13,7 @@
 extern "C" {
 #endif
 
-static inline uint64_t sb_setting_u64(const char *env, uint64_t fallback,
-                                      uint64_t least, uint64_t greatest)
+static inline uint64_t sb_setting_u64(const char *env, uint64_t fallback)
 {
     const char *raw = getenv(env);
     if (!raw) return fallback;
@@ -25,11 +24,11 @@ static inline uint64_t sb_setting_u64(const char *env, uint64_t fallback,
         char *end;
         errno = 0;
         val = strtoull(raw, &end, 10);
-        ok = errno == 0 && end != raw && *end == '\0' && val >= least && val <= greatest;
+        ok = errno == 0 && end != raw && *end == '\0';
     }
     if (!ok) {
-        fprintf(stderr, "sb: %s=%s: expected an integer in %" PRIu64 "..%" PRIu64 "\n",
-                env, raw, least, greatest);
+        fprintf(stderr, "sb: %s=%s: expected a non-negative decimal integer\n",
+                env, raw);
         fflush(stderr);
         exit(1);
     }

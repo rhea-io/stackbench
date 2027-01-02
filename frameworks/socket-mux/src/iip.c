@@ -602,8 +602,8 @@ int mux_init(struct mux_initializer *init)
     if (!init || init->argc < 0 || (init->argc && !init->argv)) return fail(EINVAL);
     if (initialized) return fail(EALREADY);
 #ifdef NETSTACKBENCH_FIXED
-    uint64_t budget = sb_setting_u64("SB_SET_RECEIVE_BUDGET", SYNC_RX_BUDGET, 150, 600);
-    uint64_t gap_ns = sb_setting_u64("SB_SET_RECEIVE_GAP_NS", SYNC_GAP_NS, 100000, 400000);
+    uint64_t budget = sb_setting_u64("SB_SET_RECEIVE_BUDGET", SYNC_RX_BUDGET);
+    uint64_t gap_ns = sb_setting_u64("SB_SET_RECEIVE_GAP_NS", SYNC_GAP_NS);
 #endif
     if (construct_argv(init)) return -1;
     int argc = backend_argc;

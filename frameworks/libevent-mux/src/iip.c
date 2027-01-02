@@ -532,8 +532,8 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
     if (!program || argc < 0 || argc == INT_MAX || (argc && !argv)) return fail(EINVAL);
     for (int i = 0; i < argc; ++i) if (!argv[i]) return fail(EINVAL);
 #ifdef NETSTACKBENCH_FIXED
-    uint64_t budget = sb_setting_u64("SB_SET_RECEIVE_BUDGET", SYNC_RX_BUDGET, 150, 600);
-    uint64_t gap_ns = sb_setting_u64("SB_SET_RECEIVE_GAP_NS", SYNC_GAP_NS, 100000, 400000);
+    uint64_t budget = sb_setting_u64("SB_SET_RECEIVE_BUDGET", SYNC_RX_BUDGET);
+    uint64_t gap_ns = sb_setting_u64("SB_SET_RECEIVE_GAP_NS", SYNC_GAP_NS);
 #endif
     native_argv = calloc((size_t)argc + 2, sizeof(*native_argv));
     if (!native_argv) return -1;

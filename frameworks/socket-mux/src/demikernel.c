@@ -337,7 +337,7 @@ int mux_init(struct mux_initializer *init)
     if (!config || !*config) return fail(EINVAL);
 #ifdef NETSTACKBENCH_FIXED
     if (atomic_load(&phase)) return fail(EALREADY);
-    unsigned limit = (unsigned)sb_setting_u64("SB_SET_TX_LIMIT", TX_LIMIT, 480, 960);
+    unsigned limit = (unsigned)sb_setting_u64("SB_SET_TX_LIMIT", TX_LIMIT);
 #endif
     char **argv = calloc((size_t)init->argc + 2, sizeof(*argv));
     if (!argv) return -1;

@@ -186,7 +186,7 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
     if (!config || !*config) return fail(EINVAL);
 #ifdef NETSTACKBENCH_FIXED
     if (atomic_load(&lifecycle)) return fail(EALREADY);
-    unsigned limit = (unsigned)sb_setting_u64("SB_SET_TX_LIMIT", TX_LIMIT, 480, 960);
+    unsigned limit = (unsigned)sb_setting_u64("SB_SET_TX_LIMIT", TX_LIMIT);
 #endif
     int expected = 0;
     if (!atomic_compare_exchange_strong(&lifecycle, &expected, 1)) return fail(EALREADY);

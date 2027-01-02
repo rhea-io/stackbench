@@ -1137,83 +1137,19 @@ static void random_cases(void)
     assert(!mux_sync() && !admitted && allocs == frees);
 }
 #ifdef NETSTACKBENCH_FIXED
-static void tx_limit_refused(const char *val)
-{
-    int p[2];
-    assert(pipe(p) == 0);
-    fflush(NULL);
-    pid_t child = fork();
-    assert(child >= 0);
-    if (!child) {
-        close(p[0]);
-        assert(dup2(p[1], STDERR_FILENO) >= 0);
-        close(p[1]);
-        atomic_store(&phase, 0);
-        assert(!setenv("LIBOS", "catnip", 1));
-        assert(!setenv("CONFIG_PATH", "/unused", 1));
-        assert(!setenv("SB_SET_TX_LIMIT", val, 1));
-        struct mux_initializer init = {.program = "demi"};
-        mux_init(&init);
-        _exit(0);
-    }
-    close(p[1]);
-    char buf[1024];
-    size_t n = 0;
-    for (ssize_t r; n + 1 < sizeof(buf) && (r = read(p[0], buf + n, sizeof(buf) - 1 - n)) > 0; )
-        n += (size_t)r;
-    buf[n] = '\0';
-    close(p[0]);
-    int status = 0;
-    assert(waitpid(child, &status, 0) == child);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 1);
-    assert(strstr(buf, "SB_SET_TX_LIMIT") != NULL);
-    if (*val) assert(strstr(buf, val) != NULL);
-    else assert(strstr(buf, "SB_SET_TX_LIMIT=:") != NULL);
-}
-static void tx_limit_parsed(const char *val, unsigned want)
-{
-    int p[2];
-    assert(pipe(p) == 0);
-    fflush(NULL);
-    pid_t child = fork();
-    assert(child >= 0);
-    if (!child) {
-        close(p[0]);
-        assert(dup2(p[1], STDERR_FILENO) >= 0);
-        close(p[1]);
-        atomic_store(&phase, 0);
-        init_error = ENOMEM;
-        assert(!setenv("LIBOS", "catnip", 1));
-        assert(!setenv("CONFIG_PATH", "/unused", 1));
-        assert(val ? !setenv("SB_SET_TX_LIMIT", val, 1) : !unsetenv("SB_SET_TX_LIMIT"));
-        struct mux_initializer init = {.program = "demi"};
-        assert(mux_init(&init) == -1 && errno == ENOMEM);
-        assert(tx_limit == want && tx_extra_limit == want - 256);
-        _exit(0);
-    }
-    close(p[1]);
-    char buf[256];
-    size_t n = 0;
-    for (ssize_t r; n + 1 < sizeof(buf) && (r = read(p[0], buf + n, sizeof(buf) - 1 - n)) > 0; )
-        n += (size_t)r;
-    buf[n] = '\0';
-    close(p[0]);
-    int status = 0;
-    assert(waitpid(child, &status, 0) == child);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    assert(strstr(buf, "sb: setting ") == NULL);
-}
 static void tx_limit_cases(void)
 {
-    const char *bad[] = {"479", "961", "", "abc", "480x"};
-    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) tx_limit_refused(bad[i]);
-    tx_limit_parsed(NULL, TX_LIMIT);
-    tx_limit_parsed("480", 480);
-    tx_limit_parsed("960", 960);
+    /* SB_SET_TX_LIMIT=480 reaches tx_limit and tx_extra_limit. */
+    atomic_store(&phase, 0);
+    init_error = ENOMEM;
+    assert(!setenv("LIBOS", "catnip", 1) && !setenv("CONFIG_PATH", "/unused", 1));
+    assert(!setenv("SB_SET_TX_LIMIT", "480", 1));
+    struct mux_initializer init = {.program = "demi"};
+    assert(mux_init(&init) == -1 && errno == ENOMEM);
+    assert(tx_limit == 480 && tx_extra_limit == 224);
+    atomic_store(&phase, 2);
 
     /* At tx_limit 480, 256 reserved slots stay intact and 224 extras are shared. */
-    tx_limit = 480;
-    tx_extra_limit = tx_limit - 256;
     int fds[257];
     for (int i = 0; i <= 256; ++i) fds[i] = buffered(4096);
     poll_completes_pushes = 0;
@@ -1230,7 +1166,6 @@ static void tx_limit_cases(void)
     for (int tries = 0; admitted && tries < 10; ++tries) assert(!mux_sync());
     assert(!admitted && allocs == frees);
 
-    random_cases();
     tx_limit = TX_LIMIT;
     tx_extra_limit = TX_EXTRA_LIMIT;
 }

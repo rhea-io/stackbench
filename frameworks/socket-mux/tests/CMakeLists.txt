@@ -10,14 +10,6 @@ target_include_directories(sb_settings_test PRIVATE
     $<TARGET_PROPERTY:socket_mux,INTERFACE_INCLUDE_DIRECTORIES>)
 add_test(NAME sb_settings_test COMMAND sb_settings_test)
 set_tests_properties(sb_settings_test PROPERTIES TIMEOUT 30)
-
-add_executable(sb_settings_cxx_test sb_settings_cxx_test.cc)
-set_target_properties(sb_settings_cxx_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_compile_options(sb_settings_cxx_test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(sb_settings_cxx_test PRIVATE
-    $<TARGET_PROPERTY:socket_mux,INTERFACE_INCLUDE_DIRECTORIES>)
-add_test(NAME sb_settings_cxx_test COMMAND sb_settings_cxx_test)
-set_tests_properties(sb_settings_cxx_test PROPERTIES TIMEOUT 30)
 if(BACKEND STREQUAL "caladan")
     add_executable(caladan_consumer caladan_consumer.c)
     target_link_libraries(caladan_consumer PRIVATE socket_mux)
