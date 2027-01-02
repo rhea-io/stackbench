@@ -17,6 +17,8 @@ let
     , loopback ? true
       # The SBMARKS event recorder (src/poll.rs), off at run time without SB_MARKS.
     , poll_record ? false
+      # DPDK's recorder of every frame (frameworks/record/sb_frames.h), off at run time without SB_FRAMES.
+    , record_frames ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "ntcp: unsupported build_type";
@@ -77,7 +79,7 @@ let
               # port without its DevX q-counter starts with out_of_buffer (imissed) unmeasured
               # (rte_pmd_mlx5_out_of_buffer_measured, which ntcp-io-dpdk's shim asks).
               ../../deps/libs/dpdk/patches/mlx5-stats-fail-loud.patch
-            ];
+            ] ++ pkgs.lib.optional record_frames ../../deps/libs/dpdk/patches/record-frames-26.03.patch;
             # As ntcp's flake: net/sfc's 128-bit atomics need libatomic, which
             # libdpdk.pc must name for links without the C driver's implicit
             # libraries (rustc's -nodefaultlibs).
@@ -91,6 +93,13 @@ let
                   "    ext_deps += libatomic_dep
                   pkgconfig_extra_libs += '-latomic'"
             '';
+          } // pkgs.lib.optionalAttrs record_frames {
+            env = (old.env or { }) // {
+              NIX_CFLAGS_COMPILE = "-I${pkgs.lib.fileset.toSource {
+                root = ../../frameworks/record;
+                fileset = ../../frameworks/record/sb_frames.h;
+              }}";
+            };
           });
 
         # Libraries libdpdk.pc names only for static linking (Requires.private
