@@ -37,6 +37,7 @@
 #include "fastemu.h"
 #ifdef SB_RECORD
 #include <sb_rounds.h>
+#include <sb_burst_times.h>
 #endif
 
 #define DATAPLANE_TSCS
@@ -293,8 +294,12 @@ static unsigned poll_rx(struct dataplane_context *ctx, uint32_t ts,
   STATS_ADD(ctx, rx_poll, 1);
 
   /* receive packets */
+#ifdef SB_RECORD
+  uint64_t burst = sb_burst_begin();
+#endif
   ret = network_poll(&ctx->net, n, bhs);
 #ifdef SB_RECORD
+  sb_burst_end(burst, ret);
   sb_rounds_append(tsc, ret);
 #endif
   if (ret <= 0) {

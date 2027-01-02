@@ -3851,6 +3851,7 @@ loop_state_init(struct loop_state *state)
 
 #ifdef SB_RECORD
 #include "sb_marks.h"
+#include "sb_burst_times.h"
 #endif
 
 static inline int
@@ -4022,10 +4023,12 @@ loop_iteration(struct loop_state *state, struct loop_routine *lr)
 
 #ifdef SB_RECORD
                 uint64_t stamp = sb_marks_begin();
+                uint64_t burst = sb_burst_begin();
 #endif
                 nb_rx = rte_eth_rx_burst(port_id, queue_id, pkts_burst,
                     MAX_PKT_BURST);
 #ifdef SB_RECORD
+                sb_burst_end(burst, nb_rx);
                 sb_marks_round(stamp, nb_rx);
 #endif
                 if (nb_rx == 0) {
