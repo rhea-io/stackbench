@@ -1099,7 +1099,7 @@ net.inet.tcp.hpts.maxsleep=51200
         native.daemon = daemon([f"{runtime}/bin/tas-dp", f"--ip-addr={server.address}/{server.prefix}",
                                 f"--fp-cores-max={workers}", "--nic-rx-descriptor=8192", "--nic-tx-descriptor=1024",
                                 "--tcp-link-bw=25", f"--shm-len={tas_shared_gib(server.connections, buffer) << 30}",
-                                f"--tcp-rxbuf-len={buffer}", f"--tcp-txbuf-len={buffer}",
+                                f"--tcp-rxbuf-len={min(buffer, 512 << 10)}", f"--tcp-txbuf-len={buffer}",
                                 "--dpdk-extra=-a", "--dpdk-extra=" + server.pci, "--dpdk-extra=--socket-mem=1024",
                                 "--dpdk-extra=-l", "--dpdk-extra=" + cpu_list(server.daemon),
                                 f"--dpdk-extra=--main-lcore={server.daemon[0]}"])
