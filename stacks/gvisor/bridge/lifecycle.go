@@ -347,10 +347,6 @@ func initDevice(device, address, gateway string) int {
 	if n != 0 {
 		return fail(n)
 	}
-	packetBufInForce, n := checkPacketBufSizes(rcvBuf, sndBuf)
-	if n != 0 {
-		return fail(n)
-	}
 	opts := linkOptions(fd, iface.MTU, iface.HardwareAddr, gsoMaxSize)
 	reportGSO(opts)
 	link, err := fdbased.New(opts)
@@ -373,7 +369,7 @@ func initDevice(device, address, gateway string) int {
 		s.Destroy()
 		return fail(n)
 	}
-	if n := reportSettings(qdisc, packetBufInForce); n != 0 {
+	if n := reportSettings(qdisc, min(rcvBuf, sndBuf)/2); n != 0 {
 		s.Destroy()
 		return fail(n)
 	}

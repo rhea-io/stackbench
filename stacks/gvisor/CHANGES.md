@@ -167,7 +167,7 @@ We tested the fixes on one machine, not over a real network card.
 
 ### I13 · Read and report `qdisc`, `packet_buf_size` and `gogc` settings in the bridge
 - **Reason** — Tuning trials vary the egress qdisc, the packet socket buffer size and Go's GC target without rebuilding the library.
-- **Change** — Behind the `fixed` build tag, `initDevice` reads `SB_SET_QDISC` (`fifo` or `none`, default `fifo`) and `SB_SET_PACKET_BUF_SIZE` (2 MiB to 8 MiB, default 4 MiB) once at start, exits with status 1 on malformed or out-of-range values, fails if `SB_SET_PACKET_BUF_SIZE` is given and the packet socket's `SO_RCVBUF` and `SO_SNDBUF` differ, and prints `sb: setting qdisc=…`, `sb: setting packet_buf_size=…` (from `getsockopt` divided by 2) and `sb: setting gogc=…` (from `runtime/metrics` `/gc/gogc:percent`) to `stderr`. Without `fixed`, the bridge keeps its constants and prints no `sb: setting` lines.
+- **Change** — Behind the `fixed` build tag, `initDevice` reads `SB_SET_QDISC` (`fifo` or `none`, default `fifo`) and `SB_SET_PACKET_BUF_SIZE` (positive decimal integer, default 4 MiB) once at start, exits with status 1 on malformed values, and prints `sb: setting qdisc=…`, `sb: setting packet_buf_size=…` (the smaller of `SO_RCVBUF` and `SO_SNDBUF`, divided by 2) and `sb: setting gogc=…` (from `runtime/metrics` `/gc/gogc:percent`) to `stderr`. Without `fixed`, the bridge keeps its constants and prints no `sb: setting` lines.
 
 ## Improvements
 
