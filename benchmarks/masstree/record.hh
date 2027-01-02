@@ -16,19 +16,33 @@
 
 struct extra_marks {
     uint64_t** cursor = nullptr; // ntcp's: its own marks advance it too. Before count, which sets it.
-    const int count = ntcp_mux_extra_marks(&cursor);
+    ntcp_mux_mark_ring* ring = nullptr; // Ring mode (SB_MARK_RING): non-null instead of cursor.
+    const int count = ntcp_mux_extra_marks(&cursor, &ring);
 
     extra_marks() {
         always_assert(count == 0 || count == 2 || count == 4 || count == 8);
+        if (count == 0) {
+            always_assert(cursor == nullptr && ring == nullptr);
+        } else {
+            always_assert((cursor == nullptr) != (ring == nullptr));
+        }
     }
 
-    // As ntcp's own mark (stacks/ntcp/src/poll.rs): the clock, one 8-byte store, the cursor's advance. Volatile: each
-    // mark does all three itself.
+    // As ntcp's own mark (stacks/ntcp/src/poll.rs): in ring mode one 8-byte release store of
+    // next | (kind 3, subtype 63) << 32 and next + 1; otherwise the clock, one 8-byte store,
+    // and the cursor's advance (volatile so each mark does all three itself).
     __attribute__((always_inline)) void mark() const {
-        uint64_t* volatile* at = cursor;
-        uint64_t* word = *at;
-        *static_cast<volatile uint64_t*>(word) = uint32_t(__rdtsc()) | uint64_t(3) << 32;
-        *at = word + 1;
+        if (ring) {
+            uint32_t next = ring->next;
+            uint64_t word = uint64_t(next) | (uint64_t(3u | (63u << 2)) << 32);
+            __atomic_store_n(&ring->words[next & (NTCP_MUX_MARK_RING_WORDS - 1u)], word, __ATOMIC_RELEASE);
+            ring->next = next + 1u;
+        } else {
+            uint64_t* volatile* at = cursor;
+            uint64_t* word = *at;
+            *static_cast<volatile uint64_t*>(word) = uint32_t(__rdtsc()) | uint64_t(3) << 32;
+            *at = word + 1;
+        }
     }
 
     // A site of every count from `least` on.
