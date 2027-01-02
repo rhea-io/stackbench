@@ -24,6 +24,7 @@ There are two versions. `gvisor` is the authors' release and what it needs to ru
 | I10 | Report packet losses at shutdown | ✓ | ✓ | [237eaa2](https://github.com/rhea-io/stackbench/commit/237eaa25fc782182622dc770abee9530943f6d5b), [a2930bd](https://github.com/rhea-io/stackbench/commit/a2930bd68d23dc52fb88355c0f1cc6991bfc4d6a), [1e3fe9a](https://github.com/rhea-io/stackbench/commit/1e3fe9ac4cb598b885ce7f5b6df372ce4bade349), [0304f2f](https://github.com/rhea-io/stackbench/commit/0304f2f9dc6db60fd768a7232dc77f56070a8cc6) |
 | I11 | Vary the spacing of Go functions in numbered layouts | ✓ | ✓ | [cbaf730](https://github.com/rhea-io/stackbench/commit/cbaf7307d004e714307b81dd7725a56577c3ad92) |
 | I12 | Match debug line numbers to the right cgo sources | ✓ | ✓ | [0e57436](https://github.com/rhea-io/stackbench/commit/0e57436a01780e1b8b63a20a0b1d8f7d2eb13e4c), [1461272](https://github.com/rhea-io/stackbench/commit/1461272898f5695c33db037b2e0434369a56e780) |
+| I13 | Read and report `qdisc`, `packet_buf_size` and `gogc` settings in the bridge | | ✓ | |
 | **Improvements** | none | | | |
 
 ## Fixes
@@ -163,6 +164,10 @@ We tested the fixes on one machine, not over a real network card.
 - **Reason** — Go gives six generated C files just two paths in the debug information. A file name and line number can then point to the wrong code.
 - **Change** — Give each generated C file its own directory in the line tables. The ordinary build saves the C sources and the bridge's Go declarations for source lookup. Numbered layouts reuse those files and link from the ordinary build's Go cache.
 - **Commits** — [0e57436](https://github.com/rhea-io/stackbench/commit/0e57436a01780e1b8b63a20a0b1d8f7d2eb13e4c) (build), [1461272](https://github.com/rhea-io/stackbench/commit/1461272898f5695c33db037b2e0434369a56e780) (source lookup)
+
+### I13 · Read and report `qdisc`, `packet_buf_size` and `gogc` settings in the bridge
+- **Reason** — Tuning trials vary the egress qdisc, the packet socket buffer size and Go's GC target without rebuilding the library.
+- **Change** — Behind the `fixed` build tag, `initDevice` reads `SB_SET_QDISC` (`fifo` or `none`, default `fifo`) and `SB_SET_PACKET_BUF_SIZE` (2 MiB to 8 MiB, default 4 MiB) once at start, exits with status 1 on malformed or out-of-range values, fails if `SB_SET_PACKET_BUF_SIZE` is given and the packet socket's `SO_RCVBUF` and `SO_SNDBUF` differ, and prints `sb: setting qdisc=…`, `sb: setting packet_buf_size=…` (from `getsockopt` divided by 2) and `sb: setting gogc=…` (from `runtime/metrics` `/gc/gogc:percent`) to `stderr`. Without `fixed`, the bridge keeps its constants and prints no `sb: setting` lines.
 
 ## Improvements
 

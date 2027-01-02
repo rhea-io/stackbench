@@ -55,9 +55,9 @@ func TestSizeBuffersAsStockRunsc(t *testing.T) {
 	defer unix.Close(probe[0])
 	defer unix.Close(probe[1])
 	var n int
-	got := captureStderr(t, func() { n = sizeBuffers(fds[0], "test0") })
+	got := captureStderr(t, func() { _, _, n = sizePacketBuffers(fds[0], "test0") })
 	if n != 0 {
-		t.Fatalf("sizeBuffers = %d, stderr %q", n, got)
+		t.Fatalf("sizePacketBuffers = %d, stderr %q", n, got)
 	}
 	forced := unix.SetsockoptInt(probe[1], unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 1) == nil
 	want := ""

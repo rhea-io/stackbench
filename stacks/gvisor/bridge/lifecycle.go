@@ -46,9 +46,30 @@ import (
 // qdiscQueueLen is the capacity in packets of each FIFO queue, as in stock runsc.
 const qdiscQueueLen = 1000
 
+// directQDisc passes each packet straight through to link on the sending
+// goroutine, like gVisor's delegatingQueueingDiscipline (stack/nic.go), so
+// SB_SET_QDISC=none writes through txWriter and counts failed writes.
+var _ stack.QueueingDiscipline = (*directQDisc)(nil)
+
+type directQDisc struct {
+	link stack.LinkWriter
+}
+
+func (*directQDisc) Close() {}
+
+func (d *directQDisc) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
+	var pkts stack.PacketBufferList
+	pkts.PushBack(pkt)
+	_, err := d.link.WritePackets(pkts)
+	return err
+}
+
 // runsc/boot/network.go uses one FIFO queue per processor.
 func newQDisc(link stack.LinkWriter) (stack.QueueingDiscipline, *txWriter) {
 	tx := &txWriter{link: link}
+	if !useFIFOQDisc {
+		return &directQDisc{link: tx}, tx
+	}
 	return fifo.New(tx, runtime.GOMAXPROCS(0), qdiscQueueLen), tx
 }
 
@@ -79,8 +100,8 @@ func (w *txWriter) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 }
 
 // configure creates the NIC on link with qdisc, which it closes if that fails,
-// and gives the NIC its address and routes. A nil qdisc makes the NIC write on
-// the sending goroutine.
+// and gives the NIC its address and routes. A nil qdisc (used by loopback
+// tests) lets gVisor delegate straight to link on the sending goroutine.
 func configure(s *stack.Stack, link stack.LinkEndpoint, qdisc stack.QueueingDiscipline, prefix netip.Prefix, gateway netip.Addr) int {
 	if e := s.CreateNICWithOptions(1, link, stack.NICOptions{QDisc: qdisc, DeliverLinkPackets: true}); e != nil {
 		if qdisc != nil {
@@ -209,12 +230,14 @@ func checkMTU(name string, mtu int) int {
 }
 
 // runsc/sandbox/network.go createSocket requests 4 MiB per direction.
-const packetBufSize = 4 << 20
+const stockPacketBufSize = 4 << 20
 
-// sizeBuffers sizes the packet socket's buffers as stock runsc does, then
-// prints what the kernel set; it fails only if it can't read them back.
-func sizeBuffers(fd int, name string) int {
-	for _, b := range []struct {
+// sizePacketBuffers sizes the packet socket's buffers as stock runsc does,
+// prints what the kernel set, and returns both getsockopt values; it fails
+// only if it can't read them back.
+func sizePacketBuffers(fd int, name string) (int, int, int) {
+	var got [2]int
+	for i, b := range []struct {
 		force, opt    int
 		kind, optName string
 	}{
@@ -231,11 +254,12 @@ func sizeBuffers(fd int, name string) int {
 		n, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, b.opt)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "gvisor: getsockopt(%s) on the packet socket: %v\n", b.optName, err)
-			return -int(err.(syscall.Errno))
+			return 0, 0, -int(err.(syscall.Errno))
 		}
 		fmt.Fprintf(os.Stderr, "gvisor: packet socket %s=%d\n", b.optName, n)
+		got[i] = n
 	}
-	return 0
+	return got[0], got[1], 0
 }
 
 func reportSizes(s *stack.Stack) int {
@@ -292,6 +316,7 @@ func initDevice(device, address, gateway string) int {
 	if registry.s != nil || registry.stopping {
 		return -int(syscall.EBUSY)
 	}
+	loadSettings()
 	iface, err := net.InterfaceByName(device)
 	if err != nil {
 		return -int(syscall.ENODEV)
@@ -318,7 +343,12 @@ func initDevice(device, address, gateway string) int {
 	if n != 0 {
 		return fail(n)
 	}
-	if n := sizeBuffers(fd, device); n != 0 {
+	rcvBuf, sndBuf, n := sizePacketBuffers(fd, device)
+	if n != 0 {
+		return fail(n)
+	}
+	packetBufInForce, n := checkPacketBufSizes(rcvBuf, sndBuf)
+	if n != 0 {
 		return fail(n)
 	}
 	opts := linkOptions(fd, iface.MTU, iface.HardwareAddr, gsoMaxSize)
@@ -340,6 +370,10 @@ func initDevice(device, address, gateway string) int {
 	}
 	qdisc, tx := newQDisc(link)
 	if n := configure(s, link, qdisc, prefix, gw); n != 0 {
+		s.Destroy()
+		return fail(n)
+	}
+	if n := reportSettings(qdisc, packetBufInForce); n != 0 {
 		s.Destroy()
 		return fail(n)
 	}
@@ -371,11 +405,15 @@ func reportDrops(s *stack.Stack, fd int, tx *txWriter) {
 	// A full qdisc queue refuses a packet with ErrNoBufferSpace (fifo.go:135-142),
 	// which the NIC counts (stack/nic.go:399-403). A write fdbased fails with
 	// ENOBUFS (rawfile/errors.go:72-73) doesn't reach the NIC: the qdisc ignores
-	// it, and only tx_write_errors counts it.
-	nic := s.NICInfo()[1].Stats
+	// it, and only tx_write_errors counts it. Without the FIFO it does reach the
+	// NIC, but there is no queue that could be full.
+	var qdiscFull uint64
+	if useFIFOQDisc {
+		qdiscFull = s.NICInfo()[1].Stats.TxPacketsDroppedNoBufferSpace.Value()
+	}
 	fmt.Fprintf(os.Stderr, "gvisor: drops packet_socket %s netstack_dropped=%d tcp_valid_segments_rx=%d tcp_segments_sent=%d qdisc_full_dropped=%d tx_write_eagain=%d tx_write_errors=%d tx_write_dropped=%d\n",
 		packet, stats.DroppedPackets.Value(), stats.TCP.ValidSegmentsReceived.Value(), stats.TCP.SegmentsSent.Value(),
-		nic.TxPacketsDroppedNoBufferSpace.Value(), tx.eagain.Load(), tx.otherErrors.Load(), tx.dropped.Load())
+		qdiscFull, tx.eagain.Load(), tx.otherErrors.Load(), tx.dropped.Load())
 }
 
 func fini() int {
