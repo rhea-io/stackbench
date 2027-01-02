@@ -248,6 +248,7 @@ int nicif_connection_add(uint32_t db, uint64_t mac_remote, uint32_t ip_local,
   fs->tx_rate = rate;
   fs->rtt_est = 0;
 #ifdef NETSTACKBENCH_FIXED
+  { extern uint8_t rec_on[]; rec_on[f_id] = 0; } /* DIAGNOSTIC: fast_flows.c */
   /* struct connection counts from 0, too */
   fs->cnt_tx_drops = 0;
   fs->cnt_rx_acks = 0;

@@ -78,6 +78,12 @@ static void flow_tx_ack(struct dataplane_context *ctx, uint32_t seq,
     struct network_buf_handle *nbh, struct tcp_timestamp_opt *ts_opt);
 #endif
 static void flow_reset_retransmit(struct flextcp_pl_flowst *fs);
+#ifdef NETSTACKBENCH_FIXED
+/* DIAGNOSTIC: a restart is under way until a byte after rec_seq is acknowledged.
+ * nicif_connection_add() clears rec_on. */
+static uint32_t rec_seq[FLEXNIC_PL_FLOWST_NUM];
+uint8_t rec_on[FLEXNIC_PL_FLOWST_NUM];
+#endif
 
 static inline void tcp_checksums(struct network_buf_handle *nbh,
     struct pkt_tcp *p, beui32_t ip_s, beui32_t ip_d, uint16_t l3_paylen);
@@ -433,7 +439,14 @@ int fast_flows_packet(struct dataplane_context *ctx,
     /* duplicate ack */
     if (UNLIKELY(tx_bump != 0)) {
       fs->rx_dupack_cnt = 0;
+#ifdef NETSTACKBENCH_FIXED
+      if (rec_on[flow_id] && (int32_t) (ack - rec_seq[flow_id]) >= 1)
+        rec_on[flow_id] = 0;
+    } else if (UNLIKELY(orig_payload == 0 && !rec_on[flow_id] &&
+        ++fs->rx_dupack_cnt >= 3)) {
+#else
     } else if (UNLIKELY(orig_payload == 0 && ++fs->rx_dupack_cnt >= 3)) {
+#endif
       /* reset to last acknowledged position */
       flow_reset_retransmit(fs);
       goto unlock;
@@ -1105,6 +1118,13 @@ static void flow_tx_ack(struct dataplane_context *ctx, uint32_t seq,
 static void flow_reset_retransmit(struct flextcp_pl_flowst *fs)
 {
   uint32_t x;
+#ifdef NETSTACKBENCH_FIXED
+  uint32_t f = fs - fp_state->flowst;
+
+  if (!rec_on[f] || (int32_t) (fs->tx_next_seq - rec_seq[f]) > 0)
+    rec_seq[f] = fs->tx_next_seq;
+  rec_on[f] = 1;
+#endif
 
   /* reset flow state as if we never transmitted those segments */
   fs->rx_dupack_cnt = 0;
