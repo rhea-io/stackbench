@@ -298,7 +298,7 @@ def simulate(seed):
                 parts[NO_DATA if not p else label if p is q else EARLIER if p.arrival < q.arrival else LATER] += share
         expected[key] = a - window[0], d - a, list(parts.values())
     frames = [(t, flags, who, seq % 2**32, n) for t, flags, who, seq, n in
-              [(-100, SYN, s, 100, 0) for s in range(4)] + [(-90, SENT | OTHER, 0x0806, 0, 0)] * (now.taken_first - 4)
+              [(-100, SYN, s, 100, 0) for s in range(4)] + [(-90, SENT | OTHER, 0x0806, 0, 0)] * 2 * (now.taken_first - 4)
               + [(-80, SENT | SYN, s, 500, 0) for s in range(4)] + left + [(t, SENT | OTHER, 0x86dd, 0, 0) for t in range(0, last, 999)]
               + [(t, NEITHER | OTHER, 0x86dd, 0, 0) for t in range(500, last, 999)]
               + [(t, 0, c.slot, 101 + a, b - a) for t, c, a, b, i in flying if i < polled[0][4] or t > last + 10]]
@@ -385,7 +385,7 @@ class EventsTest(unittest.TestCase):
                 ("answered before it was read", 37, 38, [call(at + 110, READ, 0, 18 + 84)]),
                 ("without frames", 33, 34, [call(at + 50, ROUND, 0, 0)]), ("fewer received frames", 33, 34, [call(at + 50, ROUND, 0, 5)]),
                 ("more received frames", 33, 34, [call(at + 50, ROUND, 0, 3)]), ("accepted packets", 48, 49, [sent(4)]),
-                ("before its hand-over", 26, 27, []), ("with a time or with refused", 48, 49, [sent(2) | 1]),
+                ("before its hand-over", 26, 27, []), ("before its hand-over", 31, 36, [*on_paper().words[32:35], sent(2)]), ("with a time or with refused", 48, 49, [sent(2) | 1]),
                 ("with a time or with refused", 48, 49, [mark(0, TX_RESULT, 2 | 1 << 8)])]:
             with self.subTest(message, first=first):
                 r = on_paper()
@@ -408,6 +408,12 @@ class EventsTest(unittest.TestCase):
                 # No damage: a wait that a timeout ended after its last poll sent something, and the next one
                 ("requests=5 scored=5", {"words": [*on_paper().words, mark(at + 320, EMPTY)]}),
                 ("cut_by_card=1 sent_after_last_word=0", long), ("requests=31 scored=31", long),
+                # an ARP request of the server, which the sniffer has twice,
+                ("cut_by_card=0 sent_after_last_word=1", {"words": [sent(3) if i == 48 else w for i, w in enumerate(on_paper().words)],
+                                                          "frames": [*on_paper().frames, *[(at + 305, SENT | OTHER, 0x0806, 0, 0)] * 2]}),
+                # a packet from before the window that the words note too late,
+                ("sent_noted_late=1", {"window": (at, at + 300), "words": [
+                    sent(2) if i == 35 else w for i, w in enumerate(on_paper().words) if i != 31]}),
                 # and an ARP request after the last poll
                 ("received_after_last_poll=1", {"last": at + 900, "frames": [*on_paper().frames, (at + 500, OTHER | NEITHER, 0x0806, 0, 0)]})]:
             with self.subTest(message):
