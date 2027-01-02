@@ -467,13 +467,25 @@
             } // {
               # Reads marks.bin and sniff.bin after a run, and SPDK's pdus.bin. Not in launch/record, as every
               # recording launcher copies that directory and would change with this rule.
-              reader = pkgs.runCommandCC "stackbench-latency-reader" { } ''
-                mkdir -p $out/bin
-                $CXX -std=c++20 -O2 -Wall -Wextra -Werror ${pkgs.lib.fileset.toSource {
-                  root = ./launch;
-                  fileset = pkgs.lib.fileset.unions [ ./launch/sniffer/latency.cc ./launch/sniffer/spdk.hh ./launch/record/linux_record.h ];
-                }}/sniffer/latency.cc -o $out/bin/stackbench-latency-split
-              '';
+              reader =
+                let
+                  src = pkgs.lib.fileset.toSource {
+                    root = ./.;
+                    fileset = pkgs.lib.fileset.unions [
+                      ./launch/sniffer/capture.hh
+                      ./launch/sniffer/latency.cc
+                      ./launch/sniffer/spdk.hh
+                      ./launch/sniffer/events.cc
+                      ./launch/record/linux_record.h
+                      ./frameworks/record/sb_events.h
+                    ];
+                  };
+                in
+                pkgs.runCommandCC "stackbench-latency-reader" { } ''
+                  mkdir -p $out/bin
+                  $CXX -std=c++20 -O2 -Wall -Wextra -Werror ${src}/launch/sniffer/latency.cc -o $out/bin/stackbench-latency-split
+                  $CXX -std=c++20 -O2 -Wall -Wextra -Werror ${src}/launch/sniffer/events.cc -o $out/bin/stackbench-latency-events
+                '';
             };
 
             # Live test framework (NixOS guest, host tools, self-tests); xylem built
