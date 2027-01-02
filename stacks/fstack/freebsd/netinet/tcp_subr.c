@@ -1489,6 +1489,11 @@ tcp_init(void *arg __unused)
 	tcp_log_init();
 #endif
 
+#ifdef NETSTACKBENCH_FIXED
+	/* F-Stack's [freebsd.boot] doesn't reach SYSCTL_INT's tunables. */
+	TUNABLE_INT_FETCH("net.inet.tcp.soreceive_stream",
+	    &tcp_soreceive_stream);
+#endif
 	if (tcp_soreceive_stream) {
 #ifdef INET
 		tcp_protosw.pr_soreceive = soreceive_stream;
