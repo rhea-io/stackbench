@@ -1376,8 +1376,10 @@ impl Owner {
         now: u64,
         wake: Option<OwnedFd>,
         answerer: Option<crate::status::Answerer>,
-        #[cfg(feature = "poll-record")] poll: crate::poll::Recorder,
+        #[cfg(feature = "poll-record")] mut poll: crate::poll::Recorder,
     ) -> Self {
+        #[cfg(feature = "poll-record")]
+        poll.watch(net.tx_packets());
         // A unit test's counts of drives and clock reads per call are exact
         // on the real TSC: the tests of the calls' services set theirs.
         let receive_gap = if cfg!(test) {
@@ -1510,7 +1512,7 @@ impl Owner {
 
     #[cfg(feature = "poll-record")]
     pub fn tx_packets(&self) -> u64 {
-        self.net.tx_packets()
+        self.net.tx_packets().copied().unwrap_or(0)
     }
 
     /// The packets sent since the last call, after the words of the call or drive that sent them.
@@ -1518,7 +1520,7 @@ impl Owner {
     #[inline(always)]
     fn record_sent(&mut self) {
         if self.poll.is_set() {
-            self.poll.sent(self.net.tx_packets());
+            self.poll.sent(self.poll.packets());
         }
     }
 
@@ -3493,7 +3495,7 @@ impl Owner {
             // Only before another pass: a caller with work of its own asks with a zero timeout.
             #[cfg(feature = "poll-record")]
             if self.poll.is_set() {
-                self.poll.empty(self.net.tx_packets());
+                self.poll.empty(self.poll.packets());
             } else {
                 self.poll.epoll::<true>();
             }

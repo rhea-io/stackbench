@@ -42,12 +42,11 @@ pub trait Backend: PacketIo + 'static {
         None
     }
 
-    /// The packets its queue handed to the device (DPDK's TxQueueStats::packets),
-    /// one load; 0 for a backend with no such queue.
+    /// The count of the packets its queue handed to the device (DPDK's
+    /// TxQueueStats::packets); None for a backend with no such queue.
     #[cfg_attr(not(feature = "poll-record"), allow(dead_code))]
-    #[inline(always)]
-    fn tx_packets(&self) -> u64 {
-        0
+    fn tx_packets(&self) -> Option<&u64> {
+        None
     }
 
     /// The transmit attempts that found its queue's pool empty
@@ -316,9 +315,8 @@ pub trait Engine {
     fn tx_external(&self) -> Option<TxExternal>;
     /// Backend::tx_packets of the Network's backend.
     #[cfg_attr(not(feature = "poll-record"), allow(dead_code))]
-    #[inline(always)]
-    fn tx_packets(&self) -> u64 {
-        0
+    fn tx_packets(&self) -> Option<&u64> {
+        None
     }
     fn shutdown_write(&mut self, id: ConnId) -> Result<()>;
     fn close(&mut self, id: ConnId) -> Result<()>;
@@ -489,8 +487,7 @@ impl<P: Backend> Engine for Network<P> {
     fn tx_external(&self) -> Option<TxExternal> {
         self.backend().tx_external()
     }
-    #[inline(always)]
-    fn tx_packets(&self) -> u64 {
+    fn tx_packets(&self) -> Option<&u64> {
         self.backend().tx_packets()
     }
     fn shutdown_write(&mut self, id: ConnId) -> Result<()> {
@@ -740,9 +737,8 @@ impl Backend for ntcp_io_dpdk::HostedQueue {
             },
         })
     }
-    #[inline(always)]
-    fn tx_packets(&self) -> u64 {
-        self.dpdk().tx_queue_stats().packets
+    fn tx_packets(&self) -> Option<&u64> {
+        Some(&self.dpdk().tx_queue_stats().packets)
     }
     fn tx_nombuf(&self) -> u64 {
         ntcp_io_dpdk::HostedQueue::tx_nombuf(self)
@@ -837,8 +833,7 @@ impl<P: Backend> Backend for Stamped<P> {
     fn tx_nombuf(&self) -> u64 {
         self.0.tx_nombuf()
     }
-    #[inline(always)]
-    fn tx_packets(&self) -> u64 {
+    fn tx_packets(&self) -> Option<&u64> {
         self.0.tx_packets()
     }
 }

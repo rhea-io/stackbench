@@ -498,6 +498,8 @@ pub struct Recorder {
     /// SB_MARKS. A cell of its own on the heap: ntcp-io-dpdk and mtd advance it too, during
     /// and between calls, and its address never changes. Never null itself.
     cursor: *mut *mut u64,
+    /// Mode::Set: where the queue counts the packets it has handed to the device (`watch`).
+    packets: *const u64,
     tx_seen: u64,
     service_start: u64,
     service_word: *mut u64,
@@ -519,6 +521,7 @@ impl Default for Recorder {
         Self {
             switch_at: u64::MAX,
             cursor: NO_WORDS.as_ptr(),
+            packets: std::ptr::null(),
             tx_seen: 0,
             service_start: 0,
             service_word: std::ptr::null_mut(),
@@ -825,6 +828,7 @@ impl Recorder {
         Ok(Self {
             switch_at,
             cursor,
+            packets: std::ptr::null(),
             tx_seen: 0,
             service_start: 0,
             service_word: std::ptr::null_mut(),
@@ -1024,6 +1028,22 @@ impl Recorder {
             self.store_at(self.cur(), mark_word(0, Sub::TxResult, k | (k << 8)));
             n -= u64::from(k);
         }
+    }
+
+    /// Before the first call. Engine is a trait object, so asking it each time would be an
+    /// indirect call in every read and write. The count stays where it is as long as the owner.
+    pub fn watch(&mut self, packets: Option<&u64>) {
+        if self.mode == Mode::Set {
+            self.packets = packets.expect("poll-record: a DPDK queue counts its packets");
+        }
+    }
+
+    /// Only in Mode::Set.
+    #[inline(always)]
+    pub fn packets(&self) -> u64 {
+        // SAFETY: `watch` set it, and the queue lives in the owner's boxed Network. It counts on
+        // this thread, never during this read.
+        unsafe { self.packets.read_volatile() }
     }
 
     /// Record packets handed to the card since the last check; only reached in Mode::Set.
