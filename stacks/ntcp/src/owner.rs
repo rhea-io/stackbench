@@ -1879,6 +1879,9 @@ impl Owner {
             #[cfg(feature = "poll-record")]
             {
                 if r.received != 0 {
+                    if self.poll.rx_delay != 0 {
+                        crate::poll::delay(self.poll.rx_delay);
+                    }
                     if self.poll.has_arrivals() {
                         self.poll
                             .round_at(drive_start, r.received, self.net.arrival_position());
@@ -3537,6 +3540,10 @@ impl Owner {
                 self.poll.epoll::<true>();
             }
             if !more && !report.is_some_and(|r| r.more_work) {
+                #[cfg(feature = "poll-record")]
+                if self.poll.idle_delay != 0 && report.is_some_and(|r| r.received == 0) {
+                    crate::poll::delay(self.poll.idle_delay);
+                }
                 self.idle(report, deadline);
             }
             (report, more) = self.service::<true>();

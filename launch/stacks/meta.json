@@ -177,7 +177,11 @@
           "discard-set": { "sniffer": true, "extra_marks": null, "set": true, "recorder_cpus": 2 },
           "keep-set": { "sniffer": true, "extra_marks": null, "set": true, "recorder_cpus": 2, "keep": true },
           "stamps-set": { "sniffer": false, "extra_marks": null, "set": true, "stamps": true, "recorder_cpus": 1 },
-          "keep-stamps": { "sniffer": true, "extra_marks": null, "set": true, "stamps": true, "recorder_cpus": 2, "keep": true }
+          "keep-stamps": { "sniffer": true, "extra_marks": null, "set": true, "stamps": true, "recorder_cpus": 2, "keep": true },
+          "delay-app": { "sniffer": true, "extra_marks": null, "set": true, "recorder_cpus": 2, "keep": true, "delay": "app" },
+          "delay-rx": { "sniffer": true, "extra_marks": null, "set": true, "recorder_cpus": 2, "keep": true, "delay": "rx" },
+          "delay-idle": { "sniffer": true, "extra_marks": null, "set": true, "recorder_cpus": 2, "keep": true, "delay": "idle" },
+          "delay-cpu": { "sniffer": true, "extra_marks": null, "set": true, "recorder_cpus": 2, "keep": true, "delay": "cpu" }
         }
       }
     },

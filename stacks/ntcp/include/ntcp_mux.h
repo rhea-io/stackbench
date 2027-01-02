@@ -289,6 +289,10 @@ int ntcp_mux_mark_stretch(uint64_t ***cursor);
  * Valid on the owner thread between two calls, before ntcp_mux_thread_fini. */
 int ntcp_mux_mark_set(uint64_t ***cursor);
 
+/* Only in an archive with the event recorder (src/poll.rs): the calling
+ * owner's SB_DELAY=app delay in TSC ticks, 0 without one. */
+uint64_t ntcp_mux_request_delay(void);
+
 /* Sockets of the calling owner. */
 int ntcp_mux_socket(int domain, int type, int protocol);
 int ntcp_mux_bind(int fd, const struct sockaddr *a, socklen_t n);

@@ -1436,6 +1436,18 @@ pub unsafe extern "C" fn ntcp_mux_mark_set(cursor: *mut *mut *mut u64) -> c_int 
     0
 }
 
+/// The calling thread's owner's `SB_DELAY=app` delay in TSC ticks, 0 without one.
+#[cfg(feature = "poll-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_request_delay() -> u64 {
+    let (current, busy) = ENTRY.with(|e| (e.current.get(), e.busy.get()));
+    if current.is_null() || busy {
+        return 0;
+    }
+    // SAFETY: ntcp_mux_thread_init's Box, and no call runs on it.
+    unsafe { (*(&raw const (*current).owner.poll)).request_delay }
+}
+
 /// Drop the calling thread's owner and its Network, after recording its
 /// counters, refusals, shim counts and poll gap in the status file.
 #[unsafe(no_mangle)]

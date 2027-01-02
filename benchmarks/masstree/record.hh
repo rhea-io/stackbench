@@ -43,6 +43,7 @@ struct extra_marks {
     const int count = ntcp_mux_extra_marks(&cursor);
     const int asked = ntcp_mux_mark_stretch(&stretch);
     const int asked_set = ntcp_mux_mark_set(&set);
+    const uint64_t request_delay = ntcp_mux_request_delay();
 
     extra_marks() {
         always_assert(count == 0 || count == 2 || count == 4 || count == 8);
@@ -108,6 +109,10 @@ struct extra_marks {
                         uint32_t(t.tsc) | (uint64_t(3u | (3u << 2)) << 32) | (arg << 40);
                     *at = word + 1;
                 }
+            }
+            if (request_delay) {
+                uint64_t start = __rdtsc();
+                while (__rdtsc() - start < request_delay) {}
             }
             return;
         }

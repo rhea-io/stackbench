@@ -9,8 +9,8 @@ LAUNCHER is the cell's own (launch), of the application APP. Its input gains "re
     SPDK's target also writes a record of each PDU to <dir>/pdus.bin.
   "discard": the same processes, which write to /dev/null.
 mtd on ntcp also takes modes that measure what recording costs (meta.json's "calibration"). Of these, F-Stack and TAS
-have "burst-times", and TAS, Caladan, IX and VPP "sniff-only". Only the "stretch-*", "keep-set" and "keep-stamps" modes
-keep anything:
+have "burst-times", and TAS, Caladan, IX and VPP "sniff-only". Only the "stretch-*", "keep-set", "keep-stamps" and
+"delay-*" modes keep anything:
   "sniff-only": the sniffer as in "discard", and the server as in "off", without SB_MARKS.
   "marks-only": the server as in "discard", and no sniffer: the CPUs are those of "off".
   "discard-2", "discard-4", "discard-8": "discard", whose server makes as many extra marks per request.
@@ -28,14 +28,19 @@ keep anything:
     time of each frame with data, writing to /dev/null.
   "keep-stamps": "keep-set" with SB_ARRIVALS=<dir>/arrivals.bin, also writing arrivals.bin to <dir>.
 SB_EXTRA_MARKS tells the server that number, 0 in its "discard" and "marks-only". "off", "keep", "sniff-only",
-"stretch-*", "burst-times", "*-set" and "keep-stamps" don't set it.
+"stretch-*", "burst-times", "*-set", "keep-stamps" and "delay-*" don't set it.
 The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
 Where another thread than the server's polls the NIC (POLLERS), it stamps the receive bursts into the shared memory
 SB_SHM, and the server writes them into its marks. On Linux, gVisor and Caladan nothing stamps bursts: the marks are
 the server's calls alone.
-mTCP's network thread shares the server's CPU. There, and in ntcp's "discard-set", "keep-set", "stamps-set" and
-"keep-stamps" on masstree, the server starts LOADER (linux_record.c, without a port), which records on a CPU of its
-own, before the sniffer's, when the server's thread did not have its CPU: <dir>/taken.bin.
+mTCP's network thread shares the server's CPU. There, and in ntcp's "discard-set", "keep-set", "stamps-set",
+"keep-stamps" and "delay-*" on masstree, the server starts LOADER (linux_record.c, without a port), which records on a
+CPU of its own, before the sniffer's, when the server's thread did not have its CPU: <dir>/taken.bin.
+
+"delay-{app,rx,idle,cpu}" on ntcp/masstree are "keep-set" with SB_DELAY set to that suffix, adding one fixed TSC spin
+delay (500 ns per request in mtd, 500 ns per productive receive drive, 2000 ns per empty poll in epoll_wait, or 100 us
+every 10 ms on the server's CPU from a SCHED_FIFO thread) to check that the latency breakdown books it in the row of
+that name.
 
 linux.py is Linux's other recorder, with eBPF and without the sniffer (launch-record.masstree.linux.ebpf). Its "record"
 is null or false (off) or an object (options()): {"duration_ms": <int >= 1>, "delay_ms"?: <int >= 0>}, with "delay_ms"
@@ -266,6 +271,8 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
         server["env"]["SB_MARK_SET"] = "1"
     if stamps:
         server["env"]["SB_ARRIVALS"] = output("arrivals.bin")
+    if measured is not None and "delay" in measured:
+        server["env"]["SB_DELAY"] = measured["delay"]
     if stretch is not None:
         server["env"]["SB_MARK_STRETCH"] = ",".join(map(str, [*stretch, 0]))  # 0: a seed of its own for each run
     if burst_times:

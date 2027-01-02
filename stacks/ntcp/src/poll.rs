@@ -19,12 +19,17 @@
 //! SB_ARRIVALS=<file> or /dev/null (only with SB_MARK_SET=1) logs each data frame's hardware
 //! receive timestamp into an SBARRIV v1 file (`arrivals`).
 //!
+//! SB_DELAY=app|rx|idle|cpu (only with SB_MARK_SET=1) adds one fixed TSC spin delay to check
+//! the latency breakdown: 500 ns per request in mtd (ntcp_mux_request_delay), 500 ns after
+//! every productive receive drive, 2000 ns after every empty poll in epoll_wait before the
+//! next, or a SCHED_FIFO thread on this CPU spinning 100 us every 10 ms.
+//!
 //! SB_BURST_TIMES=1 (without SB_MARKS) prints per-burst-size RDTSC totals.
 
 use crate::arrivals::{self, Accepted, ClockPair};
 use crate::engine::Engine;
 use crate::events_file;
-use crate::owner::tsc;
+use crate::owner::{monotonic_ns, tsc};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
@@ -536,6 +541,58 @@ fn stop_taken(mut child: Child) -> io::Result<()> {
     Err(io::Error::other("SB_RECORD still running after 10 s"))
 }
 
+/// Spin on the TSC for `ticks` cycles: no pause, no sleep, no clock_gettime.
+#[cold]
+#[inline(never)]
+pub(crate) fn delay(ticks: u64) {
+    let start = tsc();
+    while tsc().wrapping_sub(start) < ticks {}
+}
+
+/// Periodically preempt the recorded CPU with a 100 us TSC spin every 10 ms.
+fn spawn_cpu_delay(cpu: u32, ticks: u64) {
+    std::thread::spawn(move || {
+        // SAFETY: zeroed cpu_set_t and sched_param; cpu came from sched_getcpu; 0 is this thread.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu as usize, &mut set);
+            if libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) != 0 {
+                let err = io::Error::last_os_error();
+                panic!("SB_DELAY=cpu: sched_setaffinity({cpu}): {err}");
+            }
+            let mut param: libc::sched_param = std::mem::zeroed();
+            param.sched_priority = 1;
+            if libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) != 0 {
+                let err = io::Error::last_os_error();
+                panic!("SB_DELAY=cpu: sched_setscheduler: {err}");
+            }
+        }
+        let mut next = monotonic_ns();
+        loop {
+            next += 10_000_000;
+            let ts = libc::timespec {
+                tv_sec: (next / 1_000_000_000) as libc::time_t,
+                tv_nsec: (next % 1_000_000_000) as libc::c_long,
+            };
+            loop {
+                // SAFETY: ts is a valid timespec; null rmtp is allowed with TIMER_ABSTIME.
+                let err = unsafe {
+                    libc::clock_nanosleep(
+                        libc::CLOCK_MONOTONIC,
+                        libc::TIMER_ABSTIME,
+                        &ts,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if err != libc::EINTR {
+                    break;
+                }
+            }
+            delay(ticks);
+        }
+    });
+}
+
 /// Off by default: switch_at is u64::MAX, NO_WORDS for a cursor and no stream.
 pub struct Recorder {
     /// TSC at which epoll_wait's service() begins or ends a stretch; u64::MAX otherwise.
@@ -559,6 +616,9 @@ pub struct Recorder {
     open_write: *mut u64,
     open_write_word: u64,
     continued: u64,
+    pub(crate) request_delay: u64,
+    pub(crate) rx_delay: u64,
+    pub(crate) idle_delay: u64,
     stream: Option<Box<Stream>>,
     burst_times: Option<(*mut BurstTimes, u64)>,
 }
@@ -581,6 +641,9 @@ impl Default for Recorder {
             open_write: std::ptr::null_mut(),
             open_write_word: 0,
             continued: 0,
+            request_delay: 0,
+            rx_delay: 0,
+            idle_delay: 0,
             stream: None,
             burst_times: None,
         }
@@ -671,6 +734,17 @@ impl Recorder {
                 return Err(io::Error::other(why));
             }
         };
+        let delay = match std::env::var("SB_DELAY").as_deref() {
+            Err(std::env::VarError::NotPresent) => None,
+            Ok("app") => Some(("app", 500u64)),
+            Ok("rx") => Some(("rx", 500u64)),
+            Ok("idle") => Some(("idle", 2_000u64)),
+            Ok("cpu") => Some(("cpu", 100_000u64)),
+            other => {
+                let why = format!("SB_DELAY is {other:?}, not app, rx, idle or cpu");
+                return Err(io::Error::other(why));
+            }
+        };
         let record_prog = std::env::var_os("SB_RECORD");
         let arrivals_path = std::env::var_os("SB_ARRIVALS");
         let path = std::env::var_os("SB_MARKS");
@@ -708,6 +782,10 @@ impl Recorder {
         }
         if record_prog.is_some() && !mark_set {
             let why = "SB_RECORD requires SB_MARK_SET=1";
+            return Err(io::Error::other(why));
+        }
+        if delay.is_some() && !mark_set {
+            let why = "SB_DELAY requires SB_MARK_SET=1";
             return Err(io::Error::other(why));
         }
         if arrivals_path.is_some() && !mark_set {
@@ -782,6 +860,18 @@ impl Recorder {
             start: ClockPair::default(),
             stop: None,
         });
+        let cpu = s.cpu;
+        if let Some((kind, ns)) = delay {
+            let ticks = (u128::from(ns) * u128::from(hz) / 1_000_000_000) as u64;
+            eprintln!("ntcp: delay kind={kind} ns={ns} ticks={ticks}");
+            match kind {
+                "app" => recorder.request_delay = ticks,
+                "rx" => recorder.rx_delay = ticks,
+                "idle" => recorder.idle_delay = ticks,
+                "cpu" => spawn_cpu_delay(cpu, ticks),
+                _ => unreachable!(),
+            }
+        }
         Ok(recorder)
     }
 
@@ -959,6 +1049,9 @@ impl Recorder {
             open_write: std::ptr::null_mut(),
             open_write_word: 0,
             continued: 0,
+            request_delay: 0,
+            rx_delay: 0,
+            idle_delay: 0,
             stream: Some(stream),
             burst_times: None,
         })
