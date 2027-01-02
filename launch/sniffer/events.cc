@@ -8,7 +8,8 @@
 // of the CPU for each: a receive for its frames alike, and a frame's share for the requests it brought new bytes of, a
 // read or write for the requests whose bytes it took, a turn for its one request. Until the end W of the last write
 // with bytes of its reply, a request's time is its own shares (execution), those of the other requests by their order of
-// arrival (queueing), and what worked for nobody. After W the reply waits for its hand-over, which the words only place
+// arrival (queueing), and what worked for nobody. Later ones on the same connection whose replies took the same last write
+// are a part of their own, as Masstree holds a reply back for them. After W the reply waits for its hand-over, which the words only place
 // between two of them. That stretch is a part of its own, never spread over the others, and the request ends with it.
 #include <array>
 #include <cinttypes>
@@ -19,11 +20,11 @@
 #include "../../frameworks/record/sb_events.h"
 
 namespace {
-enum Part : uint8_t { RECEIVE, READ, TURN, WRITE, EARLIER, LATER, NO_DATA, FREEING, REST, POLL, STOPPED, TAKEN, WAITS, HAND_OVER,
+enum Part : uint8_t { RECEIVE, READ, TURN, WRITE, EARLIER, TOGETHER, LATER, NO_DATA, FREEING, REST, POLL, STOPPED, TAKEN, WAITS, HAND_OVER,
                       PARTS };
 constexpr const char* names[PARTS] = {
     "execution.receive", "execution.read", "execution.turn", "execution.write", "queueing.earlier_requests",
-    "queueing.later_requests", "queueing.frames_without_data", "queueing.freeing", "queueing.other", "waiting.poll",
+    "queueing.later_requests_same_connection", "queueing.later_requests_other_connections", "queueing.frames_without_data", "queueing.freeing", "queueing.other", "waiting.poll",
     "preemption.stopped", "preemption.cpu_taken", "queueing.answer_waits", "not_assigned.hand_over"};
 
 // arrivals.bin, written by ntcp: this head and a word for each frame that added bytes to a connection's stream in order, as
@@ -146,7 +147,7 @@ void walk(std::span<const uint64_t> words, const sb_events_writer& w, Event even
 struct Request {
     int64_t in;               // Where its bytes end in the connection's stream
     int64_t read, end;        // The READ that took the last of them, and the end (W) of the last write for its reply
-    uint32_t batch;           // That handed over its reply
+    uint32_t batch, write;    // That handed over its reply, and the id of that last write
     int64_t arrival = 0;
 };
 struct Owners { uint32_t first = 0; uint16_t slot = 0, count = 0; }; // Requests of a connection one after the other
@@ -211,7 +212,7 @@ struct Slot {
                 owners[turn.id] = {request, uint16_t(slot), 1};
                 const Call* read = own(reads, input, in, request);
                 const Call* write = own(writes, output, out, request);
-                requests.push_back({in, read->time, write->time, write->batch});
+                requests.push_back({in, read->time, write->time, write->batch, write->id});
             }
             if (!last && received - in >= 85) errx(1, "slot %u request %zu: a whole request unanswered", slot, requests.size());
             shared += group.size() > 1;
@@ -479,7 +480,7 @@ int main(int argc, char** argv) {
     }
     if (scored.empty()) errx(1, "no request in the measurement window");
     // Around a percentile: all requests between two nearest ranks, ties included, as fill_bands() in latency.cc
-    struct Band { int64_t low, high; size_t requests = 0; std::array<long double, PARTS + 1> sums{}; };
+    struct Band { int64_t low, high; size_t requests = 0, shared = 0, together = 0; std::array<long double, PARTS + 1> sums{}; };
     auto at = [&](size_t per_million) {
         auto pos = totals.begin() + ((totals.size() * per_million + 999'999) / 1'000'000 - 1);
         std::ranges::nth_element(totals, pos);
@@ -505,13 +506,17 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < order.size(); ++i) rank[order[i]] = i + 1;
     std::vector<uint32_t>{}.swap(order);
     Fenwick work{std::vector<double>(requests.size() + 1)}; // By the order of arrival
+    std::vector<double> done(requests.size()); // All work on each request, also on those that don't count
     double sums[PARTS] = {}; // Of the parts without a request, and of the two kinds of preemption
     std::vector<std::array<double, PARTS>> alive(1); // A request's own work, without the sums at its arrival
     std::vector<uint32_t> place(requests.size()), unused; // In alive, 0 if it is not
     double residual = 0;
     auto snapshot = [&](uint32_t r, double* parts, int sign) {
         parts[EARLIER] += sign * work.upto(rank[r] - 1);
-        parts[LATER] += sign * (work.total - work.upto(rank[r]));
+        double together = 0; // No request on a connection comes before an earlier one there.
+        for (size_t i = r + 1; i < requests.size() && requests[i].write == requests[r].write; ++i) together += done[i];
+        parts[TOGETHER] += sign * together;
+        parts[LATER] += sign * (work.total - work.upto(rank[r]) - together);
         for (int i = NO_DATA; i <= TAKEN; ++i) parts[i] += sign * sums[i];
     };
     auto arrive = [&](uint32_t r) {
@@ -539,9 +544,14 @@ int main(int argc, char** argv) {
         const unsigned slot = std::ranges::upper_bound(base, r) - base.begin() - 1;
         if (!(error <= 1) || *std::min_element(parts, parts + PARTS) < -1)
             errx(1, "slot %u request %u: the parts differ from the whole by %f ticks or one is negative", slot, r - base[slot], error);
+        uint32_t first_read = r, end_read = r + 1; // The requests whose last bytes the same READ took
+        while (first_read > base[slot] && requests[first_read - 1].read == q.read) --first_read;
+        while (end_read < base[slot + 1] && requests[end_read].read == q.read) ++end_read;
         for (Band& b : bands) {
             if (total < b.low || total > b.high) continue;
             ++b.requests;
+            b.shared += end_read - first_read > 1;
+            b.together += end_read - first_read;
             for (int i = 0; i < PARTS; ++i) b.sums[i] += parts[i];
             b.sums[PARTS] += total;
         }
@@ -558,6 +568,7 @@ int main(int argc, char** argv) {
     auto spend = [&](Part part, uint32_t id, double ticks) {
         auto give = [&](uint32_t r, double ticks) {
             work.add(rank[r], ticks);
+            done[r] += ticks;
             if (place[r]) alive[place[r]][part] += ticks;
         };
         if (part == RECEIVE) {
@@ -606,6 +617,11 @@ int main(int argc, char** argv) {
     fprintf(stderr, "arrivals=%zu without_time=%zu unread_bytes=%ld latest_after_receive_ns=%.0f rounds_with_more_words_than_frames=%zu "
             "requests_read_before_their_round=%zu\n", arrivals.size(), unstamped, unread, latest * ns, more_words, after_read);
     fprintf(stderr, "handed_over_in_own_write=%zu later=%zu max_residual_ticks=%.3g\n", inside, scored.size() - inside, residual);
+    fputs("requests that one read took with others, and requests per read of a request:", stderr);
+    for (const Band& b : bands)
+        fprintf(stderr, " %s=%.2f%%/%.3f", &b == bands ? "all" : &b == bands + 1 ? "around_p50" : "around_p99",
+                100.0 * b.shared / b.requests, double(b.together) / b.requests);
+    fputc('\n', stderr);
     constexpr const char* kinds[] = {"stop", "LR_IRQ", "LR_THREAD", "LR_SOFTIRQ", "LR_RESCHED", "LR_IDLE"};
     for (unsigned i = 0; i <= LR_IDLE; ++i)
         fprintf(stderr, "in the window: %s number=%zu total_ns=%.0f longest_ns=%.0f\n", kinds[i], lost[i].pieces, lost[i].ns,
