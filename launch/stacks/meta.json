@@ -174,7 +174,12 @@
     },
     "fstack": {
       "recorder_cpus": 1,
-      "sniffer": true
+      "sniffer": true,
+      "calibration": {
+        "masstree": {
+          "burst-times": { "sniffer": false, "extra_marks": null, "burst_times": true }
+        }
+      }
     },
     "iip": {
       "recorder_cpus": 1,
@@ -198,7 +203,12 @@
     },
     "tas": {
       "recorder_cpus": 1,
-      "sniffer": true
+      "sniffer": true,
+      "calibration": {
+        "masstree": {
+          "burst-times": { "sniffer": false, "extra_marks": null, "burst_times": true }
+        }
+      }
     },
     "vpp": {
       "recorder_cpus": 1,

@@ -8,13 +8,15 @@ LAUNCHER is the cell's own (launch), of the application APP. Its input gains "re
     server writes its marks to <dir>/marks.bin and the sniffer its records to <dir>/sniff.bin, each once it is stopped.
     SPDK's target also writes a record of each PDU to <dir>/pdus.bin.
   "discard": the same processes, which write to /dev/null.
-mtd on ntcp also takes modes that measure what recording costs (meta.json's "calibration"). Nothing is kept in them:
+mtd on ntcp also takes modes that measure what recording costs (meta.json's "calibration"), and on F-Stack and TAS
+"burst-times" alone. Nothing is kept in them:
   "sniff-only": the sniffer as in "discard", and the server as in "off", without SB_MARKS.
   "marks-only": the server as in "discard", and no sniffer: the CPUs are those of "off".
   "discard-2", "discard-4", "discard-8": "discard", whose server makes as many extra marks per request.
   "ring", "ring-2", "ring-4": "discard" / "discard-2" / "discard-4", whose server writes marks without a clock into a
     ring and a poll thread on one more CPU (between base and the sniffer's, named in SB_MARK_RING) adds the times.
-  "burst-times": the CPUs of "off" and no marks or sniffer; SB_BURST_TIMES=1 times each DPDK RX burst on the server.
+  "burst-times": the CPUs of "off" and no marks or sniffer; SB_BURST_TIMES=1 times each DPDK RX burst in the
+    process that polls the NIC, which prints the counts to its own log when it ends.
 SB_EXTRA_MARKS tells the server that number, 0 in its "discard", "marks-only" and "ring". "off", "keep", "sniff-only"
 and "burst-times" don't set it.
 The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
@@ -214,7 +216,9 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
     if measured is not None and marks:
         server["env"]["SB_EXTRA_MARKS"] = str(measured["extra_marks"])
     if burst_times:
-        server["env"]["SB_BURST_TIMES"] = "1"
+        name = POLLERS.get(stack) or server["name"]
+        poller, = (process for process in cell["processes"] if process["name"] == name)
+        poller["env"]["SB_BURST_TIMES"] = "1"
     if not sniffs:
         return json.dumps(cell, indent=1) + "\n"
     if stack != "ntcp":  # its own recorder has them from its configuration; frameworks/record has only these
