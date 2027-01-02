@@ -1,10 +1,19 @@
-# No F-Stack-specific class 3 trials on one busy-polling core.
+# Class 3 tuning for F-Stack on one busy-polling core.
 # Shared driver settings are in workloads/tuning/mlx5.toml.
 
 [stack]
 name = "fstack-fixed"
 
-[settings]
+[settings.soreceive_stream]
+name = "net.inet.tcp.soreceive_stream"
+value = 0
+authors_default = 0
+neighbors = [1]
+how_changed = "Launcher option soreceive_stream; adds net.inet.tcp.soreceive_stream=1 under [freebsd.boot] in fstack.ini. fstack-fixed fetches it in tcp_init() (stacks/fstack/freebsd/netinet/tcp_subr.c)."
+readback = "At start the server prints sb: setting soreceive_stream=<value in force>, read from the running stack with ff_sysctl. The launcher compares it with the request after the Run."
+source = "freebsd-src ef760e6ad2d8, stacks/fstack/freebsd/kern/uipc_socket.c:3247-3477, stacks/fstack/freebsd/netinet/tcp_subr.c:292-294,1492-1504"
+quote = "offers significantly reduced CPU usage and lock contention when receiving fast TCP streams"
+reason = "soreceive_stream() reads TCP without soreceive_generic()'s handling of records and control messages. But each read walks the whole receive queue (stacks/fstack/freebsd/kern/uipc_mbuf.c:2182), so small reads from a long queue can get slower."
 
 [excluded]
 items = [
@@ -14,11 +23,10 @@ items = [
   "hz = 100. The authors recommend 1000 for low latency (stacks/fstack/docs/f-stack-issue-ana.md, issue #649), but that can shift delayed ACKs, retransmissions and window probes on the wire (class 1). It costs ten times as many clock ticks, and no step of a request waits for one.",
   "net.inet.tcp.persmin = 230 ms fixes closed-window recovery. At 50 Hz it reads back as 220 ms and fails startup (frameworks/socket-mux/src/fstack.c mux_init()).",
   "net.inet.tcp.delayed_ack = 1 and net.inet.tcp.delacktime = 40 ms keep the authors' ACK policy (class 2).",
-  "net.inet.tcp.soreceive_stream = 0 can't be set. FreeBSD says it 'offers significantly reduced CPU usage and lock contention when receiving fast TCP streams' (freebsd-src ef760e6ad2d8), but F-Stack writes [freebsd.boot] to the process environment while this read-only integer loads from empty kernel arrays (stacks/fstack/freebsd/kern/kern_sysctl.c:257-260, stacks/fstack/lib/ff_kern_environment.c _getenv_static(), getenv_array()). It needs a fix in F-Stack first.",
   "net.inet.tcp.hpts.minsleep and maxsleep govern pacing. The freebsd TCP stack uses ordinary callouts here (launch/stacks/native.py render()).",
   "net.isr.dispatch must stay direct. Incoming packets bypass the worker queues (stacks/fstack/lib/ff_freebsd_init.c ff_freebsd_init()).",
   "symmetric_rss has only one RX queue to choose from. rss_check speeds up outbound connects, while both servers accept connections.",
-  "net.inet.tcp.tcbhashsize sets table memory (class 1). We don't set it: the boot lookup would miss it, and TCP sizes the table automatically (stacks/fstack/freebsd/netinet/tcp_subr.c:1525-1539).",
+  "net.inet.tcp.tcbhashsize sets table memory (class 1). We don't set it: the boot lookup would miss it, and TCP sizes the table automatically (stacks/fstack/freebsd/netinet/tcp_subr.c:1530-1544).",
   "net.inet.tcp.syncache.hashsize and bucketlimit set capacity for handshakes (class 1). kern.ipc.somaxconn limits the accept backlog before steady traffic.",
   "lcore_mask, channel, memory, MTU, ring sizes, LRO, TCP_NODELAY, kern.ncallout, socket counts and TCP buffer limits are fixed resources or behavior (class 1).",
   "tso, tx_csum_offoad_skip, functions_default, cc.algorithm, sack.enable and rfc1323 keep the authors' TCP and offload choices (class 2).",
