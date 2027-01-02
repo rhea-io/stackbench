@@ -27,8 +27,10 @@ constexpr const char* names[PARTS] = {
     "preemption.stopped", "preemption.cpu_taken", "queueing.answer_waits", "not_assigned.hand_over"};
 
 // arrivals.bin, written by ntcp: this head and a word for each frame that added bytes to a connection's stream in order, as
-// ntcp took them. Bits 0-31 of a word are the low half of the card's clock at the frame's arrival, 0 if it came before the
-// connection was accepted, 34-43 the slot as in READ, 44-63 the bytes. A ROUND has the number of its words in bits 34-43.
+// ntcp took them. Bits 0-31 of a word are the low half of the card's clock at the frame's arrival, 34-43 the slot as in
+// READ, 44-63 the bytes. What came before a connection was accepted is its first word, with 0 for the time. A ROUND has
+// the number of its words in bits 34-43. A frame that waits for its connection's output gets its word in a later drive,
+// and if that receives nothing itself, in the next ROUND. So a ROUND can have more words than frames.
 struct Arrivals {
     char magic[8];
     uint64_t version, words;
@@ -145,7 +147,6 @@ struct Request {
     int64_t in;               // Where its bytes end in the connection's stream
     int64_t read, end;        // The READ that took the last of them, and the end (W) of the last write for its reply
     uint32_t batch;           // That handed over its reply
-    uint32_t round = 0;       // That had its last frame
     int64_t arrival = 0;
 };
 struct Owners { uint32_t first = 0; uint16_t slot = 0, count = 0; }; // Requests of a connection one after the other
@@ -363,20 +364,21 @@ int main(int argc, char** argv) {
     order.reserve(requests.size());
     int64_t known_until = INT64_MAX; // From then on the server works on requests that the words don't finish.
     int64_t latest = INT64_MIN;      // Arrival after the end of its receive, by an error of the clocks
-    size_t word = 0, unstamped = 0;
+    size_t word = 0, unstamped = 0, more_words = 0, after_read = 0;
     for (size_t n = 0; n < rounds.size(); ++n) {
         Round& r = rounds[n];
         r.first = shares.size();
         if (r.words > arrivals.size() - word) errx(1, "the rounds count more words than arrivals.bin has");
         const int64_t now = back.tsc(r.end - pairs.front().tsc); // Card's clock at the end of the receive
         const bool open = n + 1 == rounds.size() && r.end == r.time; // The recording ended in it, so its end is not known.
-        uint32_t stamped = 0, with_data = 0;
+        uint32_t timed = 0, with_data = 0;
         for (const size_t stop = word + r.words; word < stop; ++word) {
             const uint64_t arrival = arrivals[word];
             const unsigned slot = ((arrival >> 34 & 1023) - m.first_fd) & (SB_EVENT_SLOTS - 1);
             if ((arrival >> 32 & 3) || !(arrival >> 44) || slot >= m.slots) errx(1, "arrival %zu: unknown word", word);
-            int64_t time = r.time; // Of the next round with words, if it came before the connection was accepted
-            if (uint32_t(arrival)) {
+            int64_t time = r.time;
+            const bool known = uint32_t(arrival) || stream[slot];
+            if (known) {
                 const int64_t stamp = now + int32_t(uint32_t(arrival) - uint32_t(now)) - int64_t(pairs.front().nic);
                 if (stamp < 0 || stamp > int64_t(pairs.back().nic - pairs.front().nic))
                     errx(1, "arrival %zu: outside the clock pairs", word);
@@ -384,25 +386,26 @@ int main(int argc, char** argv) {
                 if (!open) latest = std::max(latest, time - r.end);
                 if (!open && time - r.end > slack)
                     errx(1, "arrival %zu: %.0f ns after the end of its receive", word, (time - r.end) * ns);
-                ++stamped;
+                ++timed;
             } else if (++unstamped; r.end >= begin && r.time < end) errx(1, "arrival %zu: without a time in the window", word);
             stream[slot] += arrival >> 44;
             if (stream[slot] > slots[slot].in) known_until = std::min(known_until, r.time);
             const size_t first = shares.size();
             for (uint32_t& i = next[slot]; i < base[slot + 1]; ++i) {
                 if ((i > base[slot] ? requests[i - 1].in : 27) >= stream[slot]) break;
-                if (uint32_t(arrival)) shares.push_back({i, 0}); // Otherwise an earlier round had the frame.
+                if (known) shares.push_back({i, 0}); // Otherwise an earlier round had the frame.
                 if (requests[i].in > stream[slot]) break;
-                if (uint32_t(arrival) && r.time > requests[i].read)
+                if (known && time > requests[i].read + slack)
                     errx(1, "arrival %zu: slot %u read it before it came", word, slot);
+                after_read += known && r.time > requests[i].read;
                 requests[i].arrival = time;
-                requests[i].round = n;
                 order.push_back(i);
             }
             for (size_t i = first; i < shares.size(); ++i) shares[i].sharers = shares.size() - first;
             with_data += shares.size() > first;
         }
-        if (stamped > r.frames) errx(1, "round %zu: %u words for %u frames", n, stamped, r.frames);
+        more_words += timed > r.frames;
+        r.frames = std::max(r.frames, timed);
         r.without_data = r.frames - with_data;
     }
     if (word != arrivals.size()) errx(1, "the rounds count %zu of %zu words in arrivals.bin", word, arrivals.size());
@@ -600,8 +603,9 @@ int main(int argc, char** argv) {
             counts[FREE], counts[EMPTY], counts[TX_RESULT], epochs);
     fprintf(stderr, "requests=%zu scored=%zu groups_of_several=%zu left_out: never_handed_over=%zu at_end=%zu cut_off=%zu\n",
             requests.size(), scored.size(), groups, never_handed, at_end, cut_off);
-    fprintf(stderr, "arrivals=%zu without_time=%zu unread_bytes=%ld latest_after_receive_ns=%.0f handed_over_in_own_write=%zu later=%zu "
-            "max_residual_ticks=%.3g\n", arrivals.size(), unstamped, unread, latest * ns, inside, scored.size() - inside, residual);
+    fprintf(stderr, "arrivals=%zu without_time=%zu unread_bytes=%ld latest_after_receive_ns=%.0f rounds_with_more_words_than_frames=%zu "
+            "requests_read_before_their_round=%zu\n", arrivals.size(), unstamped, unread, latest * ns, more_words, after_read);
+    fprintf(stderr, "handed_over_in_own_write=%zu later=%zu max_residual_ticks=%.3g\n", inside, scored.size() - inside, residual);
     constexpr const char* kinds[] = {"stop", "LR_IRQ", "LR_THREAD", "LR_SOFTIRQ", "LR_RESCHED", "LR_IDLE"};
     for (unsigned i = 0; i <= LR_IDLE; ++i)
         fprintf(stderr, "in the window: %s number=%zu total_ns=%.0f longest_ns=%.0f\n", kinds[i], lost[i].pieces, lost[i].ns,
