@@ -120,7 +120,7 @@ def simulate(seed):
     rng, seen, jump, end = random.Random(seed), Counter(), 1900, 2500 + random.Random(seed).randint(6000, 24_000)
     some = lambda n=25: rng.randint(0, n)
     chance = lambda p: rng.random() < p
-    base = (rng.randint(4, 9) << 32) - rng.randint(0, 30_000)  # The low half of the TSC wraps in the window,
+    base = (rng.randint(4, 9) << 32) + 2**56 - rng.randint(0, 30_000)  # An EPOCH doesn't hold it all. Its low half wraps in the window,
     tsc = lambda t: base + t - (t < jump) * 2**33              # and the upper one jumps in the wait before it.
     log, words, taken, gaps, staged, left, flying = [], [], [], [], [], [], []
     now = NS(word=0, kind=None, h2=[], write=None, leave=0, step=(POLL, ()), held=False, latest=NS(end=0),
@@ -179,7 +179,9 @@ def simulate(seed):
         left.append((now.leave, SENT, c.slot, 501 + a, b - a))
         for byte in range(a, b): c.left.setdefault(byte, (now.leave, batch))
     def receive():
-        frames = [f for f in polled[:1 + some(7)] if f[0] <= len(log) + 3]  # The card's clock can be a little late.
+        during = rng.choice([3, 3, 150])  # What comes while it polls, too. Or the card's clock is a little late.
+        frames = [f for f in polled[:1 + some(7)] if f[0] <= len(log) + during]
+        busy = max(0, frames[-1][0] - len(log) - 3) + some()
         word(call, ROUND, 0, len(frames) + (0 if frames[0][4] else 4))  # The first one also has the SYNs.
         del polled[:len(frames)]
         shares = []
@@ -188,7 +190,7 @@ def simulate(seed):
             for byte in range(a, b): c.arrived.setdefault(byte, (t, i, now.word))
             while c.prefix in c.arrived: c.prefix += 1
             shares += [(q, 1 / len(frames) / len(new)) for q in new.values()] or [(None, 1 / len(frames))]
-        spend(RX, shares)
+        spend(RX, shares, busy)
         if staged and chance(.2): send(); spend(RX, shares)
     def inside(label, shares):  # A read or write with the receives in it
         while chance(.35):
@@ -373,7 +375,7 @@ class EventsTest(unittest.TestCase):
                 ("RX_END outside a read or write", 34, 35, []), ("neither got nor sent", 35, 36, []),
                 ("FREE 0 without its FREE 1", 39, 40, []), ("FREE 1 without its FREE 0", 38, 39, []),
                 ("the words end in", 39, 50, []), ("the words end in", 49, 50, [mark(at + 310, EPOCH, 6)]),
-                ("EMPTY while waiting", 32, 32, [mark(two + 85, EMPTY)]), ("the time goes back", 40, 41, [request(at + 129, 0, 1)]),
+                ("the time goes back", 40, 41, [request(at + 129, 0, 1)]),
                 ("not at the time of the EPOCH", 24, 25, [call(two + 51, ROUND, 0, 3)]),
                 ("EPOCH before the last word", 23, 24, [mark(two + 50, EPOCH, 4)]), ("an EPOCH after", 23, 23, [mark(two + 50, EPOCH, 6)]),
                 ("after the end of the recording", 49, 50, [mark(at + 401, EMPTY)]),
@@ -389,13 +391,24 @@ class EventsTest(unittest.TestCase):
                 r = on_paper()
                 r.words[first:last] = words
                 self.assertIn(message, self.read(r).stderr)
+        # 30 GETs in one frame, and their replies in one packet that the card cuts in two. Then one more.
+        long = {"slots": 1, "first": at, "last": at + 600, "window": (at, at + 590), "pairs": [], "taken": [], "taken_begin": at, "words": [
+            call(at + 1, ROUND, 0, 2), mark(at + 2, READ_IN), call(at + 3, READ, 0, 27), call(at + 4, WRITE, 0, 9), sent(2), mark(at + 20, EMPTY),
+            call(at + 100, ROUND, 0, 1), mark(at + 110, READ_IN), call(at + 120, READ, 0, 30 * 19),
+            *[request(at + 120 + 10 * i, 0, 0) for i in range(1, 30)], call(at + 420, WRITE, 0, 30 * 69), sent(1), mark(at + 430, EMPTY),
+            call(at + 500, ROUND, 0, 1), mark(at + 510, READ_IN), call(at + 520, READ, 0, 19), call(at + 530, WRITE, 0, 69), sent(1), mark(at + 540, EMPTY)],
+            "frames": [(at + t, *f) for t, *f in [
+                (-5, SYN, 0, 99, 0), (-3, 0, 0, 100, 27), (-2, SENT | SYN, 0, 499, 0), (15, SENT, 0, 500, 9), (90, 0, 0, 127, 570), (440, SENT, 0, 509, 1448),
+                (441, SENT, 0, 1957, 622), (490, 0, 0, 697, 19), (535, SENT, 0, 2579, 69)]]}
         late = lambda old, new: {"frames": [(at + new, *f) if t == at + old else (t, *f) for t, *f in on_paper().frames]}
         for message, change in [
                 ("ring_loss=1", {"loss": 1}), ("errors=1", {"errors": 1}), ("drops=1", {"drops": 1}), ("writer", {"role": 1}),
                 ("header", {"version": 3}), ("words don't cover", {"first": one + 1}), ("taken.bin doesn't cover", {"taken_end": at + 299}),
-                ("the clocks differ", late(10, 153)), ("before its hand-over", late(330, 180)),
-                # No damage: an interrupt from before an arrival to after the round that gets it
-                ("requests=5 scored=5", late(10, -40) | {"taken": [(at - 50, at + 63, 1)], "words": [
-                    call(at + 62, ROUND, 0, 4) if w == call(at + 50, ROUND, 0, 4) else w for w in on_paper().words]})]:
+                ("the clocks differ", late(10, 310) | {"window": (one, at + 390)}), ("before its hand-over", late(330, 180)),
+                # No damage: a wait that a timeout ended after its last poll sent something, and the next one
+                ("requests=5 scored=5", {"words": [*on_paper().words, mark(at + 320, EMPTY)]}),
+                ("cut_by_card=1 sent_after_last_word=0", long), ("requests=31 scored=31", long),
+                # and an ARP request after the last poll
+                ("received_after_last_poll=1", {"last": at + 900, "frames": [*on_paper().frames, (at + 500, OTHER | NEITHER, 0x0806, 0, 0)]})]:
             with self.subTest(message):
                 self.assertIn(message, self.read(NS(**vars(on_paper()) | change)).stderr)
