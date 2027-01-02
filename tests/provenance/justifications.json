@@ -313,6 +313,22 @@
     }
    ]
   },
+  "Hardware flow control (--hw-fc)": {
+   "modes": [
+    "native"
+   ],
+   "text": "Set for equal resources: every stack's port has pause frames off. With them a full card would tell the sender to wait, and a lost frame would become a delay that the loss counters don't show. Seastar sets them on the port itself, whatever the host had.",
+   "cites": [
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "^        fc_conf\\.mode = RTE_ETH_FC_FULL;$"
+    },
+    {
+     "file": "stacks/linux/CHANGES.md",
+     "regex": "^- \\*\\*Setting:\\*\\* they are off on the ports of both hosts\\.$"
+    }
+   ]
+  },
   "RX LRO (--lro)": {
    "modes": [
     "native",

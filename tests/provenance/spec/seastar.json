@@ -53,11 +53,7 @@
    "category": "H",
    "our": {
     "file": "launch/stacks/native.py",
-    "absent": "\"--hw-fc\"",
-    "default": {
-     "file": "stacks/seastar/src/net/dpdk.cc",
-     "regex": "hw_fc\\(\\*this, \"hw-fc\",\\s*\"(\\w+)\","
-    }
+    "regex": "\"--hw-fc\", \"([^\"]+)\""
    },
    "stock": {
     "excerpt": "seastar-7cbf032d587ea37b9f4abb23e7635d6af2de88ec/src/net/dpdk.cc",

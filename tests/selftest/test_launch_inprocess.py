@@ -482,7 +482,8 @@ eal_allow = {PCI}
 class SeastarTest(Eal):
     def args(self, mtu="1500", memory="4028M"):
         # with the authors' default backend it doesn't end on the stop signal (tests/launch/seastar_stop.py)
-        return ["--reactor-backend", "linux-aio", "--network-stack", "native", "--dpdk-pmd", "--lro", "off", "--dhcp", "0",
+        return ["--reactor-backend", "linux-aio", "--network-stack", "native", "--dpdk-pmd", "--lro", "off",
+                "--hw-fc", "off", "--dhcp", "0",
                 "--host-ipv4-addr", "10.10.1.2", "--gw-ipv4-addr", "10.10.1.3", "--netmask-ipv4-addr", "255.255.255.0",
                 "--smp", "1", "--cpuset", "1", "--memory", memory, "--mtu", mtu, "--dpdk-allow", PCI]
 
