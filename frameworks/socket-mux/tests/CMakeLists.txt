@@ -109,7 +109,8 @@ if(BACKEND STREQUAL "fstack")
     # SIMULATED readiness conversion: compiles the adapter source with native
     # init/run/ctl/wait hooks replaced by doubles; never initializes EAL.
     add_executable(fstack_events_simulated fstack_contract.c)
-    target_compile_definitions(fstack_events_simulated PRIVATE FSTACK_SIMULATED_EVENTS USE_FSTACK)
+    target_compile_definitions(fstack_events_simulated PRIVATE FSTACK_SIMULATED_EVENTS USE_FSTACK
+        $<$<BOOL:${NETSTACKBENCH_FIXED}>:NETSTACKBENCH_FIXED>)
     target_compile_options(fstack_events_simulated PRIVATE -UNDEBUG -Wall -Wextra -Werror)
     target_include_directories(fstack_events_simulated PRIVATE ../src/include)
     target_link_libraries(fstack_events_simulated PRIVATE PkgConfig::FSTACK Threads::Threads)

@@ -67,6 +67,10 @@ int mux_init(struct mux_initializer *init)
     while (set && strcmp(set->name, "net.inet.tcp.persmin")) set = set->next;
     if (ff_sysctl((int[]){0, 3}, 2, mib, &n, "net.inet.tcp.persmin", 20) || ff_sysctl(mib, n / sizeof(int), &ms, &size, NULL, 0) || !set || ms != atoi(set->str))
         return fprintf(stderr, "F-Stack: net.inet.tcp.persmin is %d ms, the launcher set %s\n", ms, set ? set->str : "nothing"), fail(EINVAL);
+    int stream = -1;
+    n = sizeof(mib), size = sizeof(stream);
+    if (!ff_sysctl((int[]){0, 3}, 2, mib, &n, "net.inet.tcp.soreceive_stream", 29)) ff_sysctl(mib, n / sizeof(int), &stream, &size, NULL, 0);
+    fprintf(stderr, "sb: setting soreceive_stream=%d\n", stream);
 #endif
     owner_context = pcurthread;
     mux_backend = MUX_BACKEND_FSTACK;

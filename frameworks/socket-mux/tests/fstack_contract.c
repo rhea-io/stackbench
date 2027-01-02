@@ -62,12 +62,14 @@ static int persmin = 230;
 int simulated_sysctl(const int *name, unsigned count, void *old, size_t *len, const void *new, size_t newlen)
 {
     if (count == 2 && !name[0] && name[1] == 3) {
-        assert(newlen == 20 && !memcmp(new, "net.inet.tcp.persmin", newlen) && *len >= 4 * sizeof(int));
-        memcpy(old, (int[]){4, 2, 6, 1000}, *len = 4 * sizeof(int));
+        int stream = newlen == 29 && !memcmp(new, "net.inet.tcp.soreceive_stream", newlen);
+        assert(stream || (newlen == 20 && !memcmp(new, "net.inet.tcp.persmin", newlen)));
+        assert(*len >= 4 * sizeof(int));
+        memcpy(old, (int[]){4, 2, 6, 1000 + stream}, *len = 4 * sizeof(int));
         return 0;
     }
-    assert(count == 4 && name[3] == 1000 && !new && !newlen && *len == sizeof(int));
-    memcpy(old, &persmin, sizeof(persmin));
+    assert(count == 4 && (name[3] == 1000 || name[3] == 1001) && !new && !newlen && *len == sizeof(int));
+    memcpy(old, name[3] == 1000 ? &persmin : &(int){0}, sizeof(int));
     return 0;
 }
 static int pending, reads;
