@@ -16,12 +16,22 @@ source = "stacks/vpp/docs/configuration/reference.rst:745 and stacks/vpp/src/plu
 quote = "Disable multi-segment buffers, improves performance but disables Jumbo MTU support"
 reason = "VPP can skip receive chain checks at MTU 1500, and with TSO off TCP splits even a 128 KiB SPDK reply into segments that each fit one 2,048-byte buffer."
 
+[settings.tcp_offload]
+name = "dpdk { enable-tcp-udp-checksum }, then also dpdk { dev { tso on } } with tcp { tso }"
+value = "off"
+authors_default = "off"
+neighbors = ["checksum", "checksum-tso"]
+how_changed = "Launcher option tcp_offload, added to the dpdk and tcp sections of startup.conf as VPP's host-stack performance script does. checksum-tso needs no_multi_seg off: a segment for the card to cut is a chain of buffers."
+readback = "Before the client starts, the launcher reads vppctl show hardware-interfaces native0 and show tcp config, and compares the result with the request after the Run. checksum: udp-cksum and tcp-cksum appear in rx offload active. checksum-tso: also tcp-tso in tx offload active, and TCP prints 'tso: allowed'. Half of a step fails the Run."
+source = "stacks/vpp/extras/scripts/host-stack/perf-tests/vpp_dpdk:28,48-49 and start_vpp.sh:83-97. TCP uses TSO only if the device offers it (stacks/vpp/src/vnet/tcp/tcp_input.c:1640), and the device only with the checksum option (stacks/vpp/src/plugins/dpdk/device/init.c:615-625)."
+quote = "DPDK_CSUM=enable-tcp-udp-checksum"
+reason = "Without the checksum option VPP checks each received segment's TCP checksum in software (stacks/vpp/src/vnet/ip/ip4_forward.c:1390). With TSO it hands the card up to 64 KiB at once, and the card cuts them into segments."
+
 [excluded]
 items = [
   "tcp no-tx-pacing: pacing is part of TCP congestion control.",
-  "enable-tcp-udp-checksum: this RX checksum offload is required for VPP's DPDK TSO option. Our launcher omits it and VPP's host-stack performance script enables it.",
   "no-tx-checksum-offload: changes TCP checksum offload. Both the launcher and the performance script leave TX offload enabled.",
-  "tcp cc-algo, tso, rack, no-rack, no-dsack, max-gso-size, initial-cwnd-multiplier, no-csum-offload and dpdk tso on: TCP features stay fixed.",
+  "tcp cc-algo, rack, no-rack, no-dsack, max-gso-size, initial-cwnd-multiplier and no-csum-offload: TCP features stay fixed.",
   "vcl use-mq-eventfd: adds Linux epoll even to socket-mux's zero-timeout poll. No speed or latency claim found. Libevent-mux rejects it.",
   "vcl event-queue-size and session wrk-mq-length (event-queue-length): the performance scripts raise both from 2,048 without claiming a speed or latency gain.",
   "session use-private-rx-mqs and poll-main: no speed or latency claim found.",
