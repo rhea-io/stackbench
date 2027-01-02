@@ -280,7 +280,13 @@
       "has_fixed": true,
       "mlx5": true,
       "mlx5_exclude": ["rxq_cqe_comp_en"],
-      "settings": {}
+      "settings": {
+        "soreceive_stream": {
+          "type": "integer",
+          "default": 0,
+          "values": [0, 1]
+        }
+      }
     },
     "demikernel": {
       "owners": [1],

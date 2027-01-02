@@ -1005,6 +1005,7 @@ stat_print = {MTCP_PORT}
         # F-Stack splits allow= at commas (lib/ff_config.c), so devargs move into extra_eal_args=--allow=<device>.
         device = eal_device(server.pci, server.driver, tuning)
         allow = f"allow={server.pci}" if device == server.pci else f"extra_eal_args=--allow={device}"
+        stream = "net.inet.tcp.soreceive_stream=1\n" if tuning.get("soreceive_stream") else ""
         # Both F-Stack versions deliberately keep the authors' default 100 µs send timer (pkt_tx_delay=100).
         config = write("fstack.ini", f'''[dpdk]
 lcore_mask={1 << target[0]:x}
@@ -1044,7 +1045,7 @@ net.inet.tcp.syncache.hashsize=4096
 net.inet.tcp.syncache.bucketlimit=100
 kern.ncallout=262144
 kern.features.inet6=1
-[freebsd.sysctl]
+{stream}[freebsd.sysctl]
 kern.ipc.somaxconn=32768
 kern.ipc.maxsockbuf={maxsockbuf}
 net.add_addr_allfibs=1
