@@ -12,6 +12,7 @@ mtd on ntcp also takes modes that measure what recording costs (meta.json's "cal
 have "burst-times", and TAS, Caladan, IX and VPP "sniff-only". Only the "stretch-*" modes keep anything:
   "sniff-only": the sniffer as in "discard", and the server as in "off", without SB_MARKS.
   "marks-only": the server as in "discard", and no sniffer: the CPUs are those of "off".
+  "marks-huge": "marks-only" with the mark buffer on 2 MiB transparent huge pages (SB_MARKS_HUGE=1).
   "discard-2", "discard-4", "discard-8": "discard", whose server makes as many extra marks per request.
   "sniff-idle": "sniff-only", whose sniffer asks the NIC for no copies and polls an empty queue (SB_SNIFF_IDLE=1).
   "stretch-{none,least,all}-{50,80}": the sniffer, CPUs and files of "keep", but the server writes its words only
@@ -192,6 +193,7 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
     stretch = measured.get("stretch") if measured is not None else None
     burst_times = measured.get("burst_times", False) if measured is not None else False
     idle = measured is not None and measured.get("idle", False)
+    huge = measured is not None and measured.get("huge", False)
     sniffs = mode != "off" and (measured is None or measured["sniffer"])
     marks = mode != "off" and (measured is None or measured["extra_marks"] is not None or stretch is not None)
     keep = mode == "keep" or stretch is not None
@@ -200,6 +202,8 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
                 f"app: record is '{mode}@{every}': only stretch modes take @<every_us>, more than their stretch's length")
         stretch = [*stretch[:3], int(every)]
     require(type(burst_times) is bool, f"app: calibration mode {mode!r} has non-boolean burst_times")
+    require(type(huge) is bool, f"app: calibration mode {mode!r} has non-boolean huge")
+    require(not huge or marks, f"app: calibration mode {mode!r} sets huge without marks")
     require(not (stretch is not None and burst_times),
             f"app: calibration mode {mode!r} sets both stretch and burst_times")
     require(stretch is None or (sniffs and measured["extra_marks"] is None and loader is None),
@@ -224,6 +228,8 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
     if marks:
         server["env"]["SB_MARKS"] = output("marks.bin")
         server["stop_timeout_s"] = STOP_TIMEOUT_S
+    if huge:
+        server["env"]["SB_MARKS_HUGE"] = "1"
     if measured is not None and measured["extra_marks"] is not None:
         server["env"]["SB_EXTRA_MARKS"] = str(measured["extra_marks"])
     if stretch is not None:
