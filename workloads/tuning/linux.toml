@@ -1,140 +1,81 @@
-# Class 3 tuning list for linux (Ubuntu kernel 6.8.0-149, mlx5 ConnectX-4 Lx).
-# Workload: 1 application thread; Masstree (256 connections, small requests,
-# mux_epoll_wait timeout 1 ms when idle else 0) and SPDK (16 connections x 4
-# requests up to 128 KiB, mux_epoll_wait timeout 0).
-# Each setting is tried alone from its current value, halved or doubled until
-# it no longer improves.
+# Class 3 tuning trials for Linux on one CPU, in order.
+# Try each setting alone, starting from today's value.
+# The server ran Ubuntu 6.8.0-149 (stacks/linux/CHANGES.md:3). Kernel references are to Linux v6.8.
 
 [stack]
 name = "linux"
 driver = "kernel (mlx5_core)"
 
-[settings.enable_busy_polling]
-name = "--enable-busy-polling"
-value = false
-today_source = "frameworks/socket-mux/src/linux.c:28; stacks/linux/CHANGES.md:100"
-authors_default = false
-authors_default_source = "frameworks/socket-mux/src/linux.c:28"
-how_changed = "command line (socket-mux Linux backend arg --enable-busy-polling, parsed at frameworks/socket-mux/src/linux.c:134,157-160); no C rebuild, requires launcher plumbing to pass backend args"
-needs_rebuild = false
-reason = "Forces mux_epoll_wait() and mux_epoll_timeout() to pass timeout=0 to epoll_wait(2), continuously busy-polling in userspace without sleeping."
-may_move = ["Masstree p50 at low load", "Masstree peak throughput"]
-source = "stacks/linux/CHANGES.md:100; frameworks/socket-mux/src/linux.c:28,134,157-160,284-290,711-715 (owner requirement: constant busy polling on linux)"
-quote = "- **Not in use:** busy polling and RFS."
-neighbors = [true]
-hard_limit = "boolean toggle (int busy_polling_enabled, 0 or 1, frameworks/socket-mux/src/linux.c:28,159)"
-readback = "startup stdout line 'enable epoll busy polling' (frameworks/socket-mux/src/linux.c:158) and /proc/<pid>/cmdline"
+[settings.gro_normal_batch]
+name = "net.core.gro_normal_batch"
+value = 8
+authors_default = 8
+neighbors = [16, 4]
+how_changed = "Run sysctl -w net.core.gro_normal_batch=<n> (minimum 1). No rebuild."
+readback = "sysctl -n net.core.gro_normal_batch reads the kernel variable in use."
+source = "https://github.com/torvalds/linux/commit/6570bc79c0dfff0f228b7afd2de720fb4e84d61d and commit 323ebb61e32b, net/core/gro.c:15, net/core/sysctl_net_core.c:625-630, include/net/gro.h:444-452"
+quote = "gro_normal_batch is left untouched as it's very individual for every single system configuration and might be tuned in manual order to achieve an optimal performance."
+reason = "This controls how many packets go up the stack together when GRO leaves them separate, as it does for Masstree's one-packet requests."
 
 [settings.busy_poll]
 name = "net.core.busy_poll"
 value = 0
-today_source = "stacks/linux/CHANGES.md:100; tests/provenance/spec/linux.json:388"
 authors_default = 0
-authors_default_source = "https://docs.kernel.org/6.8/admin-guide/sysctl/net.html"
-how_changed = "sysctl (sysctl -w net.core.busy_poll=<us> or /proc/sys/net/core/busy_poll); no rebuild"
-needs_rebuild = false
-reason = "Sets the approximate microseconds epoll_wait() busy-polls the NIC NAPI receive queue in kernel context before falling back to interrupts and sleeping."
-may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
-source = "https://docs.kernel.org/6.8/networking/napi.html; https://docs.kernel.org/6.8/admin-guide/sysctl/net.html"
-quote = "Busy polling allows a user process to check for incoming packets before the device interrupt fires. As is the case with any busy polling it trades off CPU cycles for lower latency"
-neighbors = [50, 25, 100]
-hard_limit = "0..INT_MAX microseconds (Linux v6.8 net/core/sysctl_net_core.c:544-550, proc_dointvec_minmax with extra1 = SYSCTL_ZERO); in Linux v6.8 epoll_wait() checks net_busy_loop_on() alone without requiring SO_BUSY_POLL (fs/eventpoll.c:407,433)"
-readback = "sysctl -n net.core.busy_poll (or cat /proc/sys/net/core/busy_poll)"
+neighbors = [50, 100]
+how_changed = "Run sysctl -w net.core.busy_poll=<us>. No rebuild. Despite the note in net.rst, epoll_wait needs no SO_BUSY_POLL when it has a NAPI ID."
+readback = "sysctl -n net.core.busy_poll gives the timeout. The counter in nstat -az TcpExtBusyPollRxPackets rises only when busy polling receives packets."
+source = "Documentation/networking/napi.rst:201-204, fs/eventpoll.c:403-409,1834-1844,1868-1871, include/net/busy_poll.h:35-38. Documentation/admin-guide/sysctl/net.rst:196-207 recommends 'For several sockets 50, for several hundreds 100.'"
+quote = "Busy polling allows a user process to check for incoming packets before the device interrupt fires. As is the case with any busy polling it trades off CPU cycles for lower latency ..."
+reason = "Masstree's 1 ms epoll_wait can poll the card before sleeping, while SPDK's zero-timeout call returns before the busy loop."
 
-[settings.busy_read]
-name = "net.core.busy_read"
-value = 0
-today_source = "stacks/linux/CHANGES.md:100; tests/provenance/spec/linux.json:388"
-authors_default = 0
-authors_default_source = "https://docs.kernel.org/6.8/admin-guide/sysctl/net.html"
-how_changed = "sysctl (sysctl -w net.core.busy_read=<us> or /proc/sys/net/core/busy_read); no rebuild"
-needs_rebuild = false
-reason = "Sets the default SO_BUSY_POLL timeout in microseconds so socket reads directly poll the NIC NAPI receive queue before returning EAGAIN or blocking."
-may_move = ["Masstree p50 at low load", "Masstree peak throughput", "SPDK peak throughput"]
-source = "https://docs.kernel.org/6.8/admin-guide/sysctl/net.html; https://docs.kernel.org/6.8/networking/napi.html"
-quote = "Low latency busy poll timeout for socket reads. (needs CONFIG_NET_RX_BUSY_POLL) Approximate time in us to busy loop waiting for packets on the device queue. This sets the default value of the SO_BUSY_POLL socket option."
-neighbors = [50, 25, 100]
-hard_limit = "0..INT_MAX microseconds (Linux v6.8 net/core/sysctl_net_core.c:552-558, proc_dointvec_minmax with extra1 = SYSCTL_ZERO)"
-readback = "sysctl -n net.core.busy_read (or cat /proc/sys/net/core/busy_read)"
+[settings.enable_busy_polling]
+name = "--enable-busy-polling"
+value = "off"
+authors_default = "none (our adapter)"
+neighbors = ["on"]
+how_changed = "In launch/stacks/native.py:1165-1167, set native.args = ['--enable-busy-polling'] in render() for linux. Masstree forwards native_args after -- and SPDK via --socket-mux-extras. No rebuild."
+readback = "The adapter prints 'enable epoll busy polling' at startup when it sets the flag."
+source = "Our adapter, frameworks/socket-mux/src/linux.c:28,134,157-160,714-715. See launch/masstree_server.py:21 and launch/spdk_server.py:96."
+reason = "Masstree's epoll_wait returns immediately instead of waiting up to 1 ms (SPDK already passes zero), which also leaves net.core.busy_poll without effect."
 
 [settings.gro_flush_timeout]
 name = "/sys/class/net/<iface>/gro_flush_timeout"
 value = 0
-today_source = "Linux v6.8 default (net_device zero-initialized; untouched by launch/stack_linux.py and stacks/linux/CHANGES.md)"
 authors_default = 0
-authors_default_source = "https://github.com/torvalds/linux/commit/6f8b12d661d09b488b9ac879b8eafbd2cc4a1450"
-how_changed = "sysfs (write nanoseconds to /sys/class/net/<iface>/gro_flush_timeout); no rebuild"
-needs_rebuild = false
-reason = "Holds incomplete non-PSH packets in the GRO engine for up to this many nanoseconds via an hrtimer so bulk transfers coalesce larger segments and send fewer ACKs while leaving NIC hardware IRQs rearmed."
-may_move = ["SPDK peak throughput", "Masstree peak throughput", "Masstree p50 at low load"]
-source = "https://github.com/torvalds/linux/commit/3b47d30396bae4f0bd1ff0dbcd7c4f5077e7df4e"
-quote = "Setting a timer of 2000 nsec is enough to increase GRO packet sizes and reduce number of ACK packets. (811/19.2 = 42) Receiver performs less calls to upper stacks, less wakes up."
 neighbors = [2000, 1000, 4000]
-hard_limit = "0..ULONG_MAX nanoseconds (Linux v6.8 net/core/net-sysfs.c:403-418, unsigned long)"
-readback = "cat /sys/class/net/<iface>/gro_flush_timeout"
+how_changed = "Write nanoseconds to /sys/class/net/<iface>/gro_flush_timeout. No rebuild. Used alone, this leaves the card's interrupts unchanged."
+readback = "cat /sys/class/net/<iface>/gro_flush_timeout reads the device's active timeout."
+source = "https://github.com/torvalds/linux/commit/3b47d30396ba and commit 6f8b12d661d0, net/core/net-sysfs.c:403-418, net/ipv4/tcp_offload.c:279-288"
+quote = "Setting a timer of 2000 nsec is enough to increase GRO packet sizes and reduce number of ACK packets."
+reason = "The timer never holds PSH packets and can reduce ACKs by letting GRO merge more data, but the author warns this 'can decrease QPS'."
 
-[settings.netdev_budget_usecs]
-name = "net.core.netdev_budget_usecs"
-value = "2 * USEC_PER_SEC / HZ (8000 at HZ=250, 2000 at HZ=1000)"
-today_source = "Linux v6.8 net/core/dev.c:4431 (untouched by launch/stack_linux.py and stacks/linux/CHANGES.md)"
-authors_default = "2 * USEC_PER_SEC / HZ (8000 at HZ=250, 2000 at HZ=1000)"
-authors_default_source = "https://github.com/torvalds/linux/blob/v6.8/net/core/dev.c#L4431"
-how_changed = "sysctl (sysctl -w net.core.netdev_budget_usecs=<us> or /proc/sys/net/core/netdev_budget_usecs); no rebuild"
-needs_rebuild = false
-reason = "Caps how many microseconds one NET_RX_SOFTIRQ NAPI polling cycle may spend draining packets before yielding the CPU back to the application or ksoftirqd."
-may_move = ["Masstree peak throughput", "SPDK peak throughput"]
-source = "https://github.com/torvalds/linux/commit/7acf8a1e8a28b3d7407a8d8061a7d0766cfac2f4"
-quote = "For example, a very fast machine might tune this to 1000 microseconds, while my regression testing 486DX-25 needs it to be 4000 microseconds on a nearly idle network to prevent time_squeeze from being incremented."
-neighbors = ["halve from live sysctl value (e.g. 4000 at HZ=250)", "double from live sysctl value (e.g. 16000 at HZ=250)"]
-hard_limit = "0..INT_MAX microseconds in Linux v6.8 (net/core/sysctl_net_core.c:592-598, extra1 = SYSCTL_ZERO); converted via usecs_to_jiffies() at net/core/dev.c:6745"
-readback = "sysctl -n net.core.netdev_budget_usecs (or cat /proc/sys/net/core/netdev_budget_usecs)"
-
-[undecided.napi_defer_hard_irqs]
-name = "/sys/class/net/<iface>/napi_defer_hard_irqs (paired with gro_flush_timeout)"
-class_3_side = "It is an internal kernel NAPI repoll counter that keeps the CPU polling via an hrtimer instead of re-enabling hard IRQs, which Linux authors show increases cache efficiency and reduces tail latencies (https://github.com/torvalds/linux/commit/6f8b12d661d09b488b9ac879b8eafbd2cc4a1450)."
-owner_decision_side = "Linux documentation calls it 'Software IRQ coalescing' (https://docs.kernel.org/6.8/networking/napi.html) and its commit says it 'can be used to work around some non-optimal NIC irq coalescing strategies', which may conflict with the owner decision to leave Linux interrupt moderation at the NIC default (and it is a no-op unless paired with gro_flush_timeout > 0)."
-
-[undecided.tcp_autocorking]
-name = "net.ipv4.tcp_autocorking"
-class_2_side = "It is a Linux TCP transmission/segmentation coalescing feature shipped on by default (1) by the kernel authors (tests/provenance/upstream/linux-v6.12/net/ipv4/tcp_ipv4.c:37)."
-class_3_side = "It controls whether TCP holds and batches consecutive small writes while a prior frame waits in the qdisc or NIC TX queue (https://docs.kernel.org/6.8/networking/ip-sysctl.html)."
-
-[undecided.tcp_limit_output_bytes]
-name = "net.ipv4.tcp_limit_output_bytes"
-class_2_side = "TCP Small Queues is part of Linux's TCP congestion and bufferbloat pacing machinery as shipped by the authors (default 1 MiB, tests/provenance/upstream/linux-v6.12/net/ipv4/tcp_ipv4.c:30)."
-class_3_side = "It bounds an internal per-socket TX queue depth between TCP and the qdisc/NIC ring (https://docs.kernel.org/6.8/networking/ip-sysctl.html)."
-
-[undecided.default_qdisc]
-name = "net.core.default_qdisc / interface qdisc (mq + fq_codel vs pfifo_fast / fq / noqueue)"
-class_2_side = "fq_codel is Ubuntu's default active queue management and traffic-shaping feature (stacks/linux/CHANGES.md:98; tests/provenance/spec/linux.json:402-415)."
-class_3_side = "It selects the internal kernel TX queueing layer between TCP and the NIC TX ring (https://docs.kernel.org/6.8/admin-guide/sysctl/net.html)."
-
-[undecided.tcp_notsent_lowat]
-name = "net.ipv4.tcp_notsent_lowat"
-class_2_side = "It changes TCP socket writability and pacing semantics by capping unsent bytes before EPOLLOUT wakes the sender (https://docs.kernel.org/6.8/networking/ip-sysctl.html)."
-class_3_side = "It is an internal write-queue watermark governing when the stack batches or wakes send calls (default UINT_MAX)."
-
-[undecided.mlx5_priv_flags]
-name = "mlx5 private flags rx_striding_rq and rx_no_csum_complete"
-class_2_side = "They toggle NIC hardware receive-buffer striding and RX checksum-complete offload features (both off today, stacks/linux/CHANGES.md:96)."
-class_3_side = "They change how the mlx5 kernel driver packs RX descriptors and processes RX completions internally."
+[settings.busy_read]
+name = "net.core.busy_read"
+value = 0
+authors_default = 0
+neighbors = [50, 100]
+how_changed = "Run sysctl -w net.core.busy_read=<us> before starting the server. Each new socket copies the value into sk_ll_usec. No rebuild."
+readback = "sysctl -n net.core.busy_read shows only the default for new sockets. Check nstat -az TcpExtBusyPollRxPackets for packets received by busy polling."
+source = "Documentation/admin-guide/sysctl/net.rst:183-192, net/core/sock.c:3491,3510-3517, net/ipv4/tcp.c:2571-2574, include/net/busy_poll.h:105-114, net/core/dev.c:6271-6281"
+quote = "Low latency busy poll timeout for socket reads. ... a value of 50 is recommended."
+reason = "An empty nonblocking read makes one busy-poll attempt on the card's queue before returning, which matters more for SPDK because Masstree seldom reads an empty socket."
 
 [excluded]
 items = [
-  "ethtool -C (adaptive-rx, rx-usecs, rx-frames, tx-usecs) (stacks/linux/CHANGES.md:96; tests/provenance/spec/linux.json:671-684): owner decision — Linux keeps the NIC's default adaptive RX interrupt moderation.",
-  "ethtool -G (rx 1024, tx 1024) (stacks/linux/CHANGES.md:96; launch/stack_linux.py:2-4): class 1 — NIC ring length fixed at 1,024 on all stacks.",
-  "net.ipv4.tcp_rmem, net.ipv4.tcp_wmem, net.core.rmem_max, net.core.wmem_max (launch/stack_linux.py:13-24; stacks/linux/CHANGES.md:27-39): class 1 — TCP buffer limits set uniformly by launcher.",
-  "MTU (1500), TCP_NODELAY, LRO, CPU pinning/clocks/C-states, ethtool -L combined 1, IRQ affinity, pause frames off (stacks/linux/CHANGES.md:41-90): class 1 — shared resources and outward behavior.",
-  "TSO, GSO, GRO, TX/RX checksum offloads, net.ipv4.tcp_congestion_control (cubic), tcp_sack, tcp_timestamps, tcp_window_scaling, tcp_ecn, tcp_recovery, tcp_moderate_rcvbuf, tcp_slow_start_after_idle, tcp_fastopen, tcp_early_retrans, TCP_QUICKACK/delayed ACK (stacks/linux/CHANGES.md:96-97; tests/provenance/spec/linux.json): class 2 — TCP features kept as the authors have them.",
-  "net.core.dev_weight (default 64, Linux v6.8 net/core/dev.c:4432,5970): not applicable — controls process_backlog() (RPS/loopback), whereas mlx5e hardware NAPI uses compile-time NAPI_POLL_WEIGHT (64) and RPS/RFS are off (stacks/linux/CHANGES.md:71,100).",
-  "--enable-perfect-locality (frameworks/socket-mux/src/linux.c:27,133,154): not applicable at 1 application thread (eBPF SO_ATTACH_REUSEPORT_EBPF steers across multiple threads).",
-  "--enable-lyco, --enable-dpdk, --enable-timestamp-tracking (frameworks/socket-mux/src/linux.c:29,33-34,135,137-138): non-stock / diagnostic modes.",
-]
-
-[no_source]
-items = [
-  "net.core.netdev_budget (default 300, Linux v6.8 net/core/dev.c:4429): docs.kernel.org/6.8/admin-guide/sysctl/net.html defines it without an explicit speed/latency tuning statement, and Red Hat's RHEL guide returned HTTP 403 so no verbatim quote could be verified.",
-  "/sys/class/net/<iface>/threaded (default 0, https://docs.kernel.org/6.8/networking/napi.html): kernel docs describe threaded NAPI mode without claiming it improves speed or latency.",
-  "--enable-raw-syscall (frameworks/socket-mux/src/linux.c:32,136,167,584,650): bypasses libc recv/send wrappers for Masstree only (not SPDK's readv/sendmsg); no doc or comment claims a speed or latency benefit.",
-  "net.core.netdev_max_backlog (default 1000, https://docs.kernel.org/6.8/admin-guide/sysctl/net.html): non-NAPI/RPS softnet input queue; inapplicable to direct mlx5 NAPI with RPS off and no speed/latency doc quote.",
+  "netdev_budget_usecs: Commit 7acf8a1e8a28 discusses time_squeeze. We expect 256 Masstree requests to fit within the 300-packet budget and the time limit set by HZ.",
+  "netdev_budget: Masstree has at most 256 requests in flight, below the 300-packet budget, and the kernel docs make no speed claim.",
+  "napi_defer_hard_irqs: The kernel calls this 'Software IRQ coalescing' (Documentation/networking/napi.rst:182-194). We keep interrupt moderation fixed.",
+  "ethtool -C: We keep the card's interrupt moderation at its default.",
+  "tcp_autocorking: Class 2 TCP feature. With one request open per connection, Masstree has no earlier unacknowledged reply to trigger it.",
+  "tcp_limit_output_bytes: Four 128 KiB requests per connection stay below 1 MiB. The docs discuss latency only for other flows.",
+  "default_qdisc: fq_codel can drop packets to manage the queue. The kernel docs make no speed claim.",
+  "tcp_notsent_lowat: Changes when the application sees a socket as writable.",
+  "rx_striding_rq: Restored to Ubuntu's default on 28 December 2026 (stacks/linux/CHANGES.md:96,102). Striding changes how the driver packs frames into the 1,024-descriptor ring.",
+  "rx_no_csum_complete: Restored to Ubuntu's default on 28 December 2026 (stacks/linux/CHANGES.md:96,102).",
+  "dev_weight: With RPS off, mlx5e uses its compiled NAPI weight.",
+  "netdev_max_backlog: With RPS off, mlx5e hands packets up without using this backlog.",
+  "Threaded NAPI: Adds a second thread on the one CPU. The kernel docs make no speed claim.",
+  "--enable-raw-syscall: The adapter makes no speed claim.",
+  "Ring sizes, TCP buffers, MTU, TCP_NODELAY and LRO: Class 1 resources and outward behaviour.",
+  "Other offloads and TCP features: Class 2.",
 ]
