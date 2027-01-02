@@ -1,0 +1,6 @@
+# What the tuning trials of every stack have in common.
+
+[run.low_load]
+value = 0.10
+reason = "Low load is this share of the stack's own curve limit, measured before tuning. Every value tried then runs at the same absolute rate, so a value that moves the limit doesn't also move the load it is judged at."
+source = "the user's representative 2027-01-02"

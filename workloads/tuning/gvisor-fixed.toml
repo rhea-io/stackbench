@@ -24,7 +24,7 @@ authors_default = "FIFO (one queue of 1,000 packets)"
 neighbors = ["none"]
 how_changed = "Launcher option qdisc. With none the bridge gives the NIC no queue and writes inline."
 readback = "At start the server prints sb: setting qdisc=<value in force>. The launcher compares it with the request after the Run."
-source = "https://gvisor.dev/docs/architecture_guide/networking/ and runsc/config/flags.go:194 (--qdisc=fifo), runsc/boot/network.go:224-229, stacks/gvisor/bridge/lifecycle.go (qdiscQueueLen, newQDisc(), configure(), initDevice()), stacks/gvisor/bridge/settings_fixed.go (useFIFOQDisc, parseQDisc()). This is our bridge's choice. The authors make no speed claim for none."
+source = "https://gvisor.dev/docs/architecture_guide/networking/ and runsc/config/flags.go:194 (--qdisc=fifo), runsc/boot/network.go:224-229, stacks/gvisor/bridge/lifecycle.go (qdiscQueueLen, newQDisc(), configure(), initDevice()), stacks/gvisor/bridge/settings_fixed.go (useFIFOQDisc, loadSettings()). This is our bridge's choice. The authors make no speed claim for none."
 quote = "There another goroutine writes batches of queued packets out the link endpoint."
 reason = "With GOMAXPROCS=1, writing on the sending goroutine saves a switch to the FIFO goroutine but loses its batching."
 
@@ -34,8 +34,8 @@ value = 4194304
 authors_default = 4194304
 neighbors = [8388608, 2097152]
 how_changed = "Launcher option packet_buf_size, in bytes per direction for the AF_PACKET socket."
-readback = "At start the server prints sb: setting packet_buf_size=<value in force>. The launcher compares it with the request after the Run. It is half of what getsockopt says, as Linux doubles the bytes it grants. If packet_buf_size is given, the bridge refuses to start when the two directions differ. Check tp_drops at shutdown for losses."
-source = "runsc/sandbox/network.go:939-944, stacks/gvisor/bridge/lifecycle.go (stockPacketBufSize, sizePacketBuffers(), initDevice()), stacks/gvisor/bridge/settings_fixed.go (packetBufSize, parsePacketBufSize(), checkPacketBufSizes()), Linux v6.8 net/core/sock.c:975,1239-1240"
+readback = "At start the server prints sb: setting packet_buf_size=<value in force>. The launcher compares it with the request after the Run. It is half of what getsockopt says, as Linux doubles the bytes it grants. When the two directions differ, the bridge prints the smaller of the two. Check tp_drops at shutdown for losses."
+source = "runsc/sandbox/network.go:939-944, stacks/gvisor/bridge/lifecycle.go (stockPacketBufSize, sizePacketBuffers(), initDevice()), stacks/gvisor/bridge/settings_fixed.go (packetBufSize, loadSettings(), reportSettings()), Linux v6.8 net/core/sock.c:975,1239-1240"
 quote = "wmem_max/rmem_max default to a unusually low value of 208KB. This is too low for gVisor to be able to receive packets at high throughputs without incurring packet drops."
 reason = "The packet socket buffers bursts between the kernel and Netstack, so a larger queue can prevent drops while Netstack is busy."
 
