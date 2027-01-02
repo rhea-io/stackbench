@@ -349,7 +349,7 @@ int main(int argc, char** argv) {
     order.reserve(requests.size());
     std::vector<Range> before;
     Clock clock(pairs);
-    size_t round = SIZE_MAX, batch = 0, other_sent = 0, unfinished = 0;
+    size_t round = SIZE_MAX, batch = 0, other_sent = 0;
     uint64_t sent = 0, left = 0;
     int64_t known_until = INT64_MAX; // From then on the server works on requests that the words don't finish.
     // Adds the frame and returns the bytes up to which all have come.
@@ -403,10 +403,7 @@ int main(int argc, char** argv) {
         }
         const size_t first = shares.size();
         for (Range fresh : without(wire.stream.seen, before)) {
-            if (fresh.end > slots[slot].in) {
-                ++unfinished;
-                known_until = std::min(known_until, rounds[round].time);
-            }
+            if (fresh.end > slots[slot].in) known_until = std::min(known_until, rounds[round].time);
             for (uint32_t i = wire.next; i < own.size() && (i ? own[i - 1].in : 27) < fresh.end; ++i)
                 if (own[i].in > fresh.first && (shares.size() == first || shares.back().request < base[slot] + i))
                     shares.push_back({base[slot] + i, 0});
@@ -527,8 +524,7 @@ int main(int argc, char** argv) {
     std::vector<uint32_t>{}.swap(order);
     Fenwick work{std::vector<double>(requests.size() + 1)}; // By the order of arrival
     double sums[PARTS] = {}; // Of the parts without a request, and of the two kinds of preemption
-    struct Alive { double parts[PARTS]; }; // Its own work, and the sums at its arrival
-    std::vector<Alive> alive(1);
+    std::vector<std::array<double, PARTS>> alive(1); // A request's own work, without the sums at its arrival
     std::vector<uint32_t> place(requests.size()), unused; // In alive, 0 if it is not
     double residual = 0;
     auto snapshot = [&](uint32_t r, double* parts, int sign) {
@@ -544,11 +540,11 @@ int main(int argc, char** argv) {
         place[r] = unused.back();
         unused.pop_back();
         alive[place[r]] = {};
-        snapshot(r, alive[place[r]].parts, -1);
+        snapshot(r, alive[place[r]].data(), -1);
     };
     auto leave = [&](uint32_t r) {
         const Request& q = requests[r];
-        double* parts = alive[place[r]].parts;
+        double* parts = alive[place[r]].data();
         snapshot(r, parts, 1);
         const int64_t from = finish(r);
         const int64_t first = matched ? std::clamp(batches[q.batch].earliest, from, q.departure) : from;
@@ -582,7 +578,7 @@ int main(int argc, char** argv) {
         auto give = [&](uint32_t r, double ticks) {
             if (rank[r]) work.add(rank[r], ticks);
             else sums[REST] += ticks;
-            if (place[r]) alive[place[r]].parts[part] += ticks;
+            if (place[r]) alive[place[r]][part] += ticks;
         };
         if (part == RECEIVE) {
             const Round& r = rounds[id];
@@ -625,16 +621,15 @@ int main(int argc, char** argv) {
             "EPOCH=%zu\n",
             words.size(), counts[ROUND], counts[READ_IN], counts[READ_OUT], counts[WRITE_IN], counts[REQUEST], counts[RX_END],
             counts[FREE], counts[EMPTY], counts[TX_RESULT], epochs);
-    fprintf(stderr, "requests=%zu scored=%zu groups_of_several=%zu left_out: never_arrived=%zu never_left=%zu at_end=%zu cut_off=%zu "
-            "unfinished_frames=%zu\n", requests.size(), scored.size(), groups, never_arrived, never_left, at_end, cut_off, unfinished);
+    fprintf(stderr, "requests=%zu scored=%zu groups_of_several=%zu left_out: never_arrived=%zu never_left=%zu at_end=%zu cut_off=%zu\n",
+            requests.size(), scored.size(), groups, never_arrived, never_left, at_end, cut_off);
     int64_t repeated[2] = {};
     for (unsigned i = 0; i < m.slots; ++i)
         for (Wire* wire : {&rx[i], &tx[i]})
             for (Range r : wire->stream.repeated) repeated[wire == &tx[i]] += r.end - r.first;
     fprintf(stderr, "repeated_rx_bytes=%ld repeated_tx_bytes=%ld other_sent_frames=%zu sent_after_last_word=%lu max_residual_ticks=%.3g\n",
             repeated[0], repeated[1], other_sent, matched ? sent - accepted : 0, residual);
-    fprintf(stderr, "handed_over_in_own_write=%zu later=%zu sniffer_gaps=%zu stop_candidates=%zu\n", inside,
-            matched ? scored.size() - inside : 0, gaps.size(), stops.candidates());
+    fprintf(stderr, "handed_over_in_own_write=%zu later=%zu\n", inside, matched ? scored.size() - inside : 0);
     constexpr const char* kinds[] = {"stop", "LR_IRQ", "LR_THREAD", "LR_SOFTIRQ", "LR_RESCHED", "LR_IDLE"};
     for (unsigned i = 0; i <= LR_IDLE; ++i)
         fprintf(stderr, "in the window: %s number=%zu total_ns=%.0f longest_ns=%.0f\n", kinds[i], lost[i].pieces, lost[i].ns,
