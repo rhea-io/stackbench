@@ -20,8 +20,19 @@ LISTENS = '[ -S "$1" ] && [ -S "$2" ]'
 OBEYED = 'answer=$("$@" 2>&1); status=$?; printf "%s\\n" "$answer"; [ "$status" -eq 0 ] && [ -z "$answer" ]'
 # The sum of every thread's "<n> segments retransmitted" (tcp_worker_stats_t rxt_segs), a line that `show tcp stats`
 # leaves out while it is 0; an answer that names no thread is none.
+# Diagnosis only: the full answers stay in the Run's directory, where the runner starts this once before the load and
+# once after it. A frame that the full send ring refuses is in `show errors` and in the interface's tx-error alone.
 RETRANSMITS = '''answer=$("$@") || exit 1
 case $answer in *Thread*) ;; *) printf "%s\\n" "$answer" >&2; exit 1 ;; esac
+kept=vpp-counters-before.txt
+[ ! -e "$kept" ] || kept=vpp-counters-after.txt
+{
+  printf "== show tcp stats\\n%s\\n" "$answer"
+  for what in errors "interface native0" "hardware-interfaces native0 detail"; do
+    printf "== show %s\\n" "$what"
+    "$1" "$2" "$3" show $what || exit 1
+  done
+} > "$kept" || exit 1
 total=0
 while read -r count what; do
   case $what in "segments retransmitted"*) total=$((total + count)) ;; esac
