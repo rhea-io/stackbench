@@ -12,6 +12,9 @@
 //! every_us apart from the first on, which is random within every_us of the start (seed 0:
 //! the TSC). Only a service of epoll_wait begins or ends one. `none` writes no words.
 //!
+//! SB_MARKS_HUGE=1 (with SB_MARKS) maps the mark buffer on 2 MiB transparent huge pages,
+//! prints AnonHugePages from /proc/self/smaps, and fails if the whole buffer is not huge.
+//!
 //! SB_BURST_TIMES=1 (without SB_MARKS) prints per-burst-size RDTSC totals.
 
 use crate::owner::tsc;
@@ -23,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicPtr;
 
 const PAGE: usize = 4096; // Linux x86_64
+const HUGE_PAGE: usize = 2 << 20; // Linux x86_64 2 MiB transparent huge page
 // 8 GiB, whatever SB_EXTRA_MARKS: 97.6M requests of 3 + 8 marks, 101 s at 957,938/s.
 const BYTES: usize = if cfg!(test) { PAGE } else { 8 << 30 };
 const SLOTS: usize = 1 << 10;
@@ -267,13 +271,112 @@ fn us_to_ticks(us: u64, hz: u64) -> io::Result<u64> {
         .map_err(|_| io::Error::other(format!("SB_MARK_STRETCH: {us} us overflows TSC ticks")))
 }
 
-fn map_prefaulted(bytes: usize, guard: bool) -> io::Result<*mut libc::c_void> {
-    let total = bytes + if guard { PAGE } else { 0 };
-    // SAFETY: private anonymous mapping; PROT_NONE until mprotect enables `bytes`.
+struct Mapping {
+    words: *mut u64,
+    base: *mut libc::c_void,
+    len: usize,
+}
+
+fn parse_smaps_anon_huge_kb(smaps: &str, start: usize, len: usize) -> io::Result<usize> {
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| io::Error::other("smaps range overflow"))?;
+    let mut in_range = false;
+    let mut covered = 0usize;
+    let mut anon_huge_kb = 0usize;
+    let mut seen_field = false;
+    for line in smaps.lines() {
+        if let Some((range, _)) = line.split_once(' ')
+            && let Some((lo, hi)) = range.split_once('-')
+            && let (Ok(vma_start), Ok(vma_end)) =
+                (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+        {
+            if vma_start < end && vma_end > start {
+                if vma_start < start || vma_end > end {
+                    return Err(io::Error::other(format!(
+                        "smaps VMA {vma_start:#x}-{vma_end:#x} extends outside {start:#x}-{end:#x}"
+                    )));
+                }
+                covered += vma_end - vma_start;
+                in_range = true;
+            } else {
+                in_range = false;
+            }
+            continue;
+        }
+        if in_range && let Some(rest) = line.strip_prefix("AnonHugePages:") {
+            let mut parts = rest.split_whitespace();
+            let kb = parts
+                .next()
+                .ok_or_else(|| io::Error::other("smaps: missing AnonHugePages value"))?
+                .parse::<usize>()
+                .map_err(|e| io::Error::other(format!("smaps: invalid AnonHugePages: {e}")))?;
+            if parts.next() != Some("kB") {
+                return Err(io::Error::other("smaps: AnonHugePages unit is not kB"));
+            }
+            anon_huge_kb += kb;
+            seen_field = true;
+        }
+    }
+    if covered != len {
+        return Err(io::Error::other(format!(
+            "smaps covered {covered} of {len} bytes at {start:#x}"
+        )));
+    }
+    if !seen_field {
+        return Err(io::Error::other(format!(
+            "smaps had no AnonHugePages for {start:#x}-{end:#x}"
+        )));
+    }
+    Ok(anon_huge_kb)
+}
+
+fn map_prefaulted(bytes: usize, huge: bool) -> io::Result<Mapping> {
+    if !huge {
+        let total = bytes + PAGE;
+        // SAFETY: private anonymous mapping; PROT_NONE until mprotect enables `bytes`.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: enable and prefault exactly `bytes`; trailing guard page stays PROT_NONE.
+        if unsafe { libc::mprotect(ptr, bytes, libc::PROT_READ | libc::PROT_WRITE) } != 0
+            || unsafe { libc::madvise(ptr, bytes, libc::MADV_POPULATE_WRITE) } != 0
+        {
+            let err = io::Error::last_os_error();
+            let _ = unsafe { libc::munmap(ptr, total) };
+            return Err(err);
+        }
+        return Ok(Mapping {
+            words: ptr.cast(),
+            base: ptr,
+            len: total,
+        });
+    }
+    if bytes == 0 || bytes % HUGE_PAGE != 0 {
+        return Err(io::Error::other(format!(
+            "SB_MARKS_HUGE=1: buffer size {bytes} is not a positive multiple of {HUGE_PAGE}"
+        )));
+    }
+    // Over-allocate so [aligned, aligned + bytes) is 2 MiB-aligned with one PROT_NONE
+    // guard page on each side (preventing VMA merges and catching buffer overflow).
+    let reserve = bytes
+        .checked_add(HUGE_PAGE + PAGE)
+        .ok_or_else(|| io::Error::other("SB_MARKS_HUGE=1: mapping size overflow"))?;
+    // SAFETY: private anonymous PROT_NONE reservation.
     let ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            total,
+            reserve,
             libc::PROT_NONE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
             -1,
@@ -283,15 +386,57 @@ fn map_prefaulted(bytes: usize, guard: bool) -> io::Result<*mut libc::c_void> {
     if ptr == libc::MAP_FAILED {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: enable and prefault exactly `bytes`; any trailing guard page stays PROT_NONE.
-    if unsafe { libc::mprotect(ptr, bytes, libc::PROT_READ | libc::PROT_WRITE) } != 0
-        || unsafe { libc::madvise(ptr, bytes, libc::MADV_POPULATE_WRITE) } != 0
+    let raw = ptr as usize;
+    let aligned = (raw + PAGE + HUGE_PAGE - 1) & !(HUGE_PAGE - 1);
+    let guard_start = aligned - PAGE;
+    let guard_end = aligned + bytes + PAGE;
+    let lead = guard_start - raw;
+    let trail = (raw + reserve) - guard_end;
+    let kept_len = bytes + 2 * PAGE;
+    // SAFETY: trim slack outside [guard_start, guard_end) inside our reservation.
+    if (lead > 0 && unsafe { libc::munmap(ptr, lead) } != 0)
+        || (trail > 0 && unsafe { libc::munmap(guard_end as *mut libc::c_void, trail) } != 0)
     {
         let err = io::Error::last_os_error();
-        let _ = unsafe { libc::munmap(ptr, total) };
+        let _ = unsafe { libc::munmap(ptr, reserve) };
         return Err(err);
     }
-    Ok(ptr)
+    let base = guard_start as *mut libc::c_void;
+    let data = aligned as *mut libc::c_void;
+    // SAFETY: enable, request 2 MiB THP, and prefault [aligned, aligned + bytes).
+    if unsafe { libc::mprotect(data, bytes, libc::PROT_READ | libc::PROT_WRITE) } != 0
+        || unsafe { libc::madvise(data, bytes, libc::MADV_HUGEPAGE) } != 0
+        || unsafe { libc::madvise(data, bytes, libc::MADV_POPULATE_WRITE) } != 0
+    {
+        let err = io::Error::last_os_error();
+        let _ = unsafe { libc::munmap(base, kept_len) };
+        return Err(err);
+    }
+    let smaps = match std::fs::read_to_string("/proc/self/smaps")
+        .and_then(|s| parse_smaps_anon_huge_kb(&s, aligned, bytes))
+    {
+        Ok(kb) => kb,
+        Err(err) => {
+            let _ = unsafe { libc::munmap(base, kept_len) };
+            return Err(err);
+        }
+    };
+    let expected_kb = bytes / 1024;
+    let huge_ok = smaps == expected_kb;
+    eprintln!(
+        "ntcp: poll-record hugepages={huge_ok} anon_huge_pages_kb={smaps} expected_kb={expected_kb}"
+    );
+    if !huge_ok {
+        let _ = unsafe { libc::munmap(base, kept_len) };
+        return Err(io::Error::other(format!(
+            "SB_MARKS_HUGE=1: AnonHugePages is {smaps} kB, expected {expected_kb} kB"
+        )));
+    }
+    Ok(Mapping {
+        words: aligned as *mut u64,
+        base,
+        len: kept_len,
+    })
 }
 
 #[inline(always)]
@@ -393,7 +538,8 @@ struct Stream {
     cursor: *mut *mut u64,
     stretch: Option<Stretch>,
     words: *mut u64,
-    bytes: usize,
+    map_base: *mut libc::c_void,
+    map_len: usize,
     base: usize,
     peers: Vec<u64>,
     server: SocketAddrV4,
@@ -412,8 +558,8 @@ impl Drop for Stream {
             // SAFETY: C pointer cleared above (or never set); came from Box::into_raw.
             drop(unsafe { Box::from_raw(self.cursor) });
         }
-        // SAFETY: this stream owns the whole mapping, including the guard.
-        let result = unsafe { libc::munmap(self.words.cast(), self.bytes + PAGE) };
+        // SAFETY: this stream owns the whole mapping, including guard page(s).
+        let result = unsafe { libc::munmap(self.map_base, self.map_len) };
         assert_eq!(
             result,
             0,
@@ -449,9 +595,21 @@ impl Recorder {
                 return Err(io::Error::other(why));
             }
         };
+        let huge = match std::env::var("SB_MARKS_HUGE").as_deref() {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok("1") => true,
+            other => {
+                let why = format!("SB_MARKS_HUGE is {other:?}, not 1");
+                return Err(io::Error::other(why));
+            }
+        };
         let path = std::env::var_os("SB_MARKS");
         if burst_times && path.is_some() {
             let why = format!("SB_BURST_TIMES=1 cannot be used with SB_MARKS={path:?}");
+            return Err(io::Error::other(why));
+        }
+        if huge && path.is_none() {
+            let why = "SB_MARKS_HUGE=1 needs SB_MARKS";
             return Err(io::Error::other(why));
         }
         if stretch.is_some() && burst_times {
@@ -495,7 +653,7 @@ impl Recorder {
         if config.io != crate::config::Io::Dpdk || config.owners != 1 {
             return Err(io::Error::other("SB_MARKS needs one DPDK owner"));
         }
-        let mut recorder = Self::open(hz, config.address, path.into(), BYTES, stretch)?;
+        let mut recorder = Self::open(hz, config.address, path.into(), BYTES, stretch, huge)?;
         recorder.stream.as_mut().expect("a new recording").extra = extra;
         Ok(recorder)
     }
@@ -526,13 +684,15 @@ impl Recorder {
         path: PathBuf,
         bytes: usize,
         stretch_cfg: Option<StretchConfig>,
+        huge: bool,
     ) -> io::Result<Self> {
-        let words = map_prefaulted(bytes, true)?;
+        let mapping = map_prefaulted(bytes, huge)?;
         let mut stream = Box::new(Stream {
             cursor: std::ptr::null_mut(),
             stretch: None,
-            words: words.cast(),
-            bytes,
+            words: mapping.words,
+            map_base: mapping.base,
+            map_len: mapping.len,
             base: 0,
             peers: Vec::with_capacity(SLOTS),
             server: SocketAddrV4::new(address, 0),
@@ -596,7 +756,7 @@ impl Recorder {
 
     #[cfg(test)]
     fn new(hz: u64, address: Ipv4Addr, path: PathBuf) -> io::Result<Self> {
-        Self::open(hz, address, path, BYTES, None)
+        Self::open(hz, address, path, BYTES, None, false)
     }
 
     pub fn accept(&mut self, fd: usize, local: SocketAddrV4, peer: SocketAddrV4) {
@@ -1483,7 +1643,7 @@ fn test_stretch(set: StretchSet) -> Recorder {
 #[cfg(test)]
 fn test_open(hz: u64, config: StretchConfig, path: PathBuf) -> Recorder {
     let server: SocketAddrV4 = "192.0.2.1:2117".parse().unwrap();
-    let mut r = Recorder::open(hz, *server.ip(), path, PAGE * 4, Some(config)).unwrap();
+    let mut r = Recorder::open(hz, *server.ip(), path, PAGE * 4, Some(config), false).unwrap();
     r.accept(5, server, "192.0.2.2:4660".parse().unwrap());
     r
 }
@@ -1725,4 +1885,64 @@ fn a_stretch_open_at_finish_is_dropped_and_least_and_none_check_out() {
             assert!(s.validate_stretch(st, &bad, stop).is_err());
         }
     }
+}
+
+#[test]
+fn marks_huge_checks_smaps_and_keeps_identical_words() {
+    let sample = "\
+7f00001ff000-7f0000200000 ---p 00000000 00:00 0
+Size:                  4 kB
+AnonHugePages:         0 kB
+7f0000200000-7f0000400000 rw-p 00000000 00:00 0
+Size:               2048 kB
+AnonHugePages:      2048 kB
+7f0000400000-7f0000600000 rw-p 00000000 00:00 0
+Size:               2048 kB
+AnonHugePages:      2048 kB
+7f0000600000-7f0000601000 ---p 00000000 00:00 0
+Size:                  4 kB
+AnonHugePages:         0 kB
+";
+    assert_eq!(
+        parse_smaps_anon_huge_kb(sample, 0x7f00_0020_0000, 2 * HUGE_PAGE).unwrap(),
+        4096
+    );
+    assert!(parse_smaps_anon_huge_kb(sample, 0x7f00_0020_0000, 3 * HUGE_PAGE).is_err());
+    assert!(parse_smaps_anon_huge_kb(sample, 0x7f00_0020_1000, HUGE_PAGE).is_err());
+    assert!(map_prefaulted(PAGE, true).is_err());
+
+    let thp_enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+        .is_ok_and(|s| !s.contains("[never]"));
+    if !thp_enabled {
+        return;
+    }
+    let server: SocketAddrV4 = "192.0.2.1:2117".parse().unwrap();
+    let peer: SocketAddrV4 = "192.0.2.2:4660".parse().unwrap();
+    let mut plain = Recorder::new(3_000_000_000, *server.ip(), PathBuf::new()).unwrap();
+    let mut huge = Recorder::open(
+        3_000_000_000,
+        *server.ip(),
+        PathBuf::new(),
+        2 * HUGE_PAGE,
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(huge.stream.as_ref().unwrap().words as usize % HUGE_PAGE, 0);
+    let t0 = 1_000u64;
+    for r in [&mut plain, &mut huge] {
+        r.stream.as_mut().unwrap().start = [t0 - 1, 100];
+        r.accept(5, server, peer);
+        r.round(r.cursor_now(), t0, 2);
+        r.read(|| t0 + 1, 5, 27);
+        r.write(t0 + 2, 5, Some(9));
+    }
+    let dump = |r: &Recorder| {
+        let (s, w) = r.recorded().unwrap();
+        let h = s.header(w, [t0 + 3, 200], 2).unwrap();
+        let mut out = Vec::new();
+        s.dump(&mut out, &h, w).unwrap();
+        out
+    };
+    assert_eq!(dump(&huge), dump(&plain));
 }
