@@ -160,14 +160,18 @@
       "calibration": {
         "masstree": {
           "sniff-only": { "sniffer": true, "extra_marks": null },
+          "sniff-idle": { "sniffer": true, "extra_marks": null, "idle": true },
           "marks-only": { "sniffer": false, "extra_marks": 0 },
           "discard": { "sniffer": true, "extra_marks": 0 },
           "discard-2": { "sniffer": true, "extra_marks": 2 },
           "discard-4": { "sniffer": true, "extra_marks": 4 },
           "discard-8": { "sniffer": true, "extra_marks": 8 },
-          "ring": { "sniffer": true, "extra_marks": 0, "ring": true },
-          "ring-2": { "sniffer": true, "extra_marks": 2, "ring": true },
-          "ring-4": { "sniffer": true, "extra_marks": 4, "ring": true },
+          "stretch-none-50": { "sniffer": true, "extra_marks": null, "stretch": ["none", 2000, 6000, 29508] },
+          "stretch-least-50": { "sniffer": true, "extra_marks": null, "stretch": ["least", 2000, 6000, 29508] },
+          "stretch-all-50": { "sniffer": true, "extra_marks": null, "stretch": ["all", 2000, 6000, 29508] },
+          "stretch-none-80": { "sniffer": true, "extra_marks": null, "stretch": ["none", 2000, 10000, 47746] },
+          "stretch-least-80": { "sniffer": true, "extra_marks": null, "stretch": ["least", 2000, 10000, 47746] },
+          "stretch-all-80": { "sniffer": true, "extra_marks": null, "stretch": ["all", 2000, 10000, 47746] },
           "burst-times": { "sniffer": false, "extra_marks": null, "burst_times": true }
         }
       }

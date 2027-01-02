@@ -9,16 +9,19 @@ LAUNCHER is the cell's own (launch), of the application APP. Its input gains "re
     SPDK's target also writes a record of each PDU to <dir>/pdus.bin.
   "discard": the same processes, which write to /dev/null.
 mtd on ntcp also takes modes that measure what recording costs (meta.json's "calibration"), and on F-Stack and TAS
-"burst-times" alone. Nothing is kept in them:
+"burst-times" alone. Only the "stretch-*" modes keep anything:
   "sniff-only": the sniffer as in "discard", and the server as in "off", without SB_MARKS.
   "marks-only": the server as in "discard", and no sniffer: the CPUs are those of "off".
   "discard-2", "discard-4", "discard-8": "discard", whose server makes as many extra marks per request.
-  "ring", "ring-2", "ring-4": "discard" / "discard-2" / "discard-4", whose server writes marks without a clock into a
-    ring and a poll thread on one more CPU (between base and the sniffer's, named in SB_MARK_RING) adds the times.
+  "sniff-idle": "sniff-only", whose sniffer asks the NIC for no copies and polls an empty queue (SB_SNIFF_IDLE=1).
+  "stretch-{none,least,all}-{50,80}": the sniffer, CPUs and files of "keep", but the server writes its words only
+    during short stretches (SB_MARK_STRETCH, stacks/ntcp/src/poll.rs), and a file of another format. meta.json has each
+    mode's words, accept_us, tail_us and every_us, the distance of two stretches. "<mode>@<every_us>" sets another
+    distance. Two runs never have their stretches at the same times.
   "burst-times": the CPUs of "off" and no marks or sniffer; SB_BURST_TIMES=1 times each DPDK RX burst in the
     process that polls the NIC, which prints the counts to its own log when it ends.
-SB_EXTRA_MARKS tells the server that number, 0 in its "discard", "marks-only" and "ring". "off", "keep", "sniff-only"
-and "burst-times" don't set it.
+SB_EXTRA_MARKS tells the server that number, 0 in its "discard" and "marks-only". "off", "keep", "sniff-only",
+"stretch-*" and "burst-times" don't set it.
 The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
 Where another thread than the server's polls the NIC (POLLERS), it stamps the receive bursts into the shared memory
 SB_SHM, and the server writes them into its marks. On Linux, gVisor and Caladan nothing stamps bursts: the marks are
@@ -37,6 +40,7 @@ directory exists before spawning mtd and removes it in its finally block.
 """
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -81,7 +85,7 @@ def recorder_cpus(meta, stack):
 
 def calibration_modes(meta, app, stack):
     """The modes of <app> on <stack> that measure the recorder's cost: whether the sniffer runs, the server's extra
-    marks per request (None: it makes no marks at all), and optional ring / burst_times flags."""
+    marks per request (None: it makes no extra marks), and optional stretch / burst_times settings."""
     return meta["record"][stack].get("calibration", {}).get(app, {})
 
 
@@ -180,23 +184,30 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
     given = dict(given, app=given["app"].copy())
     one_thread(given["app"], stack)
     mode = given["app"].pop("record", "off")
+    mode, at, every = mode.partition("@") if type(mode) is str else (mode, "", "")
     calibration = calibration_modes(meta, app, stack)
     modes = list(dict.fromkeys([*meta["record_modes"], *calibration]))
     require(mode in modes, f"app: record is {mode!r}, not one of {', '.join(modes)}")
     measured = calibration.get(mode)
-    sniffs = mode != "off" and (measured is None or measured["sniffer"])
-    marks = mode != "off" and (measured is None or measured["extra_marks"] is not None)
-    ring = measured.get("ring", False) if measured is not None else False
+    stretch = measured.get("stretch") if measured is not None else None
     burst_times = measured.get("burst_times", False) if measured is not None else False
-    require(type(ring) is bool and type(burst_times) is bool,
-            f"app: calibration mode {mode!r} has non-boolean ring/burst_times")
-    require(not (ring and burst_times), f"app: calibration mode {mode!r} sets both ring and burst_times")
-    require(not ring or (marks and sniffs and loader is None),
-            f"app: ring mode {mode!r} requires marks, sniffer and no loader")
+    idle = measured is not None and measured.get("idle", False)
+    sniffs = mode != "off" and (measured is None or measured["sniffer"])
+    marks = mode != "off" and (measured is None or measured["extra_marks"] is not None or stretch is not None)
+    keep = mode == "keep" or stretch is not None
+    if at:
+        require(stretch is not None and re.fullmatch("[1-9][0-9]{0,8}", every) and int(every) > sum(stretch[1:3]),
+                f"app: record is '{mode}@{every}': only stretch modes take @<every_us>, more than their stretch's length")
+        stretch = [*stretch[:3], int(every)]
+    require(type(burst_times) is bool, f"app: calibration mode {mode!r} has non-boolean burst_times")
+    require(not (stretch is not None and burst_times),
+            f"app: calibration mode {mode!r} sets both stretch and burst_times")
+    require(stretch is None or (sniffs and measured["extra_marks"] is None and loader is None),
+            f"app: stretch mode {mode!r} requires sniffer, no extra_marks and no loader")
     require(not burst_times or (not marks and not sniffs),
             f"app: burst_times mode {mode!r} must have neither marks nor sniffer")
     cpus, base = given.get("cpus"), base_cpus(meta, stack)
-    used = base + (recorder_cpus(meta, stack) if sniffs else 0) + (1 if ring else 0)
+    used = base + (recorder_cpus(meta, stack) if sniffs else 0)
     check_cpus(cpus, used, core)
     given["cpus"] = cpus[:base]
     # Root starts the server, as it does the sniffer, even where another user runs this, as a Worker's planner does.
@@ -206,15 +217,17 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
         return started.stdout
 
     def output(name):
-        return str(Path(given["dir"]) / name) if mode == "keep" else "/dev/null"
+        return str(Path(given["dir"]) / name) if keep else "/dev/null"
 
     cell, nic = json.loads(started.stdout), given["nic"]
     server = cell["processes"][-1]
     if marks:
         server["env"]["SB_MARKS"] = output("marks.bin")
         server["stop_timeout_s"] = STOP_TIMEOUT_S
-    if measured is not None and marks:
+    if measured is not None and measured["extra_marks"] is not None:
         server["env"]["SB_EXTRA_MARKS"] = str(measured["extra_marks"])
+    if stretch is not None:
+        server["env"]["SB_MARK_STRETCH"] = ",".join(map(str, [*stretch, 0]))  # 0: a seed of its own for each run
     if burst_times:
         name = POLLERS.get(stack) or server["name"]
         poller, = (process for process in cell["processes"] if process["name"] == name)
@@ -233,10 +246,7 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
         poller["env"]["SB_SHM"] = server["env"]["SB_SHM"] = shm
         cell["leftovers"].append("/dev/shm" + shm)
     # Each unpacking fails if meta.json's recorder_cpus does not match.
-    if ring:
-        poll_cpu, sniffer_cpu = cpus[base:used]
-        server["env"]["SB_MARK_RING"] = str(poll_cpu)
-    elif loader is None:
+    if loader is None:
         sniffer_cpu, = cpus[base:used]
     else:
         reader_cpu, sniffer_cpu = cpus[base:used]
@@ -247,7 +257,8 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
     # First: a runner takes the last process for the application, and the copies begin before the stack has the port.
     cell["processes"].insert(0, dict(
         name="nic-sniffer", argv=[sniffer, nic["pci"], nic["interface"], str(given["port"])],
-        env=dict(SB_SNIFF=output("sniff.bin")), cpus=[sniffer_cpu], ready=dict(log="sniffing "), stop="SIGTERM",
+        env=dict(SB_SNIFF=output("sniff.bin"), **(dict(SB_SNIFF_IDLE="1") if idle else {})),
+        cpus=[sniffer_cpu], ready=dict(log="sniffing "), stop="SIGTERM",
         stop_timeout_s=STOP_TIMEOUT_S))
     return json.dumps(cell, indent=1) + "\n"
 

@@ -86,10 +86,15 @@ def _sniffed(stack, recorder):
 
 
 def _check_record_mode(cell, value):
-    """<value>, one of record_modes or of the cell's calibration modes (launch/record/record.py)."""
+    """<value>, one of record_modes or of the cell's calibration modes, or "<stretch mode>@<every_us>"
+    (launch/record/record.py)."""
     calibration = META["record"][cell["stack"]].get("calibration", {}).get(cell["app"], {})
     modes = list(dict.fromkeys([*META["record_modes"], *calibration]))
-    require(value in modes, f"options.record is {value!r}, not one of {', '.join(modes)}")
+    mode, at, every = value.partition("@") if type(value) is str else (value, "", "")
+    require(mode in modes, f"options.record is {value!r}, not one of {', '.join(modes)}")
+    stretch = calibration.get(mode, {}).get("stretch")
+    require(not at or (stretch is not None and re.fullmatch("[1-9][0-9]{0,8}", every) and int(every) > sum(stretch[1:3])),
+            f"options.record is {value!r}: only stretch modes take @<every_us>, more than their stretch's length")
     return value
 
 

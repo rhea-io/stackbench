@@ -19,6 +19,15 @@ let
       # The modes that measure the recorder's own cost, of this application on this stack alone.
       calibration = if sniffed then recordMeta.calibration.${app} or { } else { };
       recordModes = lib.unique (meta.record_modes ++ builtins.attrNames calibration);
+      stretchModes = builtins.filter (name: calibration.${name} ? stretch) (builtins.attrNames calibration);
+      # A stretch mode may carry its distance in us: "<mode>@<every_us>" (record.py).
+      splitRecord = value:
+        let parts = if builtins.isString value then builtins.match "([^@]*)@([1-9][0-9]{0,8})" value else null; in
+        if parts == null then { mode = value; every = null; }
+        else { mode = builtins.head parts; every = lib.toInt (lib.last parts); };
+      goodEvery = { mode, every }:
+        let stretch = calibration.${mode}.stretch or null; in
+        every == null || (stretch != null && every > builtins.elemAt stretch 1 + builtins.elemAt stretch 2);
       appBinds = !(builtins.elem app [ "memcached" "knot" ]);
       stackAppPins = builtins.elem backend [ "linux" "rdma" ];
       allowedThreads =
@@ -76,7 +85,14 @@ let
         };
       };
       recordProps = lib.optionalAttrs (recorder != null) {
-        record = if sniffed then {
+        record = if sniffed && stretchModes != [ ] then {
+          type = "string";
+          oneOf = [
+            { enum = recordModes; }
+            { pattern = "^(${lib.concatStringsSep "|" stretchModes})@[1-9][0-9]{0,8}$"; }
+          ];
+          default = "off";
+        } else if sniffed then {
           type = "string";
           enum = recordModes;
           default = "off";
@@ -177,12 +193,16 @@ let
       threads = options.threads or 1;
       connections = options.connections or workload.connections;
       mtu = options.mtu or 1500;
-      recordOpt = options.record or (if sniffed then "off" else null);
+      recordGiven = options.record or (if sniffed then "off" else null);
+      recordSplit = splitRecord recordGiven;
+      recordOpt = if sniffed then recordSplit.mode else recordGiven;
       recording =
         if recorder == null then false
         else if sniffed then
           assert lib.assertMsg (builtins.elem recordOpt recordModes)
             "query: options.record must be one of ${builtins.toJSON recordModes}";
+          assert lib.assertMsg (goodEvery recordSplit)
+            "query: options.record: only stretch modes take @<every_us>, more than their stretch's length";
           recordOpt != "off"
         else if recordOpt == null || recordOpt == false then false
         else
@@ -202,11 +222,11 @@ let
           true;
       daemon = stackMeta.daemon_base + stackMeta.daemon_per_owner * threads;
       calMode = if recording && sniffed then calibration.${recordOpt} or null else null;
-      ringMode = calMode != null && (calMode.ring or false);
+      stretchMode = calMode != null && (calMode.stretch or null) != null;
       burstTimesMode = calMode != null && (calMode.burst_times or false);
-      # A calibration mode without the sniffer has the CPUs of "off"; a ring mode adds one CPU for its poll thread.
+      # A calibration mode without the sniffer has the CPUs of "off"; stretch modes keep the CPUs of "keep".
       withRecorder = recording && (!sniffed || (calMode == null || calMode.sniffer));
-      extraCpus = (if withRecorder then recordMeta.recorder_cpus else 0) + (if ringMode then 1 else 0);
+      extraCpus = if withRecorder then recordMeta.recorder_cpus else 0;
     in
     assert lib.assertMsg (role == "server")
       "query: unsupported role '${role}' (expected \"server\")";
@@ -222,10 +242,10 @@ let
       (builtins.isInt mtu && mtu >= stackMeta.mtu_min
         && (stackMeta.mtu_max == null || mtu <= stackMeta.mtu_max))
       "query: mtu must be an integer in ${toString stackMeta.mtu_min}..${if stackMeta.mtu_max == null then "inf" else toString stackMeta.mtu_max}";
-    assert lib.assertMsg (!(ringMode && burstTimesMode))
-      "query: calibration mode '${toString recordOpt}' sets both ring and burst_times";
-    assert lib.assertMsg (!ringMode || (withRecorder && calMode.extra_marks != null))
-      "query: ring mode '${toString recordOpt}' requires sniffer and extra_marks";
+    assert lib.assertMsg (!(stretchMode && burstTimesMode))
+      "query: calibration mode '${toString recordOpt}' sets both stretch and burst_times";
+    assert lib.assertMsg (!stretchMode || (withRecorder && calMode.extra_marks == null && builtins.elem (builtins.head calMode.stretch) [ "none" "least" "all" ]))
+      "query: stretch mode '${toString recordOpt}' requires sniffer, no extra_marks and set in none/least/all";
     assert lib.assertMsg (!burstTimesMode || (!withRecorder && calMode.extra_marks == null))
       "query: burst_times mode '${toString recordOpt}' must have neither sniffer nor extra_marks";
     {

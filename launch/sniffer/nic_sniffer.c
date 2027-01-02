@@ -3,7 +3,8 @@
  * stackbench-nic-sniffer PCI-ADDRESS INTERFACE PORT: has the NIC copy every frame the port receives and sends (mlx5's
  * sniffer flow tables) to a queue of this process, which polls it on the CPU it was started on and keeps a record per
  * copy in memory. PORT is the TCP port the server listens on. SIGTERM ends it: a summary on stdout, the records in the
- * file the environment names as SB_SNIFF.
+ * file the environment names as SB_SNIFF. With SB_SNIFF_IDLE=1 it asks for no copies and polls its empty queue: what a
+ * busy CPU alone costs the server.
  *
  * It shares PCIe and the last-level cache with the server: a copy costs a cache line for its slot and one for its CQE,
  * the rest of the frame stays in the NIC if that has a null MR, and the records bypass the caches. */
@@ -259,8 +260,10 @@ int main(int argc, char **argv) {
     const double cycles_per_ns = (double)(second_anchor.tsc - first_anchor.tsc) / (second_anchor.ns - first_anchor.ns);
     const uint64_t gap_limit = GAP_NS * cycles_per_ns, pair_interval = 1e9 * cycles_per_ns;
     struct ibv_flow_attr sniffer = {.type = IBV_FLOW_ATTR_SNIFFER, .size = sizeof sniffer, .port = PORT};
-    struct ibv_flow *flow = made("ibv_create_flow", ibv_create_flow(qp, &sniffer));
-    printf("sniffing %s port %d (%s, %s)\n", name, PORT, argv[1], interface);
+    const char *idle = getenv("SB_SNIFF_IDLE");
+    if (idle && strcmp(idle, "1")) fail("SB_SNIFF_IDLE (not 1)", EINVAL);
+    struct ibv_flow *flow = idle ? NULL : made("ibv_create_flow", ibv_create_flow(qp, &sniffer));
+    printf("sniffing %s port %d (%s, %s)%s\n", name, PORT, argv[1], interface, idle ? ", idle: no copies" : "");
     fflush(stdout);
 
     struct record batch[4] __attribute__((aligned(64))) = {0};
@@ -304,7 +307,8 @@ int main(int argc, char **argv) {
     if (used % 4) stream(&records[used & ~UINT64_C(3)], batch);
     _mm_sfence();
     for (int i = 0; i < EDGE_PAIRS; i++) pairs[paired++] = read_clocks(context);
-    done("ibv_destroy_flow", ibv_destroy_flow(flow));
+    if (flow) done("ibv_destroy_flow", ibv_destroy_flow(flow));
+    else if (used) fail("SB_SNIFF_IDLE (a copy came all the same)", EPROTO);
     read_counters(interface, name, after);
 
     printf("polled for %.3f s\n", (last - start) / cycles_per_ns / 1e9);
