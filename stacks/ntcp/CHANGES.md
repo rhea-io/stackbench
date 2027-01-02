@@ -12,6 +12,7 @@ The ntcp server [requests TCP segmentation offload (TSO)](src/dpdk.rs#L311-L313)
 | I3 | Report failed or unavailable `mlx5` loss counters | ✓ | [6975cc1](https://github.com/rhea-io/stackbench/commit/6975cc1a256b5c17d1ed88cc1431f8af2839b7c5), [2e703ff](https://github.com/rhea-io/stackbench/commit/2e703ff94f02220436ba0a32ba838d1d4dfcf246) |
 | I4 | Leave hardware receive timestamps off by default | ✓ | [2b5c3f3](https://github.com/rhea-io/stackbench/commit/2b5c3f328dc16a0bc0c2ac906c5fa95a9ceec17c) |
 | I5 | Measure where Masstree requests spend time | Optional | [4532bc4](https://github.com/rhea-io/stackbench/commit/4532bc460cd9a14341e3ce6af636b3c7bde8aa45), [80a1f4e](https://github.com/rhea-io/stackbench/commit/80a1f4e2980090158a0eecf284fb50eb13db1637), [75af75c](https://github.com/rhea-io/stackbench/commit/75af75cc22ce5ceac8293ccfed0254cc26ef788f) |
+| I6 | Take the receive gap, both receive budgets and the TX flush threshold from `ntcp.json` | ✓ | |
 
 ## Integration
 
@@ -22,7 +23,7 @@ The ntcp server [requests TCP segmentation offload (TSO)](src/dpdk.rs#L311-L313)
 - **Commit** — [b1aae1b](https://github.com/rhea-io/stackbench/commit/b1aae1ba6)
 
 ### I2 · Link ntcp's own static DPDK 26.03 and the SFC driver's `libatomic`
-- **Build** — The shim and `dpdk_echo` ([5cf6eed](https://github.com/rhea-io/stackbench/commit/5cf6eed616d61dbe1605a690e1fc3b5a11e9a46f)) link a separate static DPDK 26.03 built from ntcp's Nixpkgs recipe. We use StackBench's `rdma-core` because the `mlx5` driver must match the library in the application. I3 is the only patch from our shared DPDK directory.
+- **Build** — The shim and `dpdk_echo` ([5cf6eed](https://github.com/rhea-io/stackbench/commit/5cf6eed616d61dbe1605a690e1fc3b5a11e9a46f)) link a separate static DPDK 26.03 built from ntcp's Nixpkgs recipe. We use StackBench's `rdma-core` because the `mlx5` driver must match the library in the application. From our shared DPDK directory we apply only I3 and `mlx5-print-in-force.patch`, which prints what an `mlx5` port really uses once it has started.
 - **Linker** — The SFC driver's 128-bit atomic operations need `libatomic`. We adjust its Meson check and add `-latomic` to `libdpdk.pc` when needed because `rustc` links with `-nodefaultlibs`.
 - **Commit** — [79f3eb0](https://github.com/rhea-io/stackbench/commit/79f3eb00594a68c0368e17a39bfc89008b154d8c)
 
@@ -40,3 +41,7 @@ The ntcp server [requests TCP segmentation offload (TSO)](src/dpdk.rs#L311-L313)
 The shim records timestamps and counts for each drive that receives frames and each socket call that transfers bytes, so we can match them to packet arrivals and departures recorded by the NIC sniffer.
 Recording is off unless selected at startup with `launch-record.masstree.ntcp`.
 With the sniffer on and reads stamped as they return, server-internal time on Masstree rose by 8.65 % at p50 and 7.43 % at p99 at 714,082 requests/s (median of five layouts).
+
+### I6 · Take the receive gap, both receive budgets and the TX flush threshold from `ntcp.json`
+- **Reason** — Tuning trials vary them without rebuilding the server.
+- **Change** — The optional `"settings"` object can give `receive_gap_ns`, `receive_budget`, `work_budget_receive` and `tx_flush_threshold`. The server refuses unknown names and values out of range. `ntcp-status.json` lists the values under `settings`. ntcp has no function to read `tx_flush_threshold`, so the file repeats the value given to its setter.

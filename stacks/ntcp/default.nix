@@ -77,6 +77,9 @@ let
               # port without its DevX q-counter starts with out_of_buffer (imissed) unmeasured
               # (rte_pmd_mlx5_out_of_buffer_measured, which ntcp-io-dpdk's shim asks).
               ../../deps/libs/dpdk/patches/mlx5-stats-fail-loud.patch
+              # Print the mlx5 port's in-force CQE compression, Tx inline length and doorbell UAR
+              # mapping to stderr on port start.
+              ../../deps/libs/dpdk/patches/mlx5-print-in-force.patch
             ];
             # As ntcp's flake: net/sfc's 128-bit atomics need libatomic, which
             # libdpdk.pc must name for links without the C driver's implicit
