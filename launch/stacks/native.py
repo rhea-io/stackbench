@@ -946,9 +946,10 @@ stat_print = {MTCP_PORT}
         # then wakes up for packets alone, and none comes after the load: it never sees that it shall stop. linux-aio,
         # the next one the authors take, watches the timer in every poll (reactor_backend_aio::kernel_submit_work()).
         # Without --hugepages it copies each frame. LRO is on by default: the card would merge segments before its ring
-        # of 1,024 packets.
+        # of 1,024 packets. So are pause frames in both directions, which every stack's port has off (T9 in
+        # stacks/linux/CHANGES.md): it sets them on the port itself, whatever the host had.
         native.args = ["--reactor-backend", "linux-aio", "--network-stack", "native", "--dpdk-pmd", "--lro", "off",
-                       "--dhcp", "0",
+                       "--hw-fc", "off", "--dhcp", "0",
                        "--host-ipv4-addr", server.address, "--gw-ipv4-addr", server.peer,
                        "--netmask-ipv4-addr", str(server.network.netmask), "--smp", str(workers), "--cpuset", cpus,
                        "--memory", server.memory or SEASTAR_MEMORY,
