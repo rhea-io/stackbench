@@ -143,7 +143,7 @@ void walk(std::span<const uint64_t> words, const sb_events_writer& w, Event even
 
 struct Request {
     int64_t in;               // Where its bytes end in the connection's stream
-    int64_t read, end;        // The READ that took the last of them, and the end (W) of the last write with bytes of its reply
+    int64_t read, end;        // The READ that took the last of them, and the end (W) of the last write for its reply
     uint32_t batch;           // That handed over its reply
     uint32_t round = 0;       // That had its last frame
     int64_t arrival = 0;
@@ -151,7 +151,7 @@ struct Request {
 struct Owners { uint32_t first = 0; uint16_t slot = 0, count = 0; }; // Requests of a connection one after the other
 struct Round { int64_t time, end; uint32_t frames, words, without_data = 0, first = 0; }; // First of its shares
 struct Share { uint32_t request, sharers; }; // Of a frame, with all requests it brought bytes of
-struct Batch { int64_t earliest, latest; }; // The words before and after TX_RESULTs: their packets were handed over between them
+struct Batch { int64_t earliest, latest; }; // The words before and after TX_RESULTs. They handed over packets in between.
 
 unsigned request_bytes(bool replace) { return replace ? 85 : 19; }
 unsigned reply_bytes(uint16_t number, bool replace) { // MessagePack encodes the low 16 bits of the number.
@@ -280,7 +280,8 @@ int main(int argc, char** argv) {
     std::vector<Pair> swapped;
     for (const Pair& p : pairs) swapped.push_back({int64_t(p.nic), uint64_t(p.tsc), 0});
     Clock back(swapped); // From the TSC to the card's clock
-    if (pairs.front().tsc > int64_t(w.first) || pairs.back().tsc < int64_t(w.last)) errx(1, "the clock pairs don't cover the words");
+    if (pairs.front().tsc > int64_t(w.first) || pairs.back().tsc < int64_t(w.last))
+        errx(1, "the clock pairs don't cover the words");
     const double ns = 1e9 / m.hz;
     const int64_t slack = m.hz / 1'000'000; // The two clocks may differ by 1 us.
 
@@ -377,19 +378,23 @@ int main(int argc, char** argv) {
             int64_t time = r.time; // Of the next round with words, if it came before the connection was accepted
             if (uint32_t(arrival)) {
                 const int64_t stamp = now + int32_t(uint32_t(arrival) - uint32_t(now)) - int64_t(pairs.front().nic);
-                if (stamp < 0 || stamp > int64_t(pairs.back().nic - pairs.front().nic)) errx(1, "arrival %zu: outside the clock pairs", word);
+                if (stamp < 0 || stamp > int64_t(pairs.back().nic - pairs.front().nic))
+                    errx(1, "arrival %zu: outside the clock pairs", word);
                 time = card.tsc(stamp);
                 if (!open) latest = std::max(latest, time - r.end);
-                if (!open && time - r.end > slack) errx(1, "arrival %zu: %.0f ns after the end of its receive", word, (time - r.end) * ns);
+                if (!open && time - r.end > slack)
+                    errx(1, "arrival %zu: %.0f ns after the end of its receive", word, (time - r.end) * ns);
                 ++stamped;
             } else if (++unstamped; r.end >= begin && r.time < end) errx(1, "arrival %zu: without a time in the window", word);
             stream[slot] += arrival >> 44;
             if (stream[slot] > slots[slot].in) known_until = std::min(known_until, r.time);
             const size_t first = shares.size();
-            for (uint32_t& i = next[slot]; i < base[slot + 1] && (i > base[slot] ? requests[i - 1].in : 27) < stream[slot]; ++i) {
+            for (uint32_t& i = next[slot]; i < base[slot + 1]; ++i) {
+                if ((i > base[slot] ? requests[i - 1].in : 27) >= stream[slot]) break;
                 if (uint32_t(arrival)) shares.push_back({i, 0}); // Otherwise an earlier round had the frame.
                 if (requests[i].in > stream[slot]) break;
-                if (uint32_t(arrival) && r.time > requests[i].read) errx(1, "arrival %zu: slot %u read it before it came", word, slot);
+                if (uint32_t(arrival) && r.time > requests[i].read)
+                    errx(1, "arrival %zu: slot %u read it before it came", word, slot);
                 requests[i].arrival = time;
                 requests[i].round = n;
                 order.push_back(i);
@@ -404,7 +409,8 @@ int main(int argc, char** argv) {
     int64_t unread = 0;
     for (unsigned i = 0; i < m.slots; ++i) {
         unread += stream[i] - slots[i].received;
-        if (stream[i] < slots[i].received) errx(1, "slot %u: read %ld bytes, but %ld arrived", i, slots[i].received, stream[i]);
+        if (stream[i] < slots[i].received)
+            errx(1, "slot %u: read %ld bytes, but %ld arrived", i, slots[i].received, stream[i]);
     }
     rounds.push_back({0, 0, 0, 0, 0, uint32_t(shares.size())});
 
