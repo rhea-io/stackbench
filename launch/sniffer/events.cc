@@ -159,6 +159,7 @@ struct Slot {
     int64_t in = 0, out = 0;          // Bytes of the handshake and the known requests
     int64_t received = 0, wrote = 0;  // All bytes that the calls took
     int64_t carried = 0;              // Input from before the last READ
+    size_t shared = 0;                // Groups of several requests
 
     void close(unsigned slot, std::vector<Owners>& owners, bool last, size_t& cut_off) {
         const size_t number = requests.size();
@@ -202,6 +203,7 @@ struct Slot {
                 requests.push_back({in, out, read->time, write->time, write->done});
             }
             if (!last && received - in >= 85) errx(1, "slot %u request %zu: a whole request unanswered", slot, requests.size());
+            shared += group.size() > 1;
             std::erase_if(reads, [&](const Call& c) { return c.end <= in; });
         }
         writes.clear();
@@ -297,7 +299,6 @@ int main(int argc, char** argv) {
         if (slot >= m.slots) errx(1, "a call or turn of unknown slot %u", slot);
         Slot& s = slots[slot];
         if (kind == READ_OUT) {
-            groups += s.group.size() > 1;
             if (s.wrote > s.out) s.close(slot, owners, false, cut_off);
             else if (s.group.size() > 1) errx(1, "slot %u: REQUEST without a reply", slot);
             if (!count) return;
@@ -328,6 +329,7 @@ int main(int argc, char** argv) {
         if (slots[i].wrote > slots[i].out) slots[i].close(i, owners, true, cut_off);
         if (requests.size() + slots[i].requests.size() >= UINT32_MAX) errx(1, "too many requests");
         base.push_back(base.back() + slots[i].requests.size());
+        groups += slots[i].shared;
     }
     requests.reserve(base.back());
     for (Slot& s : slots) {
@@ -454,7 +456,8 @@ int main(int argc, char** argv) {
     std::ranges::sort(cuts, {}, &Cut::first);
     // Adds what the cuts take from a stretch to their parts and returns the rest.
     auto uncut = [&](int64_t from, int64_t to, double* parts) {
-        int64_t rest = std::max<int64_t>(to - from, 0);
+        if (to <= from) return int64_t(0);
+        int64_t rest = to - from;
         for (auto c = std::ranges::upper_bound(cuts, from, {}, &Cut::end); c != cuts.end() && c->first < to; ++c) {
             const int64_t n = std::min(c->end, to) - std::max(c->first, from);
             parts[c->part] += n;
