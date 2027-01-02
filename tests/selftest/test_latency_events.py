@@ -27,20 +27,11 @@ SENT, SYN, OTHER, NEITHER = 1, 2, 8, 16
 FIRST_FD, EPOCH_US, NS_PER_TICK = 1022, 1_000_000_000, 10  # The slot field wraps after slot 1. 100 MHz.
 
 
-def call(t, kind, slot, count):
-    return t & 0xffffffff | kind << 32 | (slot + FIRST_FD if kind else 0) % 1024 << 34 | count << 44
+call = lambda t, kind, slot, count: t & 0xffffffff | kind << 32 | (slot + FIRST_FD if kind else 0) % 1024 << 34 | count << 44
+mark = lambda t, subtype, arg=0: t & 0xffffffff | 3 << 32 | subtype << 34 | arg << 40
+sent = lambda packets: mark(0, TX_RESULT, packets | packets << 8)
+request = lambda t, slot, replace: mark(t, REQUEST, (slot + FIRST_FD) % 1024 | replace << 10)
 
-def mark(t, subtype, arg=0):
-    return t & 0xffffffff | 3 << 32 | subtype << 34 | arg << 40
-
-def sent(packets):
-    return mark(0, TX_RESULT, packets | packets << 8)
-
-def request(t, slot, replace):
-    return mark(t, REQUEST, (slot + FIRST_FD) % 1024 | replace << 10)
-
-def reply(number, replace):
-    return (3 if replace else 68) + (1 if number < 128 else 2)
 
 def write_files(root, r):
     """r.words, frames (tsc, flags, slot or EtherType, sequence number, octets), taken and gaps, all in TSC ticks."""
@@ -60,12 +51,11 @@ def write_files(root, r):
                                  + b"".join(struct.pack("<QQQ", t, nic(t), 0) for t in pairs) + b"".join(records)
                                  + struct.pack("<Q", len(r.gaps)) + b"".join(struct.pack("<QQ", *g) for g in r.gaps))
     block = lambda tag, data: struct.pack("<II", ord(tag), len(data)) + data
-    begin, counters = r.taken_begin, [0] * 8243
-    counters[0], counters[26] = 100 | 1 << 32, 100  # The server's thread runs at the end.
-    counters[2], counters[3], counters[4], counters[35] = 0, NS_PER_TICK * (r.taken_end - begin), len(r.taken), len(r.taken)
+    begin, mono = r.taken_begin, lambda t: NS_PER_TICK * (t - r.taken_begin)
+    counters = [100 | 1 << 32, 0, 0, mono(r.taken_end), len(r.taken), *[0] * 21, 100, *[0] * 8, len(r.taken), *[0] * 8207]
     (root / "taken").write_bytes(
-        b"".join(block("K", struct.pack("<QQQ", t, NS_PER_TICK * (t - begin), t)) for t in (begin, r.taken_end))
-        + block("T", b"".join(struct.pack("<QQII", *(NS_PER_TICK * (t - begin) for t in piece), kind, 0) for *piece, kind in r.taken))
+        b"".join(block("K", struct.pack("<QQQ", t, mono(t), t)) for t in (begin, r.taken_end))
+        + block("T", b"".join(struct.pack("<QQII", mono(a), mono(b), kind, 0) for a, b, kind in r.taken))
         + block("C", struct.pack("<8243Q", *counters)))
 
 
@@ -122,8 +112,7 @@ def on_paper():
               pairs=[one + 1000, two], taken=[(at + 240, at + 250, 1)], taken_begin=one, taken_end=at + 1000, gaps=[], expected=expected)
 
 
-class Stop(Exception):
-    """The recording ends."""
+class Stop(Exception): """The recording ends."""
 
 
 def simulate(seed):
@@ -134,7 +123,8 @@ def simulate(seed):
     base = (rng.randint(4, 9) << 32) - rng.randint(0, 30_000)  # The low half of the TSC wraps in the window,
     tsc = lambda t: base + t - (t < jump) * 2**33              # and the upper one jumps in the wait before it.
     log, words, taken, gaps, staged, left, flying = [], [], [], [], [], [], []
-    now = NS(word=0, kind=None, h2=[], write=None, leave=0, step=(POLL, ()), held=False, latest=NS(end=0), nested=math.inf, stop_at=5000, taken_first=300)
+    now = NS(word=0, kind=None, h2=[], write=None, leave=0, step=(POLL, ()), held=False, latest=NS(end=0),
+             nested=math.inf, stop_at=5000, taken_first=300)
     conns = [NS(slot=s, requests=[], owner=[None] * 27, outs=[None] * 9, arrived={}, prefix=0, read=0, wrote=0, started=0, left={})
              for s in range(4)]
     for c in conns:  # What the clients send: whole requests and cut ones, some frames twice or in the wrong order, pure ACKs
@@ -142,7 +132,7 @@ def simulate(seed):
             replace = some(1)
             q = NS(slot=c.slot, number=number, replace=replace, start=len(c.owner), write=None, group=None, done=False)
             c.owner += [q] * (85 if replace else 19)
-            c.outs += [q] * reply(number, replace)
+            c.outs += [q] * ((3 if replace else 68) + (1 if number < 128 else 2))
             q.end, q.out, _ = len(c.owner), len(c.outs), c.requests.append(q)
         t, a = 2000 + some(600), 27
         frames = [[c.slot * 30, 0, 27]]
@@ -155,7 +145,6 @@ def simulate(seed):
         flying += [(t, c, a, b) for t, a, b in frames]
     flying = [(*f, i) for i, f in enumerate(sorted(flying, key=lambda f: f[0]))]
     polled = flying + [(math.inf, None, 0, 0, len(flying))]
-
     def word(make, *args):
         t = len(log)
         if t >= end and not now.held: raise Stop
@@ -164,7 +153,6 @@ def simulate(seed):
         if now.write: now.write.end, now.write = t, None
         for batch in now.h2: batch.h2 = t
         now.word, now.kind, now.h2 = t, args[0] if make is mark else None, []
-
     def spend(label, shares=(), ticks=None):
         now.step = label, shares
         if len(log) == now.word and len(log) > now.stop_at:  # The machine stands still, and then the kernel has the CPU.
@@ -179,7 +167,6 @@ def simulate(seed):
                 taken.extend([(len(log) + 1, len(log) + 5, 3), (len(log), len(log) + 9, 1)])
                 log.extend([(TAKEN, ())] * 9)
             log.append((label, shares))
-
     def send():
         batch = NS(h1=now.word, h2=None)
         now.h2.append(batch)
@@ -187,12 +174,10 @@ def simulate(seed):
         words.extend(sent(n) for n in [255] * (count // 255) + [count % 255])
         for c, a, b in staged: depart(batch, c, a, b)
         staged.clear()
-
     def depart(batch, c, a, b):
         now.leave = max(now.leave, len(log)) + 1 + some()
         left.append((now.leave, SENT, c.slot, 501 + a, b - a))
         for byte in range(a, b): c.left.setdefault(byte, (now.leave, batch))
-
     def receive():
         frames = [f for f in polled[:1 + some(7)] if f[0] <= len(log) + 3]  # The card's clock can be a little late.
         word(call, ROUND, 0, len(frames) + (0 if frames[0][4] else 4))  # The first one also has the SYNs.
@@ -205,7 +190,6 @@ def simulate(seed):
             shares += [(q, 1 / len(frames) / len(new)) for q in new.values()] or [(None, 1 / len(frames))]
         spend(RX, shares)
         if staged and chance(.2): send(); spend(RX, shares)
-
     def inside(label, shares):  # A read or write with the receives in it
         while chance(.35):
             if staged and chance(.5):
@@ -222,7 +206,6 @@ def simulate(seed):
             now.nested = math.inf
         spend(label, shares)
         if staged and chance(.4): send(); spend(label, shares)
-
     def write(c, n):
         takers = {id(q): q for q in c.outs[c.wrote:c.wrote + n] if q}.values()
         word(call, WRITE, c.slot, n)
@@ -234,7 +217,6 @@ def simulate(seed):
         for q in takers: q.write, q.done = w, q.out <= c.wrote
         inside(WR, [(q, 1 / len(takers)) for q in takers])
         now.write = w  # The next word ends it.
-
     def serve(c):
         word(mark, READ_IN)
         now.held, shares = True, []
@@ -320,8 +302,8 @@ def simulate(seed):
               + [(t, 0, c.slot, 101 + a, b - a) for t, c, a, b, i in flying if i < polled[0][4] or t > last + 10]]
     absolute = lambda pieces: [(tsc(a), tsc(b), *kind) for a, b, *kind in pieces]
     return NS(version=4, role=0, errors=0, drops=0, loss=0, slots=4, words=words, frames=[(tsc(t), *f) for t, *f in frames], first=tsc(0),
-              last=tsc(last), window=tuple(map(tsc, window)), pairs=[tsc(jump - 1), tsc(jump)], taken=absolute(taken), taken_begin=tsc(2000), taken_end=tsc(len(log)) + 9,
-              gaps=absolute(gaps), expected=expected, seen=seen)
+              last=tsc(last), window=tuple(map(tsc, window)), pairs=[tsc(jump - 1), tsc(jump)], taken=absolute(taken),
+              taken_begin=tsc(2000), taken_end=tsc(len(log)) + 9, gaps=absolute(gaps), expected=expected, seen=seen)
 
 
 class EventsTest(unittest.TestCase):
@@ -395,6 +377,7 @@ class EventsTest(unittest.TestCase):
                 ("not at the time of the EPOCH", 24, 25, [call(two + 51, ROUND, 0, 3)]),
                 ("EPOCH before the last word", 23, 24, [mark(two + 50, EPOCH, 4)]), ("an EPOCH after", 23, 23, [mark(two + 50, EPOCH, 6)]),
                 ("after the end of the recording", 49, 50, [mark(at + 401, EMPTY)]),
+                ("after the end of the recording", 33, 34, [call(two + 80, ROUND, 0, 4)]),  # Goes back in a wait: 2^32 ticks later
                 ("REQUEST with unknown bits", 40, 41, [request(at + 150, 0, 1) | 1 << 51]), ("unknown slot 5", 40, 41, [request(at + 150, 5, 1)]),
                 ("73 reply bytes, neither", 40, 41, []), ("70 reply bytes, neither", 41, 42, [call(at + 170, WRITE, 0, 74)]),
                 ("answered before it was read", 37, 38, [call(at + 110, READ, 0, 18 + 84)]),
@@ -406,17 +389,13 @@ class EventsTest(unittest.TestCase):
                 r = on_paper()
                 r.words[first:last] = words
                 self.assertIn(message, self.read(r).stderr)
-        late = lambda r, old, new: setattr(r, "frames", [(at + new, *f) if t == at + old else (t, *f) for t, *f in r.frames])
-        for message, damage in [
-                ("ring_loss=1", lambda r: setattr(r, "loss", 1)), ("errors=1", lambda r: setattr(r, "errors", 1)),
-                ("drops=1", lambda r: setattr(r, "drops", 1)), ("writer", lambda r: setattr(r, "role", 1)),
-                ("header", lambda r: setattr(r, "version", 3)), ("words don't cover", lambda r: setattr(r, "first", one + 1)),
-                ("taken.bin doesn't cover", lambda r: setattr(r, "taken_end", at + 299)),
-                ("the clocks differ", lambda r: late(r, 10, 153)), ("before its hand-over", lambda r: late(r, 330, 180)),
+        late = lambda old, new: {"frames": [(at + new, *f) if t == at + old else (t, *f) for t, *f in on_paper().frames]}
+        for message, change in [
+                ("ring_loss=1", {"loss": 1}), ("errors=1", {"errors": 1}), ("drops=1", {"drops": 1}), ("writer", {"role": 1}),
+                ("header", {"version": 3}), ("words don't cover", {"first": one + 1}), ("taken.bin doesn't cover", {"taken_end": at + 299}),
+                ("the clocks differ", late(10, 153)), ("before its hand-over", late(330, 180)),
                 # No damage: an interrupt from before an arrival to after the round that gets it
-                ("requests=5 scored=5", lambda r: (late(r, 10, -40), r.words.__setitem__(33, call(at + 62, ROUND, 0, 4)),
-                                                   setattr(r, "taken", [(at - 50, at + 63, 1)])))]:
+                ("requests=5 scored=5", late(10, -40) | {"taken": [(at - 50, at + 63, 1)], "words": [
+                    call(at + 62, ROUND, 0, 4) if w == call(at + 50, ROUND, 0, 4) else w for w in on_paper().words]})]:
             with self.subTest(message):
-                r = on_paper()
-                damage(r)
-                self.assertIn(message, self.read(r).stderr)
+                self.assertIn(message, self.read(NS(**vars(on_paper()) | change)).stderr)
