@@ -6,8 +6,8 @@
  * --wrap=<function> for every function wrapped below. The linker
  * redirects only undefined references, so a call between two functions of one
  * adapter source stays inside the application's call and gets no mark.
- * On mTCP, whose network thread shares the worker's CPU, it also runs the
- * program that records who else has that CPU. */
+ * On mTCP, whose network thread shares the worker's CPU, and on F-Stack it also
+ * runs the program that records who else has that CPU. */
 #define _GNU_SOURCE
 #ifdef SB_LIBEVENT_MUX
 #include "libevent_mux.h"
@@ -29,7 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef USE_MTCP
+#if defined(USE_MTCP) || defined(USE_FSTACK)
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>

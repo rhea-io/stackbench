@@ -57,6 +57,8 @@ let
       # mTCP's network thread and the daemons of TAS and VPP (backendLibs) stamp their bursts themselves.
       # On Linux, Caladan and gVisor it records the mux_* calls alone, and their stacks build as without it.
     , poll_record ? false
+      # The recorder of every frame (frameworks/record/sb_frames.h) in the stack's DPDK, off until SB_FRAMES is set.
+    , record_frames ? false
       # -fPIC archives (this one and the executor's), for consumers that link
       # a PIE with another compiler than this one.
     , pic ? false
@@ -71,13 +73,16 @@ let
         "ntcp_poll_record requires the ntcp backend";
       assert pkgs.lib.assertMsg (!ntcp_record_frames || backend == "ntcp")
         "ntcp_record_frames requires the ntcp backend";
+      assert pkgs.lib.assertMsg (!record_frames || backend == "fstack")
+        "record_frames requires the fstack backend";
       assert pkgs.lib.assertMsg (!poll_record || builtins.elem backend [ "caladan" "demikernel" "fstack" "gvisor" "iip" "ix" "linux" "mtcp" "seastar" "tas" "vpp" ])
         "poll_record requires the caladan, demikernel, fstack, gvisor, iip, ix, linux, mtcp, seastar, tas or vpp backend";
       let
         executor = stack-executor.makeStackExecutor ({
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator fixed;
         } // pkgs.lib.optionalAttrs pic { inherit pic; }
-        // pkgs.lib.optionalAttrs poll_record { inherit poll_record; });
+        // pkgs.lib.optionalAttrs poll_record { inherit poll_record; }
+        // pkgs.lib.optionalAttrs record_frames { inherit record_frames; });
 
         custom_dpdk =
           if backend == "rdma" then null
@@ -100,7 +105,8 @@ let
         };
 
         stackArgs = { inherit profiling sanitizer build_type compiler; } // pkgs.lib.optionalAttrs fixed { inherit fixed; }
-          // pkgs.lib.optionalAttrs (poll_record && !builtins.elem backend [ "caladan" "gvisor" ]) { inherit poll_record; };
+          // pkgs.lib.optionalAttrs (poll_record && !builtins.elem backend [ "caladan" "gvisor" ]) { inherit poll_record; }
+          // pkgs.lib.optionalAttrs record_frames { inherit record_frames; };
         backendLibs =
           if backend == "ntcp" then
             assert ntcp != null;
@@ -257,11 +263,12 @@ let
     , ntcp_poll_record ? false
     , ntcp_record_frames ? false
     , poll_record ? false
+    , record_frames ? false
     , pic ? false
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window ntcp_poll_record ntcp_record_frames poll_record pic fixed;
+        inherit profiling tracepoint sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window ntcp_poll_record ntcp_record_frames poll_record record_frames pic fixed;
       };
     in
     let

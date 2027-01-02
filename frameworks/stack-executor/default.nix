@@ -22,8 +22,10 @@ let
     , compiler ? libs.compiler
     , seastarPrivateAllocator ? false
       # The adapter's poll_record: the Seastar linked here must be the adapter's. The other recorded
-      # stacks give this archive only their DPDK, which recording leaves alone, or nothing.
+      # stacks give this archive only their DPDK, which poll_record leaves alone, or nothing.
     , poll_record ? false
+      # The adapter's record_frames, which changes F-Stack's DPDK: a program must link one DPDK alone.
+    , record_frames ? false
       # -fPIC archives, for consumers that link a PIE with another compiler
       # than this one (Manticore's clang searchd on GCC-built backends).
     , pic ? false
@@ -55,7 +57,8 @@ let
           ++ pkgs.lib.optional (backend == "fstack")
           (
             assert fstack != null;
-            (fstack.makeFStack (fixes // { inherit profiling sanitizer build_type compiler; })).dpdk
+            (fstack.makeFStack (fixes // { inherit profiling sanitizer build_type compiler; }
+              // pkgs.lib.optionalAttrs record_frames { inherit record_frames; })).dpdk
           )
           ++ pkgs.lib.optional (backend == "demikernel")
           (
