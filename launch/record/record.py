@@ -9,7 +9,7 @@ LAUNCHER is the cell's own (launch), of the application APP. Its input gains "re
     SPDK's target also writes a record of each PDU to <dir>/pdus.bin.
   "discard": the same processes, which write to /dev/null.
 mtd on ntcp also takes modes that measure what recording costs (meta.json's "calibration"). Of these, F-Stack and TAS
-have "burst-times", and TAS, Caladan, IX and VPP "sniff-only". Only the "stretch-*" modes keep anything:
+have "burst-times", and TAS, Caladan, IX and VPP "sniff-only". Only the "stretch-*" and "keep-set" modes keep anything:
   "sniff-only": the sniffer as in "discard", and the server as in "off", without SB_MARKS.
   "marks-only": the server as in "discard", and no sniffer: the CPUs are those of "off".
   "discard-2", "discard-4", "discard-8": "discard", whose server makes as many extra marks per request.
@@ -20,14 +20,18 @@ have "burst-times", and TAS, Caladan, IX and VPP "sniff-only". Only the "stretch
     distance. Two runs never have their stretches at the same times.
   "burst-times": the CPUs of "off" and no marks or sniffer; SB_BURST_TIMES=1 times each DPDK RX burst in the
     process that polls the NIC, which prints the counts to its own log when it ends.
+  "marks-set": the CPUs of "off" and no sniffer; SB_MARK_SET=1 records the complete set of marks to /dev/null.
+  "discard-set": "marks-set" beside the sniffer and LOADER (2 recorder CPUs), writing to /dev/null.
+  "keep-set": "discard-set", writing marks.bin, sniff.bin and taken.bin to <dir>.
 SB_EXTRA_MARKS tells the server that number, 0 in its "discard" and "marks-only". "off", "keep", "sniff-only",
-"stretch-*" and "burst-times" don't set it.
+"stretch-*", "burst-times" and "*-set" don't set it.
 The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
 Where another thread than the server's polls the NIC (POLLERS), it stamps the receive bursts into the shared memory
 SB_SHM, and the server writes them into its marks. On Linux, gVisor and Caladan nothing stamps bursts: the marks are
 the server's calls alone.
-mTCP's network thread shares the server's CPU. There the server starts LOADER (linux_record.c, without a port), which
-records on a CPU of its own, before the sniffer's, when the server's thread did not have its CPU: <dir>/taken.bin.
+mTCP's network thread shares the server's CPU. There, and in ntcp's "discard-set" and "keep-set" on masstree, the
+server starts LOADER (linux_record.c, without a port), which records on a CPU of its own, before the sniffer's, when
+the server's thread did not have its CPU: <dir>/taken.bin.
 
 linux.py is Linux's other recorder, with eBPF and without the sniffer (launch-record.masstree.linux.ebpf). Its "record"
 is null or false (off) or an object (options()): {"duration_ms": <int >= 1>, "delay_ms"?: <int >= 0>}, with "delay_ms"
@@ -79,7 +83,9 @@ def base_cpus(meta, stack):
     return 1 + info["daemon_base"] + info["daemon_per_owner"] + info["housekeeping"]
 
 
-def recorder_cpus(meta, stack):
+def recorder_cpus(meta, stack, measured=None):
+    if measured is not None and "recorder_cpus" in measured:
+        return measured["recorder_cpus"]
     return meta["record"][stack]["recorder_cpus"]
 
 
@@ -191,23 +197,39 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
     measured = calibration.get(mode)
     stretch = measured.get("stretch") if measured is not None else None
     burst_times = measured.get("burst_times", False) if measured is not None else False
+    mark_set = measured.get("set", False) if measured is not None else False
+    keep_flag = measured.get("keep", False) if measured is not None else False
     idle = measured is not None and measured.get("idle", False)
     sniffs = mode != "off" and (measured is None or measured["sniffer"])
-    marks = mode != "off" and (measured is None or measured["extra_marks"] is not None or stretch is not None)
-    keep = mode == "keep" or stretch is not None
+    marks = mode != "off" and (
+        measured is None or measured["extra_marks"] is not None or stretch is not None or mark_set
+    )
+    keep = mode == "keep" or stretch is not None or keep_flag
+    extra_cpus = recorder_cpus(meta, stack, measured) if sniffs else 0
+    uses_loader = extra_cpus == 2
     if at:
         require(stretch is not None and re.fullmatch("[1-9][0-9]{0,8}", every) and int(every) > sum(stretch[1:3]),
                 f"app: record is '{mode}@{every}': only stretch modes take @<every_us>, more than their stretch's length")
         stretch = [*stretch[:3], int(every)]
     require(type(burst_times) is bool, f"app: calibration mode {mode!r} has non-boolean burst_times")
+    require(type(mark_set) is bool, f"app: calibration mode {mode!r} has non-boolean set")
+    require(type(keep_flag) is bool, f"app: calibration mode {mode!r} has non-boolean keep")
+    require(type(extra_cpus) is int and extra_cpus >= 0,
+            f"app: calibration mode {mode!r} has invalid recorder_cpus {extra_cpus!r}")
     require(not (stretch is not None and burst_times),
             f"app: calibration mode {mode!r} sets both stretch and burst_times")
-    require(stretch is None or (sniffs and measured["extra_marks"] is None and loader is None),
+    require(not (mark_set and (stretch is not None or burst_times)),
+            f"app: calibration mode {mode!r} combines set with stretch or burst_times")
+    require(not mark_set or measured["extra_marks"] is None,
+            f"app: set mode {mode!r} must not set extra_marks")
+    require(not uses_loader or loader is not None,
+            f"app: mode {mode!r} needs a loader for its second recorder CPU")
+    require(stretch is None or (sniffs and measured["extra_marks"] is None and not uses_loader),
             f"app: stretch mode {mode!r} requires sniffer, no extra_marks and no loader")
     require(not burst_times or (not marks and not sniffs),
             f"app: burst_times mode {mode!r} must have neither marks nor sniffer")
     cpus, base = given.get("cpus"), base_cpus(meta, stack)
-    used = base + (recorder_cpus(meta, stack) if sniffs else 0)
+    used = base + extra_cpus
     check_cpus(cpus, used, core)
     given["cpus"] = cpus[:base]
     # Root starts the server, as it does the sniffer, even where another user runs this, as a Worker's planner does.
@@ -226,6 +248,8 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
         server["stop_timeout_s"] = STOP_TIMEOUT_S
     if measured is not None and measured["extra_marks"] is not None:
         server["env"]["SB_EXTRA_MARKS"] = str(measured["extra_marks"])
+    if mark_set:
+        server["env"]["SB_MARK_SET"] = "1"
     if stretch is not None:
         server["env"]["SB_MARK_STRETCH"] = ",".join(map(str, [*stretch, 0]))  # 0: a seed of its own for each run
     if burst_times:
@@ -246,7 +270,7 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
         poller["env"]["SB_SHM"] = server["env"]["SB_SHM"] = shm
         cell["leftovers"].append("/dev/shm" + shm)
     # Each unpacking fails if meta.json's recorder_cpus does not match.
-    if loader is None:
+    if not uses_loader:
         sniffer_cpu, = cpus[base:used]
     else:
         reader_cpu, sniffer_cpu = cpus[base:used]

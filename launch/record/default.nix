@@ -82,8 +82,9 @@ let
             inherit (cell) workload fixed;
             recorder = if ebpf then "ebpf" else backend;
           };
-          # mTCP's network thread shares the application's CPU, so its server also records who had that CPU.
-          loader = lib.optionalString (backend == "mtcp") " ${recordTools}/bin/stackbench-linux-record";
+          # mTCP's network thread shares the application's CPU; ntcp's marks-set modes on masstree also record who had it.
+          loader = lib.optionalString (backend == "mtcp" || (backend == "ntcp" && app == "masstree"))
+            " ${recordTools}/bin/stackbench-linux-record";
           launchScript =
             if !ebpf then assert queryLib.meta.record.${backend}.sniffer; ''
               #!/bin/sh
@@ -113,7 +114,12 @@ let
           '';
         in
         assert lib.assertMsg
-          (lib.all (info: builtins.isInt info.recorder_cpus && info.recorder_cpus >= 0)
+          (lib.all
+            (info: builtins.isInt info.recorder_cpus && info.recorder_cpus >= 0
+              && lib.all
+                (modes: lib.all (m: !(m ? recorder_cpus) || (builtins.isInt m.recorder_cpus && m.recorder_cpus >= 0))
+                  (builtins.attrValues modes))
+                (builtins.attrValues (info.calibration or { })))
             (builtins.attrValues queryLib.meta.record ++ [ queryLib.meta.record.linux.ebpf ]))
           "launch/record: recorder_cpus in launch/stacks/meta.json must be non-negative integers";
         assert lib.assertMsg

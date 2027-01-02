@@ -172,7 +172,10 @@
           "stretch-none-80": { "sniffer": true, "extra_marks": null, "stretch": ["none", 2000, 10000, 47746] },
           "stretch-least-80": { "sniffer": true, "extra_marks": null, "stretch": ["least", 2000, 10000, 47746] },
           "stretch-all-80": { "sniffer": true, "extra_marks": null, "stretch": ["all", 2000, 10000, 47746] },
-          "burst-times": { "sniffer": false, "extra_marks": null, "burst_times": true }
+          "burst-times": { "sniffer": false, "extra_marks": null, "burst_times": true },
+          "marks-set": { "sniffer": false, "extra_marks": null, "set": true },
+          "discard-set": { "sniffer": true, "extra_marks": null, "set": true, "recorder_cpus": 2 },
+          "keep-set": { "sniffer": true, "extra_marks": null, "set": true, "recorder_cpus": 2, "keep": true }
         }
       }
     },
