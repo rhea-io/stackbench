@@ -9,6 +9,8 @@ let
     , fixed ? false
       # Stamp every receive burst (frameworks/record); the program that links the archive supplies sb_marks.c.
     , poll_record ? false
+      # DPDK's recorder of every frame (frameworks/record/sb_frames.h), off at run time without SB_FRAMES.
+    , record_frames ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "F-Stack: unsupported build_type";
@@ -21,11 +23,11 @@ let
           if build_type == "Debug" then "-O0 -g"
           else "-O3" + pkgs.lib.optionalString (build_type == "RelWithDebInfo") " -g";
         fixedFlag = " -DNETSTACKBENCH_FIXED";
-        dpdk = (libs.makeDPDK {
+        dpdk = (libs.makeDPDK ({
           version = "26.03";
           inherit build_type compiler profiling sanitizer;
           dpdk_option = "-Denable_driver_sdk=true";
-        }).overrideAttrs (old: {
+        } // pkgs.lib.optionalAttrs record_frames { inherit record_frames; })).overrideAttrs (old: {
           # Native ff_dpdk_if.c unconditionally includes and calls the bonding PMD.
           configurePhase = ''
             cp "$(command -v configure_dpdk.sh)" ./fstack-configure-dpdk.sh
