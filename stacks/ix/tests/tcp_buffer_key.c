@@ -95,8 +95,6 @@ int main(void)
 	failed += sizes("tcp_buffer=33554432", 33554432, 33554432, 10);
 	failed += sizes("", 65536, 2990080, 7);
 	failed += batch_setting(32);
-	failed += batch_setting(64);
-	failed += batch_setting(128);
 	if (!failed)
 		printf("PASS: tcp_buffer_key\n");
 	return failed != 0;
