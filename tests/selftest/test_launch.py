@@ -708,6 +708,43 @@ class PlanTest(Host):
         with self.subTest(threads=2), self.assertRaisesRegex(record.RecordError, "one thread"):
             self.run_plan("ntcp", delegate=refuse, recorder=True, options=dict(threads=2, record="keep"))
 
+    def test_ntcp_frame_recorder_plan(self):
+        """DPDK's record of every frame: the loader has the CPU after ntcp's two, and keep-frames' sniffer the next."""
+        with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
+            import record
+        cell = dict(self.cell, stack="ntcp", paths=dict(backendLibs=self.libs, custom_dpdk=self.dpdk), ethtool="/ethtool")
+
+        def delegate(legacy):
+            def native_run(argv, *, input, **_):
+                stdout = io.StringIO()
+                with mock.patch.object(sys, "stdin", io.StringIO(input)), contextlib.redirect_stdout(stdout):
+                    status = launch.main(cell, self.root, *argv[2:])
+                return subprocess.CompletedProcess(argv, status, stdout.getvalue())
+
+            with mock.patch.object(record, "core", side_effect=lambda n: {n}), \
+                    mock.patch("subprocess.run", side_effect=native_run):
+                return json.loads(record.launch("launcher", "ntcp", "sniffer", json.dumps(legacy), loader="loader",
+                                                app="masstree"))
+
+        native_env = self.run_plan("ntcp", cpus=[1, 2])["tasks"][-1]["env"]
+        for mode, cpus, path, sniffer, packed in (
+                ("frames-set", [1, 2, 3], lambda name: "/dev/null", [], []),
+                ("keep-frames", [1, 2, 3, 4], lambda name: str(self.dir / name), [[4]],
+                 ["sniff.bin", "marks.bin", "taken.bin", "frames.bin"])):
+            with self.subTest(mode=mode):
+                run = dict(delegate=delegate, recorder=True, options=dict(record=mode))
+                result = self.run_plan("ntcp", cpus=cpus, **run)
+                server = result["tasks"][-1]
+                self.assertEqual(server["env"], native_env | dict(
+                    SB_MARKS=path("marks.bin"), SB_MARK_SET="1", SB_FRAMES=path("frames.bin"), SB_RECORD="loader",
+                    SB_SERVER="1", SB_READER="3", SB_OUT=path("taken.bin")))
+                self.assertEqual(server["stop"]["timeout_s"], 120)
+                self.assertEqual([t["cpus"] for t in result["tasks"] if t["name"] == "nic-sniffer"], sniffer)
+                self.assertEqual([h["argv"] for h in result["hooks"]["postprocess"] if h["name"] == "pack-recordings"],
+                                 [["packer", "pack", *map(path, packed)]] if packed else [])
+                with self.assertRaisesRegex(record.RecordError, f"record needs {len(cpus)} CPUs"):
+                    self.run_plan("ntcp", cpus=cpus[:-1], **run)
+
     def check_sniffer_plan(self, record, on, cpus, address, shared=False, loader=None, settings={}):
         """The plans of <on>, whose server and daemon have <cpus>: the native one, and with the sniffer on the next CPU.
         <shared>: what polls the NIC and the server have the same SB_SHM.
