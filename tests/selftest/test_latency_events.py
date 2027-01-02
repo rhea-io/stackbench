@@ -391,14 +391,14 @@ class EventsTest(unittest.TestCase):
                 r = on_paper()
                 r.words[first:last] = words
                 self.assertIn(message, self.read(r).stderr)
-        # 30 GETs in one frame, and their replies in one packet that the card cuts in two. Then one more.
-        long = {"slots": 1, "first": at, "last": at + 600, "window": (at, at + 590), "pairs": [], "taken": [], "taken_begin": at, "words": [
+        # 30 GETs in one frame, and their replies in one packet that the card cuts in two, with an ACK between. Then one more.
+        long = {"slots": 2, "first": at, "last": at + 600, "window": (at, at + 590), "pairs": [], "taken": [], "taken_begin": at, "words": [
             call(at + 1, ROUND, 0, 2), mark(at + 2, READ_IN), call(at + 3, READ, 0, 27), call(at + 4, WRITE, 0, 9), sent(2), mark(at + 20, EMPTY),
             call(at + 100, ROUND, 0, 1), mark(at + 110, READ_IN), call(at + 120, READ, 0, 30 * 19),
-            *[request(at + 120 + 10 * i, 0, 0) for i in range(1, 30)], call(at + 420, WRITE, 0, 30 * 69), sent(1), mark(at + 430, EMPTY),
+            *[request(at + 120 + 10 * i, 0, 0) for i in range(1, 30)], call(at + 420, WRITE, 0, 30 * 69), sent(2), mark(at + 430, EMPTY),
             call(at + 500, ROUND, 0, 1), mark(at + 510, READ_IN), call(at + 520, READ, 0, 19), call(at + 530, WRITE, 0, 69), sent(1), mark(at + 540, EMPTY)],
             "frames": [(at + t, *f) for t, *f in [
-                (-5, SYN, 0, 99, 0), (-3, 0, 0, 100, 27), (-2, SENT | SYN, 0, 499, 0), (15, SENT, 0, 500, 9), (90, 0, 0, 127, 570), (440, SENT, 0, 509, 1448),
+                (-5, SYN, 0, 99, 0), (-3, 0, 0, 100, 27), (-2, SENT | SYN, 0, 499, 0), (15, SENT, 0, 500, 9), (90, 0, 0, 127, 570), (440, SENT, 0, 509, 1448), (440, SENT, 1, 0, 0),
                 (441, SENT, 0, 1957, 622), (490, 0, 0, 697, 19), (535, SENT, 0, 2579, 69)]]}
         late = lambda old, new: {"frames": [(at + new, *f) if t == at + old else (t, *f) for t, *f in on_paper().frames]}
         for message, change in [
