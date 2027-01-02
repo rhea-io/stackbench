@@ -488,20 +488,7 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
     if (ask_again(epfd)) { LIKWID_EXIT_FROM_STACK_REGION; return -1; }
     int rc = mtcp_epoll_wait(mtcp_context, epfd, batch, maxevents, timeout);
     if (timeout == 0) ++zero_polls;
-    /* An empty poll hands the core to mTCP's engine, a thread on this core
-     * that never sleeps: wait for it in mtcp_epoll_wait(), at most 1 ms, its
-     * shortest wait. The engine ends the wait when it has published events,
-     * with no stream's buffer lock held. A blind sleep ends on a timer
-     * anywhere in the engine's turn. If the engine holds one of those spin
-     * locks then (mtcp.h SBUF_LOCK), this thread spins on it in mtcp_recv()
-     * or mtcp_write() until its slice is over, about 3 ms.
-     * The caller asked for no wait, so a signal that ends this one is an
-     * empty poll to it, not EINTR. */
-    if (rc == 0 && timeout == 0) {
-        ++empty_zero_polls;
-        rc = mtcp_epoll_wait(mtcp_context, epfd, batch, maxevents, 1);
-        if (rc < 0 && errno == EINTR) rc = 0;
-    }
+    if (rc == 0 && timeout == 0) ++empty_zero_polls;
     /* Native readiness, passed through unchanged (stacks/mtcp eventpoll.c,
      * mtcp_shutdown in api.c, TCPTerminalEvents in tcp_in.h). ERR and HUP
      * are always registered; IN, OUT and RDHUP only when requested.
