@@ -51,6 +51,8 @@ let
     , ntcp_loopback ? true
       # ntcp's event recorder (stacks/ntcp makeNtcp's poll_record).
     , ntcp_poll_record ? false
+      # The recorder of every frame in ntcp's DPDK (makeNtcp's record_frames).
+    , ntcp_record_frames ? false
       # Link the recorder of receive bursts and mux_* calls (frameworks/record), off until SB_MARKS is set.
       # mTCP's network thread and the daemons of TAS and VPP (backendLibs) stamp their bursts themselves.
       # On Linux, Caladan and gVisor it records the mux_* calls alone, and their stacks build as without it.
@@ -67,6 +69,8 @@ let
         "ntcp_rx_poll_window requires the ntcp backend";
       assert pkgs.lib.assertMsg (!ntcp_poll_record || backend == "ntcp")
         "ntcp_poll_record requires the ntcp backend";
+      assert pkgs.lib.assertMsg (!ntcp_record_frames || backend == "ntcp")
+        "ntcp_record_frames requires the ntcp backend";
       assert pkgs.lib.assertMsg (!poll_record || builtins.elem backend [ "caladan" "demikernel" "fstack" "gvisor" "iip" "ix" "linux" "mtcp" "seastar" "tas" "vpp" ])
         "poll_record requires the caladan, demikernel, fstack, gvisor, iip, ix, linux, mtcp, seastar, tas or vpp backend";
       let
@@ -103,6 +107,7 @@ let
             ntcp.makeNtcp ({ inherit profiling sanitizer build_type compiler; }
               // pkgs.lib.optionalAttrs ntcp_rx_poll_window { rx_poll_window = true; }
               // pkgs.lib.optionalAttrs ntcp_poll_record { poll_record = true; }
+              // pkgs.lib.optionalAttrs ntcp_record_frames { record_frames = true; }
               // pkgs.lib.optionalAttrs (!ntcp_loopback) { loopback = false; })
           else if backend == "rdma" then
             assert rdma != null;
@@ -250,12 +255,13 @@ let
     , ntcp_rx_poll_window ? false
     , ntcp_loopback ? true
     , ntcp_poll_record ? false
+    , ntcp_record_frames ? false
     , poll_record ? false
     , pic ? false
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window ntcp_poll_record poll_record pic fixed;
+        inherit profiling tracepoint sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window ntcp_poll_record ntcp_record_frames poll_record pic fixed;
       };
     in
     let
