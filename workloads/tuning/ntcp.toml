@@ -26,7 +26,7 @@ how_changed = "Launcher option receive_budget. With full drives of 64 frames, 15
 readback = "ntcp-status.json names the value in force under settings. The launcher compares it with the request after the Run. drives_service and received_per_drive count drives and their sizes."
 source = "StackBench commit b2dffe864, stacks/ntcp/src/config.rs DEFAULT_RECEIVE_BUDGET, and stacks/ntcp/src/owner.rs Owner::serve()"
 quote = "Under saturation the backlog sat in the NIC's RX ring and overflowed (12% of arrivals dropped on mlx5 at depth 32 x 256 connections) instead of moving into the connections' receive queues, which TCP's window bounds."
-reason = "Only 150 cuts into Masstree's 256 outstanding requests, while 600 can drain more of SPDK's incoming frames before the application runs."
+reason = "In the closed loop only 150 cuts into Masstree's 256 outstanding requests, in the curve every value can. 600 can drain more of SPDK's incoming frames before the application runs."
 
 [settings.work_budget_receive]
 name = "WORK_BUDGET.receive"
@@ -64,7 +64,7 @@ reason = "When Masstree has several replies to send from one receive burst, a sm
 items = [
   "EVENT_BATCH (64): 256 ready Masstree connections can take four drain calls. The shim repeats until drained, so this affects calls per service and falls outside the five trials (stacks/ntcp/src/owner.rs:1848-1864).",
   "MAX_IDLE_NS (10 ms): DPDK has no wait descriptor, so the owner spins. Masstree waits at most 1 ms and SPDK waits zero.",
-  "autocorking: Linux's tcp_autocorking equivalent is a TCP feature (class 2). One outstanding Masstree request leaves no earlier reply to wait for. Switching it off is a diagnostic.",
+  "autocorking: Linux's tcp_autocorking equivalent is a TCP feature (class 2). It holds back a small reply while an earlier one of the connection is unacknowledged and still in the device, which Masstree meets only in the curve, with several requests open per connection. Switching it off is a diagnostic.",
   "delayed_ack_us (200000), adaptive_ack, TSO, checksum offload, Cubic, SACK, RACK, TLP, PRR, timestamps, ECN, pacing and retransmission timers: TCP features stay fixed (class 2).",
   "mbufs_per_queue (16383): sets the packet memory allocation (class 1).",
   "rx_desc, tx_desc, MTU, TCP_NODELAY, LRO, send_capacity, receive_capacity, rmem_max, wmem_max, owners, cpus, housekeeping_cpus and lcores: fixed resources and socket behaviour (class 1), including 1,024 descriptors per ring.",
@@ -73,5 +73,5 @@ items = [
   "retained_receive_packets, rx_frame_budget: no speed or latency claim for changing how many packets ntcp can hold.",
   "RX_BURST_LEN, TX_STAGE_LEN, TX_ALLOC_CACHE_LEN, PUSH_FRAMES, MAX_DUE_DELACKS_PER_DRIVE, MAX_TIMEOUT_PROMOTIONS_PER_BURST: constants in ntcp itself.",
   "residence, rx_timestamps, poll-record, rx-poll-window: diagnostics. Residence enables RX timestamps, which disable mlx5 compression and fast-path bursts.",
-  "SPDK MAX_EVENTS_PER_POLL (32), pre-accept poll (16), IOV_BATCH_SIZE (64): these cover 16 data sockets and four replies per socket.",
+  "SPDK MAX_EVENTS_PER_POLL (32), pre-accept poll (16), IOV_BATCH_SIZE (64): these cover 16 data sockets and the closed loop's four replies per socket. The curve can reach IOV_BATCH_SIZE, but no trial is judged there.",
 ]

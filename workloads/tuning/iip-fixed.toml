@@ -13,7 +13,7 @@ how_changed = "Launcher option receive_budget. With bursts of 32 frames, 150, 30
 readback = "At start the server prints sb: setting receive_budget=<value in force>. The launcher compares it with the request after the Run."
 source = "frameworks/socket-mux/src/iip.c (SYNC_RX_BUDGET, sync_rx_budget, mux_sync())"
 quote = "burst >= ETH_RX_BATCH && received < SYNC_RX_BUDGET"
-reason = "With bursts of 32 frames, 150, 300 and 600 stop at 160, 320 and 608 frames, so 150 (160 frames) can let Masstree start on its 256 requests sooner, while 600 (608 frames) can drain more SPDK writes (about 90 frames each)."
+reason = "With bursts of 32 frames, 150, 300 and 600 stop at 160, 320 and 608 frames. In the closed loop only 150 can let Masstree start on its 256 requests sooner, in the curve every value can. 600 can drain more SPDK writes (about 90 frames each)."
 
 [settings.receive_gap_ns]
 name = "SYNC_GAP_NS"
@@ -34,7 +34,7 @@ items = [
   "Checksum offload and scatter-gather for zero-copy TX follow NIC capabilities in iip-dpdk, with no runtime switch.",
   "TX_RING_MAX enforces iip's seven send slots. The 64 reserved packet buffers and mbufs protect RX and control traffic and are far from binding here.",
   "Masstree asks for 100 events per wait. SPDK's MAX_EVENTS_PER_POLL (32) covers 16 data connections. The executor sets no event limit.",
-  "SPDK's IOV_BATCH_SIZE (64) covers four replies per connection. FLUSH_BYTES applies only to ntcp and Caladan.",
+  "SPDK's IOV_BATCH_SIZE (64) covers the closed loop's four replies per connection. The curve can reach it, but no trial is judged there. FLUSH_BYTES applies only to ntcp and Caladan.",
   "CPUs, memory, MTU, 1,024 descriptors per ring, IIP_SOCKET_BUFFERS, TCP_NODELAY and LRO are fixed (class 1).",
   "SACK, TCP timestamps, congestion control, TSO and ACK policy stay as shipped (class 2).",
 ]

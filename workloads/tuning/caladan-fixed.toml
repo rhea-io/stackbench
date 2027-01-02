@@ -42,5 +42,5 @@ items = [
   "runtime_kthreads, runtime_guaranteed_kthreads, iokcores, noht, host_mtu, CALADAN_RECEIVE_WINDOW, RQ_NUM_DESC and SQ_NUM_DESC: CPUs, MTU, TCP buffers and ring sizes are fixed.",
   "RUNTIME_WATCHDOG_US, RUNTIME_RX_BATCH_SIZE, RUNTIME_SCHED_MIN_POLL_US, RUNTIME_SCHED_POLL_ITERS, SQ_CLEAN_THRESH, SQ_CLEAN_MAX, IOKERNEL_RX_BURST_SIZE, IOKERNEL_TX_BURST_SIZE and IAS_POLL_INTERVAL_US: constants inside Caladan.",
   "Adapter waits: the caller sets the timeout and event count. The adapter yields once per wait and uses Caladan's own 50 us interval between connections.",
-  "SPDK MAX_EVENTS_PER_POLL and IOV_BATCH_SIZE: 32 events cover 16 data sockets and 64 iovecs cover four replies per socket.",
+  "SPDK MAX_EVENTS_PER_POLL and IOV_BATCH_SIZE: 32 events cover 16 data sockets and 64 iovecs cover the closed loop's four replies per socket. The curve can reach IOV_BATCH_SIZE, but no trial is judged there.",
 ]

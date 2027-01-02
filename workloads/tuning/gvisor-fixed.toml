@@ -15,7 +15,7 @@ how_changed = "Launcher option yield_cadence: gvisor.c yields at every Nth empty
 readback = "At start the server prints sb: setting yield_cadence=<value in force>. The launcher compares it with the request after the Run."
 source = "frameworks/socket-mux/src/gvisor.c (yield_cadence, polled(), mux_epoll_wait()), stacks/gvisor/bridge/abi.go gvisor_yield()"
 quote = "takes 0.15 ms with the yield, which costs 5 us per empty poll"
-reason = "Yielding less often saves SPDK polling time, while Masstree's 1 ms idle wait skips this path."
+reason = "Yielding less often saves SPDK polling time. Masstree's 1 ms idle wait skips this path, but in the curve it also polls with timeout zero while requests are queued."
 
 [settings.qdisc]
 name = "Egress qdisc"

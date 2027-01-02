@@ -32,5 +32,5 @@ items = [
   "tso, tx_csum_offoad_skip, functions_default, cc.algorithm, sack.enable and rfc1323 keep the authors' TCP and offload choices (class 2).",
   "net.inet.ip.fw.enable stays on. No speed guidance found for the default accept rule.",
   "MAX_PKT_BURST (32) and BURST_TX_DRAIN_US (100) are constants inside F-Stack (stacks/fstack/lib/ff_config.h).",
-  "SPDK's MAX_EVENTS_PER_POLL (32) and IOV_BATCH_SIZE (64) cover 16 data connections and four replies per connection. FLUSH_BYTES applies only to ntcp and Caladan.",
+  "SPDK's MAX_EVENTS_PER_POLL (32) and IOV_BATCH_SIZE (64) cover 16 data connections and the closed loop's four replies per connection. The curve can reach IOV_BATCH_SIZE, but no trial is judged there. FLUSH_BYTES applies only to ntcp and Caladan.",
 ]

@@ -19,7 +19,7 @@ reason = "Under load, a smaller cap can keep more data in cache and refill the t
 items = [
   "batch_depth reserves 1024 commands. IX submits them every poll, and 512 slots already fit one read report and one send per socket at 256 connections.",
   "SPDK polls up to 32 events per group and 16 before accept. Both cover the 16 I/O sockets.",
-  "SPDK flushes each socket before polling. Four requests per socket fall well below IOV_BATCH_SIZE of 64 vectors.",
+  "SPDK flushes each socket before polling. In the closed loop, four requests per socket fall well below IOV_BATCH_SIZE of 64 vectors. The curve can reach it, but no trial is judged there.",
   "FLUSH_BYTES applies only to ntcp and Caladan.",
   "IX ignores the size passed to epoll_create. The caller sets the event count and timeout.",
   "The executor's 1 µs sleeps run outside the IX worker loop. The 10 s close timeout applies only at shutdown.",

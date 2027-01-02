@@ -47,5 +47,5 @@ items = [
   "main-core, corelist-workers, num-rx-desc, num-tx-desc, default-mtu and enable-lro: CPUs, 1,024 descriptors per ring, MTU and LRO are fixed.",
   "VLIB_FRAME_SIZE, DPDK_RX_BURST_SZ and SESSION_NODE_FRAME_SIZE: constants inside VPP.",
   "Adapter waits: callers set the event count and timeout. The initial zero-timeout poll avoids sleeping on ready events. LEM_MAX_EVENTS applies only to libevent.",
-  "SPDK MAX_EVENTS_PER_POLL and IOV_BATCH_SIZE: 32 events cover 16 data sockets and 64 iovecs cover four replies per socket. FLUSH_BYTES is absent from the VPP build.",
+  "SPDK MAX_EVENTS_PER_POLL and IOV_BATCH_SIZE: 32 events cover 16 data sockets and 64 iovecs cover the closed loop's four replies per socket. The curve can reach IOV_BATCH_SIZE, but no trial is judged there. FLUSH_BYTES is absent from the VPP build.",
 ]

@@ -21,7 +21,7 @@ items = [
   "BATCH (256) is unlikely to bind even at 128. A poll runs at most 65 foreground tasks and can also return inline or leftover results (stacks/demikernel/src/runtime/mod.rs:309-313,414-417).",
   "The zero timeout keeps mux_sync() nonblocking. mux_epoll_wait() uses the caller's deadline. Only descriptor reuse can trigger the 100 retries in adopt().",
   "QBASE (500) matches native descriptor numbering. QLIMIT (16884) and EP_COUNT (64) size the socket and epoll tables.",
-  "SPDK's MAX_EVENTS_PER_POLL (32) and IOV_BATCH_SIZE (64) cover 16 data sockets and four replies per socket. FLUSH_BYTES applies only to ntcp and Caladan.",
+  "SPDK's MAX_EVENTS_PER_POLL (32) and IOV_BATCH_SIZE (64) cover 16 data sockets and the closed loop's four replies per socket. The curve can reach IOV_BATCH_SIZE, but no trial is judged there. FLUSH_BYTES applies only to ntcp and Caladan.",
   "MTU, jumbo frames, advertised MSS, TCP buffers, window scale, packet pool, 1024 descriptors each way and TCP_NODELAY are fixed (class 1).",
   "TCP and UDP checksum offloads stay off as in the authors' template. Catnip skips software checksums when enabled but sets no TX checksum flags on packets.",
   "ARP retries, timeout and cache lifetime govern address resolution. The authors give no performance advice for them.",

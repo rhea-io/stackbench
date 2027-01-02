@@ -11,7 +11,7 @@ items = [
   "empty_poll_timeout_ms = 1 (frameworks/socket-mux/src/mtcp.c:492-495). Zero leaves SPDK and the engine spinning on one CPU. Events wake either wait, so 2 ms can delay other work only after 1 ms without events (stacks/mtcp/mtcp/src/core.c:492-502).",
   "MAX_EVENTS = 512. Masstree asks for at most 100 events per poll. SPDK caps polls at 32 (MAX_EVENTS_PER_POLL) for 16 data connections.",
   "The epoll queue capacity of 3 × max_concurrency gives 30,000 slots per queue for at most 256 data connections.",
-  "SPDK's IOV_BATCH_SIZE of 64 covers four replies per connection. FLUSH_BYTES applies only to ntcp and Caladan.",
+  "SPDK's IOV_BATCH_SIZE of 64 covers the closed loop's four replies per connection. The curve can reach it, but no trial is judged there. FLUSH_BYTES applies only to ntcp and Caladan.",
   "num_cores, core_mask, mtu, rx_descriptor, tx_descriptor, TCP_NODELAY and LRO are fixed (class 1).",
   "max_concurrency sizes the stream tables as well as job queues. max_num_buffers, rcvbuf and sndbuf set the socket memory budget (class 1).",
   "num_mem_ch = 4 tells DPDK the memory channel count. Socket pools disable spreading. Both 2 and 8 leave packet buffer spacing unchanged.",

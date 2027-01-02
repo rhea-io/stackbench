@@ -1,6 +1,6 @@
 # Class 3 tuning trials for Linux on one CPU, in order.
 # Try each setting alone, starting from today's value.
-# The server ran Ubuntu 6.8.0-149 (stacks/linux/CHANGES.md:3). Kernel references are to Linux v6.8.
+# The hosts run Linux 7.0. Kernel references are to Linux v6.8, and the settings below work the same in v7.0.
 
 [stack]
 name = "linux"
@@ -62,12 +62,12 @@ reason = "An empty nonblocking read makes one busy-poll attempt on the card's qu
 
 [excluded]
 items = [
-  "netdev_budget_usecs: Commit 7acf8a1e8a28 discusses time_squeeze. We expect 256 Masstree requests to fit within the 300-packet budget and the time limit set by HZ.",
-  "netdev_budget: Masstree has at most 256 requests in flight, below the 300-packet budget, and the kernel docs make no speed claim.",
+  "netdev_budget_usecs: Commit 7acf8a1e8a28 discusses time_squeeze. The default is two timer ticks, 2,000 us at HZ=1000, but with one receive queue a round already ends at the first full poll of 64 frames.",
+  "netdev_budget: With one receive queue a round already ends at the first full poll of 64 frames, so the budget of 300 is never reached and another value changes nothing.",
   "napi_defer_hard_irqs: The kernel calls this 'Software IRQ coalescing' (Documentation/networking/napi.rst:182-194). We keep interrupt moderation fixed.",
   "ethtool -C: We keep the card's interrupt moderation at its default.",
-  "tcp_autocorking: Class 2 TCP feature. With one request open per connection, Masstree has no earlier unacknowledged reply to trigger it.",
-  "tcp_limit_output_bytes: Four 128 KiB requests per connection stay below 1 MiB. The docs discuss latency only for other flows.",
+  "tcp_autocorking: Class 2 TCP feature. It holds back a small reply while an earlier one of the connection is unacknowledged and still in the qdisc or card, which Masstree meets only in the curve, with several requests open per connection.",
+  "tcp_limit_output_bytes: In the closed loop, four 128 KiB requests per connection stay below the 4 MiB default (1 MiB in v6.8), while SPDK's curve can queue more. The docs discuss latency only for other flows.",
   "default_qdisc: fq_codel can drop packets to manage the queue. The kernel docs make no speed claim.",
   "tcp_notsent_lowat: Changes when the application sees a socket as writable.",
   "rx_striding_rq: Restored to Ubuntu's default on 28 December 2026 (stacks/linux/CHANGES.md:96,102). Striding changes how the driver packs frames into the 1,024-descriptor ring.",

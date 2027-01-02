@@ -24,7 +24,7 @@ how_changed = "Launcher option native_send_queue_space."
 readback = "At start the server prints sb: setting native_send_queue_space=<value in force>. The launcher compares it with the request after the Run."
 source = "frameworks/socket-mux/src/seastar.cc (native_send_queue_space, mux_init(), vector_io())"
 quote = "total = std::min(total, native_send_queue_space);"
-reason = "Doubling the cap lets SPDK send up to three queued 131,096-byte read replies in one write, while small Masstree replies already fit."
+reason = "Doubling the cap lets SPDK send up to three queued 131,096-byte read replies in one write. Masstree's small replies already fit, even when many leave together in the curve."
 
 [excluded]
 items = [
@@ -42,7 +42,7 @@ items = [
   "--hw-queue-weight has no proxy queues to balance on one shard.",
   "--max-task-backlog guards against queues above 1,000 tasks. Nothing here indicates that much backlog.",
   "Seastar's packet_read_size, rx_gc_thresh, gc_count and mbuf_cache_size are internal constants.",
-  "SPDK's MAX_EVENTS_PER_POLL (32) and IOV_BATCH_SIZE (64) already cover 16 data connections and four replies per connection.",
+  "SPDK's MAX_EVENTS_PER_POLL (32) and IOV_BATCH_SIZE (64) already cover 16 data connections and the closed loop's four replies per connection. The curve can reach IOV_BATCH_SIZE, but no trial is judged there.",
   "SPDK's FLUSH_BYTES applies only to ntcp and Caladan.",
   "The executor's 1 us and 1 ms sleeps only affect startup and shutdown.",
 ]

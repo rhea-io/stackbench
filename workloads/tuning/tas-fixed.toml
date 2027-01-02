@@ -26,7 +26,7 @@ items = [
   "NIC_RXQ_LEN, NIC_TXQ_LEN, BATCH_SIZE, BUFCACHE_SIZE, TXBUF_SIZE: TAS fixes these queue and batch sizes in its own code.",
   "LEM_MAX_EVENTS (512), timeout (0): neither workload uses libevent-mux. Socket-mux passes the caller's limits through and polls once at shutdown.",
   "SPDK timeout (0): the reactor must keep polling. The separate 16-event poll before accept already takes one TAS poll and covers all data sockets.",
-  "IOV_BATCH_SIZE (64): four 128 KiB read replies per socket need only eight vectors for headers and data. FLUSH_BYTES is compiled only for ntcp and Caladan.",
+  "IOV_BATCH_SIZE (64): the closed loop's four 128 KiB read replies per socket need only eight vectors for headers and data. The curve can reach the limit, but no trial is judged there. FLUSH_BYTES is compiled only for ntcp and Caladan.",
   "--fp-cores-max, --nic-rx-descriptor, --nic-tx-descriptor, --shm-len, --fp-no-hugepages, --tcp-rxbuf-len, --tcp-txbuf-len, MTU: fixed CPUs, 1,024 descriptors per ring, memory, buffers and packet size (class 1).",
   "--cc, --cc-*, --tcp-rtt-init, --tcp-link-bw, --fp-no-xsumoffload: congestion control and checksum offload stay fixed (class 2). --cc-control-granularity still enters cc_next_ts (stacks/tas/tas/slow/cc.c:83).",
 ]
