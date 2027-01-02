@@ -26,6 +26,7 @@ let
       ../smoke
       ../launch
       ../../launch
+      ../../frameworks/record/sb_events.h
       (lib.fileset.maybeMissing ../benchmarks)
       ./.
     ];
