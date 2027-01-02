@@ -74,6 +74,18 @@ target_link_libraries(socket_mux PUBLIC
     Threads::Threads
 )
 
+if (NETSTACKBENCH_FIXED)
+    target_compile_definitions(socket_mux PUBLIC NETSTACKBENCH_FIXED)
+endif()
+
+if (EXISTS "${CMAKE_CURRENT_LIST_DIR}/include/sb_settings.h")
+    set(_sb_settings_header "${CMAKE_CURRENT_LIST_DIR}/include/sb_settings.h")
+else()
+    set(_sb_settings_header "${CMAKE_CURRENT_LIST_DIR}/../../settings/sb_settings.h")
+    target_include_directories(socket_mux PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/../../settings>)
+endif()
+
 target_include_directories(socket_mux PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_FULL_INCLUDEDIR}>
@@ -179,7 +191,7 @@ elseif (BACKEND STREQUAL "epoll_uring")
     )
 endif()
 
-set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/gvisor.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/seastar.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/vpp.h;${CMAKE_CURRENT_LIST_DIR}/include/iip.h;${CMAKE_CURRENT_LIST_DIR}/include/fstack.h;${CMAKE_CURRENT_LIST_DIR}/include/demikernel.h;${CMAKE_CURRENT_LIST_DIR}/include/ntcp.h;${CMAKE_CURRENT_LIST_DIR}/include/rdma.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
+set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/gvisor.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/seastar.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/vpp.h;${CMAKE_CURRENT_LIST_DIR}/include/iip.h;${CMAKE_CURRENT_LIST_DIR}/include/fstack.h;${CMAKE_CURRENT_LIST_DIR}/include/demikernel.h;${CMAKE_CURRENT_LIST_DIR}/include/ntcp.h;${CMAKE_CURRENT_LIST_DIR}/include/rdma.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h;${_sb_settings_header}")
 
 install(TARGETS socket_mux
     EXPORT SocketMuxTargets

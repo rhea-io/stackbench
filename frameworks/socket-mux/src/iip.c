@@ -73,6 +73,9 @@ static void selftest_flush(void *opaque);
 #define NDEBUG
 #include <assert.h>
 #endif
+#ifdef NETSTACKBENCH_FIXED
+#include "sb_settings.h"
+#endif
 #ifdef SOCKET_IIP_SELFTEST
 static uint64_t selftest_poll(struct iip_dpdk_engine *engine, uint32_t *next_us);
 #define iip_dpdk_poll(engine, next_us) selftest_poll(engine, next_us)
@@ -98,6 +101,9 @@ static uint64_t selftest_clock(void);
  * the caller runs or waits for TX capacity. Ring and burst sizes stay
  * iip-dpdk's own. */
 #define SYNC_RX_BUDGET 300
+#ifdef NETSTACKBENCH_FIXED
+static uint64_t sync_rx_budget = SYNC_RX_BUDGET;
+#endif
 /* A recv or send syncs first once this long passed since the last sync's
  * start: a caller that runs long on what one sync handed out (mtd on many
  * pipelined requests a segment, ~1 us each, one reply flushed per request)
@@ -549,7 +555,11 @@ int mux_sync(void)
     do {
         burst = iip_dpdk_poll(&current->engine, &next);
         received += burst;
+#ifdef NETSTACKBENCH_FIXED
+    } while (burst >= ETH_RX_BATCH && received < sync_rx_budget);
+#else
     } while (burst >= ETH_RX_BATCH && received < SYNC_RX_BUDGET);
+#endif
     /* Only resource-blocked sockets, never the full slot array. */
     for (int fd = current->blocked_head, next_fd; fd >= 0; fd = next_fd) {
         struct slot *s = &current->slots[fd];
@@ -591,6 +601,10 @@ int mux_init(struct mux_initializer *init)
 {
     if (!init || init->argc < 0 || (init->argc && !init->argv)) return fail(EINVAL);
     if (initialized) return fail(EALREADY);
+#ifdef NETSTACKBENCH_FIXED
+    uint64_t budget = sb_setting_u64("SB_SET_RECEIVE_BUDGET", SYNC_RX_BUDGET, 150, 600);
+    uint64_t gap_ns = sb_setting_u64("SB_SET_RECEIVE_GAP_NS", SYNC_GAP_NS, 100000, 400000);
+#endif
     if (construct_argv(init)) return -1;
     int argc = backend_argc;
     char *const *argv = backend_argv;
@@ -616,8 +630,18 @@ int mux_init(struct mux_initializer *init)
     fprintf(stderr, "iip: a connection holds %zu bytes to send and %u received\n",
             (size_t)TX_RING_MAX * default_seg,
             rx_capacity ? (unsigned)rx_capacity : (unsigned)IIP_CONF_TCP_RX_BUF_CAPACITY);
+#ifdef NETSTACKBENCH_FIXED
+    sync_rx_budget = budget;
+    uint64_t tsc_hz = rte_get_tsc_hz();
+    sync_gap = gap_ns * tsc_hz / 1000000000U;
+    assert(sync_gap);
+    sb_setting_print("receive_budget", sync_rx_budget);
+    /* Rounded up, as sync_gap was rounded down by less than a tick. */
+    sb_setting_print("receive_gap_ns", (sync_gap * 1000000000U + tsc_hz - 1) / tsc_hz);
+#else
     sync_gap = (uint64_t)SYNC_GAP_NS * rte_get_tsc_hz() / 1000000000U;
     assert(sync_gap);
+#endif
     initialized = true;
     mux_backend = MUX_BACKEND_IIP;
     return 0;

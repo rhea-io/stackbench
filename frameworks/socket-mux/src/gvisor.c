@@ -9,11 +9,18 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include "stack_exec.h"
+#ifdef NETSTACKBENCH_FIXED
+#include "sb_settings.h"
+#endif
 
 static int initialized;
 static pthread_t controller;
 static atomic_uint workers;
 static _Thread_local int worker_index = -1;
+#ifdef NETSTACKBENCH_FIXED
+static unsigned yield_cadence = 1;
+static _Thread_local unsigned empty_polls;
+#endif
 static int fail(int error) { errno = error; return -1; }
 static ssize_t result(ssize_t rc)
 { if (rc < 0) { errno = (int)-rc; return -1; } return rc; }
@@ -37,12 +44,19 @@ static int global_init(int argc)
     char *device = getenv("GVISOR_INTERFACE");
     char *address = getenv("GVISOR_ADDRESS");
     if (!device || !*device || !address || !*address) return fail(EINVAL);
+#ifdef NETSTACKBENCH_FIXED
+    unsigned cadence = (unsigned)sb_setting_u64("SB_SET_YIELD_CADENCE", 1, 1, 4);
+#endif
     if (result(gvisor_set_send_buffer(getenv("GVISOR_SEND_BUFFER"))) < 0) return -1;
     if (result(gvisor_set_receive_buffer(getenv("GVISOR_RECEIVE_BUFFER"))) < 0) return -1;
     if (result(gvisor_init(device, address, getenv("GVISOR_GATEWAY"))) < 0) return -1;
     controller = pthread_self();
     initialized = 1;
     if (atexit(destroy)) { global_fini(); return fail(ENOMEM); }
+#ifdef NETSTACKBENCH_FIXED
+    yield_cadence = cadence;
+    sb_setting_print("yield_cadence", yield_cadence);
+#endif
     return 0;
 }
 static int worker_init(unsigned index)
@@ -51,6 +65,9 @@ static int worker_init(unsigned index)
     if (index > INT_MAX) return fail(EINVAL);
     if (worker_index >= 0) return worker_index == (int)index ? 0 : fail(EBUSY);
     worker_index = (int)index;
+#ifdef NETSTACKBENCH_FIXED
+    empty_polls = 0;
+#endif
     atomic_fetch_add(&workers, 1);
     return 0;
 }
@@ -184,7 +201,14 @@ int mux_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
  * its shortest wait, 1 ms, keeps an idle owner from its other work for 1.08 ms. */
 static int polled(int rc, int timeout)
 {
+#ifdef NETSTACKBENCH_FIXED
+    if (rc == 0 && timeout == 0 && ++empty_polls >= yield_cadence) {
+        empty_polls = 0;
+        gvisor_yield();
+    }
+#else
     if (rc == 0 && timeout == 0) gvisor_yield();
+#endif
     return rc;
 }
 int mux_epoll_wait(int epfd, struct epoll_event *events, int count, int timeout)

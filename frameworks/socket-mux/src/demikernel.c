@@ -16,6 +16,9 @@
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef NETSTACKBENCH_FIXED
+#include "sb_settings.h"
+#endif
 
 /* Native collections/id_map/direct_map.rs ID_OFFSET=500: a qd is its slab slot
  * plus 500. These are auxiliary qd-indexed records, never substitute
@@ -32,6 +35,9 @@
  * each of the workloads' 256 connections before sharing the rest. */
 #define TX_LIMIT (1024 - 64)
 #define TX_EXTRA_LIMIT (TX_LIMIT - 256)
+#ifdef NETSTACKBENCH_FIXED
+static unsigned tx_limit = TX_LIMIT, tx_extra_limit = TX_EXTRA_LIMIT;
+#endif
 static unsigned tx_pending, tx_extra;
 struct token { demi_qtoken_t qt; int pending; };
 struct push { struct token token; demi_sgaseg_t tx; };
@@ -89,7 +95,11 @@ static struct socket_state *lookup(int fd)
 static int tx_open(const struct socket_state *s) { return s->tx_count || s->tx_uncertain.sgaseg_md; }
 static int tx_available(const struct socket_state *s)
 {
+#ifdef NETSTACKBENCH_FIXED
+    return tx_pending < tx_limit && (!tx_open(s) || tx_extra < tx_extra_limit);
+#else
     return tx_pending < TX_LIMIT && (!tx_open(s) || tx_extra < TX_EXTRA_LIMIT);
+#endif
 }
 /* Linux tcp_poll: a reset or failed connection is closed both ways, with ERR
  * until its error is reported; HUP needs both directions closed; after
@@ -325,12 +335,20 @@ int mux_init(struct mux_initializer *init)
     const char *libos = getenv("LIBOS"), *config = getenv("CONFIG_PATH");
     if (libos && strcmp(libos, "catnip")) return fail(EINVAL);
     if (!config || !*config) return fail(EINVAL);
+#ifdef NETSTACKBENCH_FIXED
+    if (atomic_load(&phase)) return fail(EALREADY);
+    unsigned limit = (unsigned)sb_setting_u64("SB_SET_TX_LIMIT", TX_LIMIT, 480, 960);
+#endif
     char **argv = calloc((size_t)init->argc + 2, sizeof(*argv));
     if (!argv) return -1;
     argv[0] = init->program;
     for (int i = 0; i < init->argc; ++i) argv[i + 1] = init->argv[i];
     int fresh = 0;
     if (!atomic_compare_exchange_strong(&phase, &fresh, 1)) { free(argv); return fail(EALREADY); }
+#ifdef NETSTACKBENCH_FIXED
+    tx_limit = limit;
+    tx_extra_limit = tx_limit - 256;
+#endif
     if (setenv("LIBOS", "catnip", 1)) { free(argv); return -1; }
     struct demi_args args = {.argc = init->argc + 1, .argv = argv};
     int e = demi_init(&args);
@@ -338,6 +356,9 @@ int mux_init(struct mux_initializer *init)
     /* Unlike the other native APIs, demi_init returns most errors negative. */
     if (e) return fail(e < 0 ? -e : e);
     if (rte_lcore_count() != 1 || rte_lcore_id() != rte_get_main_lcore()) return fail(ENOTSUP);
+#ifdef NETSTACKBENCH_FIXED
+    sb_setting_print("tx_limit", tx_limit);
+#endif
     is_owner = 1;
     atomic_store(&phase, 2);
     mux_backend = MUX_BACKEND_DEMIKERNEL;

@@ -4,6 +4,11 @@
 let
   defaultBuildType = build_type;
 
+  sbSettingsHeader = pkgs.lib.fileset.toSource {
+    root = ../settings;
+    fileset = ../settings/sb_settings.h;
+  };
+
   makeLibeventMux =
     { backend ? "linux"
     , profiling ? false
@@ -70,6 +75,7 @@ let
         cp ${./include/libevent_mux.h} include/libevent_mux.h
         cp -r ${./src} lem
         chmod -R u+w lem
+        cp ${sbSettingsHeader}/sb_settings.h lem/sb_settings.h
         cp ${./cmake/LibeventMuxConfig.cmake.in} cmake/LibeventMuxConfig.cmake.in
         cat ${./cmake/libevent-mux.cmake} >> CMakeLists.txt
       '' + pkgs.lib.optionalString (backend == "ntcp") ''

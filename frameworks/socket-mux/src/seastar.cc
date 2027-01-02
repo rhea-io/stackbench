@@ -1,4 +1,7 @@
 #include "socket_mux.h"
+#ifdef NETSTACKBENCH_FIXED
+#include "sb_settings.h"
+#endif
 #include <stack_exec.h>
 #include <stack_exec_seastar.h>
 
@@ -57,11 +60,20 @@ struct handle {
 struct owner {
     std::vector<std::unique_ptr<handle>> slots;
     std::vector<int> free_slots;
+#ifdef NETSTACKBENCH_FIXED
+    unsigned zero_timeout_polls = 0;
+#endif
 };
 static const char owner_key = 0;
 static bool native_configured = false;
 // The native TCP's send queue space (tcp.hh, _snd.max_queue_space).
-constexpr size_t native_send_queue_space = 212992;
+constexpr size_t default_native_send_queue_space = 212992;
+#ifdef NETSTACKBENCH_FIXED
+static size_t native_send_queue_space = default_native_send_queue_space;
+static unsigned force_poll_cadence = 1;
+#else
+constexpr size_t native_send_queue_space = default_native_send_queue_space;
+#endif
 
 int fail(int error) noexcept {
     if (int* slot = stack_worker_errno_location()) *slot = error;
@@ -387,6 +399,16 @@ int mux_init(mux_initializer* init) {
             return fail(EPROTONOSUPPORT);
     }
     if (selections != 1) return fail(EPROTONOSUPPORT);
+#ifdef NETSTACKBENCH_FIXED
+    force_poll_cadence = static_cast<unsigned>(
+        sb_setting_u64("SB_SET_FORCE_POLL_CADENCE", 1, 1, 4));
+    native_send_queue_space = static_cast<size_t>(
+        sb_setting_u64("SB_SET_NATIVE_SEND_QUEUE_SPACE",
+                       default_native_send_queue_space,
+                       default_native_send_queue_space, 425984));
+    sb_setting_print("force_poll_cadence", force_poll_cadence);
+    sb_setting_print("native_send_queue_space", native_send_queue_space);
+#endif
     // The executor copies/parses backend argv and starts app_template itself.
     native_configured = true;
     mux_backend = MUX_BACKEND_SEASTAR;
@@ -718,7 +740,14 @@ int mux_epoll_wait(int epfd, epoll_event* events, int maxevents, int timeout) tr
     // A zero-timeout caller (SPDK's poller) re-queues this thread every pass, so a
     // bare yield leaves the reactor polling only on task-quota preemption; request
     // one poll first, as check_for_io_immediately does.
+#ifdef NETSTACKBENCH_FIXED
+    if (!timeout && ++w.zero_timeout_polls >= force_poll_cadence) {
+        w.zero_timeout_polls = 0;
+        ss::engine().force_poll();
+    }
+#else
     if (!timeout) ss::engine().force_poll();
+#endif
     ss::thread::yield();
     for (;;) {
         int n = 0;

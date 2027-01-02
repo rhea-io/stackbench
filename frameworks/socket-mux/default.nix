@@ -4,6 +4,11 @@
 let
   defaultBuildType = build_type;
 
+  sbSettingsHeader = pkgs.lib.fileset.toSource {
+    root = ../settings;
+    fileset = ../settings/sb_settings.h;
+  };
+
   # Each backend's own adapter sources; the other src files are common.
   adapters = {
     caladan = [ ./src/caladan.c ./src/caladan_events.h ./src/caladan_status.h ];
@@ -83,6 +88,7 @@ let
               inherit profiling build_type compiler sanitizer;
             };
 
+        fixedArgs = if fixed then "-DNETSTACKBENCH_FIXED=ON" else "-DNETSTACKBENCH_FIXED=OFF";
         profilingArgs = if profiling then "-DPROFILING=ON" else "";
         tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
         # These occupy three CPUs: their polling threads count their useful time (deps/useful-cpu).
@@ -154,8 +160,11 @@ let
 
         src = backendSource backend;
 
-        # Appended here, so that the recorder is no input of the other builds.
-        ${if poll_record then "postPatch" else null} = ''
+        # Always supply sb_settings.h; append the recorder only when enabled so
+        # frameworks/record is no input of the other builds.
+        postPatch = ''
+          cp ${sbSettingsHeader}/sb_settings.h src/include/sb_settings.h
+        '' + pkgs.lib.optionalString poll_record ''
           cat >> src/CMakeLists.txt <<'EOF'
           include(${../record}/record.cmake)
           sb_record(socket_mux mux)
@@ -167,7 +176,6 @@ let
         stripDebugList = [ "bin" ];
 
         NIX_ENFORCE_NO_NATIVE = 0;
-        ${if fixed then "NIX_CFLAGS_COMPILE" else null} = "-DNETSTACKBENCH_FIXED";
 
         inherit backendLibs;
 
@@ -201,7 +209,7 @@ let
         ];
 
         configurePhase = ''
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor${usefulCpuArgs}${picArgs}
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${fixedArgs} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor${usefulCpuArgs}${picArgs}
         '';
 
         buildPhase = ''

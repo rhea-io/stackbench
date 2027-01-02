@@ -85,6 +85,9 @@ static int selftest_flush(void *opaque);
 #define NDEBUG
 #include <assert.h>
 #endif
+#ifdef NETSTACKBENCH_FIXED
+#include "sb_settings.h"
+#endif
 
 #define LEM_SLOTS 1024
 /* Combined tx_ring and sent_ring capacity demanded by ii_tcp_conn_xmit_queued_data. */
@@ -102,6 +105,10 @@ static int selftest_flush(void *opaque);
  * answers of 94 stays below that. */
 #define SYNC_GAP_NS 200000
 #define SYNC_RX_BUDGET 300
+#ifdef NETSTACKBENCH_FIXED
+static uint64_t sync_gap_ns = SYNC_GAP_NS;
+static uint64_t sync_rx_budget = SYNC_RX_BUDGET;
+#endif
 #define SYNC_WORK 8192
 #define SYNC_CALL 64
 struct owner;
@@ -524,6 +531,10 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
     if (initialized || native_argv) return fail(EALREADY);
     if (!program || argc < 0 || argc == INT_MAX || (argc && !argv)) return fail(EINVAL);
     for (int i = 0; i < argc; ++i) if (!argv[i]) return fail(EINVAL);
+#ifdef NETSTACKBENCH_FIXED
+    uint64_t budget = sb_setting_u64("SB_SET_RECEIVE_BUDGET", SYNC_RX_BUDGET, 150, 600);
+    uint64_t gap_ns = sb_setting_u64("SB_SET_RECEIVE_GAP_NS", SYNC_GAP_NS, 100000, 400000);
+#endif
     native_argv = calloc((size_t)argc + 2, sizeof(*native_argv));
     if (!native_argv) return -1;
     native_strings = calloc((size_t)argc + 1, sizeof(*native_strings));
@@ -554,6 +565,12 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
     int count = native_argc;
     char *const *args = native_argv;
     iip_dpdk_init(&count, &args);
+#ifdef NETSTACKBENCH_FIXED
+    sync_rx_budget = budget;
+    sync_gap_ns = gap_ns;
+    sb_setting_print("receive_budget", sync_rx_budget);
+    sb_setting_print("receive_gap_ns", sync_gap_ns);
+#endif
     initialized = true;
     return 0;
 }
@@ -856,7 +873,11 @@ static uint64_t receive(uint64_t now)
 {
     uint32_t next;
     current->work = 0;
+#ifdef NETSTACKBENCH_FIXED
+    current->sync_due = now + sync_gap_ns;
+#else
     current->sync_due = now + SYNC_GAP_NS;
+#endif
     return iip_dpdk_poll(&current->engine, &next);
 }
 static void __attribute__((noinline)) receive_if_due(void)
@@ -866,7 +887,11 @@ static void __attribute__((noinline)) receive_if_due(void)
     do {
         burst = receive(now);
         received += burst;
+#ifdef NETSTACKBENCH_FIXED
+    } while (burst >= ETH_RX_BATCH && received < sync_rx_budget);
+#else
     } while (burst >= ETH_RX_BATCH && received < SYNC_RX_BUDGET);
+#endif
 }
 /* In a read or write, before it looks at the connection: iip may close it here. */
 static inline void receive_between(void)

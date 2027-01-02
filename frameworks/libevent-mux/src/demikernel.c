@@ -26,6 +26,9 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#ifdef NETSTACKBENCH_FIXED
+#include "sb_settings.h"
+#endif
 
 /* Native qds are unchanged. The end of a native close frees the qd, which
  * native may hand out again at once; its record is released only once every
@@ -40,6 +43,9 @@
  * workload's 256 connections. Only further pushes share the remainder. */
 #define TX_LIMIT (1024 - 64)
 #define TX_EXTRA_LIMIT (TX_LIMIT - 256)
+#ifdef NETSTACKBENCH_FIXED
+static unsigned tx_limit = TX_LIMIT, tx_extra_limit = TX_EXTRA_LIMIT;
+#endif
 /* Most results one poll takes; the rest wait natively for the next one. */
 #define BATCH 256
 struct push {
@@ -157,7 +163,11 @@ static demi_sgarray_t one_segment(demi_sgaseg_t segment)
 }
 static bool tx_slot_available(const struct socket_state *s)
 {
+#ifdef NETSTACKBENCH_FIXED
+    return tx_pending < tx_limit && (!s->tx_open || tx_extra < tx_extra_limit);
+#else
     return tx_pending < TX_LIMIT && (!s->tx_open || tx_extra < TX_EXTRA_LIMIT);
+#endif
 }
 static int submit_push(int fd, struct push *p)
 {
@@ -174,6 +184,10 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
     const char *libos = getenv("LIBOS"), *config = getenv("CONFIG_PATH");
     if (libos && strcmp(libos, "catnip")) return fail(EPROTONOSUPPORT);
     if (!config || !*config) return fail(EINVAL);
+#ifdef NETSTACKBENCH_FIXED
+    if (atomic_load(&lifecycle)) return fail(EALREADY);
+    unsigned limit = (unsigned)sb_setting_u64("SB_SET_TX_LIMIT", TX_LIMIT, 480, 960);
+#endif
     int expected = 0;
     if (!atomic_compare_exchange_strong(&lifecycle, &expected, 1)) return fail(EALREADY);
     /* Native initialization may retain argument strings; one process lifecycle. */
@@ -190,6 +204,10 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
         for (int i = 0; i <= argc; ++i) free(args[i]);
         free(args); atomic_store(&lifecycle, 0); return -1;
     }
+#ifdef NETSTACKBENCH_FIXED
+    tx_limit = limit;
+    tx_extra_limit = tx_limit - 256;
+#endif
     init_owner = pthread_self();
     native_args = args; native_argc = argc + 1;
     struct demi_args native = {.argc = argc + 1, .argv = args};
@@ -198,6 +216,9 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
     if (!rc && (rte_lcore_count() != 1 || rte_lcore_id() != rte_get_main_lcore() ||
                 !rte_lcore_is_enabled(rte_lcore_id()))) rc = EOPNOTSUPP;
     atomic_store(&lifecycle, rc ? 3 : 2);
+#ifdef NETSTACKBENCH_FIXED
+    if (!rc) sb_setting_print("tx_limit", tx_limit);
+#endif
     return result(rc);
 }
 int stack_exec_backend_thread_init(const struct stack_worker_config *config)
