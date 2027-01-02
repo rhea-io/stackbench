@@ -36,7 +36,7 @@ def write_files(root, r):
     """r.words, arrivals (TSC or None, slot, bytes), taken and gaps, all in TSC ticks."""
     start, stop = r.first - 10, r.last + 10
     unix = lambda t: EPOCH_US * 1000 + NS_PER_TICK * (t - r.window[0])
-    card = lambda t: 3 * 2**48 - 49_995 + NS_PER_TICK * (t - start)  # Its low half wraps early in the recording, never to just 0.
+    card = lambda t: 3 * 2**48 + NS_PER_TICK * (t - r.wrap)  # Its low half is 0 then.
     head = struct.pack("<8sIIqqqqqqQQIIIHH", b"SBMARKS", r.version, 1, 10**9 // NS_PER_TICK, start, start, unix(start), stop,
                        unix(stop), sum(w >> 32 & 3 == ROUND for w in r.words), len(r.words), r.slots, FIRST_FD, 9 << 24, 0x1900, 1)
     writer = struct.pack("<IIIIQQQ", r.role, 1, 100, 100, len(r.words), r.first, r.last)
@@ -97,8 +97,8 @@ def on_paper():
                 (1, 0): (at - one + 20, 290, [10, 5, 30, 10, 10 + 7 + 30 + 15, 10 + 7 + 20 + 15 + 20 + 5 + 20 + 10, 10, 10, 6, 30, 0, 10, 0, 0]),
                 (1, 1): (at - one + 180, 130, [20, 5, 20, 10, 20 + 5 + 30 + 10, 0, 0, 0, 0, 0, 0, 10, 0, 0])}
     return NS(version=4, role=0, loss=0, slots=2, words=words, arrivals_version=1, arrivals=arrivals, first=one, last=at + 400,
-              window=(one, at + 300), pairs=[one - 1000, one + 1000, two, at + 9000], taken=[(at + 240, at + 250, 1)], taken_begin=one, taken_end=at + 1000, gaps=[],
-              expected=expected)
+              wrap=at + 20, window=(one, at + 300), pairs=[one - 1000, one + 1000, two, at + 9000], taken=[(at + 240, at + 250, 1)], taken_begin=one, taken_end=at + 1000, gaps=[],
+              expected=expected, refusal="")
 
 
 class Stop(Exception): """The recording ends."""
@@ -111,8 +111,9 @@ def simulate(seed):
     chance = lambda p: rng.random() < p
     base = (rng.randint(4, 9) << 32) + 2**56 - rng.randint(0, 30_000)  # An EPOCH doesn't hold it all. Its low half wraps in the
     tsc = lambda t: base + t - (t < jump) * 2**33                      # window, and the upper one jumps in the wait before it.
-    log, words, arrivals, early, taken, gaps, staged, flying = [], [], [], [], [], [], [], []
-    now = NS(word=0, kind=None, h2=[], write=None, step=(POLL, ()), held=False, stop_at=5000)
+    log, words, arrivals, taken, gaps, staged, flying = [], [], [], [], [], [], []
+    now = NS(word=0, kind=None, h2=[], write=None, step=(POLL, ()), held=False, stop_at=5000, waiting=[],
+             fresh=[], brought=[], round=[math.inf], taken=0)
     conns = [NS(slot=s, requests=[], owner=[None] * 27, outs=[None] * 9, got=set(), came=[], read=0, wrote=0, started=0) for s in range(4)]
     for c in conns:  # What the clients send: whole requests and cut ones, some frames twice or in the wrong order, pure ACKs
         for number in range(rng.randint(30, 60)):
@@ -157,24 +158,32 @@ def simulate(seed):
         words.extend(map(sent, rng.choice([[1], [3], [255, 45]])))
         for q in staged: q.batch = now.h2[-1]
         staged.clear()
+    def take(frames):
+        for t, c, a, b, i in frames:  # Only what continues the stream counts, with all that waited for it.
+            old = len(c.came)
+            c.got.update(range(a, b))
+            now.taken += 1  # Orders those with the same stamp.
+            while len(c.came) in c.got: c.came.append((t, now.taken, now.round))
+            if len(c.came) > old: now.fresh.append((None if i == 1 else tsc(t), c.slot, len(c.came) - old))  # 1: before its accept
+            seen["hole filled"] += len(c.came) > max(b, old)
+            new = {id(q): q for q in c.owner[old:len(c.came)] if q}.values()
+            if new: now.brought.append(new)
     def receive():
         during = rng.choice([3, 3, 150])  # What comes while it polls, too. Or the card's clock is a little late.
         frames = [f for f in polled[:1 + some(7)] if f[0] <= len(log) + during]
         word(drive, len(frames))
         del polled[:len(frames)]
-        shares, fresh = [], []
-        for t, c, a, b, i in frames:  # Only what continues the stream counts, with all that waited for it.
-            old = len(c.came)
-            c.got.update(range(a, b))
-            while len(c.came) in c.got: c.came.append((t, i, now.word))
-            if len(c.came) > old and i != 1: fresh.append((tsc(t), c.slot, len(c.came) - old))
-            elif i == 1: early.append((None, c.slot, 27))  # It came before the connection was accepted.
-            seen["hole filled"] += len(c.came) > max(b, old)
-            new = {id(q): q for q in c.owner[old:len(c.came)] if q}.values()
-            shares += [(q, 1 / len(frames) / len(new)) for q in new] or [(None, 1 / len(frames))]
-        if fresh: fresh, early[:] = early + fresh, []
-        arrivals.extend(fresh)
-        words[-1] |= len(fresh) << 34
+        stuck = [s for s in range(4) if len(log) > 2000 and chance(.05)]  # Connections whose output waits. So do their frames.
+        take(now.waiting + [f for f in frames if f[1].slot not in stuck])
+        now.waiting = [f for f in frames if f[1].slot in stuck]
+        timed = sum(t is not None for t, *_ in now.fresh)
+        if timed:  # The words of this drive, and of those before it that got no frame
+            arrivals.extend(now.fresh)
+            words[-1] |= len(now.fresh) << 34
+            now.round[0], now.round, now.fresh = now.word, [math.inf], []
+        seen["more words than frames"] += timed > len(frames)
+        k, brought, now.brought = max(len(frames), timed), now.brought, []
+        shares = [(q, 1 / k / len(new)) for new in brought for q in new] + [(None, 1 / k)] * (k - len(brought))
         spend(RX, shares, max(0, frames[-1][0] - len(log) - 3) + some())
         if staged and chance(.2): send(); spend(RX, shares)
     def inside(label, shares, made=()):  # A read or write with the receives in it. A write makes its packets after them.
@@ -231,6 +240,7 @@ def simulate(seed):
 
     try:
         while True:
+            if now.waiting and chance(.5): seen["word after its drive"] += 1; take(now.waiting); now.waiting = []
             ready = [c for c in conns if len(c.came) > c.read]
             if polled[0][0] <= len(log): receive()
             elif ready and staged and chance(.3): send(); spend(*now.step)  # A poll that only sends, between two calls
@@ -243,7 +253,7 @@ def simulate(seed):
                 if len(c.came) > c.read and chance(.8): serve(c)
     except Stop: last = len(log)
     answered = lambda q: q.group and all(p.done for p in q.group)
-    open_since = min((a[2] for c in conns for q, a in zip(c.owner, c.came) if q and not answered(q)), default=math.inf)
+    open_since = min((a[2][0] for c in conns for q, a in zip(c.owner, c.came) if q and not answered(q)), default=math.inf)
     window = 2500, last - rng.choice([0, 1000])
     for c in conns:
         for q in c.requests: q.arrival = (*c.came[q.end - 1][:2], q.number) if q.end <= len(c.came) else (math.inf,)
@@ -262,8 +272,8 @@ def simulate(seed):
                     parts[NO_DATA if not p else label if p is q else EARLIER if p.arrival < q.arrival else LATER] += share
         expected[q.slot, q.number] = q.arrival[0] - window[0], q.batch.h2 - q.arrival[0], list(parts.values())
     absolute = lambda pieces: [(tsc(a), tsc(b), *kind) for a, b, *kind in pieces]
-    return NS(version=4, role=0, loss=0, slots=4, words=words, arrivals_version=1, arrivals=arrivals, first=tsc(0), last=tsc(last),
-              window=tuple(map(tsc, window)), pairs=[tsc(-1000), tsc(jump - 1), tsc(jump), tsc(last + 9000)],
+    return NS(version=4, role=0, loss=0, slots=4, words=words, arrivals_version=1, arrivals=arrivals + now.fresh, first=tsc(0), last=tsc(last),
+              wrap=tsc(4990), refusal="words in arrivals.bin" if now.fresh else "" if expected else "no request in the measurement window", window=tuple(map(tsc, window)), pairs=[tsc(-1000), tsc(jump - 1), tsc(jump), tsc(last + 9000)],
               taken=absolute(taken), taken_begin=tsc(2000), taken_end=tsc(len(log)) + 9, gaps=absolute(gaps), expected=expected, seen=seen)
 
 
@@ -285,7 +295,7 @@ class EventsTest(unittest.TestCase):
 
     def check(self, r):
         run = self.read(r)
-        if not r.expected: return self.assertIn("no request in the measurement window", run.stderr)
+        if r.refusal: return self.assertIn(r.refusal, run.stderr)
         self.assertEqual(run.returncode, 0, run.stderr)
         got = {}
         for row in csv.DictReader(io.StringIO((self.root / "requests.csv").read_text())):
@@ -315,13 +325,14 @@ class EventsTest(unittest.TestCase):
                 r = simulate(seed)
                 seen += r.seen
                 self.check(r)
-        self.assertEqual(len(seen), 11, seen)
+        self.assertEqual(len(seen), 13, seen)
 
     def test_damaged(self):
         one, two, at = 5 << 32, 6 << 32, (6 << 32) + 100
         good = on_paper()
         words = lambda first, last, *new: {"words": [*good.words[:first], *new, *good.words[last:]]}
         arrival = lambda i, t, slot, n: {"arrivals": [*good.arrivals[:i], (t, slot, n), *good.arrivals[i + 1:]]}
+        later = {"words": [drive(at + 50, 4, 2) if i == 33 else drive(at + 180, 1, 2) if i == 42 else w for i, w in enumerate(good.words)]}
         for message, change in [
                 ("word 17: unknown kind", words(17, 18, mark(one + 70, WRITE_OUT))), ("word 1: READ without its READ_IN", words(1, 2)),
                 ("word 3: READ_IN without its READ", words(2, 3)), ("READ without the RX_END", words(9, 10)),
@@ -338,20 +349,21 @@ class EventsTest(unittest.TestCase):
                 ("unknown slot 5", words(40, 41, request(at + 150, 5, 1))), ("73 reply bytes, neither", words(40, 41)),
                 ("70 reply bytes, neither", words(41, 42, call(at + 170, WRITE, 0, 74))),
                 ("answered before it was read", words(37, 38, call(at + 110, READ, 0, 18 + 84))),
-                ("ROUND without frames", words(33, 34, drive(at + 50, 0, 3))), ("3 words for 2 frames", words(33, 34, drive(at + 50, 2, 3))),
+                ("ROUND without frames", words(33, 34, drive(at + 50, 0, 3))),
                 ("with a time, without packets", words(48, 49, sent(2) | 1)), ("with a time, without packets", words(48, 49, sent(0))),
                 ("with a time, without packets", words(48, 49, mark(0, TX_RESULT, 2 | 1 << 8))),
                 ("no TX_RESULT", {"words": [w for w in good.words if w >> 32 & 255 != 3 | TX_RESULT << 2 and w != mark(at + 96, RX_END)]}),
                 ("more words than arrivals.bin", words(33, 34, drive(at + 50, 4, 4))), ("count 7 of 8 words", words(42, 43, drive(at + 180, 1))),
-                ("slot 0 read it before it came", words(33, 34, drive(at + 50, 4, 2)) | {"words": [
-                    drive(at + 50, 4, 2) if i == 33 else drive(at + 180, 2, 2) if i == 42 else w for i, w in enumerate(good.words)]}),
+                ("slot 0 read it before it came", later | arrival(6, at + 211, 0, 85)),
                 ("slot 0: read 150 bytes, but 149 arrived", arrival(6, at + 30, 0, 84)), ("arrival 6: unknown word", arrival(6, at + 30, 5, 85)),
-                ("arrival 6: unknown word", arrival(6, at + 30, 0, 0)), ("arrival 6: without a time in the window", arrival(6, None, 0, 85)),
+                ("arrival 6: unknown word", arrival(6, at + 30, 0, 0)), ("arrival 3: without a time in the window", arrival(3, None, 1, 27)),
                 ("1050 ns after the end of its receive", arrival(4, at + 195, 0, 18)), ("outside the clock pairs", arrival(4, at + 9001, 0, 18)),
                 ("SBARRIV v1 header", {"arrivals_version": 2}), ("SBMARKS v4 header", {"version": 3}), ("v4 writer", {"role": 1}),
                 ("1 frames were lost", {"loss": 1}), ("the words don't cover", {"first": one + 1}), ("pairs don't cover", {"pairs": [one - 1000, at + 399]}),
                 ("taken.bin doesn't cover", {"taken_end": at + 299}), ("taken.bin ends before", {"taken_end": at + 305}),
-                # No damage: a recording that ends in a receive, with a frame that came while it ran,
+                # No damage: a frame that waited for its connection's output, and whose next drive got no other,
+                ("more_words_than_frames=1 requests_read_before_their_round=1", later),
+                # a recording that ends in a receive, with a frame that came while it ran,
                 ("requests=5 scored=5", words(50, 50, drive(at + 320, 1, 1)) | {"last": at + 900, "arrivals": [*good.arrivals, (at + 600, 0, 1)]}),
                 # a wait that a timeout ended after its last poll sent something, and the next one,
                 ("requests=5 scored=5", words(50, 50, mark(at + 320, EMPTY))),
