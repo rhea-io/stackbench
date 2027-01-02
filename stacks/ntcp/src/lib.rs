@@ -331,6 +331,10 @@ struct Built {
     /// The received frames the Network may hold by reference, F (None: its
     /// backend copies them).
     rx_frame_budget: Option<usize>,
+    /// The fast-path TX flush threshold in force (passed to
+    /// `Network::set_fast_path_tx_flush_threshold` when configured, or ntcp's
+    /// default when unset).
+    tx_flush_threshold: usize,
 }
 
 /// net.core.rmem_max and wmem_max: the configuration's ("config"), else
@@ -542,6 +546,7 @@ impl Group {
 /// each on this backend; or, with a test's cap, the group's thresholds, once
 /// they hold every member's max_connections as they open. ntcp applies the
 /// group's to the group's charge, not a member's own.
+#[allow(clippy::too_many_arguments)]
 fn build<P: engine::Backend>(
     mut network: NetworkConfig,
     io: P,
@@ -549,6 +554,7 @@ fn build<P: engine::Backend>(
     now: ntcp_native::Instant,
     neighbors: Option<&ntcp_native::SharedNeighbors>,
     (send, receive): (usize, usize),
+    tx_flush_threshold: Option<usize>,
 ) -> Result<Built, (i32, String)> {
     let connections = network.tcp.max_connections;
     let group = &membership.group;
@@ -592,7 +598,7 @@ fn build<P: engine::Backend>(
     // frame_budget): the configuration's, which it refuses above the
     // backend's, else the backend's. The shim sets none.
     let rx_frame_budget = network.rx_frame_budget.or(io.rx_frame_budget());
-    let net = Network::with_shared_flows(
+    let mut net = Network::with_shared_flows(
         network,
         io,
         membership.secret,
@@ -602,6 +608,13 @@ fn build<P: engine::Backend>(
         membership.member,
     )
     .map_err(|e| (errno::of(&e), e.to_string()))?;
+    let tx_flush_threshold = match tx_flush_threshold {
+        Some(threshold) => {
+            net.set_fast_path_tx_flush_threshold(threshold);
+            threshold
+        }
+        None => config::DEFAULT_TX_FLUSH_THRESHOLD,
+    };
     let buffers = net.config().tcp.buffers();
     // Report the allowance from the shared flows even when this queue's
     // own requirement is smaller. Group::flows multiplied each threshold.
@@ -618,6 +631,7 @@ fn build<P: engine::Backend>(
         tcp_segmentation,
         buffers,
         rx_frame_budget,
+        tx_flush_threshold,
     })
 }
 
@@ -933,6 +947,15 @@ fn status(
         "max_connections_per_owner".into(),
         config.max_connections.into(),
     );
+    header.insert(
+        "settings".into(),
+        status::settings(
+            config.settings.receive_gap_ns,
+            config.settings.receive_budget,
+            config.settings.work_budget_receive,
+            config.settings.effective_tx_flush_threshold(),
+        ),
+    );
     #[cfg(feature = "dpdk")]
     if config.residence {
         header.insert(
@@ -1057,6 +1080,8 @@ struct Started {
     /// The received frames its Network may hold by reference, F (None: its
     /// backend copies them).
     rx_frame_budget: Option<usize>,
+    /// The tuning settings in force on this owner, read from its fields.
+    settings: Value,
 }
 
 fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i32, String)> {
@@ -1100,6 +1125,7 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
     };
     let setup = |e: ntcp_native::Error| built((errno::of(&e), e.to_string()));
     let largest = largest_buffers(config, global.limits, network.tcp.buffers());
+    let tx_flush = config.settings.tx_flush_threshold;
     let Built {
         mut net,
         floor,
@@ -1107,6 +1133,7 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
         tcp_segmentation,
         buffers,
         rx_frame_budget,
+        tx_flush_threshold,
     } = match seed {
         // The diagnostic's synthetic device clock on the loopback link.
         #[cfg(all(feature = "dpdk", loopback))]
@@ -1117,19 +1144,29 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
             now,
             None,
             largest,
+            tx_flush,
         )
         .map_err(built)?,
         #[cfg(all(feature = "dpdk", loopback))]
         Seed::Peer(hub) if config.residence => {
             let hub = engine::Stamped(hub);
-            build(network, hub, membership, now, None, largest).map_err(built)?
+            build(network, hub, membership, now, None, largest, tx_flush).map_err(built)?
         }
         #[cfg(loopback)]
-        Seed::Loopback(socket) => {
-            build(network, Wire(socket), membership, now, None, largest).map_err(built)?
-        }
+        Seed::Loopback(socket) => build(
+            network,
+            Wire(socket),
+            membership,
+            now,
+            None,
+            largest,
+            tx_flush,
+        )
+        .map_err(built)?,
         #[cfg(loopback)]
-        Seed::Peer(hub) => build(network, hub, membership, now, None, largest).map_err(built)?,
+        Seed::Peer(hub) => {
+            build(network, hub, membership, now, None, largest, tx_flush).map_err(built)?
+        }
         #[cfg(feature = "dpdk")]
         Seed::Dpdk(handle) => {
             let port = global.port.as_ref().expect("a DPDK port");
@@ -1167,6 +1204,7 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
                 now,
                 Some(&port.neighbors),
                 largest,
+                tx_flush,
             )
             .map_err(built)?;
             held_frame_budget(owner.rx_frame_budget, port.mbufs_per_queue)
@@ -1213,6 +1251,7 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
         address,
         config.max_connections,
         global.limits.socket_buffers(buffers),
+        config.settings,
         net,
         now,
         wake,
@@ -1229,6 +1268,7 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
     if let Some(probe) = probe {
         owner.set_probe(probe);
     }
+    let settings = owner.settings_status(tx_flush_threshold);
     Ok(Started {
         owner,
         floor,
@@ -1236,6 +1276,7 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
         tcp_segmentation: status::tcp_segmentation(tcp_segmentation),
         buffers: status::buffers(buffers),
         rx_frame_budget,
+        settings,
     })
 }
 
@@ -1299,6 +1340,7 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
              tcp_segmentation,
              buffers,
              rx_frame_budget,
+             settings,
          }| {
             if let Some(status) = &global.status {
                 status
@@ -1310,6 +1352,7 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
                         buffers,
                         rx_frame_budget,
                         owner.fast_path_supported(),
+                        settings,
                     )
                     .map_err(|e| {
                         (
@@ -1943,7 +1986,16 @@ mod tests {
             .iter()
             .map(|member| {
                 let now = owner::monotonic_ns();
-                build(network(), Wire(wire()), member, now, None, largest).unwrap()
+                build(
+                    network(),
+                    Wire(wire()),
+                    member,
+                    now,
+                    None,
+                    largest,
+                    config.settings.tx_flush_threshold,
+                )
+                .unwrap()
             })
             .collect();
         (group, built)
@@ -2150,7 +2202,15 @@ mod tests {
             let (status, _writer) =
                 Status::unstarted(path.clone(), Map::new(), &[config.address; 2], None).unwrap();
             let start = |i: usize| -> Result<Built, (i32, String)> {
-                let built = build(network.clone(), queues[i], &members[i], 0, None, FULL)?;
+                let built = build(
+                    network.clone(),
+                    queues[i],
+                    &members[i],
+                    0,
+                    None,
+                    FULL,
+                    config.settings.tx_flush_threshold,
+                )?;
                 assert_eq!(built.buffers.memory, required[i]);
                 status
                     .running(
@@ -2161,6 +2221,7 @@ mod tests {
                         status::buffers(built.buffers),
                         built.rx_frame_budget,
                         built.net.fast_path_supported(),
+                        status::settings(200_000, 300, 64, built.tx_flush_threshold),
                     )
                     .unwrap();
                 Ok(built)
@@ -2209,7 +2270,8 @@ mod tests {
         let members = memberships(&config, group(&config, None), None).unwrap();
         let network = network_config(&config, config.address);
         let largest = (usize::MAX, 65536);
-        let Err((errno, why)) = build(network, Wire(wire()), &members[0], 0, None, largest) else {
+        let wire = Wire(wire());
+        let Err((errno, why)) = build(network, wire, &members[0], 0, None, largest, None) else {
             panic!("a limit of a sum that overflows");
         };
         assert_eq!(errno, libc::EINVAL);
@@ -2384,6 +2446,7 @@ mod tests {
             now,
             None,
             FULL,
+            config.settings.tx_flush_threshold,
         )
         .unwrap();
         // NetworkConfig::new's, untouched: autotuning up to 4 MiB of send
@@ -2438,6 +2501,7 @@ mod tests {
             now,
             None,
             FULL,
+            config.settings.tx_flush_threshold,
         )
         .unwrap();
         let budget = ntcp_native::WorkBudget::new(64, 64, 64, 64);
@@ -2529,6 +2593,7 @@ mod tests {
             now,
             None,
             FULL,
+            config.settings.tx_flush_threshold,
         )
         .unwrap();
         let named = |net: &dyn Engine| {
@@ -2667,6 +2732,7 @@ mod tests {
             address,
             CONNECTIONS,
             buffers,
+            config::Settings::default(),
             wrap(net),
             now,
             None,
@@ -5589,5 +5655,29 @@ mod tests {
         assert_eq!(server.buffer_of(accepted, Receive), Ok(65536));
         let shim = server.shim();
         assert_eq!((shim.buffer_refusals, shim.receive_locks), (0, 1));
+    }
+
+    #[test]
+    fn build_applies_tx_flush_threshold_when_configured_and_reports_the_effective_value() {
+        let config = Config::parse(
+            r#"{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1, "peer": "198.18.0.2",
+                "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#,
+        )
+        .unwrap();
+        for (configured, expected) in [(None, 8), (Some(4), 4), (Some(8), 8), (Some(16), 16)] {
+            let members = memberships(&config, group(&config, None), None).unwrap();
+            let now = owner::monotonic_ns();
+            let built = build(
+                network_config(&config, config.address),
+                Wire(wire()),
+                &members[0],
+                now,
+                None,
+                FULL,
+                configured,
+            )
+            .unwrap();
+            assert_eq!(built.tx_flush_threshold, expected, "{configured:?}");
+        }
     }
 }

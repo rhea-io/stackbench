@@ -84,7 +84,7 @@
 //! push's tick is no older than the write it sends, as ntcp's RTT samples,
 //! RACK and timers take it for the segments' send time. An epoll_wait reads
 //! it only for each pass's drives (one, more while the receive ring holds a
-//! backlog: SERVICE_RECEIVE_BUDGET): the first drive's tick is the base of
+//! backlog: `Owner::receive_budget`): the first drive's tick is the base of
 //! its timeout (which so starts no earlier than the call) and of its
 //! wait_ns, and each pass's last tells whether the timeout passed and, for
 //! the pass that finds events, ends the wait: one read per drive, as
@@ -149,31 +149,8 @@ use std::ops::{ControlFlow, RangeInclusive};
 use std::os::fd::{AsRawFd, OwnedFd};
 
 /// Work per category in one drive of epoll_wait, sync and blocking calls.
-const WORK_BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
-
-/// The frames one service (`Owner::service`) receives before it hands the
-/// events to the caller, as Linux's net_rx_action polls NAPI until
-/// netdev_budget (300) is spent: drives of WORK_BUDGET.receive frames,
-/// again while the last received its whole budget (ntcp then reports more
-/// work), so the last may pass it (five drives, 320 frames). A backlog so
-/// moves from the NIC's RX ring into the connections' receive queues,
-/// which TCP's window bounds, instead of overflowing the ring while the
-/// caller runs. ntcp's per-call RX burst (ntcp-io-dpdk RX_BURST_LEN) and
-/// ring sizes stay its own.
-const SERVICE_RECEIVE_BUDGET: usize = 300;
-
-/// The time since the last service's start from which a read or write call
-/// on a socket of a busy-polled backend (DPDK's) serves first, with a whole
-/// service's drives (`Owner::serve_between`): a caller that runs long on
-/// what one service handed out (mtd on ~45 pipelined requests a frame, ~1 µs
-/// each) would otherwise leave the NIC's RX ring unpolled for milliseconds, and a 1024-descriptor
-/// ring fills in ~2.3 ms at the rate that overflowed it. 200 µs is under a
-/// tenth of that. One drive of WORK_BUDGET per 200 µs took in at most ~320K
-/// frames/s, under the ~440K/s that overflowed it: the call's service drives
-/// as a wait's does, up to SERVICE_RECEIVE_BUDGET frames. What the drives
-/// receive waits in the connections' receive queues and their events in the
-/// ready lists for the next epoll_wait, as a sync's.
-const CALL_RECEIVE_GAP_NS: u64 = 200_000;
+/// `Config::settings` can change what it receives (`Owner::work_budget_receive`).
+pub const WORK_BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
 
 /// Work per drive of a flush: transmit only; input and timers wait for the
 /// next epoll_wait or sync.
@@ -654,28 +631,53 @@ fn event_bucket(events: usize) -> usize {
         .expect("the last bucket has no bound")
 }
 
+/// The largest `work_budget_receive` any configuration allows: sizes the
+/// histogram and lookup table in every run so memory does not differ between
+/// values.
+pub const MAX_WORK_BUDGET_RECEIVE: usize = crate::config::MAX_WORK_BUDGET_RECEIVE;
+
+/// The seven buckets reported when `work_budget_receive <= 64` (up to
+/// `"32-64"`). An eighth, `"65-128"`, is reported only when
+/// `work_budget_receive > 64`.
+pub const BASE_RECEIVE_BUCKETS: usize = 7;
+
 /// The bucket of each count of frames a full drive received from the
 /// backend: the largest count in it, and its name in the status file. ntcp
-/// receives at most WORK_BUDGET.receive frames a drive (handoffs of other
+/// receives at most `work_budget_receive` frames a drive (handoffs of other
 /// members and retained input aside, which it does not count received).
-pub const RECEIVE_BUCKETS: [(usize, &str); 7] = [
+pub const RECEIVE_BUCKETS: [(usize, &str); 8] = [
     (0, "0"),
     (1, "1"),
     (3, "2-3"),
     (7, "4-7"),
     (15, "8-15"),
     (31, "16-31"),
-    (WORK_BUDGET.receive, "32-64"),
+    (64, "32-64"),
+    (MAX_WORK_BUDGET_RECEIVE, "65-128"),
 ];
-const _: () = assert!(WORK_BUDGET.receive == 64, "the last receive bucket's name");
+const _: () = assert!(RECEIVE_BUCKETS[BASE_RECEIVE_BUCKETS - 1].0 == 64);
+const _: () = assert!(MAX_WORK_BUDGET_RECEIVE == 128);
+
+/// How many entries of RECEIVE_BUCKETS the status file's
+/// `received_per_drive` exposes for `work_budget_receive`: today's seven
+/// buckets up to `"32-64"` for `<= 64`, and the eighth `"65-128"` only
+/// above 64.
+pub fn receive_bucket_count(work_budget_receive: usize) -> usize {
+    if work_budget_receive > 64 {
+        RECEIVE_BUCKETS.len()
+    } else {
+        BASE_RECEIVE_BUCKETS
+    }
+}
 
 /// The index in RECEIVE_BUCKETS of each count of frames a full drive can
-/// receive: one load per drive, and a count above the budget is out of
-/// bounds (a panic, which aborts).
-const RECEIVE_BUCKET: [u8; WORK_BUDGET.receive + 1] = {
-    let mut table = [0; WORK_BUDGET.receive + 1];
+/// receive. An owner indexes its part up to its own budget
+/// (`Owner::receive_bucket`), so a count above that is out of bounds (a panic,
+/// which aborts).
+const RECEIVE_BUCKET: [u8; MAX_WORK_BUDGET_RECEIVE + 1] = {
+    let mut table = [0; MAX_WORK_BUDGET_RECEIVE + 1];
     let (mut received, mut bucket) = (0, 0);
-    while received <= WORK_BUDGET.receive {
+    while received <= MAX_WORK_BUDGET_RECEIVE {
         if received > RECEIVE_BUCKETS[bucket].0 {
             bucket += 1;
         }
@@ -950,7 +952,7 @@ fn receive_due(now: u64, last: u64, gap: u64) -> bool {
 /// The time from the start of each of an owner's services (`Owner::service`:
 /// one per pass of epoll_wait's loop, per sync and per step of a blocking
 /// call or a lingering close; `Owner::serve_now`: one per read or write call
-/// CALL_RECEIVE_GAP_NS after the last) to the start of its next: the
+/// `receive_gap_ns` after the last) to the start of its next: the
 /// longest the owner went without a receive, in TSC cycles, over
 /// the owner's whole run whatever its connections: its first service has no
 /// gap. A service reads the TSC once; the rest is a few additions, a
@@ -1256,12 +1258,13 @@ fn established(
 /// record and as "tx" a DPDK queue's TX.
 pub fn shim_value(
     shim: Shim,
+    work_budget_receive: usize,
     run_ns: u64,
     connections: &crate::status::Connections,
     probe: Option<serde_json::Value>,
     tx: Option<crate::engine::TxExternal>,
 ) -> serde_json::Value {
-    let mut value = crate::status::shim(shim, run_ns);
+    let mut value = crate::status::shim(shim, work_budget_receive, run_ns);
     value["connections"] = connections.value();
     if let Some(probe) = probe {
         value["residence"] = probe;
@@ -1341,6 +1344,20 @@ pub struct Owner {
     /// The TSC cycles from a service's start at which a read or write call
     /// serves first (`Owner::receive_gap`).
     receive_gap: u64,
+    /// The configured `receive_gap_ns` from which `receive_gap` was computed.
+    receive_gap_ns: u64,
+    /// Target frames one service (`Owner::service`) receives before returning.
+    receive_budget: usize,
+    /// Frames one full drive receives (`WorkBudget::new`'s first argument).
+    work_budget_receive: usize,
+    /// Received-frame threshold at which `serve` drives again while ntcp
+    /// reports `more_work`: `work_budget_receive.min(ntcp_io::RX_BURST_MAX)`.
+    /// With `work_budget_receive > 64`, ntcp's fast-path drive returns after
+    /// one burst of at most `ntcp_io::RX_BURST_MAX` (64) frames while unread
+    /// fast-path data waits, with `more_work = true`.
+    serve_full_receive: usize,
+    /// RECEIVE_BUCKET up to `work_budget_receive`.
+    receive_bucket: &'static [u8],
     /// A listener opened or closed since `take_listeners_changed`.
     listeners_changed: bool,
     /// The owner's end of the status file's snapshots (status.rs
@@ -1372,18 +1389,24 @@ impl Owner {
         address: Ipv4Addr,
         max_connections: usize,
         buffers: SocketBuffers,
+        settings: crate::config::Settings,
         net: Box<dyn Engine>,
         now: u64,
         wake: Option<OwnedFd>,
         answerer: Option<crate::status::Answerer>,
         #[cfg(feature = "poll-record")] poll: crate::poll::Recorder,
     ) -> Self {
+        assert!(
+            settings.work_budget_receive <= MAX_WORK_BUDGET_RECEIVE,
+            "work_budget_receive {} exceeds {MAX_WORK_BUDGET_RECEIVE}",
+            settings.work_budget_receive
+        );
         // A unit test's counts of drives and clock reads per call are exact
         // on the real TSC: the tests of the calls' services set theirs.
         let receive_gap = if cfg!(test) {
             u64::MAX
         } else {
-            Self::receive_gap(net.wait_fd().is_some(), tsc_hz())
+            Self::receive_gap(net.wait_fd().is_some(), tsc_hz(), settings.receive_gap_ns)
         };
         Self {
             address,
@@ -1413,6 +1436,14 @@ impl Owner {
             shim: Shim::default(),
             poll_gap: PollGap::new(tsc_hz()),
             receive_gap,
+            receive_gap_ns: settings.receive_gap_ns,
+            receive_budget: settings.receive_budget,
+            work_budget_receive: settings.work_budget_receive,
+            serve_full_receive: settings.work_budget_receive.min(ntcp_io::RX_BURST_MAX),
+            receive_bucket: {
+                let all: &'static [u8] = &RECEIVE_BUCKET;
+                &all[..=settings.work_budget_receive]
+            },
             listeners_changed: false,
             answerer,
             probe: None,
@@ -1426,16 +1457,31 @@ impl Owner {
     }
 
     /// The cycles of a TSC of `hz` from a service's start at which a read
-    /// or write call serves first (`serve_between`): CALL_RECEIVE_GAP_NS on
+    /// or write call serves first (`serve_between`): `gap_ns` on
     /// a busy-polled backend (DPDK's, no descriptor: `wait`), whose RX ring
     /// is dropped from once full; never on one the owner sleeps on, whose
     /// arrivals the kernel queues.
-    fn receive_gap(wait: bool, hz: u64) -> u64 {
+    fn receive_gap(wait: bool, hz: u64, gap_ns: u64) -> u64 {
         if wait {
             u64::MAX
         } else {
-            cycles_of(CALL_RECEIVE_GAP_NS, hz)
+            cycles_of(gap_ns, hz)
         }
+    }
+
+    /// The tuning settings for the status file's `"settings"`:
+    /// `receive_budget` and `work_budget_receive` come from fields the data
+    /// path uses; `receive_gap_ns` does not (the data path reads
+    /// `receive_gap`, in cycles, which is "never" — `u64::MAX` — on a
+    /// backend that waits); and `tx_flush_threshold` is the value given to
+    /// ntcp's setter (or ntcp's default when unset).
+    pub fn settings_status(&self, tx_flush_threshold: usize) -> serde_json::Value {
+        crate::status::settings(
+            self.receive_gap_ns,
+            self.receive_budget,
+            self.work_budget_receive,
+            tx_flush_threshold,
+        )
     }
 
     /// `f` of the owner and its Scratch for a call's slices, taken out for
@@ -1459,6 +1505,7 @@ impl Owner {
         established(&self.descriptors, &*self.net, &mut connections);
         shim_value(
             self.shim(),
+            self.work_budget_receive,
             run_ns,
             &connections,
             self.probe.as_deref().map(|p| p.status()),
@@ -1564,7 +1611,11 @@ impl Owner {
             (FLUSH_BUDGET, "flush")
         } else {
             self.shim.drives_service += 1;
-            (WORK_BUDGET, "service")
+            let budget = WorkBudget {
+                receive: self.work_budget_receive,
+                ..WORK_BUDGET
+            };
+            (budget, "service")
         };
         let now = self.now();
         let report = match self.net.drive(now, budget) {
@@ -1574,7 +1625,7 @@ impl Owner {
                 if FLUSH {
                     self.shim.transmitted_per_flush_drive[sent] += 1;
                 } else {
-                    let received = usize::from(RECEIVE_BUCKET[report.received]);
+                    let received = usize::from(self.receive_bucket[report.received]);
                     self.shim.received_per_drive[received] += 1;
                     self.shim.transmitted_per_service_drive[sent] += 1;
                 }
@@ -1627,6 +1678,7 @@ impl Owner {
             poll_gap,
             refusals,
             shim,
+            work_budget_receive,
             ..
         } = self
         else {
@@ -1644,6 +1696,7 @@ impl Owner {
             };
             raw.refusals = *refusals;
             raw.shim = *shim;
+            raw.work_budget_receive = *work_budget_receive;
             established(descriptors, net, &mut raw.connections);
             raw.tx = net.tx_external();
             raw.probe = probe.as_deref_mut().map(|p| p.snapshot());
@@ -1765,17 +1818,18 @@ impl Owner {
         self.push(id);
     }
 
-    /// Full drives, again while the last received its whole budget and
-    /// reports more work, until SERVICE_RECEIVE_BUDGET frames are in, and
-    /// the events they raised; the last drive's report, and whether events
-    /// remain.
+    /// Full drives, again while the last received at least
+    /// `self.serve_full_receive` (`min(work_budget_receive,
+    /// ntcp_io::RX_BURST_MAX)`) frames and reports more work, until
+    /// `self.receive_budget` frames are in, and the events they raised; the
+    /// last drive's report, and whether events remain.
     fn service(&mut self) -> (Option<DriveReport>, bool) {
         let now = self.cycles();
         self.serve(now)
     }
 
-    /// A read or write call on a socket serves first once
-    /// CALL_RECEIVE_GAP_NS passed since the last service's start
+    /// A read or write call on a socket serves first once `self.receive_gap`
+    /// (`receive_gap_ns`) passed since the last service's start
     /// (`serve_now`). One RDTSC; neither call reads a clock before its work
     /// otherwise.
     #[inline(always)]
@@ -1819,9 +1873,9 @@ impl Owner {
                 self.poll.round(drive_start, r.received);
             }
             received += r.received;
-            if r.received < WORK_BUDGET.receive
+            if r.received < self.serve_full_receive
                 || !r.more_work
-                || received >= SERVICE_RECEIVE_BUDGET
+                || received >= self.receive_budget
             {
                 break report;
             }
@@ -3531,6 +3585,11 @@ mod tests {
         ring: usize,
         /// Frames the next full drive transmits.
         to_send: usize,
+        /// The receive budgets passed to full drives.
+        receive_budgets: Vec<usize>,
+        /// Explicit `more_work` for the next full drives; when empty, a drive
+        /// reports `more_work` iff it received its whole budget.
+        more_work: VecDeque<bool>,
     }
 
     /// An engine without connections that is busy-polled as DPDK is (no
@@ -3639,6 +3698,7 @@ mod tests {
                 });
             }
             drives.full += 1;
+            drives.receive_budgets.push(budget.receive);
             let Some(pending) = drives.pending else {
                 return Err(drives.error.map_or(Error::Stopped, |error| error()));
             };
@@ -3648,15 +3708,20 @@ mod tests {
                 taken
             });
             let transmitted = std::mem::take(&mut drives.to_send);
+            let more_work = drives
+                .more_work
+                .pop_front()
+                .unwrap_or(received == budget.receive);
             drives.stack_counters.received += received as u64;
             drives.stack_counters.transmitted += transmitted as u64;
             Ok(DriveReport {
                 received,
                 transmitted,
                 events_pending: pending,
-                // As ntcp's (driver.rs:1129 at 98d747ed): a drive that
-                // received its whole budget reports more work.
-                more_work: received == budget.receive,
+                // Unless the test gave `more_work` itself, report more work
+                // when the drive received its whole budget (as ntcp's
+                // driver.rs:1129 at 98d747ed).
+                more_work,
                 ..Default::default()
             })
         }
@@ -3774,7 +3839,8 @@ mod tests {
     fn a_probe_is_told_of_every_drive_and_its_kind_and_shows_in_the_shim_section() {
         let (mut owner, drives) = busy(2, &[1, 0]);
         // Without one, the shim section is its counts and connections.
-        let mut plain = crate::status::shim(owner.shim(), 7);
+        let default_work = crate::config::DEFAULT_WORK_BUDGET_RECEIVE;
+        let mut plain = crate::status::shim(owner.shim(), default_work, 7);
         plain["connections"] = serde_json::json!({"open": 0, "nagle": 0, "listed": []});
         assert_eq!(owner.shim_status(7), plain);
         let told = Rc::new(RefCell::new(Told::default()));
@@ -3801,7 +3867,7 @@ mod tests {
         assert_eq!(shim["residence"], serde_json::json!({"drives": 5}));
         let mut without = shim.clone();
         without.as_object_mut().unwrap().remove("residence");
-        plain = crate::status::shim(owner.shim(), 7);
+        plain = crate::status::shim(owner.shim(), default_work, 7);
         plain["connections"] = serde_json::json!({"open": 0, "nagle": 0, "listed": []});
         assert_eq!(without, plain);
     }
@@ -3816,6 +3882,19 @@ mod tests {
     /// An owner of `max_connections` on a Busy engine whose full drives
     /// receive `arrivals`, and what the engine saw.
     fn busy(max_connections: usize, arrivals: &[usize]) -> (Owner, Rc<RefCell<Drives>>) {
+        busy_with(
+            max_connections,
+            arrivals,
+            crate::config::Settings::default(),
+        )
+    }
+
+    /// `busy` with explicit tuning `settings`.
+    fn busy_with(
+        max_connections: usize,
+        arrivals: &[usize],
+        settings: crate::config::Settings,
+    ) -> (Owner, Rc<RefCell<Drives>>) {
         let drives = Rc::new(RefCell::new(Drives {
             pending: Some(true),
             ..Default::default()
@@ -3829,6 +3908,7 @@ mod tests {
             Ipv4Addr::new(198, 18, 0, 1),
             max_connections,
             BUFFERS,
+            settings,
             Box::new(net),
             monotonic_ns(),
             None,
@@ -4403,6 +4483,7 @@ mod tests {
             Ipv4Addr::new(198, 18, 0, 1),
             8,
             BUFFERS,
+            crate::config::Settings::default(),
             Box::new(net),
             0,
             None,
@@ -4978,12 +5059,19 @@ mod tests {
             (16, "16-31"),
             (31, "16-31"),
             (32, "32-64"),
-            (WORK_BUDGET.receive, "32-64"),
+            (64, "32-64"),
+            (65, "65-128"),
+            (MAX_WORK_BUDGET_RECEIVE, "65-128"),
         ] {
             assert_eq!(named(received), bucket, "{received}");
         }
-        // Every count from none to the budget lies in its bucket, and the
-        // buckets follow on from each other; above the budget there is none.
+        assert_eq!(receive_bucket_count(32), 7);
+        assert_eq!(receive_bucket_count(64), 7);
+        assert_eq!(receive_bucket_count(65), 8);
+        assert_eq!(receive_bucket_count(128), 8);
+        // Every count from none to the maximum budget lies in its bucket, and
+        // the buckets follow on from each other; above the maximum there is
+        // none.
         let mut first = 0;
         for (index, &(most, name)) in RECEIVE_BUCKETS.iter().enumerate() {
             for received in first..=most {
@@ -4996,7 +5084,7 @@ mod tests {
             first = most + 1;
         }
         assert_eq!(first, RECEIVE_BUCKET.len());
-        assert_eq!(RECEIVE_BUCKET.get(WORK_BUDGET.receive + 1), None);
+        assert_eq!(RECEIVE_BUCKET.get(MAX_WORK_BUDGET_RECEIVE + 1), None);
     }
 
     #[test]
@@ -5009,7 +5097,11 @@ mod tests {
             assert_eq!(owner.sync(), Ok(0));
         }
         let shim = owner.shim();
-        assert_eq!(shim.received_per_drive, [3, 1, 1, 1, 1, 1, 2], "{shim:?}");
+        assert_eq!(
+            shim.received_per_drive,
+            [3, 1, 1, 1, 1, 1, 2, 0],
+            "{shim:?}"
+        );
         assert_eq!(
             (shim.drives_service, shim.polls_empty()),
             (10, 3),
@@ -5033,7 +5125,29 @@ mod tests {
     #[test]
     #[should_panic(expected = "index out of bounds")]
     fn a_drive_that_received_more_than_its_budget_is_refused_loudly() {
-        let (mut owner, _) = busy(2, &[WORK_BUDGET.receive + 1]);
+        let (mut owner, _) = busy(2, &[crate::config::DEFAULT_WORK_BUDGET_RECEIVE + 1]);
+        let _ = owner.sync();
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn a_drive_above_work_budget_receive_32_is_refused_loudly() {
+        let settings = crate::config::Settings {
+            work_budget_receive: 32,
+            ..Default::default()
+        };
+        let (mut owner, _) = busy_with(2, &[33], settings);
+        let _ = owner.sync();
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn a_drive_above_work_budget_receive_128_is_refused_loudly() {
+        let settings = crate::config::Settings {
+            work_budget_receive: 128,
+            ..Default::default()
+        };
+        let (mut owner, _) = busy_with(2, &[129], settings);
         let _ = owner.sync();
     }
 
@@ -5048,10 +5162,13 @@ mod tests {
 
     #[test]
     fn a_busy_polled_owners_calls_serve_from_200_us_after_a_service_and_others_never() {
-        // 200 µs of a 3 GHz TSC.
-        assert_eq!(Owner::receive_gap(false, 3_000_000_000), 600_000);
-        assert_eq!(Owner::receive_gap(false, 2_100_000_000), 420_000);
-        assert_eq!(Owner::receive_gap(true, 3_000_000_000), u64::MAX);
+        let default = crate::config::DEFAULT_RECEIVE_GAP_NS;
+        // 200 µs of a 3 GHz TSC, and the configured trial bounds.
+        assert_eq!(Owner::receive_gap(false, 3_000_000_000, default), 600_000);
+        assert_eq!(Owner::receive_gap(false, 2_100_000_000, default), 420_000);
+        assert_eq!(Owner::receive_gap(false, 3_000_000_000, 100_000), 300_000);
+        assert_eq!(Owner::receive_gap(false, 3_000_000_000, 400_000), 1_200_000);
+        assert_eq!(Owner::receive_gap(true, 3_000_000_000, default), u64::MAX);
         // From the gap on, never before it; a TSC behind the last is no
         // time, and a gap of u64::MAX never passes.
         assert!(!receive_due(1_599_999, 1_000_000, 600_000));
@@ -5069,7 +5186,7 @@ mod tests {
         // The pass's service receives nothing.
         let (mut owner, drives) = busy(2, &[0]);
         owner.cycles = test_tsc;
-        owner.receive_gap = Owner::receive_gap(false, 3_000_000_000);
+        owner.receive_gap = Owner::receive_gap(false, 3_000_000_000, owner.receive_gap_ns);
         assert_eq!(owner.receive_gap, GAP);
         let fd = owner
             .socket_create(libc::AF_INET, libc::SOCK_STREAM, 0)
@@ -5145,7 +5262,11 @@ mod tests {
         // full one and 6-frame one each.
         let shim = owner.shim();
         assert_eq!(shim.drives_service, 9);
-        assert_eq!(shim.received_per_drive, [1, 0, 0, 4, 0, 0, 4], "{shim:?}");
+        assert_eq!(
+            shim.received_per_drive,
+            [1, 0, 0, 4, 0, 0, 4, 0],
+            "{shim:?}"
+        );
         // The next wait drives as before: its service's gap starts anew.
         drives.borrow_mut().ring = 0;
         let epfd = owner.epoll_create().unwrap();
@@ -5158,10 +5279,10 @@ mod tests {
     #[test]
     fn a_calls_service_drives_until_the_ring_is_empty_up_to_the_service_budget() {
         const GAP: u64 = 600_000;
-        let full = WORK_BUDGET.receive;
+        let full = crate::config::DEFAULT_WORK_BUDGET_RECEIVE;
         let (mut owner, drives) = busy(2, &[0]);
         owner.cycles = test_tsc;
-        owner.receive_gap = Owner::receive_gap(false, 3_000_000_000);
+        owner.receive_gap = Owner::receive_gap(false, 3_000_000_000, owner.receive_gap_ns);
         let fd = owner
             .socket_create(libc::AF_INET, libc::SOCK_STREAM, 0)
             .unwrap();
@@ -5183,8 +5304,8 @@ mod tests {
         assert_eq!(3 * full + 8, 200);
         assert_eq!((drives.borrow().full, drives.borrow().ring), (5, 0));
         assert_eq!(drives.borrow().drains, 2);
-        assert_eq!(owner.shim().received_per_drive, [1, 0, 0, 0, 1, 0, 3]);
-        // 400 queued: a write a gap later stops at SERVICE_RECEIVE_BUDGET,
+        assert_eq!(owner.shim().received_per_drive, [1, 0, 0, 0, 1, 0, 3, 0]);
+        // 400 queued: a write a gap later stops at receive_budget,
         // after the fifth full drive brings it to 320, past 300; the fifth
         // reported more work and 80 frames stay on the ring.
         drives.borrow_mut().ring = 400;
@@ -5193,7 +5314,7 @@ mod tests {
         assert_eq!(5 * full, 320);
         assert_eq!((drives.borrow().full, drives.borrow().ring), (10, 80));
         assert_eq!(drives.borrow().drains, 3);
-        assert_eq!(owner.shim().received_per_drive, [1, 0, 0, 0, 1, 0, 8]);
+        assert_eq!(owner.shim().received_per_drive, [1, 0, 0, 0, 1, 0, 8, 0]);
         assert_eq!(owner.shim().drives_service, 10);
         assert_eq!(owner.poll_gap.count, 2);
         // The next wait takes the rest: 64, then 16.
@@ -5204,7 +5325,7 @@ mod tests {
 
     #[test]
     fn a_wait_drives_again_while_the_ring_fills_the_budget_up_to_the_service_budget() {
-        let full = WORK_BUDGET.receive;
+        let full = crate::config::DEFAULT_WORK_BUDGET_RECEIVE;
         let (mut owner, drives) = busy(2, &[full, full, full, full, full, full, 3]);
         let epfd = owner.epoll_create().unwrap();
         // The first wait's drives receive their whole budget each, until
@@ -5221,8 +5342,151 @@ mod tests {
         assert!(owner.epoll_wait(epfd, 8, 0).unwrap().is_empty());
         assert_eq!(drives.borrow().full, 8);
         let shim = owner.shim();
-        assert_eq!(shim.received_per_drive, [1, 0, 1, 0, 0, 0, 6], "{shim:?}");
+        assert_eq!(
+            shim.received_per_drive,
+            [1, 0, 1, 0, 0, 0, 6, 0],
+            "{shim:?}"
+        );
         assert_eq!((shim.drives_service, shim.empty_epoll_waits), (8, 3));
+    }
+
+    #[test]
+    fn work_budget_receive_above_rx_burst_max_continues_on_full_burst_with_more_work() {
+        // With work_budget_receive = 128, a fast-path drive with unread data
+        // returns after one RX_BURST_MAX (64) burst with more_work = true;
+        // serve() must continue until receive_budget (300 and 600) is reached.
+        for (receive_budget, want_drives) in [(300, 5), (600, 10)] {
+            let settings = crate::config::Settings {
+                receive_budget,
+                work_budget_receive: 128,
+                ..Default::default()
+            };
+            let arrivals = vec![ntcp_io::RX_BURST_MAX; want_drives + 2];
+            let (mut owner, drives) = busy_with(2, &arrivals, settings);
+            drives.borrow_mut().more_work = vec![true; arrivals.len()].into();
+            assert_eq!(owner.sync(), Ok(0));
+            assert_eq!(drives.borrow().full, want_drives as u64);
+            assert_eq!(drives.borrow().receive_budgets, vec![128; want_drives]);
+            assert_eq!(drives.borrow().more_work.len(), 2);
+        }
+
+        // A 64-frame drive with more_work = false ends the service at once.
+        let settings = crate::config::Settings {
+            receive_budget: 300,
+            work_budget_receive: 128,
+            ..Default::default()
+        };
+        let (mut owner, drives) = busy_with(2, &[64, 64], settings);
+        drives.borrow_mut().more_work = vec![false, true].into();
+        assert_eq!(owner.sync(), Ok(0));
+        assert_eq!(drives.borrow().full, 1);
+        assert_eq!(drives.borrow().more_work.len(), 1);
+
+        // The default (work_budget_receive = 64, receive_budget = 300) still
+        // takes five 64-frame drives (320 >= 300) and stops on more_work = false
+        // or on fewer than 64 frames.
+        let (mut owner, drives) = busy(2, &[64, 64, 64, 64, 64, 64, 64]);
+        assert_eq!(owner.sync(), Ok(0));
+        assert_eq!(drives.borrow().full, 5);
+        drives.borrow_mut().more_work = vec![false, true].into();
+        assert_eq!(owner.sync(), Ok(0));
+        assert_eq!(drives.borrow().full, 6);
+        let (mut owner, drives) = busy(2, &[63, 64]);
+        drives.borrow_mut().more_work = vec![true, true].into();
+        assert_eq!(owner.sync(), Ok(0));
+        assert_eq!(drives.borrow().full, 1);
+    }
+
+    #[test]
+    fn configured_settings_drive_the_owners_budgets_gap_and_receive_buckets() {
+        // work_budget_receive = 32, receive_budget = 150, receive_gap_ns = 100_000:
+        // 200 frames on the ring stops after 5 drives (160 >= 150), leaving 40.
+        let low = crate::config::Settings {
+            receive_gap_ns: 100_000,
+            receive_budget: 150,
+            work_budget_receive: 32,
+            tx_flush_threshold: Some(4),
+        };
+        let (mut owner, drives) = busy_with(2, &[], low);
+        owner.cycles = test_tsc;
+        owner.receive_gap = Owner::receive_gap(false, 3_000_000_000, owner.receive_gap_ns);
+        assert_eq!(owner.receive_gap, 300_000);
+        assert_eq!(
+            owner.settings_status(4),
+            serde_json::json!({
+                "receive_gap_ns": 100_000,
+                "receive_budget": 150,
+                "work_budget_receive": 32,
+                "tx_flush_threshold": 4,
+            })
+        );
+        drives.borrow_mut().ring = 200;
+        let start = 1 << 40;
+        TEST_TSC.with(|tsc| tsc.set(start));
+        assert_eq!(owner.sync(), Ok(0));
+        assert_eq!((drives.borrow().full, drives.borrow().ring), (5, 40));
+        assert_eq!(drives.borrow().receive_budgets, [32; 5]);
+        let received = owner.shim_status(0)["received_per_drive"].clone();
+        assert_eq!(
+            received,
+            serde_json::json!({"0": 0, "1": 0, "2-3": 0, "4-7": 0, "8-15": 0,
+                               "16-31": 0, "32-64": 5})
+        );
+        assert_eq!(received.get("65-128"), None);
+        // A call serves at the configured 100 us gap (300_000 cycles at 3 GHz).
+        let fd = owner
+            .socket_create(libc::AF_INET, libc::SOCK_STREAM, 0)
+            .unwrap();
+        TEST_TSC.with(|tsc| tsc.set(start + 299_999));
+        assert_eq!(owner.write(fd, &[b"x"]), Err(libc::ENOTCONN));
+        assert_eq!(drives.borrow().ring, 40);
+        TEST_TSC.with(|tsc| tsc.set(start + 300_000));
+        assert_eq!(owner.write(fd, &[b"x"]), Err(libc::ENOTCONN));
+        assert_eq!((drives.borrow().full, drives.borrow().ring), (7, 0));
+
+        // work_budget_receive = 128, receive_budget = 600: 700 frames takes
+        // 5 full drives (640 >= 600), leaving 60; the eighth bucket "65-128"
+        // appears in both final status and snapshots.
+        let high = crate::config::Settings {
+            receive_gap_ns: 400_000,
+            receive_budget: 600,
+            work_budget_receive: 128,
+            tx_flush_threshold: Some(16),
+        };
+        let (mut owner, drives) = busy_with(2, &[], high);
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-owner-settings-128-{}.json",
+            std::process::id()
+        ));
+        let (status, mut writer) = status::Status::unstarted(
+            path.clone(),
+            Default::default(),
+            &[Ipv4Addr::LOCALHOST],
+            None,
+        )
+        .unwrap();
+        let request = status.request_path();
+        owner.answerer = Some(status.answerer(0).unwrap());
+        drives.borrow_mut().ring = 700;
+        std::fs::write(&request, "snap").unwrap();
+        writer.step(true, 0).unwrap();
+        assert_eq!(owner.sync(), Ok(0));
+        assert!(writer.step(false, 0).unwrap());
+        assert_eq!((drives.borrow().full, drives.borrow().ring), (5, 60));
+        assert_eq!(drives.borrow().receive_budgets, [128; 5]);
+        let expected = serde_json::json!({"0": 0, "1": 0, "2-3": 0, "4-7": 0, "8-15": 0,
+                                          "16-31": 0, "32-64": 0, "65-128": 5});
+        assert_eq!(owner.shim_status(0)["received_per_drive"], expected);
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        // The snapshot answered on the first drive of the service.
+        assert_eq!(
+            file["members"][0]["snapshot"]["shim"]["received_per_drive"],
+            serde_json::json!({"0": 0, "1": 0, "2-3": 0, "4-7": 0, "8-15": 0,
+                               "16-31": 0, "32-64": 0, "65-128": 1})
+        );
+        std::fs::remove_file(request).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

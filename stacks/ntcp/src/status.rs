@@ -32,6 +32,8 @@
 //!  "timer_wheel": {"preset": "datacenter", "tick_ns": 1024, "slots": 64,
 //!                  "levels": 13, "coverage_ns": N},
 //!  "max_connections_per_owner": 1024,
+//!  "settings": {"receive_gap_ns": 200000, "receive_budget": 300,
+//!               "work_budget_receive": 64, "tx_flush_threshold": 8},
 //!  "memory_bytes": 16777216 | null, "memory_source": "test" | "ntcp",
 //!  "buffer_memory": null | {"low": B, "pressure": B, "max": B,
 //!                           "batch_bytes": B},
@@ -184,7 +186,9 @@
 //! "polls_empty" those full drives that received no packet from the
 //! backend; "received_per_drive" splits the full drives that returned a
 //! report by how many frames they received from the backend (the buckets
-//! name the counts they hold; at most 64, the drive's receive budget), so
+//! name the counts they hold; the seven buckets up to "32-64" when
+//! work_budget_receive <= 64, and an eighth, "65-128", only when
+//! work_budget_receive > 64), so
 //! that "0" is "polls_empty", and the counter "received" over the drives of
 //! the other buckets is the mean of those that received any;
 //! "send_buffer_locks" and "receive_buffer_locks" count the sockets whose
@@ -1196,15 +1200,31 @@ pub fn refusals(refusals: crate::owner::Refusals) -> Value {
     })
 }
 
+/// The tuning settings in force as the status file's `"settings"` names them.
+pub fn settings(
+    receive_gap_ns: u64,
+    receive_budget: usize,
+    work_budget_receive: usize,
+    tx_flush_threshold: usize,
+) -> Value {
+    json!({
+        "receive_gap_ns": receive_gap_ns,
+        "receive_budget": receive_budget,
+        "work_budget_receive": work_budget_receive,
+        "tx_flush_threshold": tx_flush_threshold,
+    })
+}
+
 /// An owner's shim counts as the status file names them, with `run_ns`,
 /// its thread's CPU time when they were taken.
-pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
+pub fn shim(shim: crate::owner::Shim, work_budget_receive: usize, run_ns: u64) -> Value {
     let events: Map<String, Value> = crate::owner::EVENT_BUCKETS
         .iter()
         .zip(shim.events_per_wait)
         .map(|(&(_, name), count)| (name.to_owned(), count.into()))
         .collect();
-    let received: Map<String, Value> = crate::owner::RECEIVE_BUCKETS
+    let receive_buckets = crate::owner::receive_bucket_count(work_budget_receive);
+    let received: Map<String, Value> = crate::owner::RECEIVE_BUCKETS[..receive_buckets]
         .iter()
         .zip(shim.received_per_drive)
         .map(|(&(_, name), count)| (name.to_owned(), count.into()))
@@ -1661,12 +1681,14 @@ impl Status {
         buffers: Value,
         rx_frame_budget: Option<usize>,
         fast_path_supported: bool,
+        settings: Value,
     ) -> io::Result<()> {
         self.shared.update(|s| {
             // loopback-pair's peer, on another address, has a limit of its own.
             if s.members[owner].address == s.members[0].address {
                 s.header
                     .insert("buffer_memory".into(), buffer_memory(memory));
+                s.header.insert("settings".into(), settings);
             }
             let member = &mut s.members[owner];
             member.state = "running";
@@ -1793,6 +1815,7 @@ pub struct Raw {
     pub fast_path: FastPath,
     pub refusals: crate::owner::Refusals,
     pub shim: crate::owner::Shim,
+    pub work_budget_receive: usize,
     pub connections: Connections,
     pub tx: Option<crate::engine::TxExternal>,
     /// The residence diagnostic's record (owner.rs Probe::snapshot).
@@ -1810,6 +1833,7 @@ impl Raw {
             fast_path: FastPath::default(),
             refusals: Default::default(),
             shim: Default::default(),
+            work_budget_receive: crate::config::DEFAULT_WORK_BUDGET_RECEIVE,
             connections: Connections::with_capacity(crate::owner::CONNECTIONS_LISTED),
             tx: None,
             probe: None,
@@ -1824,7 +1848,14 @@ fn answer_values(raw: &mut Raw, run_ns: u64) -> [Value; 4] {
     [
         counters_value(&raw.counters, &raw.icmp, raw.rx_poll_window, &raw.fast_path),
         refusals(raw.refusals),
-        crate::owner::shim_value(raw.shim, run_ns, &raw.connections, raw.probe.take(), raw.tx),
+        crate::owner::shim_value(
+            raw.shim,
+            raw.work_budget_receive,
+            run_ns,
+            &raw.connections,
+            raw.probe.take(),
+            raw.tx,
+        ),
         raw.poll_gap.value(),
     ]
 }
@@ -2386,6 +2417,7 @@ mod tests {
             allow_psh: false,
             allow_cwr: false,
         };
+        let default_settings = settings(200_000, 300, 64, 8);
         status
             .running(
                 1,
@@ -2395,6 +2427,7 @@ mod tests {
                 json!({"window_scale": 1}),
                 Some(11_775),
                 true,
+                default_settings.clone(),
             )
             .unwrap();
         let after_one = read();
@@ -2404,6 +2437,7 @@ mod tests {
             after_one["buffer_memory"],
             json!({"low": 1024, "pressure": 2048, "max": 4096, "batch_bytes": 1 << 20})
         );
+        assert_eq!(after_one["settings"], default_settings);
         assert_eq!(
             after_one["fast_path"],
             json!({"supported": true, "active": false})
@@ -2418,6 +2452,7 @@ mod tests {
                 json!({"window_scale": 2}),
                 None,
                 false,
+                default_settings,
             )
             .unwrap();
         status.listening(1, vec![(80, 0), (22, 4096)]).unwrap();
@@ -2502,7 +2537,7 @@ mod tests {
             clock_reads: 17,
             drives_flush: 12,
             drives_service: 13,
-            received_per_drive: [10, 1, 0, 0, 1, 0, 1],
+            received_per_drive: [10, 1, 0, 0, 1, 0, 1, 0],
             send_locks: 14,
             receive_locks: 15,
             buffer_refusals: 16,
@@ -2547,7 +2582,7 @@ mod tests {
                         enomem: 0,
                         eaddrnotavail: 2,
                     }),
-                    shim(counts, 1000),
+                    shim(counts, crate::config::DEFAULT_WORK_BUDGET_RECEIVE, 1000),
                     json!({"count": 7}),
                 ),
             )
@@ -2975,7 +3010,16 @@ mod tests {
     /// Owner `owner` of `status` running, as its thread_init tells it.
     fn run(status: &Status, owner: usize) {
         status
-            .running(owner, 0, MEMORY, Value::Null, Value::Null, None, false)
+            .running(
+                owner,
+                0,
+                MEMORY,
+                Value::Null,
+                Value::Null,
+                None,
+                false,
+                settings(200_000, 300, 64, 8),
+            )
             .unwrap();
     }
 
@@ -4314,5 +4358,39 @@ mod tests {
         assert_eq!(off["graduations"], 0);
         assert_eq!(off["exits"]["connection_closed"], 0);
         assert_eq!(off["graduate_rejects"]["window_or_cwnd_small"], 0);
+    }
+
+    #[test]
+    fn received_per_drive_adds_the_eighth_bucket_only_above_64() {
+        let counts = crate::owner::Shim {
+            received_per_drive: [1, 2, 3, 4, 5, 6, 7, 8],
+            ..Default::default()
+        };
+        let seven = json!({"0": 1, "1": 2, "2-3": 3, "4-7": 4, "8-15": 5, "16-31": 6, "32-64": 7});
+        let eight = json!({"0": 1, "1": 2, "2-3": 3, "4-7": 4, "8-15": 5, "16-31": 6, "32-64": 7,
+                           "65-128": 8});
+        for budget in [32, 64] {
+            let value = shim(counts, budget, 0);
+            assert_eq!(value["received_per_drive"], seven, "{budget}");
+            let mut raw = Raw::new();
+            raw.shim = counts;
+            raw.work_budget_receive = budget;
+            let [_, _, snap_shim, _] = answer_values(&mut raw, 0);
+            assert_eq!(snap_shim["received_per_drive"], seven, "{budget}");
+        }
+        for budget in [65, 128] {
+            let value = shim(counts, budget, 0);
+            assert_eq!(value["received_per_drive"], eight, "{budget}");
+            let mut raw = Raw::new();
+            raw.shim = counts;
+            raw.work_budget_receive = budget;
+            let [_, _, snap_shim, _] = answer_values(&mut raw, 0);
+            assert_eq!(snap_shim["received_per_drive"], eight, "{budget}");
+        }
+        assert_eq!(
+            settings(100_000, 150, 32, 4),
+            json!({"receive_gap_ns": 100_000, "receive_budget": 150,
+                   "work_budget_receive": 32, "tx_flush_threshold": 4})
+        );
     }
 }
