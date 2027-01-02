@@ -12,7 +12,7 @@ The ntcp server [requests TCP segmentation offload (TSO)](src/dpdk.rs#L311-L313)
 | I3 | Report failed or unavailable `mlx5` loss counters | ✓ | [6975cc1](https://github.com/rhea-io/stackbench/commit/6975cc1a256b5c17d1ed88cc1431f8af2839b7c5), [2e703ff](https://github.com/rhea-io/stackbench/commit/2e703ff94f02220436ba0a32ba838d1d4dfcf246) |
 | I4 | Leave hardware receive timestamps off by default | ✓ | [2b5c3f3](https://github.com/rhea-io/stackbench/commit/2b5c3f328dc16a0bc0c2ac906c5fa95a9ceec17c) |
 | I5 | Measure where Masstree requests spend time | Optional | [4532bc4](https://github.com/rhea-io/stackbench/commit/4532bc460cd9a14341e3ce6af636b3c7bde8aa45), [80a1f4e](https://github.com/rhea-io/stackbench/commit/80a1f4e2980090158a0eecf284fb50eb13db1637), [75af75c](https://github.com/rhea-io/stackbench/commit/75af75cc22ce5ceac8293ccfed0254cc26ef788f) |
-| I6 | Take the receive gap, both receive budgets and the TX flush threshold from `ntcp.json` | ✓ | |
+| I6 | Take the receive gap, both receive budgets and the TX flush threshold from `ntcp.json` | ✓ | [f05b16a](https://github.com/rhea-io/stackbench/commit/f05b16a78e70065d2ea88541d8fa766962a35cc0), [c44176f](https://github.com/rhea-io/stackbench/commit/c44176fd621a142f14373d78a64c5d5a6287ec4f) |
 
 ## Integration
 

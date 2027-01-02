@@ -24,7 +24,7 @@ There are two versions. `gvisor` is the authors' release and what it needs to ru
 | I10 | Report packet losses at shutdown | ✓ | ✓ | [237eaa2](https://github.com/rhea-io/stackbench/commit/237eaa25fc782182622dc770abee9530943f6d5b), [a2930bd](https://github.com/rhea-io/stackbench/commit/a2930bd68d23dc52fb88355c0f1cc6991bfc4d6a), [1e3fe9a](https://github.com/rhea-io/stackbench/commit/1e3fe9ac4cb598b885ce7f5b6df372ce4bade349), [0304f2f](https://github.com/rhea-io/stackbench/commit/0304f2f9dc6db60fd768a7232dc77f56070a8cc6) |
 | I11 | Vary the spacing of Go functions in numbered layouts | ✓ | ✓ | [cbaf730](https://github.com/rhea-io/stackbench/commit/cbaf7307d004e714307b81dd7725a56577c3ad92) |
 | I12 | Match debug line numbers to the right cgo sources | ✓ | ✓ | [0e57436](https://github.com/rhea-io/stackbench/commit/0e57436a01780e1b8b63a20a0b1d8f7d2eb13e4c), [1461272](https://github.com/rhea-io/stackbench/commit/1461272898f5695c33db037b2e0434369a56e780) |
-| I13 | Read and report `qdisc`, `packet_buf_size` and `gogc` settings in the bridge | | ✓ | |
+| I13 | Read and report `qdisc`, `packet_buf_size` and `gogc` settings in the bridge | | ✓ | [2ba56c2](https://github.com/rhea-io/stackbench/commit/2ba56c25fe905d809713bdc04d0fe33ae1faa44b), [1ca14a7](https://github.com/rhea-io/stackbench/commit/1ca14a7a0657c3d1b69f929c0a311860c122711c) |
 | **Improvements** | none | | | |
 
 ## Fixes

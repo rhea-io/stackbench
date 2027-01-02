@@ -24,7 +24,7 @@ Authors' version: commit [550bf28](https://github.com/ix-project/ix/tree/550bf28
 | I5 | Give C applications sockets and `epoll` | ✓ | ✓ | [f2478ff](https://github.com/rhea-io/stackbench/commit/f2478ff82) |
 | I6 | Build with Clang as well as GCC (built, not yet run on a network card) | ✓ | ✓ | [e5c9f21](https://github.com/rhea-io/stackbench/commit/e5c9f21bc), [01a6207](https://github.com/rhea-io/stackbench/commit/01a620773) |
 | I7 | Record receive bursts and socket calls to pair with NIC captures | Optional | Optional | [cc1155a](https://github.com/rhea-io/stackbench/commit/cc1155a8241cff5c0bc5c402f7f4997b891ec8d5), [14e2c35](https://github.com/rhea-io/stackbench/commit/14e2c35ed5e72312e6ede04583f27cf450b257d2) |
-| I8 | Report the receive batch limit in force at start | | ✓ | |
+| I8 | Report the receive batch limit in force at start | | ✓ | [8841f76](https://github.com/rhea-io/stackbench/commit/8841f7687e262c6560e0872c69809a77ad58cb07) |
 | **Improvements** | | | | |
 | P1 | Use 32 MiB each way on a connection | | ✓ | [3c6e41d](https://github.com/rhea-io/stackbench/commit/3c6e41d35) |
 
@@ -207,7 +207,7 @@ To match socket calls to NIC captures, IX records the time just before each rece
 ### I8 · Report the receive batch limit in force at start
 - **Reason:** tuning runs check the `batch` limit the dataplane actually uses, not only what `ix.cfg` asked for.
 - **Change:** in `ix-fixed`, `cfg_init()` (`dp/core/cfg.c`) writes `sb: setting batch=<n>` to `stderr` from `eth_rx_max_batch` once configuration succeeds. `ix` writes nothing.
-- **Test:** `tcp_buffer_key` checks `sb: setting batch=...` for 32, 64 and 128 on `ix-fixed` and its absence on `ix`.
+- **Test:** `tcp_buffer_key` checks `sb: setting batch=32` on `ix-fixed` and its absence on `ix`.
 
 ## Improvements
 

@@ -1,8 +1,8 @@
 # Our changes to F-Stack
 
-Authors' release: [v2.0](https://github.com/F-Stack/f-stack/tree/v2.0). Settings aren't listed here, except where one is a fix; they are in the launcher's settings file.
+Authors' release: [v2.0](https://github.com/F-Stack/f-stack/tree/v2.0). Settings aren't listed here, except where one is a fix or needs a change of the code; they are in the launcher's settings file.
 
-`fstack` is the authors' code and what it needs to run here. `fstack-fixed` also has the two fixes below.
+`fstack` is the authors' code and what it needs to run here. `fstack-fixed` also has the two fixes and I7 below.
 
 Both keep F-Stack v2.0's RX timestamp handling. On ConnectX ports, DPDK 26.03's `mlx5` driver advertises timestamp support, so F-Stack logs `RX timestamp offload supported` and [requests the offload](lib/ff_dpdk_if.c#L1360-L1363). When DPDK [marks a packet with a timestamp](lib/ff_dpdk_if.c#L2392-L2397), F-Stack [copies it into FreeBSD's `m_pkthdr.rcv_tstmp`](lib/ff_veth.c#L1299-L1303).
 
@@ -20,6 +20,7 @@ Both also keep F-Stack v2.0's [IPFW firewall](lib/Makefile#L44) enabled, so Free
 | I4 | Build with Clang as well as GCC | ✓ | ✓ | [8aab6b6](https://github.com/rhea-io/stackbench/commit/8aab6b6bc), [4aee94d](https://github.com/rhea-io/stackbench/commit/4aee94dfc), [e947cec](https://github.com/rhea-io/stackbench/commit/e947ceccb) |
 | I5 | End a run without packet buffers with an error | ✓ | ✓ | [aa75b78](https://github.com/rhea-io/stackbench/commit/aa75b7868), [56642f0](https://github.com/rhea-io/stackbench/commit/56642f0ea), [d938c92](https://github.com/rhea-io/stackbench/commit/d938c9283), [f49ce6b](https://github.com/rhea-io/stackbench/commit/f49ce6b93) |
 | I6 | Record receive bursts and socket calls to pair with NIC captures | Optional | Optional | [cc1155a](https://github.com/rhea-io/stackbench/commit/cc1155a8241cff5c0bc5c402f7f4997b891ec8d5), [14e2c35](https://github.com/rhea-io/stackbench/commit/14e2c35ed5e72312e6ede04583f27cf450b257d2) |
+| I7 | Choose at start whether TCP reads with `soreceive_stream` | | Optional | [7b4ad87](https://github.com/rhea-io/stackbench/commit/7b4ad8780a497676f820da7eb58864b7374af5f3) |
 | **Improvements** | none | | | |
 
 ## Fixes
@@ -102,6 +103,12 @@ The TCP is that of the package's own library, built as it is installed: `-O3 -ma
 
 ### I6 · Record receive bursts and socket calls to pair with NIC captures
 To match socket calls to NIC captures, F-Stack records the time just before each receive burst that returns frames and how many frames it returned. For each read or write that transfers data, the adapter records the byte count and one timestamp, taken when a read returns and when a write is entered. The recording launcher leaves this off by default. With recording on, server-internal time on Masstree rose by 1.43 % at p50 and 3.29 % at p99 at 288,296 requests/s (median of five layouts).
+
+### I7 · Choose at start whether TCP reads with `soreceive_stream`
+- **Reason:** FreeBSD says that this function takes less CPU time when TCP receives fast streams, and our tuning tries it. F-Stack reads `net.inet.tcp.soreceive_stream` from `[freebsd.boot]`, but FreeBSD then looks for it in another place, so it has no effect.
+- **Change:** in `fstack-fixed`, TCP itself [takes the value](freebsd/netinet/tcp_subr.c#L1492-L1496) as it starts. It's off unless the launcher sets it, and the server prints what is in force.
+- **Test:** on `fstack-fixed` with the setting on, TCP reads with this function, and all 1,920 answers to SPDK's requests are right although packets are lost. On `fstack` the same test shows that the setting has no effect.
+- **Commit:** [7b4ad87](https://github.com/rhea-io/stackbench/commit/7b4ad8780a497676f820da7eb58864b7374af5f3)
 
 ## Improvements
 
