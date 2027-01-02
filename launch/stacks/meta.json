@@ -163,6 +163,7 @@
           "sniff-idle": { "sniffer": true, "extra_marks": null, "idle": true },
           "marks-only": { "sniffer": false, "extra_marks": 0 },
           "marks-huge": { "sniffer": false, "extra_marks": 0, "huge": true },
+          "marks-nt": { "sniffer": false, "extra_marks": 0, "huge": true, "nt": true },
           "discard": { "sniffer": true, "extra_marks": 0 },
           "discard-2": { "sniffer": true, "extra_marks": 2 },
           "discard-4": { "sniffer": true, "extra_marks": 4 },
