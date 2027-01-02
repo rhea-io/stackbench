@@ -482,12 +482,6 @@ impl Recorder {
         }
     }
 
-    /// A service outside epoll_wait: `empty` is not for it.
-    #[inline(always)]
-    pub fn service_apart(&mut self) {
-        self.service_word = std::ptr::null_mut();
-    }
-
     /// Before epoll_wait polls again. One EMPTY per wait when no word was written since service_in.
     #[inline(always)]
     pub fn empty(&mut self) {
@@ -570,7 +564,6 @@ impl Recorder {
         if cur.is_null() {
             return std::ptr::null_mut();
         }
-        self.service_apart();
         if !self.nested {
             assert!(
                 opening != 0,

@@ -1777,8 +1777,6 @@ impl Owner {
         #[cfg(feature = "poll-record")]
         if WAIT {
             self.poll.service_in(now);
-        } else {
-            self.poll.service_apart();
         }
         self.serve(now)
     }
