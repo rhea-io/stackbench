@@ -14,6 +14,7 @@
 #include <cmath>
 #include <numeric>
 #include <unordered_map>
+#include <utility>
 
 #include "capture.hh"
 #include "../../frameworks/record/sb_events.h"
@@ -41,7 +42,7 @@ enum Word : unsigned {
 template<class Event, class Step>
 int64_t walk(std::span<const uint64_t> words, const sb_events_writer& w, Event event, Step step) {
     Part outer = POLL;
-    bool round = false, freeing = false, epoch = false, sent = false, first = true;
+    bool round = false, freeing = false, epoch = false, sent = false;
     uint32_t rounds = 0, ids = 0, id = 0;
     int64_t clock = w.first, last = w.first;
     for (size_t i = 0; i < words.size(); ++i) {
@@ -111,7 +112,6 @@ int64_t walk(std::span<const uint64_t> words, const sb_events_writer& w, Event e
             break;
         case EMPTY:
             if (count) refuse("EMPTY with an argument");
-            if (waiting && !first) refuse("EMPTY while waiting");
             outer = POLL;
             break;
         case FREE:
@@ -125,7 +125,7 @@ int64_t walk(std::span<const uint64_t> words, const sb_events_writer& w, Event e
         event(kind, fd, count, clock, id);
         if (kind == READ_OUT && count) ++id;
         last = clock;
-        epoch = sent = first = false;
+        epoch = sent = false;
     }
     if (freeing || epoch || outer == READ) errx(1, "the words end in a FREE, a read or after an EPOCH");
     step(round ? RECEIVE : outer, round ? rounds - 1 : id, last, last);
@@ -134,12 +134,12 @@ int64_t walk(std::span<const uint64_t> words, const sb_events_writer& w, Event e
 
 struct Request {
     int64_t in, out;          // Where its bytes end in the connection's two streams
-    int64_t read, write, end; // Its READ, and the start and end (W) of the last write with bytes of its reply
+    int64_t write, end;       // Start and end (W) of the last write with bytes of its reply
     int64_t arrival = INT64_MIN, departure = INT64_MIN;
     uint32_t round = 0, batch = 0; // That had its last frame each way
 };
 struct Owners { uint32_t first = 0; uint16_t slot = 0, count = 0; }; // Requests of a connection one after the other
-struct Round { int64_t time; uint32_t frames, without_data = 0, first = 0; };
+struct Round { int64_t time, end; uint32_t frames, without_data = 0, first = 0; };
 struct Share { uint32_t request, sharers; }; // Of a frame, with all requests it brought new bytes of
 struct Batch { uint64_t end; int64_t earliest, latest; }; // Packets handed over between two words. End is a running sum.
 
@@ -198,9 +198,9 @@ struct Slot {
                 out += reply_bytes(request, turn.replace);
                 if (in > received) errx(1, "slot %u request %u: answered before it was read", slot, request);
                 owners[turn.id] = {request, uint16_t(slot), 1};
-                const Call* read = own(reads, input, in, request);
+                own(reads, input, in, request);
                 const Call* write = own(writes, output, out, request);
-                requests.push_back({in, out, read->time, write->time, write->done});
+                requests.push_back({in, out, write->time, write->done});
             }
             if (!last && received - in >= 85) errx(1, "slot %u request %zu: a whole request unanswered", slot, requests.size());
             shared += group.size() > 1;
@@ -293,7 +293,7 @@ int main(int argc, char** argv) {
         handing = false;
         stops.mark(time);
         if (owners.size() < id + 2u) owners.resize(id + 2u);
-        if (kind == ROUND) rounds.push_back({time, count});
+        if (kind == ROUND) rounds.push_back({time, time, count});
         if (kind != READ_OUT && kind != WRITE_IN && kind != REQUEST) return;
         const unsigned slot = ((kind == REQUEST ? count : fd) - m.first_fd) & (SB_EVENT_SLOTS - 1);
         if (slot >= m.slots) errx(1, "a call or turn of unknown slot %u", slot);
@@ -317,6 +317,7 @@ int main(int argc, char** argv) {
             s.wrote += count;
         }
     }, [&](Part part, uint32_t id, int64_t, int64_t to) {
+        if (part == RECEIVE) rounds[id].end = to;
         if (part == WRITE && !writing->writes.empty() && writing->writes.back().id == id) writing->writes.back().done = to;
     });
     if (rounds.size() != m.rounds) errx(1, "round count %zu differs from SBMARKS header %lu", rounds.size(), m.rounds);
@@ -349,7 +350,8 @@ int main(int argc, char** argv) {
     order.reserve(requests.size());
     std::vector<Range> before;
     Clock clock(pairs);
-    size_t round = SIZE_MAX, batch = 0, other_sent = 0;
+    size_t round = SIZE_MAX, batch = 0, other_sent = 0, cut_frames = 0, unpolled = 0;
+    const Frame* before_it = nullptr; // The last sent frame
     uint64_t sent = 0, left = 0;
     int64_t known_until = INT64_MAX; // From then on the server works on requests that the words don't finish.
     // Adds the frame and returns the bytes up to which all have come.
@@ -368,16 +370,27 @@ int main(int argc, char** argv) {
                 ++other_sent;
                 continue;
             }
-            while (matched && batches[batch].end <= sent) ++batch;
-            // The first batch also has what left before the recording.
-            if (batch && time + slack < batches[batch].earliest)
-                errx(1, "sent frame %lu left %ld ticks before its hand-over, accepted=%lu", sent, batches[batch].earliest - time,
-                     accepted);
-            ++sent;
+            // The card cuts a longer packet into frames that follow each other (TSO), and a TX_RESULT counts it once. If
+            // that takes two packets for one, the counts differ at the end.
+            const Frame* p = std::exchange(before_it, &f);
+            if (p && !other && f.length && p->length >= 1400 && p->client == f.client && p->port == f.port
+                && p->seq + p->length == f.seq) ++cut_frames;
+            else {
+                while (matched && batches[batch].end <= sent) ++batch;
+                // The first batch also has what left before the recording.
+                if (batch && time + slack < batches[batch].earliest)
+                    errx(1, "sent frame %lu left %ld ticks before its hand-over, accepted=%lu", sent,
+                         batches[batch].earliest - time, accepted);
+                ++sent;
+            }
         } else {
             // As queued() in latency.cc for ntcp, whose last poll is before the stop
             if (((f.flags & NEITHER) && !(other && f.port == 0x0806 && f.client == 0xff)) || time > m.stop.tsc) continue;
             if (!left) {
+                if (round + 1 == rounds.size() && time > last + slack) { // After the last poll, before the stop
+                    ++unpolled;
+                    continue;
+                }
                 if (++round == rounds.size()) errx(1, "more received frames than the rounds count");
                 left = rounds[round].frames;
                 rounds[round].first = shares.size();
@@ -418,7 +431,7 @@ int main(int argc, char** argv) {
     }
     if (left || round + 1 != rounds.size()) errx(1, "fewer received frames than the rounds count");
     if (matched && sent < accepted) errx(1, "%lu sent frames but %lu accepted packets", sent, accepted);
-    rounds.push_back({0, 0, 0, uint32_t(shares.size())});
+    rounds.push_back({0, 0, 0, 0, uint32_t(shares.size())});
 
     // Time the thread did not have. What is in both sources counts as a stop.
     const Taken t = taken(argv[3], {INT64_MIN, INT64_MAX});
@@ -475,9 +488,8 @@ int main(int argc, char** argv) {
         if (q.end > known_until) { ++at_end; continue; }
         if (q.departure == INT64_MIN) { ++never_left; continue; }
         if (q.departure < q.arrival) errx(1, "a reply left before its request arrived");
-        // A can only come after the start of the work on the request, and D before its write, by an error of the clocks.
-        double unused[PARTS];
-        const int64_t a = std::max(q.arrival - q.read, uncut(rounds[q.round].time, q.arrival, unused));
+        // A can only come after the end of its receive, and D before its write, by an error of the clocks.
+        const int64_t a = q.arrival - rounds[q.round].end;
         const int64_t d = q.write - q.departure;
         late += a > 0;
         early += d > 0;
@@ -489,7 +501,7 @@ int main(int argc, char** argv) {
         scored.push_back(r);
         totals.push_back(q.departure - q.arrival);
     }
-    fprintf(stderr, "clock errors: arrivals_after_work=%zu max_ns=%.3f departures_before_write=%zu max_ns=%.3f\n", late,
+    fprintf(stderr, "clock errors: arrivals_after_receive=%zu max_ns=%.3f departures_before_write=%zu max_ns=%.3f\n", late,
             latest * ns, early, earliest * ns);
     if (latest > slack || earliest > slack) errx(1, "the clocks differ by more than 1 us");
     if (scored.empty()) errx(1, "no request in the measurement window");
@@ -627,8 +639,8 @@ int main(int argc, char** argv) {
     for (unsigned i = 0; i < m.slots; ++i)
         for (Wire* wire : {&rx[i], &tx[i]})
             for (Range r : wire->stream.repeated) repeated[wire == &tx[i]] += r.end - r.first;
-    fprintf(stderr, "repeated_rx_bytes=%ld repeated_tx_bytes=%ld other_sent_frames=%zu sent_after_last_word=%lu max_residual_ticks=%.3g\n",
-            repeated[0], repeated[1], other_sent, matched ? sent - accepted : 0, residual);
+    fprintf(stderr, "repeated_rx_bytes=%ld repeated_tx_bytes=%ld other_sent_frames=%zu cut_by_card=%zu sent_after_last_word=%lu received_after_last_poll=%zu "
+            "max_residual_ticks=%.3g\n", repeated[0], repeated[1], other_sent, cut_frames, matched ? sent - accepted : 0, unpolled, residual);
     fprintf(stderr, "handed_over_in_own_write=%zu later=%zu\n", inside, matched ? scored.size() - inside : 0);
     constexpr const char* kinds[] = {"stop", "LR_IRQ", "LR_THREAD", "LR_SOFTIRQ", "LR_RESCHED", "LR_IDLE"};
     for (unsigned i = 0; i <= LR_IDLE; ++i)
