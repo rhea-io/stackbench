@@ -29,6 +29,36 @@
 #include "socket_mux_worker.h"
 #include "utcp_stats.h"
 
+#if defined(USE_NTCP) || (defined(USE_CALADAN) && defined(NETSTACKBENCH_FIXED))
+#define UTCP_SETTING_FLUSH_BYTES 1
+#endif
+#if defined(USE_TAS) && defined(NETSTACKBENCH_FIXED)
+#define UTCP_SETTING_MAX_EVENTS 1
+#endif
+#if defined(UTCP_SETTING_FLUSH_BYTES) || defined(UTCP_SETTING_MAX_EVENTS)
+#include "sb_settings.h"
+#endif
+#ifdef UTCP_SETTING_FLUSH_BYTES
+static size_t utcp_flush_bytes = 256u << 10;
+#endif
+#ifdef UTCP_SETTING_MAX_EVENTS
+_Static_assert(MAX_EVENTS_PER_POLL >= 32,
+               "SB_SET_MAX_EVENTS_PER_POLL upper bound must fit events[]");
+static int utcp_max_events_per_poll = MAX_EVENTS_PER_POLL;
+#endif
+#if defined(UTCP_SETTING_FLUSH_BYTES) || defined(UTCP_SETTING_MAX_EVENTS)
+static void __attribute__((constructor)) utcp_settings_init(void) {
+#ifdef UTCP_SETTING_FLUSH_BYTES
+    utcp_flush_bytes = (size_t)sb_setting_u64("SB_SET_FLUSH_BYTES", 262144, 131072, 524288);
+    sb_setting_print("flush_bytes", (uint64_t)utcp_flush_bytes);
+#endif
+#ifdef UTCP_SETTING_MAX_EVENTS
+    utcp_max_events_per_poll = (int)sb_setting_u64("SB_SET_MAX_EVENTS_PER_POLL", MAX_EVENTS_PER_POLL, 16, 32);
+    sb_setting_print("max_events_per_poll", (uint64_t)utcp_max_events_per_poll);
+#endif
+}
+#endif
+
 #ifdef SPDK_SOCKET_MARKS
 #include "sb_marks.h"
 #include "stack_exec_backend.h"
@@ -157,8 +187,15 @@ static int utcp_poller_put(struct utcp_poller *poller) {
 
 static int utcp_poller_poll(struct utcp_poller *poller, int max_events) {
     EPOLL_EVENT_TYPE events[MAX_EVENTS_PER_POLL];
+#ifdef UTCP_SETTING_MAX_EVENTS
+    /* Every caller bounds max_events to <= utcp_max_events_per_poll <= MAX_EVENTS_PER_POLL
+     * (utcp_sock_group_impl_poll clamps to it; utcp_sock_accept passes 16). */
+    assert(max_events <= MAX_EVENTS_PER_POLL);
+    int count = mux_epoll_wait(poller->fd, events, max_events, 0);
+#else
     int count = mux_epoll_wait(poller->fd, events,
                               spdk_min(max_events, MAX_EVENTS_PER_POLL), 0);
+#endif
 
     if (count < 0) {
         errno = mux_errno();
@@ -1330,7 +1367,11 @@ static int _sock_flush(struct spdk_sock *sock) {
     size_t taken = 0;
     for (i = 0; i < iovcnt; i++) {
         taken += iovs[i].iov_len;
+#ifdef UTCP_SETTING_FLUSH_BYTES
+        if (taken >= utcp_flush_bytes) {
+#else
         if (taken >= FLUSH_BYTES) {
+#endif
             iovcnt = i + 1;
             break;
         }
@@ -1887,6 +1928,10 @@ static int utcp_sock_group_impl_poll(struct spdk_sock_group_impl *_group,
     struct spdk_sock *sock, *tmp;
     int num_events, rc;
     struct spdk_utcp_sock *psock, *ptmp;
+
+#ifdef UTCP_SETTING_MAX_EVENTS
+    max_events = spdk_min(max_events, utcp_max_events_per_poll);
+#endif
 
 #ifdef SPDK_ZEROCOPY
     /* When all of the following conditions are met
