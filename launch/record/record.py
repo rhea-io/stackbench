@@ -29,7 +29,9 @@ have "burst-times", and TAS, Caladan, IX and VPP "sniff-only". Only the "stretch
   "keep-stamps": "keep-set" with SB_ARRIVALS=<dir>/arrivals.bin, also writing arrivals.bin to <dir>.
   "frames-set": "stamps-set" with SB_FRAMES=/dev/null instead of SB_ARRIVALS: DPDK records every frame of the port
     (frameworks/record/sb_frames.h).
-  "keep-frames": "keep-stamps" with SB_FRAMES=<dir>/frames.bin instead of SB_ARRIVALS.
+  "keep-frames": "keep-stamps" with SB_FRAMES=<dir>/frames.bin instead of SB_ARRIVALS. On F-Stack, which has this mode
+    alone of them: "keep" with SB_FRAMES=<dir>/frames.bin beside LOADER, whose SB_CARD, the card's PCI address, makes it
+    also write the card's clock and its own gaps to <dir>/taken.bin.
 SB_EXTRA_MARKS tells the server that number, 0 in its "discard" and "marks-only". "off", "keep", "sniff-only",
 "stretch-*", "burst-times", "*-set", "keep-stamps" and "keep-frames" don't set it.
 The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
@@ -37,8 +39,9 @@ Where another thread than the server's polls the NIC (POLLERS), it stamps the re
 SB_SHM, and the server writes them into its marks. On Linux, gVisor and Caladan nothing stamps bursts: the marks are
 the server's calls alone.
 mTCP's network thread shares the server's CPU. There, and in ntcp's "discard-set", "keep-set", "stamps-set",
-"keep-stamps", "frames-set" and "keep-frames" on masstree, the server starts LOADER (linux_record.c, without a port),
-which records on a CPU of its own, before the sniffer's, when the server's thread did not have its CPU: <dir>/taken.bin.
+"keep-stamps", "frames-set" and "keep-frames" and F-Stack's "keep-frames" on masstree, the server starts LOADER
+(linux_record.c, without a port), which records on a CPU of its own, before the sniffer's, when the server's thread did
+not have its CPU: <dir>/taken.bin.
 
 linux.py is Linux's other recorder, with eBPF and without the sniffer (launch-record.masstree.linux.ebpf). Its "record"
 is null or false (off) or an object (options()): {"duration_ms": <int >= 1>, "delay_ms"?: <int >= 0>}, with "delay_ms"
@@ -211,7 +214,7 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
     idle = measured is not None and measured.get("idle", False)
     sniffs = mode != "off" and (measured is None or measured["sniffer"])
     marks = mode != "off" and (
-        measured is None or measured["extra_marks"] is not None or stretch is not None or mark_set
+        measured is None or measured["extra_marks"] is not None or stretch is not None or mark_set or keep_flag
     )
     keep = mode == "keep" or stretch is not None or keep_flag
     if sniffs:
@@ -282,6 +285,8 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
         reader_cpu = cpus[base]
         server["env"].update(SB_RECORD=loader, SB_SERVER=str(cpus[0]), SB_READER=str(reader_cpu),
                              SB_OUT=output("taken.bin"))
+    if measured is not None and measured.get("card", False):
+        server["env"]["SB_CARD"] = nic["pci"]
     if not sniffs:
         return json.dumps(cell, indent=1) + "\n"
     if marks and stack != "ntcp":  # its own recorder has them from its configuration; frameworks/record has only these

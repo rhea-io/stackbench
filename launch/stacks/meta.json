@@ -188,7 +188,8 @@
       "sniffer": true,
       "calibration": {
         "masstree": {
-          "burst-times": { "sniffer": false, "extra_marks": null, "burst_times": true }
+          "burst-times": { "sniffer": false, "extra_marks": null, "burst_times": true },
+          "keep-frames": { "sniffer": true, "extra_marks": null, "frames": true, "card": true, "recorder_cpus": 2, "keep": true }
         }
       }
     },
