@@ -15,34 +15,24 @@
 #include <x86intrin.h>
 
 struct extra_marks {
-    uint64_t** cursor = nullptr; // ntcp's: its own marks advance it too. Before count, which sets it.
-    ntcp_mux_mark_ring* ring = nullptr; // Ring mode (SB_MARK_RING): non-null instead of cursor.
-    const int count = ntcp_mux_extra_marks(&cursor, &ring);
+    uint64_t** cursor = nullptr;  // SB_EXTRA_MARKS: ntcp's own marks advance it too. Before count, which sets it.
+    uint64_t** stretch = nullptr; // Never NULL, *stretch is outside a stretch of SB_MARK_STRETCH and without it.
+    const int count = ntcp_mux_extra_marks(&cursor);
+    const int asked = ntcp_mux_mark_stretch(&stretch);
 
     extra_marks() {
         always_assert(count == 0 || count == 2 || count == 4 || count == 8);
-        if (count == 0) {
-            always_assert(cursor == nullptr && ring == nullptr);
-        } else {
-            always_assert((cursor == nullptr) != (ring == nullptr));
-        }
+        always_assert((count == 0) == (cursor == nullptr));
+        always_assert(asked == 0 && stretch != nullptr);
     }
 
-    // As ntcp's own mark (stacks/ntcp/src/poll.rs): in ring mode one 8-byte release store of
-    // next | (kind 3, subtype 63) << 32 and next + 1; otherwise the clock, one 8-byte store,
-    // and the cursor's advance (volatile so each mark does all three itself).
+    // As ntcp's own mark (stacks/ntcp/src/poll.rs): the clock, one 8-byte store, and the cursor's
+    // advance (volatile so each mark does all three itself).
     __attribute__((always_inline)) void mark() const {
-        if (ring) {
-            uint32_t next = ring->next;
-            uint64_t word = uint64_t(next) | (uint64_t(3u | (63u << 2)) << 32);
-            __atomic_store_n(&ring->words[next & (NTCP_MUX_MARK_RING_WORDS - 1u)], word, __ATOMIC_RELEASE);
-            ring->next = next + 1u;
-        } else {
-            uint64_t* volatile* at = cursor;
-            uint64_t* word = *at;
-            *static_cast<volatile uint64_t*>(word) = uint32_t(__rdtsc()) | uint64_t(3) << 32;
-            *at = word + 1;
-        }
+        uint64_t* volatile* at = cursor;
+        uint64_t* word = *at;
+        *static_cast<volatile uint64_t*>(word) = uint32_t(__rdtsc()) | uint64_t(3) << 32;
+        *at = word + 1;
     }
 
     // A site of every count from `least` on.
@@ -52,6 +42,23 @@ struct extra_marks {
             if (count == 8)
                 mark();
         }
+    }
+
+    // SB_MARK_STRETCH: REQUEST (kind 3, subtype 3, arg = slot) when a request's turn starts,
+    // unless the last word is this connection's READ (kind 1) with nonzero bytes (then the turn started there).
+    // Another's can stand there: its answer is kept, and this request was already in the buffer.
+    // Every stretch begins with a word (subtype 20), so word[-1] always exists.
+    __attribute__((always_inline)) void request(int fd) const {
+        uint64_t* volatile* at = stretch;
+        uint64_t* word = *at;
+        if (__builtin_expect(!word, 1))
+            return;
+        uint64_t last = word[-1], slot = uint64_t(fd & 1023);
+        if (((last >> 32) & 0xfff) == (1 | slot << 2) && (last >> 44) != 0)
+            return;
+        *static_cast<volatile uint64_t*>(word) =
+            uint32_t(__rdtsc()) | (uint64_t(3u | (3u << 2)) << 32) | (slot << 40);
+        *at = word + 1;
     }
 };
 #define RECORD_EXTRA_MARKS extra_marks extra;
@@ -67,7 +74,11 @@ struct extra_marks {
 #define RECORD_CLOSED(connection)
 #define RECORD_WINDOW(connections, requests)
 #define RECORD_HANDSHAKE(connection)
+#if defined(MASSTREE_NTCP_EXTRA_MARKS)
+#define RECORD_REQUEST(connection) extra.request((connection)->fd)
+#else
 #define RECORD_REQUEST(connection)
+#endif
 #define RECORD_REPLY(connection)
 #define RECORD_NOTHING(connection, before)
 #define RECORD_BEFORE_FLUSH(connection)
