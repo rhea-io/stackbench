@@ -161,6 +161,7 @@
         "masstree": {
           "sniff-only": { "sniffer": true, "extra_marks": null },
           "sniff-idle": { "sniffer": true, "extra_marks": null, "idle": true },
+          "sniff-batch": { "sniffer": true, "extra_marks": null, "batch": true },
           "marks-only": { "sniffer": false, "extra_marks": 0 },
           "marks-huge": { "sniffer": false, "extra_marks": 0, "huge": true },
           "marks-nt": { "sniffer": false, "extra_marks": 0, "huge": true, "nt": true },

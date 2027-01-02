@@ -16,6 +16,7 @@ have "burst-times", and TAS, Caladan, IX and VPP "sniff-only". Only the "stretch
   "marks-nt": "marks-huge" staging words in one 64-byte line and streaming them out (SB_MARKS_NT=1).
   "discard-2", "discard-4", "discard-8": "discard", whose server makes as many extra marks per request.
   "sniff-idle": "sniff-only", whose sniffer asks the NIC for no copies and polls an empty queue (SB_SNIFF_IDLE=1).
+  "sniff-batch": "sniff-only", whose sniffer takes up to 32 completions per poll and posts them back in one list (SB_SNIFF_BATCH=1).
   "stretch-{none,least,all}-{50,80}": the sniffer, CPUs and files of "keep", but the server writes its words only
     during short stretches (SB_MARK_STRETCH, stacks/ntcp/src/poll.rs), and a file of another format. meta.json has each
     mode's words, accept_us, tail_us and every_us, the distance of two stretches. "<mode>@<every_us>" sets another
@@ -194,6 +195,7 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
     stretch = measured.get("stretch") if measured is not None else None
     burst_times = measured.get("burst_times", False) if measured is not None else False
     idle = measured is not None and measured.get("idle", False)
+    batch = measured is not None and measured.get("batch", False)
     huge = measured is not None and measured.get("huge", False)
     nt = measured is not None and measured.get("nt", False)
     sniffs = mode != "off" and (measured is None or measured["sniffer"])
@@ -204,8 +206,11 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
                 f"app: record is '{mode}@{every}': only stretch modes take @<every_us>, more than their stretch's length")
         stretch = [*stretch[:3], int(every)]
     require(type(burst_times) is bool, f"app: calibration mode {mode!r} has non-boolean burst_times")
+    require(type(batch) is bool, f"app: calibration mode {mode!r} has non-boolean batch")
     require(type(huge) is bool, f"app: calibration mode {mode!r} has non-boolean huge")
     require(type(nt) is bool, f"app: calibration mode {mode!r} has non-boolean nt")
+    require(not batch or sniffs, f"app: calibration mode {mode!r} sets batch without sniffer")
+    require(not (idle and batch), f"app: calibration mode {mode!r} sets both idle and batch")
     require(not huge or marks, f"app: calibration mode {mode!r} sets huge without marks")
     require(not nt or huge, f"app: calibration mode {mode!r} sets nt without huge")
     require(not (stretch is not None and burst_times),
@@ -267,9 +272,14 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
     # The sniffer's too. A DPDK stack's cell has them for its port, Linux's and gVisor's have no module of their own.
     cell.setdefault("modules", [[name] for name in meta["rdma_modules"]])
     # First: a runner takes the last process for the application, and the copies begin before the stack has the port.
+    sniffer_env = dict(SB_SNIFF=output("sniff.bin"))
+    if idle:
+        sniffer_env["SB_SNIFF_IDLE"] = "1"
+    if batch:
+        sniffer_env["SB_SNIFF_BATCH"] = "1"
     cell["processes"].insert(0, dict(
         name="nic-sniffer", argv=[sniffer, nic["pci"], nic["interface"], str(given["port"])],
-        env=dict(SB_SNIFF=output("sniff.bin"), **(dict(SB_SNIFF_IDLE="1") if idle else {})),
+        env=sniffer_env,
         cpus=[sniffer_cpu], ready=dict(log="sniffing "), stop="SIGTERM",
         stop_timeout_s=STOP_TIMEOUT_S))
     return json.dumps(cell, indent=1) + "\n"

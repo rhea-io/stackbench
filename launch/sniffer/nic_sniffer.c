@@ -4,7 +4,8 @@
  * sniffer flow tables) to a queue of this process, which polls it on the CPU it was started on and keeps a record per
  * copy in memory. PORT is the TCP port the server listens on. SIGTERM ends it: a summary on stdout, the records in the
  * file the environment names as SB_SNIFF. With SB_SNIFF_IDLE=1 it asks for no copies and polls its empty queue: what a
- * busy CPU alone costs the server.
+ * busy CPU alone costs the server. With SB_SNIFF_BATCH=1 it takes up to 32 completions per poll and posts them back as
+ * one linked list, writing the same records.
  *
  * It shares PCIe and the last-level cache with the server: a copy costs a cache line for its slot and one for its CQE,
  * the rest of the frame stays in the NIC if that has a null MR, and the records bypass the caches. */
@@ -25,6 +26,7 @@
 enum {
     PORT = 1,     /* each port of the NIC is a PCI function of its own */
     SLOTS = 2048, /* 1.4 ms of frames at 1.45 M/s */
+    POLL_BATCH = 32, /* completions polled and posted back together under SB_SNIFF_BATCH=1 */
     KEPT = 64,    /* bytes of a frame that reach memory: Ethernet, IPv4 and TCP without options are 54 */
     HUGE_PAGE = 2 << 20,
     FRAME = 2048, /* the longest frame a slot takes: the NIC drops a longer one, it doesn't cut it */
@@ -208,6 +210,45 @@ static void stream(struct record *to, const struct record *from) {
     for (int i = 0; i < 4; i++) _mm_stream_si128((__m128i *)&to[i], _mm_load_si128((const __m128i *)&from[i]));
 }
 
+struct poll_state {
+    struct record batch[4] __attribute__((aligned(64)));
+    struct record *records;
+    uint64_t received, sent, used, errors;
+    enum ibv_wc_status first_error;
+    uint32_t first_vendor_error;
+    struct ibv_sge post_sges[POLL_BATCH][2];
+    struct ibv_recv_wr post_wrs[POLL_BATCH];
+};
+
+static int poll_batch(struct ibv_cq_ex *cq, struct ibv_qp *qp, struct poll_state *s,
+                      const uint8_t *mac, uint16_t server_port, int max_poll) {
+    int n = 0, status = 0;
+    do {
+        uint64_t slot = cq->wr_id;
+        if (cq->status == IBV_WC_SUCCESS) {
+            if (s->used == RECORDS) fail("keeping a record (their array is full)", ENOBUFS);
+            struct record record = describe(slots[slot], ibv_wc_read_completion_ts(cq), mac, server_port);
+            s->sent += record.flags & SENT;
+            s->received += !(record.flags & (SENT | NEITHER));
+            s->batch[s->used++ % 4] = record;
+            if (s->used % 4 == 0) stream(&s->records[s->used - 4], s->batch);
+        } else if (!s->errors++) {
+            s->first_error = cq->status;
+            s->first_vendor_error = ibv_wc_read_vendor_err(cq);
+        }
+        if (n > 0) s->post_wrs[n - 1].next = &s->post_wrs[n];
+        s->post_sges[n][0].addr = (uintptr_t)slots[slot];
+        s->post_wrs[n].wr_id = slot;
+        s->post_wrs[n].next = NULL;
+        n++;
+    } while (n < max_poll && (status = ibv_next_poll(cq)) == 0);
+    ibv_end_poll(cq);
+    if (n < max_poll && status != ENOENT) done("ibv_next_poll", status);
+    struct ibv_recv_wr *bad;
+    done("ibv_post_recv", ibv_post_recv(qp, &s->post_wrs[0], &bad));
+    return n;
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     const char *interface = argv[2];
@@ -262,15 +303,24 @@ int main(int argc, char **argv) {
     struct ibv_flow_attr sniffer = {.type = IBV_FLOW_ATTR_SNIFFER, .size = sizeof sniffer, .port = PORT};
     const char *idle = getenv("SB_SNIFF_IDLE");
     if (idle && strcmp(idle, "1")) fail("SB_SNIFF_IDLE (not 1)", EINVAL);
+    const char *batched = getenv("SB_SNIFF_BATCH");
+    if (batched && strcmp(batched, "1")) fail("SB_SNIFF_BATCH (not 1)", EINVAL);
+    if (idle && batched) fail("SB_SNIFF_IDLE with SB_SNIFF_BATCH", EINVAL);
+    const int max_poll = batched ? POLL_BATCH : 1;
     struct ibv_flow *flow = idle ? NULL : made("ibv_create_flow", ibv_create_flow(qp, &sniffer));
-    printf("sniffing %s port %d (%s, %s)%s\n", name, PORT, argv[1], interface, idle ? ", idle: no copies" : "");
+    const char *mode = idle ? ", idle: no copies" : batched ? ", batch 32" : "";
+    printf("sniffing %s port %d (%s, %s)%s\n", name, PORT, argv[1], interface, mode);
     fflush(stdout);
 
-    struct record batch[4] __attribute__((aligned(64))) = {0};
-    uint64_t received = 0, sent = 0, used = 0, errors = 0, gapped = 0, largest_gap = 0;
+    struct poll_state polled = {.records = records, .first_error = IBV_WC_SUCCESS};
+    for (int i = 0; i < POLL_BATCH; i++) {
+        polled.post_sges[i][0] = (struct ibv_sge){0, KEPT, kept->lkey};
+        polled.post_sges[i][1] = (struct ibv_sge){(uintptr_t)rest->addr, FRAME - KEPT, rest->lkey};
+        polled.post_wrs[i] = (struct ibv_recv_wr){.sg_list = polled.post_sges[i], .num_sge = 2};
+    }
+
+    uint64_t gapped = 0, largest_gap = 0, non_empty_polls = 0, max_batch = 0;
     uint64_t start = tsc(), last = start, last_pair = start;
-    enum ibv_wc_status first_error = IBV_WC_SUCCESS;
-    uint32_t first_vendor_error = 0;
     struct ibv_poll_cq_attr poll = {0};
     while (!stopped) {
         uint64_t time = tsc();
@@ -289,33 +339,28 @@ int main(int argc, char **argv) {
             continue;
         }
         done("ibv_start_poll", status);
-        uint64_t slot = cq->wr_id;
-        if (cq->status == IBV_WC_SUCCESS) {
-            if (used == RECORDS) fail("keeping a record (their array is full)", ENOBUFS);
-            struct record record = describe(slots[slot], ibv_wc_read_completion_ts(cq), mac, server_port);
-            sent += record.flags & SENT;
-            received += !(record.flags & (SENT | NEITHER));
-            batch[used++ % 4] = record;
-            if (used % 4 == 0) stream(&records[used - 4], batch);
-        } else if (!errors++) {
-            first_error = cq->status;
-            first_vendor_error = ibv_wc_read_vendor_err(cq);
+        int n = poll_batch(cq, qp, &polled, mac, server_port, max_poll);
+        if (batched) {
+            non_empty_polls++;
+            if ((uint64_t)n > max_batch) max_batch = (uint64_t)n;
         }
-        ibv_end_poll(cq);
-        post(qp, slot, kept, rest);
     }
-    if (used % 4) stream(&records[used & ~UINT64_C(3)], batch);
+    if (polled.used % 4) stream(&records[polled.used & ~UINT64_C(3)], polled.batch);
     _mm_sfence();
     for (int i = 0; i < EDGE_PAIRS; i++) pairs[paired++] = read_clocks(context);
     if (flow) done("ibv_destroy_flow", ibv_destroy_flow(flow));
-    else if (used) fail("SB_SNIFF_IDLE (a copy came all the same)", EPROTO);
+    else if (polled.used) fail("SB_SNIFF_IDLE (a copy came all the same)", EPROTO);
     read_counters(interface, name, after);
 
     printf("polled for %.3f s\n", (last - start) / cycles_per_ns / 1e9);
-    printf("copies: %" PRIu64 " received, %" PRIu64 " sent, %" PRIu64 " neither to nor from our MAC\n", received, sent,
-           used - received - sent);
-    printf("CQEs with an error: %" PRIu64 " (first: %s, vendor error 0x%x)\n", errors, ibv_wc_status_str(first_error),
-           first_vendor_error);
+    if (batched)
+        printf("batch: up to %d, %" PRIu64 " non-empty polls, max batch %" PRIu64 ", mean %.2f\n",
+               POLL_BATCH, non_empty_polls, max_batch,
+               non_empty_polls ? (double)(polled.used + polled.errors) / non_empty_polls : 0.0);
+    printf("copies: %" PRIu64 " received, %" PRIu64 " sent, %" PRIu64 " neither to nor from our MAC\n", polled.received,
+           polled.sent, polled.used - polled.received - polled.sent);
+    printf("CQEs with an error: %" PRIu64 " (first: %s, vendor error 0x%x)\n", polled.errors,
+           ibv_wc_status_str(polled.first_error), polled.first_vendor_error);
     printf("largest gap between two polls: %" PRIu64 " ns\n", (uint64_t)(largest_gap / cycles_per_ns));
     printf("poll gaps above %" PRIu64 " ns (%" PRIu64 " TSC cycles): %" PRIu64 "\n", GAP_NS, gap_limit, gapped);
     for (int i = 0; i < COUNTERS; i++)
@@ -325,10 +370,10 @@ int main(int argc, char **argv) {
     printf("time stamp frequency: %" PRIu64 " kHz\n", limits.hca_core_clock);
     fflush(stdout);
 
-    struct head head = {"SBSNIFF", paired, used, limits.hca_core_clock, server_port, errors,
+    struct head head = {"SBSNIFF", paired, polled.used, limits.hca_core_clock, server_port, polled.errors,
                         after[OUT_OF_BUFFER] - before[OUT_OF_BUFFER]};
     if (fwrite(&head, sizeof head, 1, file) != 1 || fwrite(pairs, sizeof *pairs, paired, file) != paired ||
-        fwrite(records, sizeof *records, used, file) != used || fwrite(&gapped, sizeof gapped, 1, file) != 1 ||
+        fwrite(records, sizeof *records, polled.used, file) != polled.used || fwrite(&gapped, sizeof gapped, 1, file) != 1 ||
         fwrite(gaps, sizeof *gaps, gapped, file) != gapped || fclose(file))
         fail("writing SB_SNIFF", errno);
     return 0;
