@@ -60,23 +60,34 @@ fn map_prefaulted(bytes: usize) -> io::Result<*mut libc::c_void> {
     Ok(ptr)
 }
 
+/// The high half of a ROUND, READ or WRITE. The low half of every word is the clock's.
 #[inline(always)]
-fn io_word(now: u64, kind: u64, fd: usize, count: usize) -> u64 {
+fn io_high(kind: u32, fd: usize, count: usize) -> u32 {
     assert!(
         count < (1 << 20),
         "poll-record: io count {count} exceeds 20 bits"
     );
     let slot = fd & (SLOTS - 1);
-    now as u32 as u64 | kind << 32 | (slot as u64) << 34 | (count as u64) << 44
+    kind | (slot as u32) << 2 | (count as u32) << 12
 }
 
 #[inline(always)]
-fn mark_word(now: u64, sub: Sub, arg: u32) -> u64 {
+fn mark_high(sub: Sub, arg: u32) -> u32 {
     assert!(
         arg < (1 << 24),
         "poll-record: mark arg {arg} exceeds 24 bits"
     );
-    now as u32 as u64 | 3u64 << 32 | (sub as u64) << 34 | u64::from(arg) << 40
+    3 | (sub as u32) << 2 | arg << 8
+}
+
+#[inline(always)]
+fn io_word(now: u64, kind: u32, fd: usize, count: usize) -> u64 {
+    now as u32 as u64 | u64::from(io_high(kind, fd, count)) << 32
+}
+
+#[inline(always)]
+fn mark_word(now: u64, sub: Sub, arg: u32) -> u64 {
+    now as u32 as u64 | u64::from(mark_high(sub, arg)) << 32
 }
 
 #[inline(always)]
@@ -100,6 +111,19 @@ unsafe fn store_word(at: *mut u64, word: u64) {
             in(reg) word,
             options(nostack, preserves_flags),
         );
+    }
+}
+
+/// A word in two stores, for those of every request: a constant `high` is an immediate, and
+/// the clock needs no shift. Nothing may load the word as a whole soon after.
+#[inline(always)]
+unsafe fn store_halves(at: *mut u64, now: u64, high: u32) {
+    let half = at.cast::<u32>();
+    // SAFETY: as `store_word`. Volatile keeps the two stores apart and in this order, so at
+    // capacity the first one faults on the guard page.
+    unsafe {
+        half.write_volatile(now as u32);
+        half.add(1).write_volatile(high);
     }
 }
 
@@ -408,6 +432,13 @@ impl Recorder {
         self.cursor = cur.wrapping_add(1);
     }
 
+    #[inline(always)]
+    fn store_halves_at(&mut self, cur: *mut u64, now: u64, high: u32) {
+        // SAFETY: as `store_at`.
+        unsafe { store_halves(cur, now, high) };
+        self.cursor = cur.wrapping_add(1);
+    }
+
     #[cold]
     #[inline(never)]
     fn flush_pending(&mut self) {
@@ -464,7 +495,7 @@ impl Recorder {
         if cur.is_null() || cur != self.service_word || cur == self.empty_end {
             return;
         }
-        self.store_at(cur, mark_word(self.service_start, Sub::Empty, 0));
+        self.store_halves_at(cur, self.service_start, mark_high(Sub::Empty, 0));
         self.empty_end = self.cursor;
     }
 
@@ -485,7 +516,7 @@ impl Recorder {
         if hi != self.round_hi {
             self.record_epoch(now, hi);
         }
-        self.store_at(self.cursor, io_word(now, 0, 0, received));
+        self.store_halves_at(self.cursor, now, io_high(0, 0, received));
     }
 
     #[inline(always)]
@@ -496,13 +527,16 @@ impl Recorder {
         }
         if self.nested {
             self.nested = false;
-            self.store_at(cur, io_word(now(), 1, fd, total));
+            let high = io_high(1, fd, total);
+            self.store_halves_at(cur, now(), high);
         } else if total != 0 {
+            // Before the clock: the check in it would keep all 64 bits of `end` alive.
+            let high = io_high(1, fd, total);
             let end = now();
             // SAFETY: cur and cur + 1 are the next two slots (or guard page at capacity).
             unsafe {
-                store_word(cur, mark_word(entry, Sub::ReadIn, 0));
-                store_word(cur.wrapping_add(1), io_word(end, 1, fd, total));
+                store_halves(cur, entry, mark_high(Sub::ReadIn, 0));
+                store_halves(cur.wrapping_add(1), end, high);
             }
             self.cursor = cur.wrapping_add(2);
         }
@@ -526,7 +560,7 @@ impl Recorder {
             // SAFETY: `at` was written by flush_pending in this write call.
             unsafe { store_word(at, self.open_write_word | (total as u64) << 44) };
         } else if let Some(total) = bytes.filter(|&n| n != 0) {
-            self.store_at(cur, io_word(now, 2, fd, total));
+            self.store_halves_at(cur, now, io_high(2, fd, total));
         }
     }
 

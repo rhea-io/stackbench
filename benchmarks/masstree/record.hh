@@ -17,15 +17,20 @@
 // Set only by the event loop thread when SB_MARKS is set; other threads leave it null.
 inline thread_local uint64_t** mark_set_cursor = nullptr;
 
+// As ntcp's store_halves (stacks/ntcp/src/poll.rs): the clock's half of the word, then the other.
+__attribute__((always_inline)) static inline void store_halves(uint64_t* word, uint64_t tsc, uint32_t high) {
+    volatile uint32_t* half = reinterpret_cast<uint32_t*>(word);
+    half[0] = uint32_t(tsc);
+    half[1] = high;
+}
+
 static void record_set_freed(uint64_t begin, uint64_t end) {
     uint64_t* volatile* at = mark_set_cursor;
     if (!at)
         return;
     uint64_t* word = *at;
-    *static_cast<volatile uint64_t*>(word) =
-        uint32_t(begin) | (uint64_t(3u | (5u << 2)) << 32);
-    *static_cast<volatile uint64_t*>(word + 1) =
-        uint32_t(end) | (uint64_t(3u | (5u << 2)) << 32) | (uint64_t(1) << 40);
+    store_halves(word, begin, 3u | (5u << 2));
+    store_halves(word + 1, end, 3u | (5u << 2) | (1u << 8));
     *at = word + 2;
 }
 
@@ -71,9 +76,8 @@ struct extra_marks {
             uint64_t* volatile* at = set;
             uint64_t* word = *at;
             if (word == t.cursor) {
-                uint64_t arg = uint64_t(fd & 1023) | (uint64_t(req[1].as_i() == Cmd_Replace) << 10);
-                *static_cast<volatile uint64_t*>(word) =
-                    uint32_t(t.tsc) | (uint64_t(3u | (3u << 2)) << 32) | (arg << 40);
+                uint32_t arg = uint32_t(fd & 1023) | (uint32_t(req[1].as_i() == Cmd_Replace) << 10);
+                store_halves(word, t.tsc, 3u | (3u << 2) | (arg << 8));
                 *at = word + 1;
             }
         }
