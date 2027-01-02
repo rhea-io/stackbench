@@ -1789,7 +1789,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                 sloop.add(c->fd, c);
             } else if (c) {
                 // Should not block as suggested by epoll
-                uint64_t xposition = c->xposition();
+                uint64_t xposition = c->xposition(); RECORD_TURN(c)
                 int received = c->try_receive();
                 if (received == 0) { RECORD_NOTHING(c, xposition);
                     continue;

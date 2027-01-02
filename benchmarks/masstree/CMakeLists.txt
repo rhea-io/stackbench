@@ -107,6 +107,8 @@ if (LATENCY_RECORD)
 endif()
 
 if (NTCP_EXTRA_MARKS)
+    # json holds kvthread.cc (record_freeing.hh).
+    target_compile_definitions(json PRIVATE MASSTREE_NTCP_EXTRA_MARKS)
     target_compile_definitions(mtd PRIVATE MASSTREE_NTCP_EXTRA_MARKS)
 endif()
 

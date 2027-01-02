@@ -14,16 +14,53 @@
 #include <stdint.h>
 #include <x86intrin.h>
 
+#include "record_freeing.hh"
+
+// Set only by the event loop thread in SB_MARK_SET=1 mode; other threads leave it null.
+inline thread_local uint64_t** mark_set_cursor = nullptr;
+
+static void record_set_freed(uint64_t begin, uint64_t end) {
+    uint64_t* volatile* at = mark_set_cursor;
+    if (!at)
+        return;
+    uint64_t* word = *at;
+    *static_cast<volatile uint64_t*>(word) =
+        uint32_t(begin) | (uint64_t(3u | (5u << 2)) << 32);
+    *static_cast<volatile uint64_t*>(word + 1) =
+        uint32_t(end) | (uint64_t(3u | (5u << 2)) << 32) | (uint64_t(1) << 40);
+    *at = word + 2;
+}
+
 struct extra_marks {
+    struct turn_mark {
+        uint64_t tsc;
+        uint64_t* cursor;
+    };
+
     uint64_t** cursor = nullptr;  // SB_EXTRA_MARKS: ntcp's own marks advance it too. Before count, which sets it.
     uint64_t** stretch = nullptr; // Never NULL, *stretch is outside a stretch of SB_MARK_STRETCH and without it.
+    uint64_t** set = nullptr;     // SB_MARK_SET=1: ntcp's cursor cell; NULL otherwise. Before asked_set.
     const int count = ntcp_mux_extra_marks(&cursor);
     const int asked = ntcp_mux_mark_stretch(&stretch);
+    const int asked_set = ntcp_mux_mark_set(&set);
 
     extra_marks() {
         always_assert(count == 0 || count == 2 || count == 4 || count == 8);
         always_assert((count == 0) == (cursor == nullptr));
         always_assert(asked == 0 && stretch != nullptr);
+        always_assert(asked_set == 0);
+        always_assert(!set || (*set != nullptr && count == 0 && *stretch == nullptr));
+        if (set) {
+            mark_set_cursor = set;
+            threadinfo_freed = record_set_freed;
+        }
+    }
+
+    ~extra_marks() {
+        if (set) {
+            mark_set_cursor = nullptr;
+            threadinfo_freed = nullptr;
+        }
     }
 
     // As ntcp's own mark (stacks/ntcp/src/poll.rs): the clock, one 8-byte store, and the cursor's
@@ -44,11 +81,36 @@ struct extra_marks {
         }
     }
 
+    // SB_MARK_SET=1: keep the clock and cursor before parsing a turn that already has bytes buffered.
+    template <typename C>
+    __attribute__((always_inline)) turn_mark turn(C* c) const {
+        if (set && c->check(0) > 0) {
+            uint64_t* volatile* at = set;
+            return {__rdtsc(), *at};
+        }
+        return {0, nullptr};
+    }
+
+    // SB_MARK_SET=1: REQUEST with the kept turn clock if no read or write moved the cursor.
     // SB_MARK_STRETCH: REQUEST (kind 3, subtype 3, arg = slot) when a request's turn starts,
     // unless the last word is this connection's READ (kind 1) with nonzero bytes (then the turn started there).
     // Another's can stand there: its answer is kept, and this request was already in the buffer.
     // Every stretch begins with a word (subtype 20), so word[-1] always exists.
-    __attribute__((always_inline)) void request(int fd) const {
+    template <typename R>
+    __attribute__((always_inline)) void request(int fd, turn_mark t, const R& req) const {
+        if (set) {
+            if (t.tsc) {
+                uint64_t* volatile* at = set;
+                uint64_t* word = *at;
+                if (word == t.cursor) {
+                    uint64_t arg = uint64_t(fd & 1023) | (uint64_t(req[1].as_i() == Cmd_Replace) << 10);
+                    *static_cast<volatile uint64_t*>(word) =
+                        uint32_t(t.tsc) | (uint64_t(3u | (3u << 2)) << 32) | (arg << 40);
+                    *at = word + 1;
+                }
+            }
+            return;
+        }
         uint64_t* volatile* at = stretch;
         uint64_t* word = *at;
         if (__builtin_expect(!word, 1))
@@ -75,8 +137,10 @@ struct extra_marks {
 #define RECORD_WINDOW(connections, requests)
 #define RECORD_HANDSHAKE(connection)
 #if defined(MASSTREE_NTCP_EXTRA_MARKS)
-#define RECORD_REQUEST(connection) extra.request((connection)->fd)
+#define RECORD_TURN(connection) const extra_marks::turn_mark sb_turn = extra.turn(connection);
+#define RECORD_REQUEST(connection) extra.request((connection)->fd, sb_turn, request)
 #else
+#define RECORD_TURN(connection)
 #define RECORD_REQUEST(connection)
 #endif
 #define RECORD_REPLY(connection)
@@ -178,6 +242,7 @@ __attribute__((always_inline)) static inline void record_window(uint64_t request
 #define RECORD_CLOSED(connection) ntcp_mux_record_closed((connection)->fd, record_served(connection))
 #define RECORD_WINDOW(connections, requests) record_window(requests)
 #define RECORD_HANDSHAKE(connection) record_handshake(connection)
+#define RECORD_TURN(connection)
 #define RECORD_REQUEST(connection) record_request(connection)
 #define RECORD_REPLY(connection) if ((connection)->kvout->reply_ends) (connection)->kvout->record_reply();
 #define RECORD_NOTHING(connection, before) record_nothing(connection, before)

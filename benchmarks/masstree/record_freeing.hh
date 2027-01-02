@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2025-2026 Minhu Wang
 //
-// When threadinfo::hard_rcu_quiesce frees old values, for the latency recorder (record.hh). Apart from it because
-// kvthread.cc is also in programs that know no recorder: there threadinfo_freed stays null.
+// When threadinfo::hard_rcu_quiesce frees old values, for the latency and ntcp mark-set recorders (record.hh). Apart
+// from it because kvthread.cc is also in programs that know no recorder: there threadinfo_freed stays null.
 #pragma once
 
-#if !defined(MASSTREE_LATENCY_RECORD)
+#if !defined(MASSTREE_LATENCY_RECORD) && !defined(MASSTREE_NTCP_EXTRA_MARKS)
 #define RECORD_FREEING
 #define RECORD_FREEING_BEGINS()
 #else
