@@ -945,11 +945,18 @@ impl Recorder {
         if matches!(self.mode, Mode::None | Mode::Least | Mode::All) {
             let stop = clocks()?;
             let (s, st, words) = self.finish_stretch_state().expect("a stretch recording");
-            s.validate_stretch(st, words, stop)?;
+            // The file is written whatever the checks say: they must not cost a run its data.
+            let checked = s.validate_stretch(st, words, stop);
             let header = s.stretch_header(st, words, stop);
-            return write_file(&s.path, |file| {
+            if let Err(write) = write_file(&s.path, |file| {
                 s.dump_stretch(file, &header, &st.records, words)
-            });
+            }) {
+                if let Err(check) = &checked {
+                    eprintln!("ntcp: poll-record: {check}");
+                }
+                return Err(write);
+            }
+            return checked;
         }
         let Some((s, words)) = self.recorded() else {
             return Ok(());
@@ -1617,20 +1624,52 @@ fn real(set: StretchSet, path: PathBuf, n: usize, open: bool) -> Recorder {
     r
 }
 
-/// With SB_EXAMPLE=<path> the file stays there.
 #[test]
 fn the_file_of_all_parses_back_to_the_same_words() {
-    let kept = std::env::var_os("SB_EXAMPLE").map(PathBuf::from);
-    let path = kept.clone().unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("ntcp-mark-stretch-{}.bin", std::process::id()))
-    });
-    let mut r = real(StretchSet::All, path.clone(), 10, true);
+    the_file_parses_back(false);
+}
+
+#[test]
+fn a_missed_begin_is_an_error_that_leaves_the_complete_file() {
+    the_file_parses_back(true);
+}
+
+/// With SB_EXAMPLE=<path> the file stays there, as <path>.missed with a planned begin that
+/// passed unused.
+#[cfg(test)]
+fn the_file_parses_back(missed: bool) {
+    let suffix = if missed { ".missed" } else { "" };
+    let kept = std::env::var("SB_EXAMPLE").ok();
+    let path = PathBuf::from(kept.as_ref().map_or_else(
+        || {
+            let name = format!("ntcp-mark-stretch-{}.bin{suffix}", std::process::id());
+            format!("{}/{name}", std::env::temp_dir().display())
+        },
+        |path| format!("{path}{suffix}"),
+    ));
+    let mut r = real(StretchSet::All, path.clone(), 10, !missed);
+    if missed {
+        // The eleventh begins where the twelfth was planned, and is open at the end too.
+        let late = of(&r).planned(of(&r).next + 1);
+        while tsc() < late {}
+        r.switch(tsc());
+    }
+    assert_eq!(
+        (of(&r).missed, of(&r).open.is_some()),
+        (u64::from(missed), true)
+    );
     let s = r.stream.as_ref().unwrap();
     let (start, hz) = (s.start, s.hz);
     // SAFETY: the words of the ten stretches, all completed.
     let words = unsafe { std::slice::from_raw_parts(s.words, of(&r).committed_words) }.to_vec();
     let records = of(&r).records.clone();
-    r.finish(0).unwrap();
+    let finished = r.finish(0);
+    if missed {
+        let why = finished.unwrap_err().to_string();
+        assert!(why.contains("planned begins passed unused"), "{why}");
+    } else {
+        finished.unwrap();
+    }
     let data = std::fs::read(&path).unwrap();
     if kept.is_none() {
         std::fs::remove_file(&path).unwrap();
