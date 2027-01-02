@@ -195,8 +195,6 @@ def _parse_request(cell, text, recorder=False):
             raise StackError(f"options has unknown field {key!r}")
     if recorder and "record" not in app_opts:
         app_opts["record"] = "off" if sniffed else None
-    tuning_opts = stacks.validate_settings(cell["stack"], cell["app"], cell.get("fixed", False), tuning_opts,
-                                           driver=nic["driver"], what="options")
 
     legacy = dict(
         dir=workdir,
@@ -754,12 +752,6 @@ def _parse_setting_value(raw, spec):
     return raw
 
 
-def _setting_matches(name, requested, in_force):
-    if name == "sq_db_nc":
-        return in_force == ("nc" if requested else "bf")
-    return type(in_force) is type(requested) and in_force == requested
-
-
 def _helper_check_settings(payload):
     stack, app = payload["stack"], payload["app"]
     workdir = Path(payload["workdir"])
@@ -787,7 +779,7 @@ def _helper_check_settings(payload):
                 _record_seen(seen, "rxq_cqe_comp_en", int(cqe_comp_en))
                 inlen = int(inlen_send)
                 _record_seen(seen, "txqs_min_inline", MLX5_INLEN_TO_MIN_INLINE.get(inlen, f"inlen_send={inlen}"))
-                _record_seen(seen, "sq_db_nc", doorbell)
+                _record_seen(seen, "sq_db_nc", {"bf": 0, "nc": 1}.get(doorbell, doorbell))
     if stack == "linux" and "enable_busy_polling" in requested:
         _record_seen(seen, "enable_busy_polling", busy_polling)
     status_path = payload.get("status")
@@ -812,7 +804,7 @@ def _helper_check_settings(payload):
             failures.append(f"{name}: requested {req!r}, missing")
         elif len(values) > 1:
             failures.append(f"{name}: requested {req!r}, contradictory values {values!r}")
-        elif not _setting_matches(name, req, values[0]):
+        elif values[0] != req:
             failures.append(f"{name}: requested {req!r}, in_force {values[0]!r}")
 
     encoded = json.dumps(report, indent=1) + "\n"

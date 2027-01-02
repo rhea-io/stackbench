@@ -190,28 +190,7 @@ let
     in
     { role ? "server", options ? { } }:
     let
-      optionNames = builtins.attrNames options;
-      notFixed = builtins.filter (k: !tuningAllowed && (allTuning ? ${k})) optionNames;
-      wrongApp = builtins.filter (k: tuningAllowed && (allTuning ? ${k}) && !(appTuning ? ${k})) optionNames;
-      unknown = builtins.filter (k: !(builtins.elem k allowedOptionKeys)) optionNames;
-      checkTuning = name:
-        let
-          spec = appTuning.${name};
-          value = options.${name};
-        in
-        if spec.type == "integer" && !(builtins.isInt value) then
-          "query: setting '${name}' must be an integer, got ${builtins.toJSON value}"
-        else if spec.type != "integer" && !(builtins.isString value) then
-          "query: setting '${name}' must be a string, got ${builtins.toJSON value}"
-        else if spec ? values then
-          if !(builtins.elem value spec.values) then
-            "query: setting '${name}' value ${builtins.toJSON value} must be one of ${builtins.toJSON spec.values}"
-          else null
-        else if value < spec.min || value > spec.max then
-          "query: setting '${name}' value ${toString value} is out of range ${toString spec.min}..${toString spec.max}"
-        else null;
-      tuningErrors = builtins.filter (e: e != null) (map checkTuning
-        (builtins.filter (k: tuningAllowed && (appTuning ? ${k})) optionNames));
+      unknown = builtins.filter (k: !(builtins.elem k allowedOptionKeys)) (builtins.attrNames options);
       threads = options.threads or 1;
       connections = options.connections or workload.connections;
       mtu = options.mtu or 1500;
@@ -245,14 +224,8 @@ let
       "query: unsupported role '${role}' (expected \"server\")";
     assert lib.assertMsg (builtins.isAttrs options)
       "query: options must be an attribute set";
-    assert lib.assertMsg (notFixed == [ ])
-      "query: setting(s) ${lib.concatStringsSep ", " notFixed} require ${backend}-fixed, not original ${backend}";
-    assert lib.assertMsg (wrongApp == [ ])
-      "query: setting(s) ${lib.concatStringsSep ", " wrongApp} are not available for application ${app}";
     assert lib.assertMsg (unknown == [ ])
       "query: unknown option(s): ${lib.concatStringsSep ", " unknown}";
-    assert lib.assertMsg (tuningErrors == [ ])
-      (lib.concatStringsSep "; " tuningErrors);
     assert lib.assertMsg (builtins.isInt threads && builtins.elem threads allowedThreads)
       "query: threads must be one of ${builtins.toJSON allowedThreads}";
     assert lib.assertMsg (builtins.isInt connections && connections >= 1)
