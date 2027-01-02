@@ -350,7 +350,7 @@ int main(int argc, char** argv) {
     order.reserve(requests.size());
     std::vector<Range> before;
     Clock clock(pairs);
-    size_t round = SIZE_MAX, batch = 0, other_sent = 0, cut_frames = 0, unpolled = 0;
+    size_t round = SIZE_MAX, batch = 0, other_sent = 0, cut_frames = 0, unpolled = 0, broadcasts = 0, noted_late = 0;
     const Frame* before_it = nullptr; // The last sent frame
     uint64_t sent = 0, left = 0;
     int64_t known_until = INT64_MAX; // From then on the server works on requests that the words don't finish.
@@ -370,6 +370,8 @@ int main(int argc, char** argv) {
                 ++other_sent;
                 continue;
             }
+            // The card loops a broadcast of its own back, so the sniffer has each twice.
+            if (other && f.client == 0xff && broadcasts++ % 2) continue;
             // The card cuts a longer packet into frames that follow each other (TSO), and a TX_RESULT counts it once. If
             // that takes two packets for one, the counts differ at the end.
             const Frame* p = std::exchange(before_it, &f);
@@ -377,8 +379,10 @@ int main(int argc, char** argv) {
                 && p->seq + p->length == f.seq) ++cut_frames;
             else {
                 while (matched && batches[batch].end <= sent) ++batch;
-                // The first batch also has what left before the recording.
-                if (batch && time + slack < batches[batch].earliest)
+                // The first batch also has what left before the recording. While it accepts connections, ntcp notes some
+                // packets late. No request of the window depends on what left before it.
+                if (batch && time + slack < batches[batch].earliest && time < begin) ++noted_late;
+                else if (batch && time + slack < batches[batch].earliest)
                     errx(1, "sent frame %lu left %ld ticks before its hand-over, accepted=%lu", sent,
                          batches[batch].earliest - time, accepted);
                 ++sent;
@@ -639,8 +643,8 @@ int main(int argc, char** argv) {
     for (unsigned i = 0; i < m.slots; ++i)
         for (Wire* wire : {&rx[i], &tx[i]})
             for (Range r : wire->stream.repeated) repeated[wire == &tx[i]] += r.end - r.first;
-    fprintf(stderr, "repeated_rx_bytes=%ld repeated_tx_bytes=%ld other_sent_frames=%zu cut_by_card=%zu sent_after_last_word=%lu received_after_last_poll=%zu "
-            "max_residual_ticks=%.3g\n", repeated[0], repeated[1], other_sent, cut_frames, matched ? sent - accepted : 0, unpolled, residual);
+    fprintf(stderr, "repeated_rx_bytes=%ld repeated_tx_bytes=%ld other_sent_frames=%zu cut_by_card=%zu sent_after_last_word=%lu received_after_last_poll=%zu sent_noted_late=%zu "
+            "max_residual_ticks=%.3g\n", repeated[0], repeated[1], other_sent, cut_frames, matched ? sent - accepted : 0, unpolled, noted_late, residual);
     fprintf(stderr, "handed_over_in_own_write=%zu later=%zu\n", inside, matched ? scored.size() - inside : 0);
     constexpr const char* kinds[] = {"stop", "LR_IRQ", "LR_THREAD", "LR_SOFTIRQ", "LR_RESCHED", "LR_IDLE"};
     for (unsigned i = 0; i <= LR_IDLE; ++i)
