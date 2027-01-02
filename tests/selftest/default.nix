@@ -5,7 +5,7 @@
 # perf matches the kernel and that Caladan's modules carry the kernel's vermagic.
 # Every plugin's test_*.py (tests/smoke, tests/benchmarks/<name>) runs here too,
 # and a plugin's own `selftest` derivation is built as a dependency, as is the provenance gate (tests/provenance).
-{ pkgs, kernelPackages, guests, plugins, profileTools, recordTools, provenance, workload }:
+{ pkgs, kernelPackages, guests, plugins, profileTools, recordTools, provenance, workload, dpdk }:
 let
   inherit (pkgs) lib;
 
@@ -26,6 +26,7 @@ let
       ../smoke
       ../launch
       ../../launch
+      ../../frameworks/record/sb_frames.h
       (lib.fileset.maybeMissing ../benchmarks)
       ./.
     ];
@@ -70,7 +71,9 @@ assert original.hash != (workload (lib.recursiveUpdate common { client.client_th
 selftest (pkgs.runCommand "stackbench-tests-selftest-core"
 {
   # test_latency_record uses the C compiler to check the layout of linux_record.h.
-  nativeBuildInputs = [ pkgs.python310 pkgs.python3 pkgs.kmod pkgs.stdenv.cc recordTools ];
+  nativeBuildInputs = [ pkgs.python310 pkgs.python3 pkgs.kmod pkgs.stdenv.cc pkgs.pkg-config recordTools ];
+  # the headers of test_frames.c, which links no DPDK
+  buildInputs = [ dpdk ];
   # the profiling pipeline's tools, for its test on a canned perf script
   STACKBENCH_PROFILE_TOOLS = profileTools;
   # the ntcp shim's sources that emit a DPDK owner's shim "tx", for test_stacks' ShimTxSourceTest
@@ -109,6 +112,7 @@ selftest (pkgs.runCommand "stackbench-tests-selftest-core"
   cd work/tests
   # Longest plugins first; selftest's timing checks run alone after them.
   export PYTHONPATH=$PWD/../launch:$PWD:$PWD/stacks
+  export STACKBENCH_DPDK_CFLAGS=$(pkg-config --cflags libdpdk)
   run_groups() {
     xargs -0 -n2 -P "$1" bash -ec '
       dir=$(mktemp -d "$TMPDIR/group.XXXXXX"); export TMPDIR=$dir HOME=$dir

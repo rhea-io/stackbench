@@ -81,6 +81,7 @@ let
 
   selftest = import ./selftest {
     inherit pkgs kernelPackages guests profileTools recordTools provenance workload;
+    dpdk = libs.dpdk2603;
     plugins = { inherit smoke; } // plugins;
   };
 
