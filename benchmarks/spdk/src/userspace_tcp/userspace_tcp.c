@@ -183,6 +183,17 @@ static int utcp_poller_put(struct utcp_poller *poller) {
     return 0;
 }
 
+#ifdef USE_MTCP
+/* An empty poll hands the core to mTCP's engine, a thread on this core that
+ * never sleeps, by waiting in mtcp_epoll_wait() for at most 1 ms, its shortest
+ * wait. The engine ends that wait when it has published events, with no
+ * stream's buffer lock held, while after a blind sleep this thread could spin
+ * on such a lock for the rest of its slice, about 3 ms. */
+#define UTCP_POLL_WAIT_MS 1
+#else
+#define UTCP_POLL_WAIT_MS 0
+#endif
+
 static int utcp_poller_poll(struct utcp_poller *poller, int max_events) {
     EPOLL_EVENT_TYPE events[MAX_EVENTS_PER_POLL];
 #ifdef UTCP_SETTING_MAX_EVENTS
@@ -190,14 +201,19 @@ static int utcp_poller_poll(struct utcp_poller *poller, int max_events) {
      * (at most MAX_EVENTS_PER_POLL, lib/sock/sock.c) and utcp_max_events_per_poll;
      * utcp_sock_accept() passes 16. */
     assert(max_events <= MAX_EVENTS_PER_POLL);
-    int count = mux_epoll_wait(poller->fd, events, max_events, 0);
+    int count = mux_epoll_wait(poller->fd, events, max_events,
+                               UTCP_POLL_WAIT_MS);
 #else
     int count = mux_epoll_wait(poller->fd, events,
-                              spdk_min(max_events, MAX_EVENTS_PER_POLL), 0);
+                              spdk_min(max_events, MAX_EVENTS_PER_POLL),
+                              UTCP_POLL_WAIT_MS);
 #endif
 
     if (count < 0) {
         errno = mux_errno();
+        if (UTCP_POLL_WAIT_MS != 0 && errno == EINTR) {
+            return 0;
+        }
         return -1;
     }
     for (int i = 0; i < count; i++) {
