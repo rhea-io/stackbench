@@ -1508,6 +1508,20 @@ impl Owner {
         self.net.tx_external()
     }
 
+    #[cfg(feature = "poll-record")]
+    pub fn tx_packets(&self) -> u64 {
+        self.net.tx_packets()
+    }
+
+    /// The packets sent since the last call, after the words of the call or drive that sent them.
+    #[cfg(feature = "poll-record")]
+    #[inline(always)]
+    fn record_sent(&mut self) {
+        if self.poll.is_set() {
+            self.poll.sent(self.net.tx_packets());
+        }
+    }
+
     /// Whether a listener opened or closed since the last call.
     pub fn take_listeners_changed(&mut self) -> bool {
         std::mem::take(&mut self.listeners_changed)
@@ -1782,8 +1796,13 @@ impl Owner {
     fn service<const SWITCH: bool>(&mut self) -> (Option<DriveReport>, bool) {
         let now = self.cycles();
         #[cfg(feature = "poll-record")]
-        if SWITCH && now >= self.poll.switch_at {
-            self.poll.switch(now);
+        if SWITCH {
+            if now >= self.poll.switch_at {
+                self.poll.switch(now);
+            }
+            self.poll.service_in(now);
+        } else {
+            self.poll.service_apart();
         }
         self.serve(now)
     }
@@ -1793,10 +1812,10 @@ impl Owner {
     /// (`serve_now`). One RDTSC; neither call reads a clock before its work
     /// otherwise.
     #[inline(always)]
-    fn serve_between(&mut self) -> u64 {
+    fn serve_between(&mut self, fd: Option<Fd>) -> u64 {
         let now = self.cycles();
         if self.poll_gap.due(now, self.receive_gap) {
-            self.serve_now(now);
+            self.serve_now(now, fd);
         }
         now
     }
@@ -1807,12 +1826,20 @@ impl Owner {
     /// owner's longest without a receive.
     #[cold]
     #[inline(never)]
-    fn serve_now(&mut self, now: u64) {
+    fn serve_now(&mut self, now: u64, fd: Option<Fd>) {
         #[cfg(feature = "poll-record")]
-        let before = self.poll.serve_in(now);
+        let before = {
+            let opening = match fd {
+                None => crate::poll::read_opening(now),
+                Some(fd) => crate::poll::write_opening(now, fd),
+            };
+            self.poll.serve_in(now, opening)
+        };
+        #[cfg(not(feature = "poll-record"))]
+        let _ = fd;
         self.serve(now);
         #[cfg(feature = "poll-record")]
-        self.poll.serve_out(now, before);
+        self.poll.serve_out(now, before, tsc);
     }
 
     /// `service`, started at TSC `now`.
@@ -1835,8 +1862,13 @@ impl Owner {
                 break report;
             };
             #[cfg(feature = "poll-record")]
-            if r.received != 0 {
-                self.poll.round(drive_before, drive_start, r.received);
+            {
+                if r.received != 0 {
+                    self.poll.round(drive_before, drive_start, r.received);
+                }
+                if !self.poll.found_nothing() {
+                    self.record_sent();
+                }
             }
             received += r.received;
             if r.received < WORK_BUDGET.receive
@@ -1848,6 +1880,7 @@ impl Owner {
             #[cfg(feature = "poll-record")]
             if self.poll.recording() {
                 drive_start = self.cycles();
+                self.poll.continued();
             }
         };
         // ntcp tells, as the drive returns, whether drain_events has anything
@@ -2574,10 +2607,13 @@ impl Owner {
         }
         #[cfg(feature = "poll-record")]
         self.poll.read_in();
-        self.serve_between();
+        let _entry = self.serve_between(None);
         let result = self.read_body(fd, wanted, buffers);
         #[cfg(feature = "poll-record")]
-        self.poll.read(tsc, fd, result.unwrap_or(0));
+        {
+            self.poll.read(_entry, tsc, fd, result.unwrap_or(0));
+            self.record_sent();
+        }
         result.map(|total| total as isize)
     }
 
@@ -2729,10 +2765,13 @@ impl Owner {
         self.poll.write_in(fd);
         // Before the write's own drive count is taken: a full drive here
         // takes ACKs in as a wait's would.
-        let _entry = self.serve_between();
+        let _entry = self.serve_between(Some(fd));
         let result = self.write_body(fd, wanted, buffers);
         #[cfg(feature = "poll-record")]
-        self.poll.write(_entry, fd, result.ok());
+        {
+            self.poll.write(_entry, fd, result.ok());
+            self.record_sent();
+        }
         result.map(|total| total as isize)
     }
 
@@ -2772,7 +2811,7 @@ impl Owner {
                 socket.blocked_write = 0;
                 if stale {
                     let now = self.cycles();
-                    self.serve_now(now);
+                    self.serve_now(now, Some(fd));
                     continue;
                 }
             }
@@ -3432,6 +3471,8 @@ impl Owner {
         self.collect(epfd, &mut out, max);
         if !out.is_empty() {
             // Found by the first pass: no spin, no timeout to start.
+            #[cfg(feature = "poll-record")]
+            self.record_sent();
             self.shim.events_per_wait[event_bucket(out.len())] += 1;
             self.ready = out;
             return Ok(&self.ready);
@@ -3442,6 +3483,8 @@ impl Owner {
         let mut tick = first;
         loop {
             if deadline.is_some_and(|d| tick >= d) {
+                #[cfg(feature = "poll-record")]
+                self.record_sent();
                 self.shim.empty_epoll_waits += 1;
                 self.waited(first, tick);
                 self.ready = out;
@@ -3449,7 +3492,11 @@ impl Owner {
             }
             // Only before another pass: a caller with work of its own asks with a zero timeout.
             #[cfg(feature = "poll-record")]
-            self.poll.epoll::<true>();
+            if self.poll.is_set() {
+                self.poll.empty(self.net.tx_packets());
+            } else {
+                self.poll.epoll::<true>();
+            }
             if !more && !report.is_some_and(|r| r.more_work) {
                 self.idle(report, deadline);
             }
@@ -3457,6 +3504,8 @@ impl Owner {
             tick = self.last_tick;
             self.collect(epfd, &mut out, max);
             if !out.is_empty() {
+                #[cfg(feature = "poll-record")]
+                self.record_sent();
                 self.shim.events_per_wait[event_bucket(out.len())] += 1;
                 self.waited(first, tick);
                 self.ready = out;

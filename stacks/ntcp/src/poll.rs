@@ -12,15 +12,25 @@
 //! every_us apart from the first on, which is random within every_us of the start (seed 0:
 //! the TSC). Only a service of epoll_wait begins or ends one. `none` writes no words.
 //!
+//! SB_MARK_SET=1 (with SB_MARKS=<file> or /dev/null; excludes SB_EXTRA_MARKS,
+//! SB_MARK_STRETCH and SB_BURST_TIMES) records the complete set of marks into an SBMARKS v4
+//! file (`events_file`). SB_RECORD (only with SB_MARK_SET=1) runs the external recorder of
+//! who else had this thread's CPU, with arguments tid, SB_SERVER, SB_READER and SB_OUT.
+//!
 //! SB_BURST_TIMES=1 (without SB_MARKS) prints per-burst-size RDTSC totals.
 
+use crate::events_file;
 use crate::owner::tsc;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::IntoRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicPtr;
+use std::time::Duration;
 
 const PAGE: usize = 4096; // Linux x86_64
 // 8 GiB, whatever SB_EXTRA_MARKS: 97.6M requests of 3 + 8 marks, 101 s at 957,938/s.
@@ -44,11 +54,13 @@ pub(crate) enum Sub {
     WriteOut = 2,
     Request = 3,
     Empty = 4,
+    Free = 5,
     Resume = 7,
     Serve = 8,
     Push = 9,
     TxIn = 11,
     TxResult = 12,
+    Epoch = 19,
     Stretch = 20,
 }
 
@@ -96,6 +108,7 @@ enum Mode {
     None = 2,
     Least = 3,
     All = 4,
+    Set = 5,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -314,6 +327,16 @@ fn mark_word(now: u64, sub: Sub, arg: u32) -> u64 {
 }
 
 #[inline(always)]
+pub(crate) fn read_opening(now: u64) -> u64 {
+    mark_word(now, Sub::ReadIn, 0)
+}
+
+#[inline(always)]
+pub(crate) fn write_opening(now: u64, fd: usize) -> u64 {
+    io_word(now, 2, fd, 0)
+}
+
+#[inline(always)]
 unsafe fn store_word(at: *mut u64, word: u64) {
     // SAFETY: one owner advances by one aligned word per store. At capacity the
     // x86 store faults on the mapped guard page before the cursor advances.
@@ -364,6 +387,109 @@ fn endpoint(addr: SocketAddrV4) -> u64 {
     u64::from_le_bytes([a, b, c, d, hi, lo, 0, 0])
 }
 
+fn current_tid() -> u32 {
+    // SAFETY: SYS_gettid takes no arguments and always succeeds on Linux.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    u32::try_from(tid).expect("poll-record: tid within u32")
+}
+
+fn current_cpu() -> io::Result<u32> {
+    // SAFETY: sched_getcpu takes no pointers.
+    let cpu = unsafe { libc::sched_getcpu() };
+    u32::try_from(cpu).map_err(|_| io::Error::last_os_error())
+}
+
+/// Start SB_RECORD on the worker's thread with an empty signal mask and wait for "ready\n".
+fn spawn_taken(
+    program: &OsStr,
+    tid: u32,
+    server: &OsStr,
+    reader: &OsStr,
+    out: &OsStr,
+) -> io::Result<Child> {
+    let mut cmd = Command::new(program);
+    cmd.arg(tid.to_string())
+        .arg(server)
+        .arg(reader)
+        .arg(out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .process_group(0);
+    // SAFETY: empty and saved are valid sigset_t values; restore the mask right after spawn.
+    let spawned = unsafe {
+        let mut empty = std::mem::zeroed::<libc::sigset_t>();
+        let mut saved = std::mem::zeroed::<libc::sigset_t>();
+        if libc::sigemptyset(&mut empty) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let err = libc::pthread_sigmask(libc::SIG_SETMASK, &empty, &mut saved);
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err));
+        }
+        let spawned = cmd.spawn();
+        let restore = libc::pthread_sigmask(libc::SIG_SETMASK, &saved, std::ptr::null_mut());
+        assert_eq!(restore, 0, "poll-record: restore signal mask: {restore}");
+        spawned
+    };
+    let path = Path::new(program).display();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            let why = format!("SB_RECORD {path}: {e}");
+            return Err(io::Error::new(e.kind(), why));
+        }
+    };
+    let stdout = child.stdout.take().expect("SB_RECORD child has stdout");
+    let mut line = String::new();
+    let read = BufReader::new(stdout).read_line(&mut line);
+    if matches!(read, Ok(_)) && line == "ready\n" {
+        return Ok(child);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    match read {
+        Err(e) => {
+            let why = format!("SB_RECORD {path}: read ready line: {e}");
+            Err(io::Error::new(e.kind(), why))
+        }
+        Ok(_) => {
+            let why = format!("SB_RECORD {path}: expected \"ready\\n\", got {line:?}");
+            Err(io::Error::other(why))
+        }
+    }
+}
+
+/// Stop SB_RECORD on the worker's thread: must still be running, exit 0 on SIGTERM within 10 s.
+fn stop_taken(mut child: Child) -> io::Result<()> {
+    if let Some(status) = child.try_wait()? {
+        let why = format!("SB_RECORD ended early ({status})");
+        return Err(io::Error::other(why));
+    }
+    let pid = i32::try_from(child.id()).expect("poll-record: pid within i32");
+    // SAFETY: child is still alive and unwaited, so its pid has not been recycled.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        let err = io::Error::last_os_error();
+        let _ = child.kill();
+        let _ = child.wait();
+        let why = format!("SB_RECORD SIGTERM: {err}");
+        return Err(io::Error::new(err.kind(), why));
+    }
+    // It ends at the next interrupt on this CPU, which these wakeups bring.
+    for _ in 0..10_000 {
+        std::thread::sleep(Duration::from_millis(1));
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            let why = format!("SB_RECORD exited with {status}");
+            return Err(io::Error::other(why));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(io::Error::other("SB_RECORD still running after 10 s"))
+}
+
 /// Off by default: switch_at is u64::MAX, NO_WORDS for a cursor and no stream.
 pub struct Recorder {
     /// TSC at which epoll_wait's service() begins or ends a stretch; u64::MAX otherwise.
@@ -372,7 +498,18 @@ pub struct Recorder {
     /// SB_MARKS. A cell of its own on the heap: ntcp-io-dpdk and mtd advance it too, during
     /// and between calls, and its address never changes. Never null itself.
     cursor: *mut *mut u64,
+    tx_seen: u64,
+    service_start: u64,
+    service_word: *mut u64,
+    empty_end: *mut u64,
+    /// Opening READ_IN or WRITE word held during a nested service in Mode::Set (0: none).
+    pending: u64,
     mode: Mode,
+    nested: bool,
+    round_hi: u32,
+    open_write: *mut u64,
+    open_write_word: u64,
+    continued: u64,
     stream: Option<Box<Stream>>,
     burst_times: Option<(*mut BurstTimes, u64)>,
 }
@@ -382,7 +519,17 @@ impl Default for Recorder {
         Self {
             switch_at: u64::MAX,
             cursor: NO_WORDS.as_ptr(),
+            tx_seen: 0,
+            service_start: 0,
+            service_word: std::ptr::null_mut(),
+            empty_end: std::ptr::null_mut(),
+            pending: 0,
             mode: Mode::Off,
+            nested: false,
+            round_hi: 0,
+            open_write: std::ptr::null_mut(),
+            open_write_word: 0,
+            continued: 0,
             stream: None,
             burst_times: None,
         }
@@ -401,10 +548,17 @@ struct Stream {
     hz: u64,
     path: PathBuf,
     extra: u64,
+    cpu: u32,
+    tid: u32,
+    taken: Option<Child>,
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
+        if let Some(mut child) = self.taken.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         if self.stretch.is_some() {
             set_dpdk(std::ptr::null_mut(), false, std::ptr::null_mut());
         }
@@ -449,6 +603,15 @@ impl Recorder {
                 return Err(io::Error::other(why));
             }
         };
+        let mark_set = match std::env::var("SB_MARK_SET").as_deref() {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok("1") => true,
+            other => {
+                let why = format!("SB_MARK_SET is {other:?}, not 1");
+                return Err(io::Error::other(why));
+            }
+        };
+        let record_prog = std::env::var_os("SB_RECORD");
         let path = std::env::var_os("SB_MARKS");
         if burst_times && path.is_some() {
             let why = format!("SB_BURST_TIMES=1 cannot be used with SB_MARKS={path:?}");
@@ -464,6 +627,26 @@ impl Recorder {
         }
         if stretch.is_some() && path.as_deref().is_none_or(|p| p.is_empty()) {
             let why = "SB_MARK_STRETCH needs SB_MARKS=<file>";
+            return Err(io::Error::other(why));
+        }
+        if mark_set && burst_times {
+            let why = "SB_MARK_SET=1 cannot be used with SB_BURST_TIMES=1";
+            return Err(io::Error::other(why));
+        }
+        if mark_set && stretch.is_some() {
+            let why = "SB_MARK_SET=1 cannot be used with SB_MARK_STRETCH";
+            return Err(io::Error::other(why));
+        }
+        if mark_set && extra_present {
+            let why = "SB_MARK_SET=1 cannot be used with SB_EXTRA_MARKS";
+            return Err(io::Error::other(why));
+        }
+        if mark_set && path.as_deref().is_none_or(|p| p.is_empty()) {
+            let why = "SB_MARK_SET=1 needs SB_MARKS=<file>";
+            return Err(io::Error::other(why));
+        }
+        if record_prog.is_some() && !mark_set {
+            let why = "SB_RECORD requires SB_MARK_SET=1";
             return Err(io::Error::other(why));
         }
         if extra != 0 && path.as_deref() != Some("/dev/null".as_ref()) {
@@ -495,7 +678,33 @@ impl Recorder {
         if config.io != crate::config::Io::Dpdk || config.owners != 1 {
             return Err(io::Error::other("SB_MARKS needs one DPDK owner"));
         }
-        let mut recorder = Self::open(hz, config.address, path.into(), BYTES, stretch)?;
+        let taken_args = if let Some(prog) = record_prog {
+            if prog.is_empty() {
+                return Err(io::Error::other("SB_RECORD is empty"));
+            }
+            let req = |name: &str| -> io::Result<OsString> {
+                match std::env::var_os(name) {
+                    Some(v) if !v.is_empty() => Ok(v),
+                    _ => Err(io::Error::other(format!("SB_RECORD requires {name}"))),
+                }
+            };
+            let server = req("SB_SERVER")?;
+            let reader = req("SB_READER")?;
+            let out = req("SB_OUT")?;
+            Some((prog, server, reader, out))
+        } else {
+            None
+        };
+        let mut recorder = Self::open(hz, config.address, path.into(), BYTES, stretch, mark_set)?;
+        if let Some((prog, server, reader, out)) = taken_args {
+            let tid = recorder.stream.as_ref().expect("a new recording").tid;
+            let child = spawn_taken(&prog, tid, &server, &reader, &out)?;
+            let s = recorder.stream.as_mut().expect("a new recording");
+            s.taken = Some(child);
+            let start = clocks()?;
+            s.start = start;
+            recorder.round_hi = (start[0] >> 32) as u32;
+        }
         recorder.stream.as_mut().expect("a new recording").extra = extra;
         Ok(recorder)
     }
@@ -513,11 +722,25 @@ impl Recorder {
     /// Where mtd finds the cursor for its REQUESTs. Null for ever without SB_MARK_STRETCH:
     /// the other recordings have none.
     pub fn stretch_cursor_ptr(&self) -> *mut *mut u64 {
-        if self.mode == Mode::Marks {
+        if matches!(self.mode, Mode::Marks | Mode::Set) {
             NO_WORDS.as_ptr()
         } else {
             self.cursor
         }
+    }
+
+    /// Where mtd finds the cursor in Mode::Set; null otherwise.
+    pub fn set_cursor_ptr(&self) -> *mut *mut u64 {
+        if self.mode == Mode::Set {
+            self.cursor
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_set(&self) -> bool {
+        self.mode == Mode::Set
     }
 
     fn open(
@@ -526,7 +749,10 @@ impl Recorder {
         path: PathBuf,
         bytes: usize,
         stretch_cfg: Option<StretchConfig>,
+        mark_set: bool,
     ) -> io::Result<Self> {
+        let cpu = current_cpu()?;
+        let tid = current_tid();
         let words = map_prefaulted(bytes, true)?;
         let mut stream = Box::new(Stream {
             cursor: std::ptr::null_mut(),
@@ -540,6 +766,9 @@ impl Recorder {
             hz,
             path,
             extra: 0,
+            cpu,
+            tid,
+            taken: None,
         });
         let (mode, initial_cursor) = if let Some(cfg) = stretch_cfg {
             let accept_ticks = us_to_ticks(cfg.accept_us, hz)?;
@@ -569,12 +798,20 @@ impl Recorder {
                 open: None,
             });
             (cfg.set.mode(), std::ptr::null_mut())
+        } else if mark_set {
+            (Mode::Set, stream.words)
         } else {
             (Mode::Marks, stream.words)
         };
         let cursor = Box::into_raw(Box::new(initial_cursor));
         stream.cursor = cursor;
         stream.start = clocks()?;
+        let round_hi = (stream.start[0] >> 32) as u32;
+        let empty_end = if mark_set {
+            stream.words
+        } else {
+            std::ptr::null_mut()
+        };
         let switch_at = if let Some(st) = stream.stretch.as_mut() {
             if st.seed == 0 {
                 st.seed = tsc();
@@ -588,7 +825,17 @@ impl Recorder {
         Ok(Self {
             switch_at,
             cursor,
+            tx_seen: 0,
+            service_start: 0,
+            service_word: std::ptr::null_mut(),
+            empty_end,
+            pending: 0,
             mode,
+            nested: false,
+            round_hi,
+            open_write: std::ptr::null_mut(),
+            open_write_word: 0,
+            continued: 0,
             stream: Some(stream),
             burst_times: None,
         })
@@ -596,7 +843,7 @@ impl Recorder {
 
     #[cfg(test)]
     fn new(hz: u64, address: Ipv4Addr, path: PathBuf) -> io::Result<Self> {
-        Self::open(hz, address, path, BYTES, None)
+        Self::open(hz, address, path, BYTES, None, false)
     }
 
     pub fn accept(&mut self, fd: usize, local: SocketAddrV4, peer: SocketAddrV4) {
@@ -750,14 +997,120 @@ impl Recorder {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn flush_pending(&mut self) {
+        let word = std::mem::take(&mut self.pending);
+        let cur = self.cur();
+        if ((word >> 32) & 3) == 2 {
+            self.open_write = cur;
+            self.open_write_word = word;
+        }
+        self.store_at(cur, word);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_epoch(&mut self, now: u64, hi: u32) {
+        self.round_hi = hi;
+        self.store_at(self.cur(), mark_word(now, Sub::Epoch, hi));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_sent_many(&mut self, mut n: u64) {
+        while n > 0 {
+            let k = n.min(255) as u32;
+            self.store_at(self.cur(), mark_word(0, Sub::TxResult, k | (k << 8)));
+            n -= u64::from(k);
+        }
+    }
+
+    /// Record packets handed to the card since the last check; only reached in Mode::Set.
+    #[inline(always)]
+    pub fn sent(&mut self, total: u64) {
+        debug_assert_eq!(self.mode, Mode::Set);
+        if total == self.tx_seen {
+            return;
+        }
+        assert!(
+            total > self.tx_seen,
+            "poll-record: tx_packets went backwards ({total} < {})",
+            self.tx_seen
+        );
+        if self.pending != 0 {
+            self.flush_pending();
+        }
+        let n = total - self.tx_seen;
+        self.tx_seen = total;
+        if n <= 255 {
+            let k = n as u32;
+            self.store_at(self.cur(), mark_word(0, Sub::TxResult, k | (k << 8)));
+        } else {
+            self.record_sent_many(n);
+        }
+    }
+
+    #[inline(always)]
+    pub fn service_in(&mut self, now: u64) {
+        if self.mode == Mode::Set {
+            self.service_start = now;
+            self.service_word = self.cur();
+        }
+    }
+
+    /// A service outside epoll_wait: `found_nothing` is not for it.
+    #[inline(always)]
+    pub fn service_apart(&mut self) {
+        self.service_word = std::ptr::null_mut();
+    }
+
+    /// Mode::Set in a service of epoll_wait that has written no word. What it sent stays for
+    /// epoll_wait to note, behind the EMPTY with the service's start if it polls again.
+    #[inline(always)]
+    pub fn found_nothing(&self) -> bool {
+        self.mode == Mode::Set && self.cur() == self.service_word
+    }
+
+    /// Mode::Set, before epoll_wait polls again. One EMPTY per wait, however many polls send.
+    #[inline(always)]
+    pub fn empty(&mut self, total: u64) {
+        if !self.found_nothing() {
+            return;
+        }
+        let cur = self.cur();
+        if cur != self.empty_end {
+            self.store_at(cur, mark_word(self.service_start, Sub::Empty, 0));
+        }
+        self.sent(total);
+        self.empty_end = self.cur();
+    }
+
+    #[inline(always)]
+    pub fn continued(&mut self) {
+        self.continued += 1;
+    }
+
     #[inline(always)]
     pub fn round(&mut self, before: *mut u64, now: u64, received: usize) {
-        if self.cur().is_null() {
+        let cur = self.cur();
+        if cur.is_null() {
             return;
         }
         let word = io_word(now, 0, 0, received);
+        if self.mode == Mode::Set {
+            if self.pending != 0 {
+                self.flush_pending();
+            }
+            let hi = (now >> 32) as u32;
+            if hi != self.round_hi {
+                self.record_epoch(now, hi);
+            }
+            self.store_at(self.cur(), word);
+            return;
+        }
         if self.mode == Mode::Marks {
-            self.append_word(word);
+            self.store_at(cur, word);
             return;
         }
         self.insert_at(before, word);
@@ -769,16 +1122,31 @@ impl Recorder {
     #[inline(always)]
     pub fn read_in(&mut self) {
         let cur = self.cur();
-        if cur.is_null() || self.mode == Mode::Marks {
+        if cur.is_null() || matches!(self.mode, Mode::Marks | Mode::Set) {
             return;
         }
         self.store_at(cur, mark_word(tsc(), Sub::ReadIn, 0));
     }
 
     #[inline(always)]
-    pub fn read(&mut self, now: impl FnOnce() -> u64, fd: usize, total: usize) {
+    pub fn read(&mut self, entry: u64, now: impl FnOnce() -> u64, fd: usize, total: usize) {
         let cur = self.cur();
         if cur.is_null() {
+            return;
+        }
+        if self.mode == Mode::Set {
+            if self.nested {
+                self.nested = false;
+                self.store_at(cur, io_word(now(), 1, fd, total));
+            } else if total != 0 {
+                let end = now();
+                // SAFETY: cur and cur + 1 are the next two slots (or guard page at capacity).
+                unsafe {
+                    store_word(cur, mark_word(entry, Sub::ReadIn, 0));
+                    store_word(cur.wrapping_add(1), io_word(end, 1, fd, total));
+                    *self.cursor = cur.wrapping_add(2);
+                }
+            }
             return;
         }
         if self.mode == Mode::Marks && total == 0 {
@@ -808,6 +1176,24 @@ impl Recorder {
                     self.store_at(cur, io_word(now, 2, fd, total));
                 }
             }
+            Mode::Set => {
+                if self.nested {
+                    self.nested = false;
+                    let at = std::mem::replace(&mut self.open_write, std::ptr::null_mut());
+                    assert!(!at.is_null(), "poll-record: no open_write");
+                    let total = bytes.unwrap_or(0);
+                    assert!(
+                        total < (1 << 20),
+                        "poll-record: io count {total} exceeds 20 bits"
+                    );
+                    // SAFETY: `at` was written by flush_pending in this write call.
+                    unsafe { store_word(at, self.open_write_word | (total as u64) << 44) };
+                } else if let Some(total) = bytes {
+                    if total != 0 {
+                        self.store_at(cur, io_word(now, 2, fd, total));
+                    }
+                }
+            }
             Mode::Least => {
                 // One word per write with its start time, written at return: words of a TX
                 // flush (or service) inside the write stand before it in the file.
@@ -826,10 +1212,21 @@ impl Recorder {
     }
 
     #[inline(always)]
-    pub fn serve_in(&mut self, now: u64) -> *mut u64 {
+    pub fn serve_in(&mut self, now: u64, opening: u64) -> *mut u64 {
         let cur = self.cur();
         if cur.is_null() || self.mode == Mode::Marks {
             return std::ptr::null_mut();
+        }
+        if self.mode == Mode::Set {
+            self.service_apart();
+            if !self.nested {
+                assert!(
+                    opening != 0,
+                    "poll-record: zero opening word for nested service"
+                );
+                self.pending = opening;
+            }
+            return cur;
         }
         if self.mode == Mode::All {
             self.store_at(cur, mark_word(now, Sub::Serve, 0));
@@ -840,8 +1237,20 @@ impl Recorder {
     /// The service that `serve_in` began at `now` is over. `least` writes its SERVE only now and
     /// puts it before the words of the service: without any, it received and sent nothing.
     #[inline(always)]
-    pub fn serve_out(&mut self, now: u64, before: *mut u64) {
+    pub fn serve_out(&mut self, now: u64, before: *mut u64, end: impl FnOnce() -> u64) {
         if before.is_null() {
+            return;
+        }
+        if self.mode == Mode::Set {
+            if self.pending != 0 {
+                self.pending = 0;
+                return;
+            }
+            let cur = self.cur();
+            if cur != before {
+                self.store_at(cur, mark_word(end(), Sub::RxEnd, 0));
+                self.nested = true;
+            }
             return;
         }
         if self.mode == Mode::Least {
@@ -850,7 +1259,7 @@ impl Recorder {
             }
             self.insert_at(before, mark_word(now, Sub::Serve, 0));
         }
-        self.append_word(mark_word(tsc(), Sub::Resume, 0));
+        self.append_word(mark_word(end(), Sub::Resume, 0));
     }
 
     #[inline(always)]
@@ -874,7 +1283,7 @@ impl Recorder {
     #[inline(always)]
     pub fn epoll<const EMPTY: bool>(&mut self) {
         let cur = self.cur();
-        if cur.is_null() || self.mode == Mode::Marks {
+        if cur.is_null() || matches!(self.mode, Mode::Marks | Mode::Set) {
             return;
         }
         // SAFETY: every stretch starts with a subtype 20 word, so cur[-1] always exists.
@@ -919,7 +1328,113 @@ impl Recorder {
         Some((s, st, words))
     }
 
-    pub fn finish(&mut self, received: u64) -> io::Result<()> {
+    fn finish_set(&mut self, received: u64, tx_packets: u64) -> io::Result<()> {
+        assert!(
+            self.pending == 0 && !self.nested,
+            "poll-record: unfinished nested call at finish"
+        );
+        let s = self.stream.as_mut().expect("a mark-set recording");
+        let taken = s.taken.take();
+        let taken_res = taken.map(stop_taken).transpose();
+        self.sent(tx_packets);
+        let stop = clocks()?;
+        let (s, words) = self.recorded().expect("a mark-set recording");
+        let mut rounds = 0u64;
+        let mut frames = 0u64;
+        let mut reads = 0u64;
+        let mut reads_with_bytes = 0u64;
+        let mut read_bytes = 0u64;
+        let mut read_ins = 0u64;
+        let mut writes = 0u64;
+        let mut write_bytes = 0u64;
+        let mut requests = 0u64;
+        let mut rx_ends = 0u64;
+        let mut free_words = 0u64;
+        let mut empties = 0u64;
+        let mut epochs = 0u64;
+        let mut tx_results = 0u64;
+        let mut sent = 0u64;
+        for &w in words {
+            match (w >> 32) & 3 {
+                0 => {
+                    rounds += 1;
+                    frames += w >> 44;
+                }
+                1 => {
+                    let bytes = w >> 44;
+                    reads += 1;
+                    reads_with_bytes += u64::from(bytes != 0);
+                    read_bytes += bytes;
+                }
+                2 => {
+                    writes += 1;
+                    write_bytes += w >> 44;
+                }
+                3 => match ((w >> 34) & 63) as u32 {
+                    x if x == Sub::RxEnd as u32 => rx_ends += 1,
+                    x if x == Sub::ReadIn as u32 => read_ins += 1,
+                    x if x == Sub::Request as u32 => requests += 1,
+                    x if x == Sub::Empty as u32 => empties += 1,
+                    x if x == Sub::Free as u32 => free_words += 1,
+                    x if x == Sub::TxResult as u32 => {
+                        tx_results += 1;
+                        sent += (w >> 40) & 0xff;
+                    }
+                    x if x == Sub::Epoch as u32 => epochs += 1,
+                    _ => {}
+                },
+                _ => unreachable!(),
+            }
+        }
+        let frees = free_words / 2;
+        let turns = reads_with_bytes + requests;
+        let added_clocks = reads + requests + rx_ends + 2 * frees + self.continued;
+        let word_count = words.len() as u64;
+        let denom = turns as f64;
+        let (words_per_turn, added_clocks_per_turn) = if turns == 0 {
+            (0.0, 0.0)
+        } else {
+            (word_count as f64 / denom, added_clocks as f64 / denom)
+        };
+        let valid = frames == received;
+        let continued = self.continued;
+        let recording = events_file::Recording {
+            hz: s.hz,
+            start: s.start,
+            stop,
+            rounds,
+            server: endpoint(s.server),
+            first_fd: u32::try_from(s.base).expect("poll-record: first_fd exceeds u32"),
+            peers: &s.peers,
+            cpu: s.cpu,
+            tid: s.tid,
+            words,
+        };
+        let write_res = write_file(&s.path, |file| events_file::write(file, &recording));
+        eprintln!(
+            "ntcp: mark-set valid={valid} turns={turns} words={word_count} \
+             words_per_turn={words_per_turn:.3} added_clocks={added_clocks} \
+             added_clocks_per_turn={added_clocks_per_turn:.3} rounds={rounds} frames={frames} \
+             received={received} reads={reads} read_bytes={read_bytes} read_ins={read_ins} \
+             writes={writes} write_bytes={write_bytes} requests={requests} rx_ends={rx_ends} \
+             frees={frees} empties={empties} epochs={epochs} tx_results={tx_results} sent={sent} \
+             continued={continued}"
+        );
+        if let Err(write) = write_res {
+            if let Err(taken) = taken_res {
+                eprintln!("ntcp: poll-record: {taken}");
+            }
+            return Err(write);
+        }
+        taken_res?;
+        if !valid {
+            let why = format!("mark-set frames {frames} != received {received}");
+            return Err(io::Error::other(why));
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, received: u64, tx_packets: u64) -> io::Result<()> {
         if let Some((bt, hz)) = self.burst_times.take() {
             set_dpdk(std::ptr::null_mut(), false, std::ptr::null_mut());
             let bt = unsafe { Box::from_raw(bt) }; // SAFETY: C pointer cleared on sole owner thread.
@@ -941,6 +1456,9 @@ impl Recorder {
                     "burst-times frames {frames} != received {received}"
                 ))
             });
+        }
+        if self.mode == Mode::Set {
+            return self.finish_set(received, tx_packets);
         }
         if matches!(self.mode, Mode::None | Mode::Least | Mode::All) {
             let stop = clocks()?;
@@ -1429,15 +1947,15 @@ fn marks_v3_two_peers_and_a_split_get() {
     r.round(r.cursor_now(), first, 3);
     r.accept(5, server, "192.0.2.2:4660".parse().unwrap());
     r.accept(6, server, "192.0.2.3:4661".parse().unwrap());
-    r.read(|| first + 1, 5, 27);
+    r.read(0, || first + 1, 5, 27);
     r.write(first + 2, 5, Some(9));
-    r.read(|| first + 3, 6, 27);
+    r.read(0, || first + 3, 6, 27);
     r.write(first + 4, 6, Some(9));
     r.round(r.cursor_now(), first + 5, 2);
-    r.read(|| first + 6, 5, 7);
-    r.read(|| first + 7, 5, 12);
+    r.read(0, || first + 6, 5, 7);
+    r.read(0, || first + 7, 5, 12);
     r.write(first + 8, 5, Some(69));
-    r.read(|| first + 9, 6, 85);
+    r.read(0, || first + 9, 6, 85);
     r.write(first + 10, 6, Some(4));
 
     let mut data = Vec::new();
@@ -1483,7 +2001,7 @@ fn test_stretch(set: StretchSet) -> Recorder {
 #[cfg(test)]
 fn test_open(hz: u64, config: StretchConfig, path: PathBuf) -> Recorder {
     let server: SocketAddrV4 = "192.0.2.1:2117".parse().unwrap();
-    let mut r = Recorder::open(hz, *server.ip(), path, PAGE * 4, Some(config)).unwrap();
+    let mut r = Recorder::open(hz, *server.ip(), path, PAGE * 4, Some(config), false).unwrap();
     r.accept(5, server, "192.0.2.2:4660".parse().unwrap());
     r
 }
@@ -1500,17 +2018,17 @@ fn mark_all(r: &mut Recorder) {
     r.epoll::<true>();
     r.round(r.cursor_now(), tsc(), 2);
     r.read_in();
-    r.read(tsc, 5, 16);
+    r.read(0, tsc, 5, 16);
     r.write_in(5);
     let (entry, before) = (tsc(), r.cursor_now());
-    assert_eq!(r.serve_in(entry).is_null(), before.is_null());
+    assert_eq!(r.serve_in(entry, 0).is_null(), before.is_null());
     if !before.is_null() {
         if r.mode == Mode::All {
             r.append_word(mark_word(tsc(), Sub::TxIn, 0));
         }
         r.append_word(mark_word(tsc(), Sub::TxResult, 2 | 2 << 8));
     }
-    r.serve_out(entry, before);
+    r.serve_out(entry, before, tsc);
     r.push_in();
     r.push_out();
     r.write(entry, 5, Some(32));
@@ -1663,7 +2181,7 @@ fn the_file_parses_back(missed: bool) {
     // SAFETY: the words of the ten stretches, all completed.
     let words = unsafe { std::slice::from_raw_parts(s.words, of(&r).committed_words) }.to_vec();
     let records = of(&r).records.clone();
-    let finished = r.finish(0);
+    let finished = r.finish(0, 0);
     if missed {
         let why = finished.unwrap_err().to_string();
         assert!(why.contains("planned begins passed unused"), "{why}");
@@ -1725,4 +2243,130 @@ fn a_stretch_open_at_finish_is_dropped_and_least_and_none_check_out() {
             assert!(s.validate_stretch(st, &bad, stop).is_err());
         }
     }
+}
+
+#[test]
+fn mark_set_words_match_every_path() {
+    let server: SocketAddrV4 = "192.0.2.1:2117".parse().unwrap();
+    let path = PathBuf::from("/dev/null");
+    let mut r = Recorder::open(3_000_000_000, *server.ip(), path, PAGE, None, true).unwrap();
+    let base = 1u64 << 32;
+    r.stream.as_mut().unwrap().start = [base, 100];
+    r.round_hi = 1;
+    r.accept(5, server, "192.0.2.2:4660".parse().unwrap());
+    assert_eq!(r.stretch_cursor_ptr(), NO_WORDS.as_ptr());
+    assert_eq!(r.set_cursor_ptr(), r.cursor_ptr());
+
+    // Empty services before any work write nothing.
+    for t in [base + 1, base + 2] {
+        r.service_in(t);
+        r.empty(0);
+    }
+    assert!(r.recorded().unwrap().1.is_empty());
+
+    let mut want = Vec::new();
+    let tx = |n: u32| mark_word(0, Sub::TxResult, n | (n << 8));
+
+    // Ordinary read and write, each with packets sent in it.
+    r.read_in();
+    r.read(base + 10, || base + 15, 5, 27);
+    r.sent(2);
+    want.extend([
+        mark_word(base + 10, Sub::ReadIn, 0),
+        io_word(base + 15, 1, 5, 27),
+        tx(2),
+    ]);
+    r.write_in(5);
+    r.write(base + 20, 5, Some(9));
+    r.sent(5);
+    want.extend([io_word(base + 20, 2, 5, 9), tx(3)]);
+
+    // Read and write returning nothing write nothing and read no clock.
+    r.read(base + 25, || panic!("clock on empty read"), 5, 0);
+    r.sent(5);
+    r.write(base + 26, 5, None);
+    r.write(base + 27, 5, Some(0));
+    r.sent(5);
+
+    // Productive service inside a read: opening word, ROUND, TX_RESULT, RX_END, then READ.
+    let before = r.serve_in(base + 30, read_opening(base + 30));
+    r.round(r.cursor_now(), base + 30, 4);
+    r.sent(6);
+    r.serve_out(base + 30, before, || base + 35);
+    r.read(base + 30, || base + 40, 5, 16);
+    r.sent(6);
+    want.extend([
+        mark_word(base + 30, Sub::ReadIn, 0),
+        io_word(base + 30, 0, 0, 4),
+        tx(1),
+        mark_word(base + 35, Sub::RxEnd, 0),
+        io_word(base + 40, 1, 5, 16),
+    ]);
+
+    // Productive service inside a write: opening WRITE patched in place, then write's TX_RESULT.
+    let before = r.serve_in(base + 50, write_opening(base + 50, 5));
+    r.round(r.cursor_now(), base + 50, 2);
+    r.sent(7);
+    r.serve_out(base + 50, before, || base + 55);
+    r.write(base + 50, 5, Some(42));
+    r.sent(9);
+    want.extend([
+        io_word(base + 50, 2, 5, 42),
+        io_word(base + 50, 0, 0, 2),
+        tx(1),
+        mark_word(base + 55, Sub::RxEnd, 0),
+        tx(2),
+    ]);
+
+    // Unproductive nested services leave the call ordinary and read no clock.
+    let before = r.serve_in(base + 60, read_opening(base + 60));
+    r.sent(9);
+    r.serve_out(base + 60, before, || panic!("clock on empty service"));
+    r.read(base + 60, || panic!("clock on empty read"), 5, 0);
+    r.sent(9);
+    let before = r.serve_in(base + 65, write_opening(base + 65, 5));
+    r.sent(9);
+    r.serve_out(base + 65, before, || panic!("clock on empty service"));
+    r.write(base + 65, 5, Some(12));
+    r.sent(9);
+    want.push(io_word(base + 65, 2, 5, 12));
+
+    // EMPTY once over several empty services.
+    // A poll that only sends: its EMPTY goes before its packets, and the wait goes on after them.
+    for (t, total) in [(70, 9), (71, 9), (72, 11), (73, 11)] {
+        r.service_in(base + t);
+        assert!(r.found_nothing());
+        r.empty(total);
+    }
+    want.extend([mark_word(base + 70, Sub::Empty, 0), tx(2)]);
+    r.read(base + 80, || base + 81, 5, 1);
+    r.sent(11);
+    r.service_in(base + 82);
+    r.empty(12);
+    want.extend([
+        mark_word(base + 80, Sub::ReadIn, 0),
+        io_word(base + 81, 1, 5, 1),
+        mark_word(base + 82, Sub::Empty, 0),
+        tx(1),
+    ]);
+
+    // EPOCH when the upper 32 bits change before a ROUND; none on a second ROUND in that half.
+    let next_half = (2u64 << 32) + 50;
+    r.service_in(next_half);
+    r.round(r.cursor_now(), next_half, 3);
+    r.sent(12);
+    r.empty(12);
+    r.round(r.cursor_now(), next_half + 10, 1);
+    want.extend([
+        mark_word(next_half, Sub::Epoch, 2),
+        io_word(next_half, 0, 0, 3),
+        io_word(next_half + 10, 0, 0, 1),
+    ]);
+
+    // 300 packets sent at once split into 255 + 45.
+    r.sent(312);
+    want.extend([tx(255), tx(45)]);
+
+    assert_eq!(r.recorded().unwrap().1, want);
+    r.finish(10, 312).unwrap();
 }

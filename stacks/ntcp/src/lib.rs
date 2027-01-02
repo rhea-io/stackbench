@@ -14,6 +14,8 @@ mod config;
 mod dpdk;
 mod engine;
 mod errno;
+#[cfg(feature = "poll-record")]
+mod events_file;
 mod owner;
 #[cfg(feature = "poll-record")]
 mod poll;
@@ -1399,6 +1401,30 @@ pub unsafe extern "C" fn ntcp_mux_mark_stretch(cursor: *mut *mut *mut u64) -> c_
     0
 }
 
+/// In `*cursor` the address of the recorder's cursor in `SB_MARK_SET=1` mode,
+/// otherwise NULL.
+///
+/// # Safety
+/// `cursor` is writable. What is written is good until ntcp_mux_thread_fini,
+/// and only on this thread between two calls.
+#[cfg(feature = "poll-record")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ntcp_mux_mark_set(cursor: *mut *mut *mut u64) -> c_int {
+    if cursor.is_null() {
+        return -libc::EFAULT;
+    }
+    let (current, busy) = ENTRY.with(|e| (e.current.get(), e.busy.get()));
+    if current.is_null() {
+        return -libc::ENOTSUP;
+    }
+    if busy {
+        return -libc::EBUSY;
+    }
+    // SAFETY: ntcp_mux_thread_init's Box, and no call runs on it.
+    unsafe { cursor.write((*(&raw const (*current).owner.poll)).set_cursor_ptr()) };
+    0
+}
+
 /// Drop the calling thread's owner and its Network, after recording its
 /// counters, refusals, shim counts and poll gap in the status file.
 #[unsafe(no_mangle)]
@@ -1430,15 +1456,15 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
         current.owner.take_poll_gap(),
     );
     #[cfg(feature = "poll-record")]
-    let result = if let Err(e) = current
-        .owner
-        .poll
-        .finish(counts.0["received"].as_u64().expect("received frames"))
-    {
-        diagnose("poll-record", &e);
-        -e.raw_os_error().unwrap_or(libc::EIO)
-    } else {
-        0
+    let result = {
+        let received = counts.0["received"].as_u64().expect("received frames");
+        let tx_packets = current.owner.tx_packets();
+        if let Err(e) = current.owner.poll.finish(received, tx_packets) {
+            diagnose("poll-record", &e);
+            -e.raw_os_error().unwrap_or(libc::EIO)
+        } else {
+            0
+        }
     };
     #[cfg(not(feature = "poll-record"))]
     let result = 0;
