@@ -8,9 +8,9 @@
 // of the CPU for each: a receive for its frames alike, and a frame's share for the requests it brought new bytes of, a
 // read or write for the requests whose bytes it took, a turn for its one request. Until the end W of the last write
 // with bytes of its reply, a request's time is its own shares (execution), those of the other requests by their order of
-// arrival (queueing), and what worked for nobody. Later ones on the same connection whose replies took the same last write
-// are a part of their own, as Masstree holds a reply back for them. After W the reply waits for its hand-over, which the words only place
-// between two of them. That stretch is a part of its own, never spread over the others, and the request ends with it.
+// arrival (queueing), with the later ones on its own connection apart, and what worked for nobody. After W the reply waits
+// for its hand-over, which the words only place between two of them. That stretch is a part of its own, never spread over
+// the others, and the request ends with it.
 #include <array>
 #include <cinttypes>
 #include <cmath>
@@ -20,8 +20,8 @@
 #include "../../frameworks/record/sb_events.h"
 
 namespace {
-enum Part : uint8_t { RECEIVE, READ, TURN, WRITE, EARLIER, TOGETHER, LATER, NO_DATA, FREEING, REST, POLL, STOPPED, TAKEN, WAITS, HAND_OVER,
-                      PARTS };
+enum Part : uint8_t { RECEIVE, READ, TURN, WRITE, EARLIER, LATER_SAME, LATER, NO_DATA, FREEING, REST, POLL, STOPPED, TAKEN,
+                      WAITS, HAND_OVER, PARTS };
 constexpr const char* names[PARTS] = {
     "execution.receive", "execution.read", "execution.turn", "execution.write", "queueing.earlier_requests",
     "queueing.later_requests_same_connection", "queueing.later_requests_other_connections", "queueing.frames_without_data", "queueing.freeing", "queueing.other", "waiting.poll",
@@ -147,7 +147,7 @@ void walk(std::span<const uint64_t> words, const sb_events_writer& w, Event even
 struct Request {
     int64_t in;               // Where its bytes end in the connection's stream
     int64_t read, end;        // The READ that took the last of them, and the end (W) of the last write for its reply
-    uint32_t batch, write;    // That handed over its reply, and the id of that last write
+    uint32_t batch;           // That handed over its reply
     int64_t arrival = 0;
 };
 struct Owners { uint32_t first = 0; uint16_t slot = 0, count = 0; }; // Requests of a connection one after the other
@@ -212,7 +212,7 @@ struct Slot {
                 owners[turn.id] = {request, uint16_t(slot), 1};
                 const Call* read = own(reads, input, in, request);
                 const Call* write = own(writes, output, out, request);
-                requests.push_back({in, read->time, write->time, write->batch, write->id});
+                requests.push_back({in, read->time, write->time, write->batch});
             }
             if (!last && received - in >= 85) errx(1, "slot %u request %zu: a whole request unanswered", slot, requests.size());
             shared += group.size() > 1;
@@ -513,10 +513,11 @@ int main(int argc, char** argv) {
     double residual = 0;
     auto snapshot = [&](uint32_t r, double* parts, int sign) {
         parts[EARLIER] += sign * work.upto(rank[r] - 1);
-        double together = 0; // No request on a connection comes before an earlier one there.
-        for (size_t i = r + 1; i < requests.size() && requests[i].write == requests[r].write; ++i) together += done[i];
-        parts[TOGETHER] += sign * together;
-        parts[LATER] += sign * (work.total - work.upto(rank[r]) - together);
+        double same = 0; // On the next ones of its connection. By the clocks' error a receive can come before its arrivals.
+        const size_t stop = *std::ranges::upper_bound(base, r);
+        for (size_t i = r + 1; i < stop && (done[i] || requests[i].arrival < finish(r)); ++i) same += done[i];
+        parts[LATER_SAME] += sign * same;
+        parts[LATER] += sign * (work.total - work.upto(rank[r]) - same);
         for (int i = NO_DATA; i <= TAKEN; ++i) parts[i] += sign * sums[i];
     };
     auto arrive = [&](uint32_t r) {
