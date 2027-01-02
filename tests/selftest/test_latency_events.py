@@ -21,7 +21,7 @@ PARTS = """execution.receive execution.read execution.turn execution.write queue
 queueing.later_requests_same_connection queueing.later_requests_other_connections
 queueing.frames_without_data queueing.freeing queueing.other waiting.poll preemption.stopped preemption.cpu_taken
 queueing.answer_waits not_assigned.hand_over""".split()
-RX, RD, TURN, WR, EARLIER, TOGETHER, LATER, NO_DATA, FREEING, REST, POLL, STOPPED, TAKEN, WAITS, HAND_OVER = PARTS
+RX, RD, TURN, WR, EARLIER, LATER_SAME, LATER, NO_DATA, FREEING, REST, POLL, STOPPED, TAKEN, WAITS, HAND_OVER = PARTS
 ROUND, READ, WRITE = range(3)
 RX_END, READ_IN, WRITE_OUT, REQUEST, EMPTY, FREE, TX_RESULT, EPOCH = 0, 1, 2, 3, 4, 5, 12, 19
 FIRST_FD, EPOCH_US, NS_PER_TICK = 1022, 1_000_000_000, 10  # The slot field wraps after slot 1. 100 MHz.
@@ -92,7 +92,7 @@ def on_paper():
         call(at + 290, WRITE, 1, 138), sent(2), mark(at + 310, EMPTY)]
     arrivals = [(one - 5, 0, 27), (one + 24, 0, 19), (one + 45, 0, 1), (two + 20, 1, 27),
                 (at + 10, 0, 18), (at + 20, 1, 19), (at + 30, 0, 85), (at + 180, 1, 19)]
-    expected = {(0, 0): (24, 56, [1.25, 5, 10, 15, 0, 0, 2.5, 3.75 + 2.5, 0, 6, 0, 0, 0, 0, 10], 1),
+    expected = {(0, 0): (24, 56, [1.25, 5, 10, 15, 0, 2.5, 0, 3.75 + 2.5, 0, 6, 0, 0, 0, 0, 10], 1),
                 (0, 1): (at - one + 10, 300, [10, 7, 30, 15, 0, 10 + 7 + 20 + 15, 10 + 20, 10, 10, 6, 40, 0, 10, 60, 20], 2),
                 (0, 2): (at - one + 30, 280, [10, 7, 20, 15, 20 + 7 + 30 + 15, 0, 20, 10, 10, 6, 20, 0, 10, 60, 20], 2),
                 (1, 0): (at - one + 20, 290, [10, 5, 30, 10, 10 + 7 + 30 + 15, 20 + 5 + 20 + 10, 10 + 7 + 20 + 15, 10, 10, 6, 30, 0, 10, 0, 0], 2),
@@ -272,7 +272,7 @@ def simulate(seed):
             else:
                 for p, share in shares:
                     parts[NO_DATA if not p else label if p is q else EARLIER if p.arrival < q.arrival else
-                          TOGETHER if p.write is q.write else LATER] += share
+                          LATER_SAME if p.slot == q.slot else LATER] += share
         expected[q.slot, q.number] = q.arrival[0] - window[0], q.batch.h2 - q.arrival[0], list(parts.values()), q.read
     absolute = lambda pieces: [(tsc(a), tsc(b), *kind) for a, b, *kind in pieces]
     return NS(version=4, role=0, loss=0, slots=4, words=words, arrivals_version=1, arrivals=arrivals + now.fresh, first=tsc(0), last=tsc(last),
