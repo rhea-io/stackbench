@@ -414,5 +414,9 @@ int cfg_init(int argc, char *argv[], int *args_parsed)
 	ret = net_cfg();
 	if (ret)
 		return ret;
+#ifdef NETSTACKBENCH_FIXED
+	fprintf(stderr, "sb: setting batch=%u\n", eth_rx_max_batch);
+	fflush(stderr);
+#endif
 	return 0;
 }
