@@ -362,7 +362,17 @@ class EventsTest(unittest.TestCase):
             self.assertEqual(last["requests"].split("/")[i], str(len(band)))
 
     def test_on_paper(self):
-        self.check(on_paper())
+        r = on_paper()
+        self.check(r)
+        # Without any TX_RESULT nobody knows a hand-over, and the receive at 90 that only sent leaves no word.
+        r.words = [w for w in r.words if w >> 32 & 255 != 3 | TX_RESULT << 2 and w != mark((6 << 32) + 196, RX_END)]
+        unknown = {TAKEN: 0, WAITS: 0, HAND_OVER: 110, NIC: 0}
+        for key, change in {(0, 0): {HAND_OVER: 20, NIC: 0}, (0, 1): {RD: 10, LATER: 85, REST: 0, **unknown},
+                            (0, 2): {RD: 10, EARLIER: 75, REST: 0, **unknown},
+                            (1, 0): {EARLIER: 65, LATER: 110, REST: 0, HAND_OVER: 40, NIC: 0}, (1, 1): {HAND_OVER: 40, NIC: 0}}.items():
+            arrival, total, parts = r.expected[key]
+            r.expected[key] = arrival, total, [*(dict(zip(PARTS, parts)) | change).values()]
+        self.check(r)
 
     def test_random(self):
         seen = Counter()
@@ -372,3 +382,41 @@ class EventsTest(unittest.TestCase):
                 seen += r.seen
                 self.check(r)
         self.assertEqual(len(seen), 10, seen)
+
+    def test_damaged(self):
+        one, two, at = 5 << 32, 6 << 32, (6 << 32) + 100
+        for message, first, last, words in [  # The words from the first to before the last one are replaced.
+                ("word 17: unknown kind", 17, 18, [mark(one + 70, WRITE_OUT)]), ("word 1: READ without its READ_IN", 1, 2, []),
+                ("word 3: READ_IN without its READ", 2, 3, []), ("READ without the RX_END", 9, 10, []),
+                ("RX_END outside a read or write", 34, 35, []), ("neither got nor sent", 35, 36, []),
+                ("FREE 0 without its FREE 1", 39, 40, []), ("FREE 1 without its FREE 0", 38, 39, []),
+                ("the words end in", 39, 50, []), ("the words end in", 49, 50, [mark(at + 310, EPOCH, 6)]),
+                ("EMPTY while waiting", 32, 32, [mark(two + 85, EMPTY)]), ("the time goes back", 40, 41, [request(at + 129, 0, 1)]),
+                ("not at the time of the EPOCH", 24, 25, [call(two + 51, ROUND, 0, 3)]),
+                ("EPOCH before the last word", 23, 24, [mark(two + 50, EPOCH, 4)]), ("an EPOCH after", 23, 23, [mark(two + 50, EPOCH, 6)]),
+                ("after the end of the recording", 49, 50, [mark(at + 401, EMPTY)]),
+                ("REQUEST with unknown bits", 40, 41, [request(at + 150, 0, 1) | 1 << 51]), ("unknown slot 5", 40, 41, [request(at + 150, 5, 1)]),
+                ("73 reply bytes, neither", 40, 41, []), ("70 reply bytes, neither", 41, 42, [call(at + 170, WRITE, 0, 74)]),
+                ("answered before it was read", 37, 38, [call(at + 110, READ, 0, 18 + 84)]),
+                ("without frames", 33, 34, [call(at + 50, ROUND, 0, 0)]), ("fewer received frames", 33, 34, [call(at + 50, ROUND, 0, 5)]),
+                ("more received frames", 33, 34, [call(at + 50, ROUND, 0, 3)]), ("accepted packets", 48, 49, [sent(4)]),
+                ("before its hand-over", 26, 27, []), ("with a time or with refused", 48, 49, [sent(2) | 1]),
+                ("with a time or with refused", 48, 49, [mark(0, TX_RESULT, 2 | 1 << 8)])]:
+            with self.subTest(message, first=first):
+                r = on_paper()
+                r.words[first:last] = words
+                self.assertIn(message, self.read(r).stderr)
+        late = lambda r, old, new: setattr(r, "frames", [(at + new, *f) if t == at + old else (t, *f) for t, *f in r.frames])
+        for message, damage in [
+                ("ring_loss=1", lambda r: setattr(r, "loss", 1)), ("errors=1", lambda r: setattr(r, "errors", 1)),
+                ("drops=1", lambda r: setattr(r, "drops", 1)), ("writer", lambda r: setattr(r, "role", 1)),
+                ("header", lambda r: setattr(r, "version", 3)), ("words don't cover", lambda r: setattr(r, "first", one + 1)),
+                ("taken.bin doesn't cover", lambda r: setattr(r, "taken_end", at + 299)),
+                ("the clocks differ", lambda r: late(r, 10, 153)), ("before its hand-over", lambda r: late(r, 330, 180)),
+                # No damage: an interrupt from before an arrival to after the round that gets it
+                ("requests=5 scored=5", lambda r: (late(r, 10, -40), r.words.__setitem__(33, call(at + 62, ROUND, 0, 4)),
+                                                   setattr(r, "taken", [(at - 50, at + 63, 1)])))]:
+            with self.subTest(message):
+                r = on_paper()
+                damage(r)
+                self.assertIn(message, self.read(r).stderr)
