@@ -269,12 +269,24 @@ int ntcp_mux_fini(void);
 int ntcp_mux_thread_init(int owner);
 int ntcp_mux_thread_fini(void);
 
+/* Mark ring of SB_MARK_RING (same layout as ntcp-io-dpdk's struct ntcp_mark_ring).
+ * Size is NTCP_MUX_MARK_RING_WORDS (1 << 16) words. */
+#define NTCP_MUX_MARK_RING_WORDS (1u << 16)
+struct ntcp_mux_mark_ring {
+    uint64_t *words;
+    uint32_t next;
+    uint32_t refused;
+};
+
 /* Only in an archive with the event recorder (src/poll.rs): the calling
  * owner's SB_EXTRA_MARKS, how many marks the caller adds per request. Unless
- * it is 0, it adds one by storing rdtsc's low 32 bits | 3 << 32 at **cursor
- * and advancing *cursor by one word, on the owner thread between two calls,
+ * it is 0, sets exactly one of *cursor (rdtsc mode: store rdtsc's low 32 bits
+ * | 3 << 32 at **cursor and advance *cursor by one word) or *ring (ring mode:
+ * store next | (3 | 63 << 2) << 32 at ring->words[next & (WORDS - 1)] with
+ * release order and advance ring->next by 1), and sets the other to NULL; when
+ * it is 0, sets both to NULL. Valid on the owner thread between two calls,
  * before ntcp_mux_thread_fini. */
-int ntcp_mux_extra_marks(uint64_t ***cursor);
+int ntcp_mux_extra_marks(uint64_t ***cursor, struct ntcp_mux_mark_ring **ring);
 
 /* Sockets of the calling owner. */
 int ntcp_mux_socket(int domain, int type, int protocol);

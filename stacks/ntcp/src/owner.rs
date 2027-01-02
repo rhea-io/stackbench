@@ -1757,12 +1757,21 @@ impl Owner {
         }
     }
 
+    /// `push` run by a write call: marked in ring mode, not for setsockopt or shutdown.
+    fn push_for_write(&mut self, id: ConnId) {
+        #[cfg(feature = "poll-record")]
+        self.poll.ring_mark(crate::poll::Sub::Push, 0);
+        self.push(id);
+        #[cfg(feature = "poll-record")]
+        self.poll.ring_mark(crate::poll::Sub::Resume, 0);
+    }
+
     /// A write call to connection `id` ends, having written some: push it.
     fn written(&mut self, id: ConnId) {
         if let Some(probe) = &mut self.probe {
             probe.written(id);
         }
-        self.push(id);
+        self.push_for_write(id);
     }
 
     /// Full drives, again while the last received its whole budget and
@@ -1794,7 +1803,11 @@ impl Owner {
     #[cold]
     #[inline(never)]
     fn serve_now(&mut self, now: u64) {
+        #[cfg(feature = "poll-record")]
+        self.poll.ring_mark(crate::poll::Sub::Serve, 0);
         self.serve(now);
+        #[cfg(feature = "poll-record")]
+        self.poll.ring_mark(crate::poll::Sub::Resume, 0);
     }
 
     /// `service`, started at TSC `now`.
@@ -2552,7 +2565,22 @@ impl Owner {
             self.socket_mut(fd)?;
             return Ok(0);
         }
+        #[cfg(feature = "poll-record")]
+        self.poll.ring_mark(crate::poll::Sub::ReadIn, 0);
         self.serve_between();
+        let result = self.read_body(fd, wanted, buffers);
+        #[cfg(feature = "poll-record")]
+        self.poll.read(tsc, fd, result.unwrap_or(0));
+        result.map(|total| total as isize)
+    }
+
+    #[inline(always)]
+    fn read_body<B: ReadBuffers + ?Sized>(
+        &mut self,
+        fd: Fd,
+        wanted: usize,
+        buffers: &mut B,
+    ) -> Result<usize> {
         loop {
             // The socket, borrowed apart from the network and the probe.
             let socket = Self::socket_in(&mut self.descriptors, fd)?;
@@ -2641,9 +2669,7 @@ impl Owner {
             self.read_left |=
                 !empty && !(drained && Self::level_only(socket, self.probe.is_none()));
             if total > 0 {
-                #[cfg(feature = "poll-record")]
-                self.poll.read(tsc, fd, total);
-                return Ok(total as isize);
+                return Ok(total);
             }
             match failure {
                 // A connection that ended reports its error once, then the
@@ -2692,9 +2718,22 @@ impl Owner {
             self.socket_mut(fd)?;
             return Ok(0);
         }
+        #[cfg(feature = "poll-record")]
+        self.poll.ring_io(2, fd, 0);
         // Before the write's own drive count is taken: a full drive here
         // takes ACKs in as a wait's would.
         let _entry = self.serve_between();
+        let result = self.write_body(fd, wanted, buffers);
+        #[cfg(feature = "poll-record")]
+        match result {
+            Ok(total) => self.poll.write(_entry, fd, total),
+            Err(_) => self.poll.ring_mark(crate::poll::Sub::WriteOut, 0),
+        }
+        result.map(|total| total as isize)
+    }
+
+    #[inline(always)]
+    fn write_body(&mut self, fd: Fd, wanted: usize, buffers: &[&[u8]]) -> Result<usize> {
         let mut total = 0usize;
         loop {
             let service = self.shim.drives_service;
@@ -2728,7 +2767,11 @@ impl Owner {
                 let stale = socket.blocked_write == service + 1;
                 socket.blocked_write = 0;
                 if stale {
+                    #[cfg(feature = "poll-record")]
+                    self.poll.ring_mark(crate::poll::Sub::Serve, 0);
                     self.service();
+                    #[cfg(feature = "poll-record")]
+                    self.poll.ring_mark(crate::poll::Sub::Resume, 0);
                     continue;
                 }
             }
@@ -2778,7 +2821,7 @@ impl Owner {
                             self.push_failed(e)
                         };
                         if again {
-                            self.push(id);
+                            self.push_for_write(id);
                         }
                         break;
                     }
@@ -2843,9 +2886,7 @@ impl Owner {
             }
             self.block();
         }
-        #[cfg(feature = "poll-record")]
-        self.poll.write(_entry, fd, total);
-        Ok(total as isize)
+        Ok(total)
     }
 
     /// The errno of ntcp's refusal `error` of `call` on socket `fd`. A
@@ -3375,6 +3416,8 @@ impl Owner {
         if max == 0 {
             return Err(libc::EINVAL);
         }
+        #[cfg(feature = "poll-record")]
+        self.poll.epoll::<false>();
         let mut out = std::mem::take(&mut self.ready);
         out.clear();
         // The tick of the first service drive, which sends what the pushes
@@ -3403,6 +3446,9 @@ impl Owner {
                 self.ready = out;
                 return Ok(&self.ready);
             }
+            // Only before another pass: a caller with work of its own asks with a zero timeout.
+            #[cfg(feature = "poll-record")]
+            self.poll.epoll::<true>();
             if !more && !report.is_some_and(|r| r.more_work) {
                 self.idle(report, deadline);
             }
