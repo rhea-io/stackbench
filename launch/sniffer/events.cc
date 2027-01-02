@@ -14,7 +14,6 @@
 #include <cmath>
 #include <numeric>
 #include <unordered_map>
-#include <utility>
 
 #include "capture.hh"
 #include "../../frameworks/record/sb_events.h"
@@ -351,9 +350,16 @@ int main(int argc, char** argv) {
     std::vector<Range> before;
     Clock clock(pairs);
     size_t round = SIZE_MAX, batch = 0, other_sent = 0, cut_frames = 0, unpolled = 0, broadcasts = 0, noted_late = 0;
-    const Frame* before_it = nullptr; // The last sent frame
     uint64_t sent = 0, left = 0;
     int64_t known_until = INT64_MAX; // From then on the server works on requests that the words don't finish.
+    // The card cuts a longer packet into frames (TSO), and a TX_RESULT counts it once. They leave within 1 us, sometimes
+    // with another connection's frame between them. If that takes two packets for one, the counts differ at the end.
+    auto cut_off_last = [&](const Frame& f) {
+        for (const Frame* p = &f; p-- != frames.data() && (f.stamp - p->stamp) % Clock::wrap * 1000 < h.khz;)
+            if ((p->flags & (SENT | OTHER)) == SENT && p->client == f.client && p->port == f.port)
+                return p->length >= 1400 && p->seq + p->length == f.seq;
+        return false;
+    };
     // Adds the frame and returns the bytes up to which all have come.
     auto add = [&](Wire& wire, const Frame& f) {
         before = wire.stream.seen;
@@ -372,11 +378,7 @@ int main(int argc, char** argv) {
             }
             // The card loops a broadcast of its own back, so the sniffer has each twice.
             if (other && f.client == 0xff && broadcasts++ % 2) continue;
-            // The card cuts a longer packet into frames that follow each other (TSO), and a TX_RESULT counts it once. If
-            // that takes two packets for one, the counts differ at the end.
-            const Frame* p = std::exchange(before_it, &f);
-            if (p && !other && f.length && p->length >= 1400 && p->client == f.client && p->port == f.port
-                && p->seq + p->length == f.seq) ++cut_frames;
+            if (!other && f.length && cut_off_last(f)) ++cut_frames;
             else {
                 while (matched && batches[batch].end <= sent) ++batch;
                 // The first batch also has what left before the recording. While it accepts connections, ntcp notes some
