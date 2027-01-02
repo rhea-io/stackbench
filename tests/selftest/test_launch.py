@@ -1147,9 +1147,9 @@ class StackSettingsPlanTest(PlanHost):
              lambda r, f: (self.assertEqual(r["tasks"][-1]["argv"][r["tasks"][-1]["argv"].index("--dpdk-allow") + 1], f"{PCI},{tail}"),
                            self.assertLessEqual(dict(SB_SET_FORCE_POLL_CADENCE="2", SB_SET_NATIVE_SEND_QUEUE_SPACE="425984").items(),
                                                 r["tasks"][-1]["env"].items()))),
-            ("vpp", CELL, mlx5 | dict(no_multi_seg="no-multi-seg-fast-free"),
+            ("vpp", CELL, mlx5 | dict(no_multi_seg="no-multi-seg-fast-free", tcp_offload="checksum"),
              lambda r, f: (self.assertIn(f" devargs {tail} }}", f["startup.conf"]),
-                           self.assertIn(" } no-multi-seg enable-mbuf-fast-free }", f["startup.conf"]))),
+                           self.assertIn(" } no-multi-seg enable-mbuf-fast-free enable-tcp-udp-checksum }", f["startup.conf"]))),
             ("iip", CELL, mlx5 | dict(receive_budget=150, receive_gap_ns=100000),
              lambda r, f: (self.assertEqual(r["tasks"][-1]["argv"][r["tasks"][-1]["argv"].index("-a") + 1], f"{PCI},{tail}"),
                            self.assertLessEqual(dict(SB_SET_RECEIVE_BUDGET="150", SB_SET_RECEIVE_GAP_NS="100000").items(),
@@ -1187,6 +1187,8 @@ class StackSettingsPlanTest(PlanHost):
             ("ntcp", False, dict(flush_bytes=131072), "mlx5_core", "only for spdk, not masstree"),
             ("ntcp", False, dict(txqs_min_inline=0), "i40e", "requires a mlx5_core NIC, not i40e"),
             ("vpp", False, dict(mtu=9000, no_multi_seg="no-multi-seg"), "mlx5_core", "no_multi_seg.*MTU 1500, not 9000"),
+            ("vpp", False, dict(no_multi_seg="no-multi-seg", tcp_offload="checksum-tso"), "mlx5_core",
+             "tcp_offload='checksum-tso' needs no_multi_seg='off'"),
         )
         for on, fixed, opts, driver, needle in cases:
             with self.subTest(on=on, opts=opts, driver=driver):
@@ -1216,19 +1218,48 @@ class StackSettingsPlanTest(PlanHost):
         self.assertEqual(v_payload["cli"], [f"{self.libs}/bin/vppctl", "-s", str(vpp_dir / "cli.sock")])
         vppctl = self.tmp / "vppctl"
         out_ok = "  rx offload active: none\n  tx offload active: ipv4-cksum\n                     mbuf-fast-free\n"
+        tcp_ok = "tso: disallowed\n"
         vppctl.write_text(
             f"#!{sys.executable} -IB\nimport sys\n"
-            f"assert sys.argv[1:] == ['-s', {str(vpp_dir / 'cli.sock')!r}, 'show', 'hardware-interfaces', 'native0']\n"
-            f"print({out_ok!r})\n")
+            f"assert sys.argv[1:3] == ['-s', {str(vpp_dir / 'cli.sock')!r}]\n"
+            f"if sys.argv[3:] == ['show', 'hardware-interfaces', 'native0']: print({out_ok!r})\n"
+            f"elif sys.argv[3:] == ['show', 'tcp', 'config']: print({tcp_ok!r})\n"
+            "else: raise AssertionError(sys.argv)\n")
         vppctl.chmod(0o755)
         run_payload = json.dumps(v_payload | dict(cli=[str(vppctl), *v_payload["cli"][1:]]))
         self.assertEqual(plan.run_helper(v_cmd, run_payload), 0)
         code, report, err = self.run_check("vpp", dict(no_multi_seg="no-multi-seg-fast-free"), {}, workdir=vpp_dir)
-        self.assertEqual((code, err, report),
-                         (0, "", {"no_multi_seg": {"requested": "no-multi-seg-fast-free", "in_force": "no-multi-seg-fast-free"}}))
+        self.assertEqual((code, err, report), (0, "", {
+            "no_multi_seg": {"requested": "no-multi-seg-fast-free", "in_force": "no-multi-seg-fast-free"},
+            "tcp_offload": {"requested": None, "in_force": "off"},
+        }))
         vppctl.write_text(f"#!{sys.executable} -IB\nprint('unknown interface')\n")
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(plan.run_helper("read-settings", run_payload), 1)
+
+    def test_vpp_tcp_offload(self):
+        def conf(**opts):
+            work = Path(tempfile.mkdtemp(dir=self.tmp))
+            return self.run_into(work, CELL, "vpp", opts)[1]["startup.conf"].replace(str(work), "")
+
+        today = conf()
+        self.assertEqual(conf(tcp_offload="off"), today)
+        checksum = today.replace(" } }\nsession", " } enable-tcp-udp-checksum }\nsession")
+        self.assertNotEqual(checksum, today)
+        self.assertEqual(conf(tcp_offload="checksum"), checksum)
+        self.assertEqual(conf(tcp_offload="checksum-tso"),
+                         checksum.replace(" } enable-tcp", " tso on } enable-tcp") + "tcp { tso }\n")
+
+        def in_force(rx, tx, tso):
+            return plan._vpp_tcp_offload(f"  rx offload active: ipv4-cksum {rx}\n  tx offload active: tcp-cksum {tx}\n",
+                                         f"max gso size: 65536\r\ntso: {tso}\r\n")
+
+        both = "udp-cksum tcp-cksum"
+        self.assertEqual(in_force("", "", "disallowed"), "off")
+        self.assertEqual(in_force(both, "", "disallowed"), "checksum")
+        self.assertEqual(in_force(both, "tcp-tso", "allowed"), "checksum-tso")
+        for half in (("tcp-cksum", "", "disallowed"), (both, "tcp-tso", "disallowed"), (both, "", "allowed")):
+            self.assertNotIn(in_force(*half), plan.META["stacks"]["vpp"]["settings"]["tcp_offload"]["values"])
 
     def test_enable_busy_polling_all_socket_mux_apps(self):
         from selftest.test_launch_apps import H2OTest, KnotTest
