@@ -2203,5 +2203,137 @@ class DaemonReadinessTest(unittest.TestCase):
             self.assertLess(seconds, native.VPP_TCP_DEFAULTS[name])
 
 
+class StackSettingsTest(unittest.TestCase):
+    def test_ntcp_receive_buckets_only_adds_65_128_above_64(self):
+        self.assertEqual(list(native.NTCP_RECEIVE_BUCKETS),
+                         ["0", "1", "2-3", "4-7", "8-15", "16-31", "32-64"])
+        self.assertNotIn("65-128", native.NTCP_RECEIVE_BUCKETS)
+        self.assertEqual(native.ntcp_receive_buckets(32), native.NTCP_RECEIVE_BUCKETS)
+        self.assertEqual(native.ntcp_receive_buckets(64), native.NTCP_RECEIVE_BUCKETS)
+        self.assertEqual(list(native.ntcp_receive_buckets(65)),
+                         [*native.NTCP_RECEIVE_BUCKETS, "65-128"])
+        self.assertEqual(native.ntcp_receive_buckets(128)["65-128"], (65, 128))
+
+        base = shim(drives_service=10, clock_reads=10, polls_empty=5, received={"1": 2, "32-64": 3})
+        self.assertEqual(list(native.shim_counts(base, "owner 0")["received_per_drive"]),
+                         list(native.NTCP_RECEIVE_BUCKETS))
+        wide = dict(base, received_per_drive=dict(base["received_per_drive"], **{"32-64": 2, "65-128": 1}))
+        with self.assertRaisesRegex(stacks.StackError, "has not the buckets"):
+            native.shim_counts(wide, "owner 0")
+        with self.assertRaisesRegex(stacks.StackError, "has not the buckets"):
+            native.shim_counts(base, "owner 0", work_budget_receive=128)
+        parsed = native.shim_counts(wide, "owner 0", work_budget_receive=128)
+        self.assertEqual(list(parsed["received_per_drive"]), list(native.NTCP_RECEIVE_BUCKETS_WIDE))
+        self.assertEqual(parsed["received_per_drive"]["65-128"], 1)
+
+        r7 = native.received_per_drive(100, base["received_per_drive"])
+        self.assertEqual(list(r7["shares"]), list(native.NTCP_RECEIVE_BUCKETS))
+        r8 = native.received_per_drive(200, wide["received_per_drive"])
+        self.assertEqual(list(r8["shares"]), list(native.NTCP_RECEIVE_BUCKETS_WIDE))
+        self.assertEqual(r8["shares"]["65-128"], 0.1)
+
+        status = ntcp_status(finished(shim_counts=wide))
+        status["settings"] = {"work_budget_receive": 128}
+        self.assertEqual(native.receive_buffer_locks(status, TOKEN), {0: 0})
+
+    def test_eal_device_and_check_eal_devices(self):
+        pci = "0000:03:00.1"
+        self.assertEqual(stacks.eal_device(pci, "mlx5_core", {}, include_nic_devargs=False), pci)
+        self.assertEqual(stacks.eal_device(pci, "mlx5_core", {}, include_nic_devargs=True), f"{pci},dv_flow_en=1")
+        self.assertEqual(stacks.eal_device(pci, "i40e", {}, include_nic_devargs=True), pci)
+        switches = dict(txqs_min_inline=0, rxq_cqe_comp_en=0, sq_db_nc=1, batch=32)
+        self.assertEqual(stacks.eal_device(pci, "mlx5_core", switches, include_nic_devargs=False),
+                         f"{pci},txqs_min_inline=0,rxq_cqe_comp_en=0,sq_db_nc=1")
+        self.assertEqual(stacks.eal_device(pci, "mlx5_core", switches, include_nic_devargs=True),
+                         f"{pci},dv_flow_en=1,txqs_min_inline=0,rxq_cqe_comp_en=0,sq_db_nc=1")
+        expected = f"{pci},dv_flow_en=1,txqs_min_inline=0"
+        self.assertEqual(native.check_eal_devices(["-a", expected], pci, "test", driver="mlx5_core",
+                                                  settings=dict(txqs_min_inline=0), include_nic_devargs=True),
+                         expected)
+        with self.assertRaisesRegex(stacks.StackError, "NIC's device arguments"):
+            native.check_eal_devices(["-a", f"{pci},dv_flow_en=1"], pci, "test", driver="mlx5_core",
+                                     settings=dict(txqs_min_inline=0), include_nic_devargs=True)
+
+    def test_txqs_min_inline_values_and_types(self):
+        for valid in (0, 8):
+            self.assertEqual(
+                stacks.validate_settings("ntcp", "masstree", False, dict(txqs_min_inline=valid), driver="mlx5_core"),
+                dict(txqs_min_inline=valid),
+            )
+        for bad in (1, 7, -1, 9):
+            with self.subTest(bad=bad), self.assertRaisesRegex(stacks.StackError, r"txqs_min_inline.*not one of 8, 0"):
+                stacks.validate_settings("ntcp", "masstree", False, dict(txqs_min_inline=bad), driver="mlx5_core")
+        for wrong_type in (True, False, "0", "8", 0.0):
+            with self.subTest(wrong_type=wrong_type), \
+                    self.assertRaisesRegex(stacks.StackError, r"txqs_min_inline.*not an integer"):
+                stacks.validate_settings("ntcp", "masstree", False, dict(txqs_min_inline=wrong_type),
+                                         driver="mlx5_core")
+
+    def test_meta_json_matches_workloads_tuning_toml(self):
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            self.skipTest("tomllib requires Python 3.11+")
+        root = Path(__file__).resolve().parents[2]
+        tuning_dir = root / "workloads/tuning"
+        meta = json.loads((root / "launch/stacks/meta.json").read_text())
+
+        def parse_toml_default(raw, spec):
+            if spec["type"] == "integer":
+                if type(raw) is int:
+                    return raw
+                found = re.fullmatch(r"unset \((\d+)\)", raw)
+                self.assertIsNotNone(found, f"cannot parse integer default from {raw!r}")
+                return int(found.group(1))
+            if raw in spec["values"]:
+                return raw
+            return raw.split()[0].lower()
+
+        def check_domain(spec, trials, label):
+            if "values" in spec:
+                self.assertNotIn("min", spec, label)
+                self.assertNotIn("max", spec, label)
+                self.assertEqual(sorted(trials), sorted(spec["values"]), label)
+            else:
+                self.assertEqual(spec["type"], "integer", label)
+                self.assertEqual((spec["min"], spec["max"]), (min(trials), max(trials)), label)
+
+        mlx5_doc = tomllib.loads((tuning_dir / "mlx5.toml").read_text())
+        mlx5_stacks_meta = sorted(
+            f"{name}-fixed" if info["has_fixed"] else name
+            for name, info in meta["stacks"].items() if info["mlx5"]
+        )
+        self.assertEqual(sorted(mlx5_doc["driver"]["stacks"]), mlx5_stacks_meta)
+        self.assertEqual(set(mlx5_doc["settings"]), set(meta["mlx5_settings"]))
+        self.assertEqual(meta["mlx5_settings"]["txqs_min_inline"]["values"], [8, 0])
+        for name, spec in meta["mlx5_settings"].items():
+            entry = mlx5_doc["settings"][name]
+            default = parse_toml_default(entry["value"], spec)
+            self.assertEqual(default, spec["default"], name)
+            trials = [default, *entry["neighbors"]]
+            check_domain(spec, trials, name)
+            self.assertEqual(spec["driver"], "mlx5_core", name)
+        self.assertEqual(meta["stacks"]["fstack"].get("mlx5_exclude"), ["rxq_cqe_comp_en"])
+        self.assertEqual(mlx5_doc["settings"]["rxq_cqe_comp_en"]["value_by_stack"], {"fstack-fixed": 0})
+
+        seen_files = {"mlx5.toml"}
+        for stack in stacks.STACKS:
+            info = meta["stacks"][stack]
+            filename = f"{stack}-fixed.toml" if info["has_fixed"] else f"{stack}.toml"
+            seen_files.add(filename)
+            doc = tomllib.loads((tuning_dir / filename).read_text())
+            self.assertEqual(doc["stack"]["name"], filename.removesuffix(".toml"))
+            toml_settings = doc.get("settings", {})
+            meta_settings = info["settings"]
+            self.assertEqual(set(toml_settings), set(meta_settings), stack)
+            for key, spec in meta_settings.items():
+                entry = toml_settings[key]
+                default = parse_toml_default(entry["value"], spec)
+                trials = [default, *entry["neighbors"]]
+                self.assertEqual(default, spec["default"], f"{stack}.{key}")
+                check_domain(spec, trials, f"{stack}.{key}")
+        self.assertEqual(seen_files, {p.name for p in tuning_dir.glob("*.toml")})
+
+
 if __name__ == "__main__":
     unittest.main()

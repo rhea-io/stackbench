@@ -915,7 +915,7 @@
    "category": "H",
    "our": {
     "file": "stacks/ntcp/src/owner.rs",
-    "regex": "^const WORK_BUDGET: WorkBudget = WorkBudget::new\\((.+)\\);$"
+    "regex": "^pub const WORK_BUDGET: WorkBudget = WorkBudget::new\\((.+)\\);$"
    },
    "stock": {
     "excerpt": "ntcp-03c4a4f85a45ec4f353808feaf39c92cbbf54c4e/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
@@ -924,11 +924,11 @@
    "observation": "no runtime observation"
   },
   {
-   "setting": "frames received per service (SERVICE_RECEIVE_BUDGET)",
+   "setting": "frames received per service (receive_budget)",
    "category": "H",
    "our": {
-    "file": "stacks/ntcp/src/owner.rs",
-    "regex": "^const SERVICE_RECEIVE_BUDGET: usize = (\\d+);$"
+    "file": "stacks/ntcp/src/config.rs",
+    "regex": "^pub const DEFAULT_RECEIVE_BUDGET: usize = (\\d+);$"
    },
    "stock": {
     "manual": "one drive of 64 per dpdk_echo loop iteration"
@@ -941,11 +941,11 @@
    }
   },
   {
-   "setting": "serve in read/write after gap (CALL_RECEIVE_GAP_NS)",
+   "setting": "serve in read/write after gap (receive_gap_ns)",
    "category": "H",
    "our": {
-    "file": "stacks/ntcp/src/owner.rs",
-    "regex": "^const CALL_RECEIVE_GAP_NS: u64 = ([\\d_]+);$"
+    "file": "stacks/ntcp/src/config.rs",
+    "regex": "^pub const DEFAULT_RECEIVE_GAP_NS: u64 = ([\\d_]+);$"
    },
    "stock": {
     "none": "dpdk_echo drives every loop iteration"

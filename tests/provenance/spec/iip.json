@@ -394,7 +394,7 @@
    "category_note": "DMA addressing; no wire effect",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "\\\"--main-lcore\\\", str\\(target\\[0\\]\\), \\\"-a\\\", server\\.pci, \\\"--iova-mode\\\", \\\"(\\w+)\\\""
+    "regex": "\\\"--main-lcore\\\", str\\(target\\[0\\]\\), \\\"-a\\\", device, \\\"--iova-mode\\\", \\\"(\\w+)\\\""
    },
    "stock": {
     "none": "EAL's default: the vendored tree passes no EAL options"

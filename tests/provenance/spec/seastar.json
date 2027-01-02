@@ -634,7 +634,7 @@
    "category": "H",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "\\*\\((\\[\\]) if server\\.guest else \\[\"--dpdk-allow\", server\\.pci\\]\\)",
+    "regex": "\\*\\((\\[\\]) if server\\.guest else \\[\"--dpdk-allow\", device\\]\\)",
     "map": {
      "[]": "unset"
     }

@@ -171,7 +171,7 @@
    "category_note": "frames per pass: CPU per packet, no wire effect",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "^batch=(\\d+)$"
+    "regex": "^IX_BATCH = (\\d+)$"
    },
    "stock": {
     "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/ix.conf.sample",

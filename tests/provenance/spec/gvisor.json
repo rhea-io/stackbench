@@ -90,7 +90,7 @@
    "category": "H",
    "our": {
     "file": "stacks/gvisor/bridge/lifecycle.go",
-    "regex": "^const packetBufSize = (.+)$[\\s\\S]*\\{unix\\.SO_RCVBUFFORCE, unix\\.SO_RCVBUF, \"rcv\", \"SO_RCVBUF\"\\}"
+    "regex": "^const stockPacketBufSize = (.+)$[\\s\\S]*\\{unix\\.SO_RCVBUFFORCE, unix\\.SO_RCVBUF, \"rcv\", \"SO_RCVBUF\"\\}"
    },
    "stock": {
     "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/sandbox/network.go",
@@ -106,7 +106,7 @@
    "category": "H",
    "our": {
     "file": "stacks/gvisor/bridge/lifecycle.go",
-    "regex": "^const packetBufSize = (.+)$[\\s\\S]*\\{unix\\.SO_SNDBUFFORCE, unix\\.SO_SNDBUF, \"snd\", \"SO_SNDBUF\"\\}"
+    "regex": "^const stockPacketBufSize = (.+)$[\\s\\S]*\\{unix\\.SO_SNDBUFFORCE, unix\\.SO_SNDBUF, \"snd\", \"SO_SNDBUF\"\\}"
    },
    "stock": {
     "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/sandbox/network.go",

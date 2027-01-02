@@ -984,7 +984,7 @@
              {"file": "stacks/ntcp/src/lib.rs", "regex": "^fn largest_buffers\\($"},
              {"file": "launch/stacks/native.py", "regex": "max_connections=ntcp_connections\\(server\\.connections, server\\.buffers\\)"}]
   },
-  "frames received per service (SERVICE_RECEIVE_BUDGET)": {
+  "frames received per service (receive_budget)": {
    "modes": [
     "native",
     "render"
@@ -992,12 +992,12 @@
    "text": "As Linux's net_rx_action polls NAPI until netdev_budget (300) is spent.",
    "cites": [
     {
-     "file": "stacks/ntcp/src/owner.rs",
+     "file": "stacks/ntcp/src/config.rs",
      "regex": "net_rx_action"
     }
    ]
   },
-  "serve in read/write after gap (CALL_RECEIVE_GAP_NS)": {
+  "serve in read/write after gap (receive_gap_ns)": {
    "modes": [
     "native",
     "render"
@@ -1005,8 +1005,8 @@
    "text": "The ring-fill arithmetic in the comment above the constant.",
    "cites": [
     {
-     "file": "stacks/ntcp/src/owner.rs",
-     "regex": "^const CALL_RECEIVE_GAP_NS: u64 = "
+     "file": "stacks/ntcp/src/config.rs",
+     "regex": "^pub const DEFAULT_RECEIVE_GAP_NS: u64 = "
     }
    ]
   }

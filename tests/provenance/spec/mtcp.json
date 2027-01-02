@@ -658,7 +658,7 @@
    "category": "H",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "\\+ \\((\"\") if server\\.guest else f\"eal_allow = \\{server\\.pci\\}",
+    "regex": "\\+ \\((\"\") if server\\.guest else f\"eal_allow = \\{device\\}",
     "map": {
      "\"\"": "unset"
     }

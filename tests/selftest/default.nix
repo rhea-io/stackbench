@@ -26,6 +26,7 @@ let
       ../smoke
       ../launch
       ../../launch
+      ../../workloads/tuning
       (lib.fileset.maybeMissing ../benchmarks)
       ./.
     ];

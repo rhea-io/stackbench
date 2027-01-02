@@ -262,7 +262,7 @@
    "category": "H",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "(?:^|\\\\n)allow=\\{(server\\.pci)\\}(?=\\\\n|$)"
+    "regex": "allow = f\"allow=\\{(server\\.pci)\\}\" if device == server\\.pci else"
    },
    "stock": {
     "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
