@@ -8,8 +8,8 @@ LAUNCHER is the cell's own (launch), of the application APP. Its input gains "re
     server writes its marks to <dir>/marks.bin and the sniffer its records to <dir>/sniff.bin, each once it is stopped.
     SPDK's target also writes a record of each PDU to <dir>/pdus.bin.
   "discard": the same processes, which write to /dev/null.
-mtd on ntcp also takes modes that measure what recording costs (meta.json's "calibration"), and on F-Stack and TAS
-"burst-times" alone. Only the "stretch-*" modes keep anything:
+mtd on ntcp also takes modes that measure what recording costs (meta.json's "calibration"). Of these, F-Stack and TAS
+have "burst-times", and TAS, Caladan, IX and VPP "sniff-only". Only the "stretch-*" modes keep anything:
   "sniff-only": the sniffer as in "discard", and the server as in "off", without SB_MARKS.
   "marks-only": the server as in "discard", and no sniffer: the CPUs are those of "off".
   "discard-2", "discard-4", "discard-8": "discard", whose server makes as many extra marks per request.
@@ -234,11 +234,11 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
         poller["env"]["SB_BURST_TIMES"] = "1"
     if not sniffs:
         return json.dumps(cell, indent=1) + "\n"
-    if stack != "ntcp":  # its own recorder has them from its configuration; frameworks/record has only these
+    if marks and stack != "ntcp":  # its own recorder has them from its configuration; frameworks/record has only these
         server["env"].update(SB_ADDRESS=given["address"], SB_PORT=str(given["port"]))
     if server["name"] == "nvmf_tgt_userspace":  # its PDUs (benchmarks/spdk/src/pdu_record.c)
         server["env"]["SB_PDUS"] = output("pdus.bin")
-    if stack in POLLERS:
+    if marks and stack in POLLERS:  # SB_SHM alone makes the poller stamp its bursts
         name = POLLERS[stack] or server["name"]
         poller, = (process for process in cell["processes"] if process["name"] == name)
         # The whole run directory, as two runs' can have the same last component.

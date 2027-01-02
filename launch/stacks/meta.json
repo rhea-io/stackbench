@@ -195,7 +195,12 @@
     },
     "ix": {
       "recorder_cpus": 1,
-      "sniffer": true
+      "sniffer": true,
+      "calibration": {
+        "masstree": {
+          "sniff-only": { "sniffer": true, "extra_marks": null }
+        }
+      }
     },
     "demikernel": {
       "recorder_cpus": 1,
@@ -210,13 +215,19 @@
       "sniffer": true,
       "calibration": {
         "masstree": {
+          "sniff-only": { "sniffer": true, "extra_marks": null },
           "burst-times": { "sniffer": false, "extra_marks": null, "burst_times": true }
         }
       }
     },
     "vpp": {
       "recorder_cpus": 1,
-      "sniffer": true
+      "sniffer": true,
+      "calibration": {
+        "masstree": {
+          "sniff-only": { "sniffer": true, "extra_marks": null }
+        }
+      }
     },
     "gvisor": {
       "recorder_cpus": 1,
@@ -224,7 +235,12 @@
     },
     "caladan": {
       "recorder_cpus": 1,
-      "sniffer": true
+      "sniffer": true,
+      "calibration": {
+        "masstree": {
+          "sniff-only": { "sniffer": true, "extra_marks": null }
+        }
+      }
     }
   }
 }
