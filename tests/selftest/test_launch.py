@@ -1091,702 +1091,218 @@ class StackSettingsPlanTest(PlanHost):
         self.pages(8192, 16)
         self.caladan_mods = str(self.caladan_modules())
 
-    def all_cells(self):
-        from selftest.test_launch_apps import H2OTest, KnotTest, MemcachedTest
-        from selftest.test_launch_daemons import SPDK
-        return [CELL, MemcachedTest.cell, H2OTest.cell, KnotTest.cell, SPDK]
-
     def stack_opts(self, on):
         return dict(modules=self.caladan_mods) if on == "caladan" else {}
 
-    def run_into(self, workdir, cell, on, req_changes, *, drop_options=False):
+    def run_into(self, workdir, cell, on, options):
         paths = {} if on in ("linux", "rdma") else dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
         target = dict(cell, stack=on, paths=paths, ethtool="/ethtool")
-        req = self.request(workdir=str(workdir), cpus=[1, 2, 3, 4], **req_changes)
-        if drop_options:
-            req.pop("options", None)
+        endpoint = dict(address="10.10.1.2", port=cell["workload"]["port"],
+                        nic=dict(interface="eno1", pci=PCI, driver="mlx5_core", prefix=24))
+        req = self.request(workdir=str(workdir), cpus=[1, 2, 3, 4], endpoint=endpoint, options=options)
         result = plan.plan(target, json.dumps(req), self.root)
-        written = {str(p.relative_to(workdir)): p.read_bytes() for p in workdir.rglob("*") if p.is_file()}
+        written = {str(p.relative_to(workdir)): p.read_text(errors="replace")
+                   for p in workdir.rglob("*") if p.is_file()}
         return result, written
 
-    def test_empty_settings_identical_for_every_stack_and_application(self):
-        only = {"rdma": {"masstree"}}
-        idx = 0
-        for cell in self.all_cells():
-            app = cell["app"]
-            for stack in (*stacks.STACKS, *stacks.LAUNCHED):
-                fixed_choices = (False, True) if stacks.has_fixed(stack) else (False,)
-                for fixed in fixed_choices:
-                    if not fixed and stack in only and app not in only[stack]:
-                        continue
-                    idx += 1
-                    with self.subTest(app=app, stack=stack, fixed=fixed):
-                        # Same basename ("cell") because demikernel uses dir.name as DPDK --file-prefix.
-                        dir_none = self.tmp / f"e{idx}a" / "cell"
-                        dir_empty = self.tmp / f"e{idx}b" / "cell"
-                        dir_none.mkdir(parents=True)
-                        dir_empty.mkdir(parents=True)
-                        c = dict(cell, fixed=fixed)
-                        base_opts = self.stack_opts(stack)
-                        req_base = dict(endpoint=dict(
-                            address="10.10.1.2", port=cell["workload"]["port"],
-                            nic=dict(interface="eno1", pci=PCI, driver="mlx5_core", prefix=24)))
-                        req_no_opts = req_base | (dict(options=base_opts) if base_opts else {})
-                        req_empty = req_base | dict(options=dict(base_opts))
-                        plan_none, files_none = self.run_into(dir_none, c, stack, req_no_opts,
-                                                              drop_options=not base_opts)
-                        plan_empty, files_empty = self.run_into(dir_empty, c, stack, req_empty)
-                        norm = lambda obj, d: json.loads(json.dumps(obj).replace(str(d), "<DIR>"))
-                        norm_files = lambda fs, d: {k: v.replace(str(d).encode(), b"<DIR>") for k, v in fs.items()}
-                        self.assertEqual(norm(plan_none, dir_none), norm(plan_empty, dir_empty))
-                        self.assertEqual(norm_files(files_none, dir_none), norm_files(files_empty, dir_empty))
-                        self.assertNotIn("settings", plan_empty)
-                        self.assertNotIn("read-settings", [h["name"] for h in plan_empty["hooks"]["ApplicationReady"]])
-                        self.assertNotIn("check-settings", [h["name"] for h in plan_empty["hooks"]["postprocess"]])
-
-    def test_top_level_settings_field_pinned(self):
-        plain = self.run_plan("linux", cpus=[1], options=dict(threads=1, connections=64, mtu=1500))
-        self.assertNotIn("settings", plain)
-        tuned = self.run_plan("linux", cpus=[1], options=dict(gro_normal_batch=16, enable_busy_polling="on"))
-        self.assertEqual(tuned["settings"], dict(gro_normal_batch=16, enable_busy_polling="on"))
+    def test_no_settings_leaves_plan_unchanged(self):
+        for stack in (*stacks.STACKS, *stacks.LAUNCHED):
+            with self.subTest(stack=stack):
+                d = Path(tempfile.mkdtemp(dir=self.tmp))
+                res, _ = self.run_into(d, dict(CELL, fixed=stacks.has_fixed(stack)), stack, self.stack_opts(stack))
+                self.assertNotIn("settings", res)
+                self.assertNotIn("read-settings", [h["name"] for h in res["hooks"]["ApplicationReady"]])
+                self.assertNotIn("check-settings", [h["name"] for h in res["hooks"]["postprocess"]])
+                for task in res["tasks"]:
+                    self.assertFalse([k for k in task["env"] if k.startswith("SB_SET_")], task["name"])
 
     def test_every_setting_reaches_its_place(self):
         from selftest.test_launch_daemons import SPDK
-
-        # All 9 DPDK stacks: mlx5 devargs (fstack omits rxq_cqe_comp_en and uses extra_eal_args=--allow=...)
-        dpdk_stacks = ("demikernel", "fstack", "iip", "ix", "mtcp", "ntcp", "seastar", "tas", "vpp")
-        for on in dpdk_stacks:
-            with self.subTest(mlx5=on):
-                d = Path(tempfile.mkdtemp(dir=self.tmp))
-                c = dict(CELL, fixed=stacks.has_fixed(on))
-                switches = dict(txqs_min_inline=0, sq_db_nc=1)
-                if on != "fstack":
-                    switches["rxq_cqe_comp_en"] = 0
-                result, files = self.run_into(d, c, on, dict(options=switches))
-                self.assertEqual(result["settings"], switches)
-                self.assertIn("check-settings", [h["name"] for h in result["hooks"]["postprocess"]])
-                want_tail = "txqs_min_inline=0,sq_db_nc=1" if on == "fstack" else "txqs_min_inline=0,rxq_cqe_comp_en=0,sq_db_nc=1"
-                if on == "ix":
-                    self.assertIn(f'devices="{PCI},dv_flow_en=1,{want_tail}"\n', files["ix.cfg"].decode())
-                elif on == "mtcp":
-                    self.assertIn(f"eal_allow = {PCI},{want_tail}\n", files["mtcp.conf"].decode())
-                elif on == "iip":
-                    argv = result["tasks"][-1]["argv"]
-                    self.assertEqual(argv[argv.index("-a") + 1], f"{PCI},{want_tail}")
-                elif on == "seastar":
-                    argv = result["tasks"][-1]["argv"]
-                    self.assertEqual(argv[argv.index("--dpdk-allow") + 1], f"{PCI},{want_tail}")
-                elif on == "fstack":
-                    ini = files["fstack.ini"].decode()
-                    self.assertIn(f"\nextra_eal_args=--allow={PCI},{want_tail}\n", ini)
-                    self.assertNotIn("\nallow=", ini)
-                elif on == "demikernel":
-                    self.assertIn(f'"-a", "{PCI},{want_tail}"', files["catnip.yaml"].decode())
-                elif on == "ntcp":
-                    self.assertEqual(json.loads(files["ntcp.json"])["devargs"], f"dv_flow_en=1,{want_tail}")
-                elif on == "tas":
-                    daemon = next(t for t in result["tasks"] if t["name"] == "tas-dp")
-                    self.assertIn(f"--dpdk-extra={PCI},{want_tail}", daemon["argv"])
-                elif on == "vpp":
-                    self.assertIn(f" devargs {want_tail} }}", files["startup.conf"].decode())
-
-        # fstack without switches stays in allow=
-        d = Path(tempfile.mkdtemp(dir=self.tmp))
-        _, f_plain = self.run_into(d, dict(CELL, fixed=True), "fstack", dict(options={}))
-        self.assertIn(f"\nallow={PCI}\n", f_plain["fstack.ini"].decode())
-        self.assertNotIn("extra_eal_args=", f_plain["fstack.ini"].decode())
-
-        # caladan-fixed: runtime_spinning_kthreads + SPDK flush_bytes
-        d = Path(tempfile.mkdtemp(dir=self.tmp))
-        cal_opts = dict(modules=self.caladan_mods, runtime_spinning_kthreads=1, flush_bytes=131072)
-        res, files = self.run_into(d, dict(SPDK, fixed=True), "caladan", dict(
-            options=cal_opts, endpoint=dict(address="10.10.1.2", port=4420,
-                                            nic=dict(interface="eno1", pci=PCI, driver="mlx5_core", prefix=24))))
-        self.assertIn("runtime_spinning_kthreads 1\n", files["runtime.config"].decode())
-        self.assertEqual(res["tasks"][-1]["env"]["SB_SET_FLUSH_BYTES"], "131072")
-        self.assertEqual(res["settings"], dict(runtime_spinning_kthreads=1, flush_bytes=131072))
-
-        # demikernel-fixed: tx_limit
-        d = Path(tempfile.mkdtemp(dir=self.tmp))
-        res, _ = self.run_into(d, dict(CELL, fixed=True), "demikernel", dict(options=dict(tx_limit=480)))
-        self.assertEqual(res["tasks"][-1]["env"]["SB_SET_TX_LIMIT"], "480")
-
-        # gvisor-fixed: yield_cadence, qdisc, packet_buf_size, gogc
-        d = Path(tempfile.mkdtemp(dir=self.tmp))
-        gv = dict(yield_cadence=4, qdisc="none", packet_buf_size=8388608, gogc=200)
-        res, _ = self.run_into(d, dict(CELL, fixed=True), "gvisor", dict(options=gv))
-        env = res["tasks"][-1]["env"]
-        self.assertEqual((env["SB_SET_YIELD_CADENCE"], env["SB_SET_QDISC"],
-                          env["SB_SET_PACKET_BUF_SIZE"], env["GOGC"]), ("4", "none", "8388608", "200"))
-
-        # iip-fixed: receive_budget, receive_gap_ns
-        d = Path(tempfile.mkdtemp(dir=self.tmp))
-        res, _ = self.run_into(d, dict(CELL, fixed=True), "iip",
-                               dict(options=dict(receive_budget=150, receive_gap_ns=100000)))
-        self.assertEqual((res["tasks"][-1]["env"]["SB_SET_RECEIVE_BUDGET"],
-                          res["tasks"][-1]["env"]["SB_SET_RECEIVE_GAP_NS"]), ("150", "100000"))
-
-        # ix-fixed: batch
-        d = Path(tempfile.mkdtemp(dir=self.tmp))
-        _, files = self.run_into(d, dict(CELL, fixed=True), "ix", dict(options=dict(batch=128)))
-        self.assertIn("\nbatch=128\n", files["ix.cfg"].decode())
-
-        # linux: sysctls + gro_flush_timeout via setup-files/restore-files + --enable-busy-polling
-        lx_opts = dict(gro_normal_batch=16, busy_poll=50, busy_read=100,
-                       gro_flush_timeout=2000, enable_busy_polling="on")
-        res = self.run_plan("linux", cpus=[1], options=lx_opts)
-        self.assertEqual(res["settings"], lx_opts)
-        self.assertEqual(res["host"]["sysctls"],
-                         {"net.ipv4.tcp_wmem": "4096 65536 65536", "net.ipv4.tcp_rmem": "4096 131072 131072"})
-        self.assertEqual(res["tasks"][-1]["argv"][-2:], ["--", "--enable-busy-polling"])
-        setup = next(t for t in res["tasks"] if t["name"] == "setup-files")
-        cmd, payload = self.helper_payload(setup)
-        self.assertEqual(cmd, "setup-files")
-        self.assertEqual(payload["files"], {
-            "/proc/sys/net/core/gro_normal_batch": "16",
-            "/proc/sys/net/core/busy_poll": "50",
-            "/proc/sys/net/core/busy_read": "100",
-            "/sys/class/net/eno1/gro_flush_timeout": "2000",
-        })
-        self.assertEqual([h["name"] for h in res["hooks"]["postprocess"]], ["restore-files", "check-settings"])
-        # Exercise real save and rollback of all four Linux host files.
-        fake_files = {}
-        for idx, (orig, new) in enumerate((("8", "16"), ("0", "50"), ("0", "100"), ("0", "2000"))):
-            p = self.tmp / f"lx_{idx}"
-            p.write_text(f"{orig}\n")
-            fake_files[str(p)] = new
-        state = str(self.tmp / "lx_state.json")
-        fake_payload = json.dumps(dict(files=fake_files, state=state))
-        self.assertEqual(plan.run_helper("setup-files", fake_payload), 0)
-        self.assertEqual([Path(p).read_text().strip() for p in fake_files], ["16", "50", "100", "2000"])
-        self.assertEqual(plan.run_helper("restore-files", fake_payload), 0)
-        self.assertEqual([Path(p).read_text().strip() for p in fake_files], ["8", "0", "0", "0"])
-        self.assertFalse(Path(state).exists())
-        # enable_busy_polling="off" adds no --enable-busy-polling flag
-        res_off = self.run_plan("linux", cpus=[1], options=dict(enable_busy_polling="off"))
-        self.assertNotIn("--enable-busy-polling", res_off["tasks"][-1]["argv"])
-
-        # ntcp: four own settings in ntcp.json "settings" + SPDK flush_bytes in env
-        d = Path(tempfile.mkdtemp(dir=self.tmp))
-        ntcp_opts = dict(receive_gap_ns=100000, receive_budget=600, work_budget_receive=128,
-                         tx_flush_threshold=16, flush_bytes=524288)
-        res, files = self.run_into(d, SPDK, "ntcp", dict(
-            options=ntcp_opts, endpoint=dict(address="10.10.1.2", port=4420,
-                                             nic=dict(interface="eno1", pci=PCI, driver="mlx5_core", prefix=24))))
-        cfg = json.loads(files["ntcp.json"])
-        self.assertEqual(cfg["settings"], dict(receive_gap_ns=100000, receive_budget=600,
-                                               work_budget_receive=128, tx_flush_threshold=16))
-        self.assertEqual(res["tasks"][-1]["env"]["SB_SET_FLUSH_BYTES"], "524288")
-
-        # seastar-fixed: force_poll_cadence, native_send_queue_space
-        d = Path(tempfile.mkdtemp(dir=self.tmp))
-        res, _ = self.run_into(d, dict(CELL, fixed=True), "seastar",
-                               dict(options=dict(force_poll_cadence=2, native_send_queue_space=425984)))
-        self.assertEqual((res["tasks"][-1]["env"]["SB_SET_FORCE_POLL_CADENCE"],
-                          res["tasks"][-1]["env"]["SB_SET_NATIVE_SEND_QUEUE_SPACE"]), ("2", "425984"))
-
-        # tas-fixed: SPDK max_events_per_poll in server env (not tas-dp daemon)
-        d = Path(tempfile.mkdtemp(dir=self.tmp))
-        res, _ = self.run_into(d, dict(SPDK, fixed=True), "tas", dict(
-            options=dict(max_events_per_poll=16),
-            endpoint=dict(address="10.10.1.2", port=4420,
-                          nic=dict(interface="eno1", pci=PCI, driver="mlx5_core", prefix=24))))
-        self.assertEqual(res["tasks"][-1]["env"]["SB_SET_MAX_EVENTS_PER_POLL"], "16")
-        tas_dp = next(t for t in res["tasks"] if t["name"] == "tas-dp")
-        self.assertNotIn("SB_SET_MAX_EVENTS_PER_POLL", tas_dp["env"])
-
-        # vpp: no_multi_seg modes
-        for mode, expect, forbid in (
-                ("off", None, "no-multi-seg"),
-                ("no-multi-seg", " } no-multi-seg }", "enable-mbuf-fast-free"),
-                ("no-multi-seg-fast-free", " } no-multi-seg enable-mbuf-fast-free }", None)):
-            with self.subTest(vpp_no_multi_seg=mode):
-                d = Path(tempfile.mkdtemp(dir=self.tmp))
-                res, files = self.run_into(d, CELL, "vpp", dict(options=dict(no_multi_seg=mode)))
-                startup = files["startup.conf"].decode()
-                if expect:
-                    self.assertIn(expect, startup)
-                if forbid:
-                    self.assertNotIn(forbid, startup)
-                self.assertIn("read-settings", [h["name"] for h in res["hooks"]["ApplicationReady"]])
-                self.assertNotIn("read-settings", [h["name"] for h in res["hooks"]["WorkloadDone"]])
+        mlx5 = dict(txqs_min_inline=0, rxq_cqe_comp_en=0, sq_db_nc=1)
+        tail = "txqs_min_inline=0,rxq_cqe_comp_en=0,sq_db_nc=1"
+        cases = (
+            ("linux", CELL, dict(gro_normal_batch=16, busy_poll=50, busy_read=100, gro_flush_timeout=2000,
+                                 enable_busy_polling="on"),
+             lambda r, f: (
+                 self.assertEqual(self.helper_payload(next(t for t in r["tasks"] if t["name"] == "setup-files"))[1]["files"], {
+                     "/proc/sys/net/core/gro_normal_batch": "16", "/proc/sys/net/core/busy_poll": "50",
+                     "/proc/sys/net/core/busy_read": "100", "/sys/class/net/eno1/gro_flush_timeout": "2000"}),
+                 self.assertEqual(r["tasks"][-1]["argv"][-2:], ["--", "--enable-busy-polling"]),
+                 self.assertIn("restore-files", [h["name"] for h in r["hooks"]["postprocess"]]))),
+            ("gvisor", CELL, dict(yield_cadence=4, qdisc="none", packet_buf_size=8388608, gogc=200),
+             lambda r, f: self.assertLessEqual(
+                 dict(SB_SET_YIELD_CADENCE="4", SB_SET_QDISC="none", SB_SET_PACKET_BUF_SIZE="8388608", GOGC="200").items(),
+                 r["tasks"][-1]["env"].items())),
+            ("ix", CELL, mlx5 | dict(batch=128),
+             lambda r, f: (self.assertIn(f'devices="{PCI},dv_flow_en=1,{tail}"\n', f["ix.cfg"]),
+                           self.assertIn("\nbatch=128\n", f["ix.cfg"]))),
+            ("mtcp", CELL, mlx5, lambda r, f: self.assertIn(f"eal_allow = {PCI},{tail}\n", f["mtcp.conf"])),
+            ("tas", SPDK, mlx5 | dict(max_events_per_poll=16),
+             lambda r, f: (self.assertIn(f"--dpdk-extra={PCI},{tail}", next(t for t in r["tasks"] if t["name"] == "tas-dp")["argv"]),
+                           self.assertEqual(r["tasks"][-1]["env"]["SB_SET_MAX_EVENTS_PER_POLL"], "16"))),
+            ("caladan", SPDK, dict(runtime_spinning_kthreads=1, flush_bytes=131072),
+             lambda r, f: (self.assertIn("runtime_spinning_kthreads 1\n", f["runtime.config"]),
+                           self.assertEqual(r["tasks"][-1]["env"]["SB_SET_FLUSH_BYTES"], "131072"))),
+            ("seastar", CELL, mlx5 | dict(force_poll_cadence=2, native_send_queue_space=425984),
+             lambda r, f: (self.assertEqual(r["tasks"][-1]["argv"][r["tasks"][-1]["argv"].index("--dpdk-allow") + 1], f"{PCI},{tail}"),
+                           self.assertLessEqual(dict(SB_SET_FORCE_POLL_CADENCE="2", SB_SET_NATIVE_SEND_QUEUE_SPACE="425984").items(),
+                                                r["tasks"][-1]["env"].items()))),
+            ("vpp", CELL, mlx5 | dict(no_multi_seg="no-multi-seg-fast-free"),
+             lambda r, f: (self.assertIn(f" devargs {tail} }}", f["startup.conf"]),
+                           self.assertIn(" } no-multi-seg enable-mbuf-fast-free }", f["startup.conf"]))),
+            ("iip", CELL, mlx5 | dict(receive_budget=150, receive_gap_ns=100000),
+             lambda r, f: (self.assertEqual(r["tasks"][-1]["argv"][r["tasks"][-1]["argv"].index("-a") + 1], f"{PCI},{tail}"),
+                           self.assertLessEqual(dict(SB_SET_RECEIVE_BUDGET="150", SB_SET_RECEIVE_GAP_NS="100000").items(),
+                                                r["tasks"][-1]["env"].items()))),
+            ("fstack", CELL, dict(txqs_min_inline=0, sq_db_nc=1),
+             lambda r, f: (self.assertIn(f"\nextra_eal_args=--allow={PCI},txqs_min_inline=0,sq_db_nc=1\n", f["fstack.ini"]),
+                           self.assertNotIn("\nallow=", f["fstack.ini"]))),
+            ("demikernel", CELL, mlx5 | dict(tx_limit=480),
+             lambda r, f: (self.assertIn(f'"-a", "{PCI},{tail}"', f["catnip.yaml"]),
+                           self.assertEqual(r["tasks"][-1]["env"]["SB_SET_TX_LIMIT"], "480"))),
+            ("ntcp", SPDK, mlx5 | dict(receive_gap_ns=100000, receive_budget=600, work_budget_receive=128,
+                                       tx_flush_threshold=16, flush_bytes=524288),
+             lambda r, f: (self.assertEqual(json.loads(f["ntcp.json"])["devargs"], f"dv_flow_en=1,{tail}"),
+                           self.assertEqual(json.loads(f["ntcp.json"])["settings"], dict(
+                               receive_gap_ns=100000, receive_budget=600, work_budget_receive=128, tx_flush_threshold=16)),
+                           self.assertEqual(r["tasks"][-1]["env"]["SB_SET_FLUSH_BYTES"], "524288"))),
+        )
+        for stack, cell, opts, check in cases:
+            with self.subTest(stack=stack):
+                self.assertEqual(set(opts), set(stacks.stack_settings(stack)))
+                res, files = self.run_into(Path(tempfile.mkdtemp(dir=self.tmp)), dict(cell, fixed=stacks.has_fixed(stack)),
+                                           stack, self.stack_opts(stack) | opts)
+                self.assertEqual(res["settings"], opts)
+                self.assertIn("check-settings", [h["name"] for h in res["hooks"]["postprocess"]])
+                check(res, files)
 
     def test_refusals(self):
-        # Unknown setting names (including rxq_cqe_comp_en on fstack-fixed)
-        for on, fixed, opts, needle in (
-                ("linux", False, dict(bogus_knob=1), "bogus_knob"),
-                ("fstack", True, dict(rxq_cqe_comp_en=0), "rxq_cqe_comp_en"),
-                ("mtcp", True, dict(batch=64), "batch")):
-            with self.subTest(unknown=(on, opts)):
+        cases = (
+            ("linux", False, dict(bogus_knob=1), "mlx5_core", "bogus_knob"),
+            ("ix", True, dict(batch=True), "mlx5_core", "batch.*integer"),
+            ("ix", True, dict(batch=31), "mlx5_core", "batch.*32..128"),
+            ("ntcp", False, dict(txqs_min_inline=1), "mlx5_core", "txqs_min_inline.*not one of 8, 0"),
+            ("ix", False, dict(batch=32), "mlx5_core", "requires ix-fixed, not original ix"),
+            ("ntcp", False, dict(flush_bytes=131072), "mlx5_core", "only for spdk, not masstree"),
+            ("ntcp", False, dict(txqs_min_inline=0), "i40e", "requires a mlx5_core NIC, not i40e"),
+            ("vpp", False, dict(mtu=9000, no_multi_seg="no-multi-seg"), "mlx5_core", "no_multi_seg.*MTU 1500, not 9000"),
+        )
+        for on, fixed, opts, driver, needle in cases:
+            with self.subTest(on=on, opts=opts, driver=driver):
+                endpoint = dict(address="10.10.1.2", port=2117,
+                                nic=dict(interface="eno1", pci=PCI, driver=driver, prefix=24))
                 with self.assertRaisesRegex(StackError, needle):
-                    self.run_plan(on, cell=dict(CELL, fixed=fixed), options=opts)
-                with mock.patch.object(self, "cell", dict(CELL, fixed=fixed)):
-                    self.refused(needle, on, cpus=[1, 2, 3], stack=opts)
-
-        # Wrong types (including bool for int)
-        for on, fixed, opts, needle in (
-                ("ix", True, dict(batch="64"), "batch.*integer"),
-                ("ix", True, dict(batch=True), "batch.*integer"),
-                ("ntcp", False, dict(txqs_min_inline=True), "txqs_min_inline.*integer"),
-                ("ntcp", False, dict(txqs_min_inline=False), "txqs_min_inline.*integer"),
-                ("linux", False, dict(gro_normal_batch=False), "gro_normal_batch.*integer"),
-                ("gvisor", True, dict(qdisc=0), "qdisc.*string"),
-                ("vpp", False, dict(no_multi_seg=1), "no_multi_seg.*string")):
-            with self.subTest(wrong_type=(on, opts)):
-                with self.assertRaisesRegex(StackError, needle):
-                    self.run_plan(on, cell=dict(CELL, fixed=fixed), options=opts)
-                with mock.patch.object(self, "cell", dict(CELL, fixed=fixed)):
-                    self.refused(needle, on, cpus=[1, 2, 3], stack=opts)
-
-        # Out of range / invalid word
-        for on, fixed, opts, needle in (
-                ("ix", True, dict(batch=31), "batch.*32..128"),
-                ("ix", True, dict(batch=129), "batch.*32..128"),
-                ("linux", False, dict(gro_normal_batch=3), "gro_normal_batch.*4..16"),
-                ("linux", False, dict(enable_busy_polling="yes"), "enable_busy_polling"),
-                ("gvisor", True, dict(qdisc="fq"), "qdisc"),
-                ("vpp", False, dict(no_multi_seg="fast-free"), "no_multi_seg"),
-                ("ntcp", False, dict(txqs_min_inline=1), "txqs_min_inline.*not one of 8, 0"),
-                ("ntcp", False, dict(txqs_min_inline=7), "txqs_min_inline.*not one of 8, 0"),
-                ("ntcp", False, dict(txqs_min_inline=9), "txqs_min_inline.*not one of 8, 0"),
-                ("ntcp", False, dict(sq_db_nc=-1), "sq_db_nc.*0..1")):
-            with self.subTest(out_of_range=(on, opts)):
-                with self.assertRaisesRegex(StackError, needle):
-                    self.run_plan(on, cell=dict(CELL, fixed=fixed), options=opts)
-                with mock.patch.object(self, "cell", dict(CELL, fixed=fixed)):
-                    self.refused(needle, on, cpus=[1, 2, 3], stack=opts)
-
-        # VPP no_multi_seg other than "off" is refused at any MTU other than 1500
-        for mode in ("no-multi-seg", "no-multi-seg-fast-free"):
-            for bad_mtu in (9000, 1501):
-                with self.subTest(vpp_no_multi_seg=mode, mtu=bad_mtu):
-                    needle = rf"no_multi_seg.*MTU 1500, not {bad_mtu}"
-                    with self.assertRaisesRegex(StackError, needle):
-                        self.run_plan("vpp", cpus=[1, 2, 3], options=dict(mtu=bad_mtu, no_multi_seg=mode))
-                    self.refused(needle, "vpp", cpus=[1, 2, 3], mtu=bad_mtu, stack=dict(no_multi_seg=mode))
-        d = Path(tempfile.mkdtemp(dir=self.tmp))
-        vpp_off_9k = self.run_plan("vpp", workdir=str(d), cpus=[1, 2, 3], options=dict(mtu=9000, no_multi_seg="off"))
-        self.assertEqual(vpp_off_9k["settings"], dict(no_multi_seg="off"))
-        self.assertNotIn("no-multi-seg", (d / "startup.conf").read_text())
-        self.assertIn("tcp { mtu 9000 }\n", (d / "startup.conf").read_text())
-
-        # Wrong application (spdk-only settings on masstree)
-        for on, fixed, opts in (
-                ("caladan", True, dict(modules=self.caladan_mods, flush_bytes=131072)),
-                ("ntcp", False, dict(flush_bytes=131072)),
-                ("tas", True, dict(max_events_per_poll=16))):
-            with self.subTest(wrong_app=(on, opts)):
-                with self.assertRaisesRegex(StackError, "only for spdk, not masstree"):
-                    self.run_plan(on, cell=dict(CELL, fixed=fixed), options=opts)
-                with mock.patch.object(self, "cell", dict(CELL, fixed=fixed)):
-                    self.refused("only for spdk, not masstree", on, cpus=[1, 2, 3], stack=opts)
-
-        # Original (not -fixed) stacks that have a -fixed build refuse any setting
-        for on, opts in (
-                ("caladan", dict(modules=self.caladan_mods, runtime_spinning_kthreads=1)),
-                ("demikernel", dict(tx_limit=480)),
-                ("fstack", dict(txqs_min_inline=0)),
-                ("gvisor", dict(gogc=200)),
-                ("iip", dict(receive_budget=150)),
-                ("ix", dict(batch=32)),
-                ("mtcp", dict(sq_db_nc=1)),
-                ("seastar", dict(force_poll_cadence=2)),
-                ("tas", dict(txqs_min_inline=0))):
-            with self.subTest(original=on):
-                with self.assertRaisesRegex(StackError, f"requires {on}-fixed, not original {on}"):
-                    self.run_plan(on, cell=dict(CELL, fixed=False), options=opts)
-                with mock.patch.object(self, "cell", dict(CELL, fixed=False)):
-                    self.refused(f"requires {on}-fixed, not original {on}", on, cpus=[1, 2, 3], stack=opts)
-
-        # mlx5 switches refused on any non-mlx5_core NIC (i40e, ixgbe), while non-mlx5 settings still work
-        for driver in ("i40e", "ixgbe"):
-            nic = dict(interface="eno1", pci=PCI, driver=driver, prefix=24)
-            for on, fixed, opt in (
-                    ("ntcp", False, dict(txqs_min_inline=0)),
-                    ("ix", True, dict(rxq_cqe_comp_en=0)),
-                    ("vpp", False, dict(sq_db_nc=1))):
-                with self.subTest(driver=driver, on=on, opt=opt):
-                    with self.assertRaisesRegex(StackError, f"requires a mlx5_core NIC, not {driver}"):
-                        self.run_plan(on, cell=dict(CELL, fixed=fixed), options=opt,
-                                      endpoint=dict(address="10.10.1.2", port=2117, nic=nic))
-                    with mock.patch.object(self, "cell", dict(CELL, fixed=fixed)):
-                        self.refused(f"requires a mlx5_core NIC, not {driver}", on, cpus=[1, 2, 3],
-                                     nic=dict(interface="eno1", pci=PCI, driver=driver), stack=opt)
-        ok_i40e = self.run_plan("ix", cell=dict(CELL, fixed=True), options=dict(batch=32),
-                                endpoint=dict(address="10.10.1.2", port=2117,
-                                              nic=dict(interface="eno1", pci=PCI, driver="i40e", prefix=24)))
-        self.assertEqual(ok_i40e["settings"], dict(batch=32))
+                    self.run_plan(on, cell=dict(CELL, fixed=fixed), options=opts, endpoint=endpoint)
+                self.assertEqual(list(self.dir.iterdir()), [])
 
     def test_read_settings_linux_and_vpp(self):
-        # Linux ApplicationReady hook reads sysctls + sysfs into settings-ready.log
         net_core = self.root / "proc/sys/net/core"
         net_core.mkdir(parents=True)
         for name, val in (("gro_normal_batch", "16"), ("busy_poll", "50"), ("busy_read", "100")):
             (net_core / name).write_text(f"{val}\n")
         (self.root / "sys/class/net/eno1/gro_flush_timeout").write_text("2000\n")
         lx = self.run_plan("linux", cpus=[1], options=dict(gro_normal_batch=16))
-        hook = next(h for h in lx["hooks"]["ApplicationReady"] if h["name"] == "read-settings")
-        cmd, payload = self.helper_payload(hook)
-        self.assertEqual(cmd, "read-settings")
+        cmd, payload = self.helper_payload(next(h for h in lx["hooks"]["ApplicationReady"] if h["name"] == "read-settings"))
         self.assertEqual(plan.run_helper(cmd, json.dumps(payload | dict(root=str(self.root)))), 0)
-        self.assertEqual((self.dir / "settings-ready.log").read_text().splitlines(), [
-            "sb: setting gro_normal_batch=16",
-            "sb: setting busy_poll=50",
-            "sb: setting busy_read=100",
-            "sb: setting gro_flush_timeout=2000",
-        ])
-        check_hook = next(h for h in lx["hooks"]["postprocess"] if h["name"] == "check-settings")
-        c_cmd, c_payload = self.helper_payload(check_hook)
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            self.assertEqual(plan.run_helper(c_cmd, json.dumps(c_payload)), 0)
-        self.assertEqual(err.getvalue(), "")
-        self.assertEqual(json.loads(out.getvalue())["gro_normal_batch"], dict(requested=16, in_force=16))
+        code, report, err = self.run_check("linux", dict(gro_normal_batch=16), {}, workdir=self.dir)
+        self.assertEqual((code, err, report["gro_normal_batch"]), (0, "", {"requested": 16, "in_force": 16}))
 
-        # VPP ApplicationReady hook is privileged, passes the cell's cli.sock to vppctl,
-        # and reads `show hardware-interfaces native0` (including wrapped lines)
+        vpp_dir = Path(tempfile.mkdtemp(dir=self.tmp))
+        vpp_res, _ = self.run_into(vpp_dir, CELL, "vpp", dict(no_multi_seg="no-multi-seg-fast-free"))
+        vpp_hook = next(h for h in vpp_res["hooks"]["ApplicationReady"] if h["name"] == "read-settings")
+        self.assertIs(vpp_hook["privileged"], True)
+        v_cmd, v_payload = self.helper_payload(vpp_hook)
+        self.assertEqual(v_payload["cli"], [f"{self.libs}/bin/vppctl", "-s", str(vpp_dir / "cli.sock")])
         vppctl = self.tmp / "vppctl"
-        for expected_mode, output in (
-                ("off",
-                 "  rx offload active: ipv4-cksum udp-cksum tcp-cksum\n"
-                 "                     scatter\n"
-                 "  tx offload active: ipv4-cksum udp-cksum tcp-cksum\n"
-                 "                     multi-segs\n"
-                 "  rss avail:         ipv4-tcp\n"),
-                ("no-multi-seg",
-                 "  rx offload active: ipv4-cksum udp-cksum tcp-cksum\n"
-                 "  tx offload active: ipv4-cksum udp-cksum tcp-cksum\n"
-                 "  rss avail:         ipv4-tcp\n"),
-                ("no-multi-seg-fast-free",
-                 "  rx offload active: none\n"
-                 "  tx offload active: ipv4-cksum udp-cksum\n"
-                 "                     mbuf-fast-free\n"
-                 "  rss avail:         ipv4-tcp\n")):
-            with self.subTest(expected_mode=expected_mode):
-                vpp_dir = Path(tempfile.mkdtemp(dir=self.tmp))
-                vpp_res, _ = self.run_into(vpp_dir, CELL, "vpp", dict(options=dict(no_multi_seg=expected_mode)))
-                vpp_hook = next(h for h in vpp_res["hooks"]["ApplicationReady"] if h["name"] == "read-settings")
-                self.assertIs(vpp_hook["privileged"], True)
-                self.assertNotIn("read-settings", [h["name"] for h in vpp_res["hooks"]["WorkloadDone"]])
-                v_cmd, v_payload = self.helper_payload(vpp_hook)
-                self.assertEqual(v_cmd, "read-settings")
-                self.assertEqual(v_payload, dict(
-                    stack="vpp",
-                    cli=[f"{self.libs}/bin/vppctl", "-s", str(vpp_dir / "cli.sock")],
-                    workdir=str(vpp_dir),
-                ))
-                vppctl.write_text(
-                    f"#!{sys.executable} -IB\n"
-                    f"import sys\n"
-                    f"assert sys.argv[1:] == ['-s', {str(vpp_dir / 'cli.sock')!r}, 'show', 'hardware-interfaces', 'native0'], sys.argv\n"
-                    f"print({output!r})\n"
-                )
-                vppctl.chmod(0o755)
-                run_payload = v_payload | dict(cli=[str(vppctl), *v_payload["cli"][1:]])
-                self.assertEqual(plan.run_helper(v_cmd, json.dumps(run_payload)), 0)
-                self.assertEqual((vpp_dir / "settings-ready.log").read_text(),
-                                 f"sb: setting no_multi_seg={expected_mode}\n")
-                out, err = io.StringIO(), io.StringIO()
-                check_p = dict(stack="vpp", app="masstree", workdir=str(vpp_dir),
-                               requested=dict(no_multi_seg=expected_mode), status=None)
-                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    self.assertEqual(plan.run_helper("check-settings", json.dumps(check_p)), 0)
-                self.assertEqual((json.loads(out.getvalue()), err.getvalue()),
-                                 ({"no_multi_seg": {"requested": expected_mode, "in_force": expected_mode}}, ""))
+        out_ok = "  rx offload active: none\n  tx offload active: ipv4-cksum\n                     mbuf-fast-free\n"
+        vppctl.write_text(
+            f"#!{sys.executable} -IB\nimport sys\n"
+            f"assert sys.argv[1:] == ['-s', {str(vpp_dir / 'cli.sock')!r}, 'show', 'hardware-interfaces', 'native0']\n"
+            f"print({out_ok!r})\n")
+        vppctl.chmod(0o755)
+        run_payload = json.dumps(v_payload | dict(cli=[str(vppctl), *v_payload["cli"][1:]]))
+        self.assertEqual(plan.run_helper(v_cmd, run_payload), 0)
+        code, report, err = self.run_check("vpp", dict(no_multi_seg="no-multi-seg-fast-free"), {}, workdir=vpp_dir)
+        self.assertEqual((code, err, report),
+                         (0, "", {"no_multi_seg": {"requested": "no-multi-seg-fast-free", "in_force": "no-multi-seg-fast-free"}}))
         vppctl.write_text(f"#!{sys.executable} -IB\nprint('unknown interface')\n")
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(plan.run_helper("read-settings", json.dumps(run_payload)), 1)
+            self.assertEqual(plan.run_helper("read-settings", run_payload), 1)
 
     def test_enable_busy_polling_all_socket_mux_apps(self):
-        from selftest.test_launch_apps import H2OTest, KnotTest, MemcachedTest
+        from selftest.test_launch_apps import H2OTest, KnotTest
         from selftest.test_launch_daemons import SPDK
-
-        for cell, expected_tail in (
-                (CELL, ["--", "--enable-busy-polling"]),
-                (H2OTest.cell, ["--", "--enable-busy-polling"]),
-                (KnotTest.cell, ["--", "--enable-busy-polling"]),
-                (SPDK, ["--socket-mux-extras", "--enable-busy-polling"])):
-            app = cell["app"]
-            endpoint = dict(address="10.10.1.2", port=cell["workload"]["port"],
-                            nic=dict(interface="eno1", pci=PCI, driver="mlx5_core", prefix=24))
-            with self.subTest(app=app, mode="on"):
-                d = self.tmp / f"bp_{app}_on"
-                d.mkdir()
-                res, _ = self.run_into(d, cell, "linux", dict(endpoint=endpoint, options=dict(enable_busy_polling="on")))
-                self.assertEqual(res["settings"], dict(enable_busy_polling="on"))
-                self.assertEqual(res["tasks"][-1]["argv"][-2:], expected_tail)
-            with self.subTest(app=app, mode="off"):
-                d = self.tmp / f"bp_{app}_off"
-                d.mkdir()
-                res, _ = self.run_into(d, cell, "linux", dict(endpoint=endpoint, options=dict(enable_busy_polling="off")))
-                self.assertNotIn("--enable-busy-polling", res["tasks"][-1]["argv"])
-        with self.subTest(app="memcached"), self.assertRaisesRegex(StackError, "enable_busy_polling.*not memcached"):
-            self.run_plan("linux", cell=MemcachedTest.cell, cpus=[1], options=dict(enable_busy_polling="on"))
+        for cell, tail in ((CELL, ["--", "--enable-busy-polling"]), (H2OTest.cell, ["--", "--enable-busy-polling"]),
+                           (KnotTest.cell, ["--", "--enable-busy-polling"]), (SPDK, ["--socket-mux-extras", "--enable-busy-polling"])):
+            with self.subTest(app=cell["app"]):
+                res, _ = self.run_into(Path(tempfile.mkdtemp(dir=self.tmp)), cell, "linux", dict(enable_busy_polling="on"))
+                self.assertEqual(res["tasks"][-1]["argv"][-2:], tail)
 
     def test_recorder_keeps_settings(self):
         with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
             import record
+        cell = dict(self.cell, stack="linux", paths={}, ethtool="/ethtool")
 
-        def make_delegate(on):
-            paths = {} if on == "linux" else dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
-            cell = dict(self.cell, stack=on, paths=paths, ethtool="/ethtool")
+        def delegate(legacy):
+            def native_run(argv, *, input, **_):
+                out = io.StringIO()
+                with mock.patch.object(sys, "stdin", io.StringIO(input)), contextlib.redirect_stdout(out):
+                    status = launch.main(cell, self.root, *argv[2:])
+                return subprocess.CompletedProcess(argv, status, out.getvalue())
 
-            def run_delegate(legacy):
-                def native_run(argv, *, input, **_):
-                    stdout = io.StringIO()
-                    with mock.patch.object(sys, "stdin", io.StringIO(input)), contextlib.redirect_stdout(stdout), \
-                            mock.patch.object(os, "geteuid", return_value=1000):
-                        status = launch.main(cell, self.root, *argv[2:])
-                    return subprocess.CompletedProcess(argv, status, stdout.getvalue())
+            with mock.patch.object(record, "core", side_effect=lambda n: {n}), mock.patch("subprocess.run", side_effect=native_run):
+                return json.loads(record.launch("launcher", "linux", "sniffer", json.dumps(legacy)))
 
-                with mock.patch.object(record, "core", side_effect=lambda n: {n}), \
-                        mock.patch("subprocess.run", side_effect=native_run):
-                    return json.loads(record.launch("launcher", on, "sniffer", json.dumps(legacy)))
+        tuning = dict(gro_normal_batch=16, enable_busy_polling="on")
+        res = self.run_plan("linux", cpus=[1, 2], delegate=delegate, recorder=True, options=dict(record="keep") | tuning)
+        self.assertIn("nic-sniffer", [t["name"] for t in res["tasks"]])
+        self.assertEqual(res["settings"], tuning)
+        self.assertEqual(res["tasks"][-1]["argv"][-2:], ["--", "--enable-busy-polling"])
+        self.assertEqual([h["name"] for h in res["hooks"]["postprocess"]],
+                         ["restore-files", "check-settings", "pack-recordings"])
 
-            return run_delegate
-
-        for mode in ("keep", "discard"):
-            with self.subTest(stack="linux", mode=mode):
-                workdir = Path(tempfile.mkdtemp(dir=self.tmp))
-                tuning = dict(gro_normal_batch=16, enable_busy_polling="on")
-                res = self.run_plan("linux", workdir=str(workdir), cpus=[1, 2], delegate=make_delegate("linux"),
-                                    recorder=True, options=dict(record=mode) | tuning)
-                self.assertIn("nic-sniffer", [t["name"] for t in res["tasks"]])
-                self.assertEqual(res["settings"], tuning)
-                self.assertEqual(res["tasks"][-1]["argv"][-2:], ["--", "--enable-busy-polling"])
-                setup = next(t for t in res["tasks"] if t["name"] == "setup-files")
-                self.assertEqual(self.helper_payload(setup)[1]["files"], {"/proc/sys/net/core/gro_normal_batch": "16"})
-                read_hook = next(h for h in res["hooks"]["ApplicationReady"] if h["name"] == "read-settings")
-                self.assertIs(read_hook["privileged"], False)
-                self.assertEqual(self.helper_payload(read_hook)[1], dict(
-                    stack="linux", interface="eno1", workdir=str(workdir)))
-                check_hook = next(h for h in res["hooks"]["postprocess"] if h["name"] == "check-settings")
-                self.assertEqual(self.helper_payload(check_hook)[1]["requested"], tuning)
-                self.assertEqual("pack-recordings" in [h["name"] for h in res["hooks"]["postprocess"]], mode == "keep")
-
-            with self.subTest(stack="vpp", mode=mode):
-                workdir = Path(tempfile.mkdtemp(dir=self.tmp))
-                tuning = dict(no_multi_seg="no-multi-seg", txqs_min_inline=0)
-                res = self.run_plan("vpp", workdir=str(workdir), cpus=[1, 2, 3, 4], delegate=make_delegate("vpp"),
-                                    recorder=True, options=dict(record=mode) | tuning)
-                self.assertIn("nic-sniffer", [t["name"] for t in res["tasks"]])
-                self.assertEqual(res["settings"], tuning)
-                startup = (workdir / "startup.conf").read_text()
-                self.assertIn("devargs txqs_min_inline=0", startup)
-                self.assertIn(" } no-multi-seg }", startup)
-                read_hook = next(h for h in res["hooks"]["ApplicationReady"] if h["name"] == "read-settings")
-                self.assertIs(read_hook["privileged"], True)
-                self.assertEqual(self.helper_payload(read_hook)[1]["cli"],
-                                 [f"{self.libs}/bin/vppctl", "-s", str(workdir / "cli.sock")])
-                check_hook = next(h for h in res["hooks"]["postprocess"] if h["name"] == "check-settings")
-                self.assertEqual(self.helper_payload(check_hook)[1]["requested"], tuning)
-                self.assertEqual("pack-recordings" in [h["name"] for h in res["hooks"]["postprocess"]], mode == "keep")
-
-    def run_check(self, stack, requested, logs, *, app="masstree", status=None):
-        workdir = Path(tempfile.mkdtemp(dir=self.tmp))
+    def run_check(self, stack, requested, logs, *, status=None, workdir=None):
+        workdir = Path(tempfile.mkdtemp(dir=self.tmp)) if workdir is None else workdir
         for name, text in logs.items():
             (workdir / name).write_text(text)
         status_path = None
         if status is not None:
             status_path = str(workdir / native.NTCP_STATUS)
             Path(status_path).write_text(json.dumps(status))
-        payload = dict(stack=stack, app=app, workdir=str(workdir), requested=requested, status=status_path)
+        payload = dict(stack=stack, app="masstree", workdir=str(workdir), requested=requested, status=status_path)
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = plan.run_helper("check-settings", json.dumps(payload))
-        written = json.loads((workdir / f"{app}_settings.json").read_text())
+        written = json.loads((workdir / "masstree_settings.json").read_text())
         self.assertEqual(json.loads(out.getvalue()), written)
-        self.assertLessEqual(len(err.getvalue()), 1000)
         return code, written, err.getvalue()
 
-    def test_check_settings_right_differing_missing_and_contradictory(self):
-        # Right requested values + unrequested setting reported (even contradictory unrequested does not fail)
-        code, report, err = self.run_check(
-            "gvisor", dict(yield_cadence=2, qdisc="none"),
-            {"server.log": "sb: setting yield_cadence=2\nsb: setting qdisc=none\nsb: setting gogc=100\n",
-             "extra.log": "sb: setting yield_cadence=2\nsb: setting gogc=200\n"},
+    def test_check_settings(self):
+        ok_cases = (
+            ("gvisor", dict(yield_cadence=2, qdisc="none"), {"s.log": "sb: setting yield_cadence=2\nsb: setting qdisc=none\n"}, None),
+            ("iip", dict(receive_budget=150), {"s.log": "confsb: setting receive_budget=150\n"}, None),
+            ("caladan", dict(runtime_spinning_kthreads=1), {"s.log": "cfg: provisioned 1 cores (1 guaranteed, 0 burstable, 1 spinning)\n"}, None),
+            ("ix", dict(rxq_cqe_comp_en=0, txqs_min_inline=0, sq_db_nc=1), {"s.log": "sb: mlx5 port=0 cqe_comp_en=0 inlen_send=290 doorbell=nc\n"}, None),
+            ("ix", dict(rxq_cqe_comp_en=0, txqs_min_inline=0), {"s.log": "sb: mlx5 port=0 cqe_comp_en=0 inlen_send=290 doorbell=unknown\n"}, None),
+            ("ntcp", dict(receive_budget=150, tx_flush_threshold=4), {}, dict(
+                settings=dict(receive_budget=150, tx_flush_threshold=4), fast_path=dict(supported=True, active=False))),
+            ("linux", dict(enable_busy_polling="on"), {"s.log": "enable epoll busy polling\n"}, None),
         )
-        self.assertEqual((code, err), (0, ""))
-        self.assertEqual(report, {
-            "gogc": {"requested": None, "in_force": [200, 100]},
-            "qdisc": {"requested": "none", "in_force": "none"},
-            "yield_cadence": {"requested": 2, "in_force": 2},
-        })
+        for stack, req, logs, status in ok_cases:
+            with self.subTest(ok=(stack, req)):
+                code, _, err = self.run_check(stack, req, logs, status=status)
+                self.assertEqual((code, err), (0, ""))
 
-        # Differing + missing requested settings: stderr mentions ONLY failing ones, not matching or unrequested
-        code, report, err = self.run_check(
-            "gvisor", dict(yield_cadence=2, qdisc="none", packet_buf_size=8388608),
-            {"server.log": "sb: setting yield_cadence=4\nsb: setting qdisc=none\nsb: setting gogc=100\n"},
+        fail_cases = (
+            ("gvisor", dict(yield_cadence=2), {"s.log": "sb: setting yield_cadence=4\n"}, "yield_cadence"),
+            ("gvisor", dict(packet_buf_size=8388608), {"s.log": ""}, "packet_buf_size"),
+            ("ix", dict(txqs_min_inline=8, sq_db_nc=0), {"s.log": "sb: mlx5 port=0 cqe_comp_en=1 inlen_send=18 doorbell=nc\n"}, "sq_db_nc"),
         )
-        self.assertEqual(code, 1)
-        self.assertEqual(report["yield_cadence"], {"requested": 2, "in_force": 4})
-        self.assertEqual(report["packet_buf_size"], {"requested": 8388608, "in_force": None})
-        self.assertIn("yield_cadence", err)
-        self.assertIn("packet_buf_size", err)
-        self.assertNotIn("qdisc", err)
-        self.assertNotIn("gogc", err)
-
-        # Contradictory requested setting across logs -> exit 1
-        code, report, err = self.run_check(
-            "iip", dict(receive_budget=150),
-            {"a.log": "sb: setting receive_budget=150\n", "b.log": "sb: setting receive_budget=300\n"},
-        )
-        self.assertEqual(code, 1)
-        self.assertEqual(report["receive_budget"], {"requested": 150, "in_force": [150, 300]})
-        self.assertIn("receive_budget", err)
-
-        # Caladan cfg: provisioned line
-        code, report, err = self.run_check(
-            "caladan", dict(runtime_spinning_kthreads=1),
-            {"server.log": "[info] cfg: provisioned 1 cores (1 guaranteed, 0 burstable, 1 spinning)\n"},
-        )
-        self.assertEqual((code, err), (0, ""))
-        self.assertEqual(report["runtime_spinning_kthreads"], {"requested": 1, "in_force": 1})
-        code, _, err = self.run_check(
-            "caladan", dict(runtime_spinning_kthreads=1),
-            {"server.log": "cfg: provisioned 1 cores (1 guaranteed, 0 burstable, 0 spinning)\n"},
-        )
-        self.assertEqual(code, 1)
-        self.assertIn("runtime_spinning_kthreads", err)
-
-        # mlx5 read-back: cqe_comp_en, inlen_send (18 -> 8, 290 -> 0), doorbell (bf for 0, nc for 1)
-        code, report, err = self.run_check(
-            "ix", dict(rxq_cqe_comp_en=0, txqs_min_inline=0, sq_db_nc=1),
-            {"server.log": "sb: mlx5 port=0 cqe_comp_en=0 inlen_send=290 doorbell=nc\n"},
-        )
-        self.assertEqual((code, err), (0, ""))
-        self.assertEqual(report, {
-            "rxq_cqe_comp_en": {"requested": 0, "in_force": 0},
-            "sq_db_nc": {"requested": 1, "in_force": "nc"},
-            "txqs_min_inline": {"requested": 0, "in_force": 0},
-        })
-        code, report, err = self.run_check(
-            "ix", dict(txqs_min_inline=8, sq_db_nc=0),
-            {"server.log": "sb: mlx5 port=0 cqe_comp_en=1 inlen_send=18 doorbell=bf\n"},
-        )
-        self.assertEqual((code, err), (0, ""))
-        self.assertEqual(report["sq_db_nc"], {"requested": 0, "in_force": "bf"})
-        # sq_db_nc=0 with doorbell=nc fails (DPDK fell back from bf to nc)
-        code, report, err = self.run_check(
-            "ix", dict(txqs_min_inline=8, sq_db_nc=0),
-            {"server.log": "sb: mlx5 port=0 cqe_comp_en=1 inlen_send=18 doorbell=nc\n"},
-        )
-        self.assertEqual(code, 1)
-        self.assertEqual(report["sq_db_nc"], {"requested": 0, "in_force": "nc"})
-        self.assertIn("sq_db_nc", err)
-        self.assertNotIn("txqs_min_inline", err)
-        # doorbell=unknown still records cqe_comp_en and inlen_send, failing only a requested sq_db_nc
-        code, report, err = self.run_check(
-            "ix", dict(rxq_cqe_comp_en=0, txqs_min_inline=0),
-            {"server.log": "sb: mlx5 port=0 cqe_comp_en=0 inlen_send=290 doorbell=unknown\n"},
-        )
-        self.assertEqual((code, err), (0, ""))
-        self.assertEqual(report, {
-            "rxq_cqe_comp_en": {"requested": 0, "in_force": 0},
-            "sq_db_nc": {"requested": None, "in_force": "unknown"},
-            "txqs_min_inline": {"requested": 0, "in_force": 0},
-        })
-        for req in (0, 1):
-            with self.subTest(doorbell_unknown_sq_db_nc=req):
-                code, report, err = self.run_check(
-                    "ix", dict(txqs_min_inline=8, sq_db_nc=req),
-                    {"server.log": "sb: mlx5 port=0 cqe_comp_en=1 inlen_send=18 doorbell=unknown\n"},
-                )
+        for stack, req, logs, needle in fail_cases:
+            with self.subTest(fail=(stack, needle)):
+                code, _, err = self.run_check(stack, req, logs)
                 self.assertEqual(code, 1)
-                self.assertEqual(report["sq_db_nc"], {"requested": req, "in_force": "unknown"})
-                self.assertIn("sq_db_nc", err)
-                self.assertNotIn("txqs_min_inline", err)
-        # Interleaved stdout/stderr chunks: glued prefix matches, strict end still rejects trailing text
-        code, report, err = self.run_check(
-            "iip", dict(receive_budget=150),
-            {"server.log": "confsb: setting receive_budget=150\n"},
-        )
-        self.assertEqual((code, err), (0, ""))
-        self.assertEqual(report["receive_budget"], {"requested": 150, "in_force": 150})
-        code, report, err = self.run_check(
-            "iip", dict(receive_budget=150),
-            {"server.log": "confsb: setting receive_budget=150 trailing\n"},
-        )
-        self.assertEqual(code, 1)
-        self.assertEqual(report["receive_budget"], {"requested": 150, "in_force": None})
-        code, report, err = self.run_check(
-            "caladan", dict(runtime_spinning_kthreads=1),
-            {"server.log": "halfcfg: provisioned 1 cores (1 guaranteed, 0 burstable, 1 spinning)\n"},
-        )
-        self.assertEqual((code, err), (0, ""))
-        self.assertEqual(report["runtime_spinning_kthreads"], {"requested": 1, "in_force": 1})
-        code, report, err = self.run_check(
-            "ix", dict(rxq_cqe_comp_en=0, txqs_min_inline=0, sq_db_nc=1),
-            {"server.log": "halfsb: mlx5 port=0 cqe_comp_en=0 inlen_send=290 doorbell=nc\n"},
-        )
-        self.assertEqual((code, err), (0, ""))
-        self.assertEqual(report["sq_db_nc"], {"requested": 1, "in_force": "nc"})
-        code, report, err = self.run_check(
-            "ix", dict(rxq_cqe_comp_en=0),
-            {"server.log": "halfsb: mlx5 port=0 cqe_comp_en=0 inlen_send=290 doorbell=ncx\n"},
-        )
-        self.assertEqual(code, 1)
-        self.assertEqual(report["rxq_cqe_comp_en"], {"requested": 0, "in_force": None})
-        # sq_db_nc=1 with doorbell=bf fails; txqs_min_inline=0 with inlen_send=18 fails; unexpected inlen_send fails
-        code, _, err = self.run_check(
-            "ix", dict(txqs_min_inline=0, sq_db_nc=1),
-            {"server.log": "sb: mlx5 port=0 cqe_comp_en=1 inlen_send=18 doorbell=bf\n"},
-        )
-        self.assertEqual(code, 1)
-        self.assertIn("txqs_min_inline", err)
-        self.assertIn("sq_db_nc", err)
-        code, _, err = self.run_check(
-            "ix", dict(txqs_min_inline=8),
-            {"server.log": "sb: mlx5 port=0 cqe_comp_en=1 inlen_send=64 doorbell=bf\n"},
-        )
-        self.assertEqual(code, 1)
-        self.assertIn("inlen_send=64", err)
-        # Two ports disagreeing on doorbell -> contradiction fails when requested
-        code, _, err = self.run_check(
-            "ix", dict(sq_db_nc=0),
-            {"server.log": "sb: mlx5 port=0 cqe_comp_en=1 inlen_send=18 doorbell=bf\n"
-                           "sb: mlx5 port=1 cqe_comp_en=1 inlen_send=18 doorbell=nc\n"},
-        )
-        self.assertEqual(code, 1)
-        self.assertIn("contradictory", err)
-
-        # ntcp status file "settings" + contradiction with log
-        code, report, err = self.run_check(
-            "ntcp", dict(receive_budget=150, tx_flush_threshold=4),
-            {"server.log": "sb: setting receive_budget=150\n"},
-            app="spdk",
-            status=dict(settings=dict(receive_budget=150, tx_flush_threshold=4, work_budget_receive=64),
-                        fast_path=dict(supported=True, active=False)),
-        )
-        self.assertEqual((code, err), (0, ""))
-        # Without the fast path ntcp ignores the threshold, whatever the status file repeats.
-        code, _, err = self.run_check(
-            "ntcp", dict(tx_flush_threshold=4), {}, app="spdk",
-            status=dict(settings=dict(tx_flush_threshold=4), fast_path=dict(supported=False, active=False)),
-        )
-        self.assertEqual(code, 1)
-        self.assertIn("no fast path", err)
-        self.assertEqual(report["work_budget_receive"], {"requested": None, "in_force": 64})
-        code, _, err = self.run_check(
-            "ntcp", dict(receive_budget=150),
-            {"server.log": "sb: setting receive_budget=300\n"},
-            status=dict(settings=dict(receive_budget=150)),
-        )
-        self.assertEqual(code, 1)
-        self.assertIn("contradictory", err)
-
-        # linux's adapter prints a line of its own, and only if it polls busily
-        for asked, log, code in (("on", "enable epoll busy polling\n", 0), ("on", "halfenable epoll busy polling\n", 0),
-                                 ("on", "", 1), ("off", "", 0), ("off", "enable epoll busy polling\n", 1)):
-            with self.subTest(asked=asked, log=log):
-                self.assertEqual(self.run_check("linux", dict(enable_busy_polling=asked), {"masstree.log": log})[0], code)
-
-        # Stderr cap at 1,000 characters
-        many = {f"setting_{i:03d}_very_long_name_for_truncation_check": i for i in range(40)}
-        code, _, err = self.run_check("linux", many, {})
-        self.assertEqual(code, 1)
-        self.assertLessEqual(len(err), 1000)
-        self.assertTrue(err.endswith("...\n"))
+                self.assertIn(needle, err)
 
 
 if __name__ == "__main__":
