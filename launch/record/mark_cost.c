@@ -1,16 +1,18 @@
 /* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
  *
- * mark-cost SERVER_CPU POLL_CPU: what a mark costs the thread that makes it, and how well it times short work.
- * cc -O2 -pthread mark_cost.c -o mark-cost
+ * mark-cost SERVER_CPU POLL_CPU [overrun]: what a mark costs the server thread, and how well it times short work.
+ * gcc -O3 -Wall -Wextra -Werror -pthread mark_cost.c -o mark-cost
  *
- * cost:  the same loop of integer and memory work with no mark, or one mark per unit of work: "spread" has each mark
- *        before its unit, "burst" eight marks back to back before the same eight units. "added" is per mark, the
- *        difference from the loop of the same round and placement without marks; no_mark_again is that loop once more,
- *        so its "added" is noise.
- * span:  two stamps around a chain of dependent imuls, 3 core cycles each. Ordinary work before the first stamp is
- *        still in flight there, as at a mark in a program. "ordered" has an lfence on both sides of each rdtsc.
- * state: the server thread stores its state in a cache line, which the poll thread reads in a loop and stamps.
- *        "clocked" also stamps each state in the server thread, which makes the states longer; "unclocked" doesn't.
+ * cost:    the same loop of integer and memory work with no mark, or one mark per unit of work: "spread" has each mark
+ *          before its unit, "burst" eight marks back to back before the same eight units. Marks include timestamping,
+ *          storing a polled state line, and writing a 4K- or 64K-word ring that the poll thread stamps and copies out.
+ *          "added" is per mark, the difference from the same round and placement without marks; no_mark_again is noise.
+ * span:    two stamps (or two ring marks stamped by the poll thread) around a chain of dependent imuls, 3 core cycles
+ *          each. Ordinary work before the first mark is still in flight there. "ordered" brackets each rdtsc with
+ *          lfences.
+ * state:   the server thread publishes each state through a cache line or a 4K- or 64K-word ring; the poll thread
+ *          stamps what it reads. "clocked" also stamps each state in the server thread; "unclocked" doesn't.
+ * overrun: stalls the poll thread for 50 ms on the 4K ring while the server writes three laps; must fail with status 1.
  *
  * Unit tsc is ticks of the TSC, which has a constant rate. Unit core is PERF_COUNT_HW_CPU_CYCLES in user mode. Neither
  * is ever converted into the other. */
@@ -43,20 +45,35 @@ enum {
     SPAN_ROUNDS = 50,
     STATE_ROUNDS = 50,
     TABLE = 2048,        /* words: 16 KiB, half of L1d */
+    RING_4K = 1 << 12,
+    RING_64K = 1 << 16,
+    RINGS = 2,
+    RING_OUT = 32 << 20, /* words: 256 MiB, beyond LLC, never written twice */
     PAGE = 4096,
     LINES = 128,         /* two cache lines: the L2 prefetcher fetches pairs */
 };
-enum kind { NO_MARK, NO_MARK_AGAIN, RDTSC, RDTSCP, LFENCE_RDTSC, RDTSC_STORE, STATE_STORE, KINDS, ORDERED = KINDS };
+enum kind {
+    NO_MARK, NO_MARK_AGAIN, RDTSC, RDTSCP, LFENCE_RDTSC, RDTSC_STORE, STATE_STORE, RING_STORE_4K, RING_STORE_64K,
+    KINDS, ORDERED = KINDS
+};
 static const char *const names[] = {"no_mark", "no_mark_again", "rdtsc", "rdtscp", "lfence_rdtsc", "rdtsc_store",
-                                    "state_store", "ordered"};
+                                    "state_store", "ring_store_4k", "ring_store_64k", "ordered"};
+_Static_assert(COUNT(names) == ORDERED + 1, "names");
 static const int steps_of[] = {4, 16, 80}; /* of work(), about 11 cycles each */
 /* imuls of a chain: 0, 51, 201 and 999 core cycles */
 #define LENGTHS(X, ...) X(0, __VA_ARGS__) X(17, __VA_ARGS__) X(67, __VA_ARGS__) X(333, __VA_ARGS__)
 static const int lengths[] = {0, 17, 67, 333};
 enum { WORKS = COUNT(steps_of), CHAINS = COUNT(lengths) };
+_Static_assert((uint64_t)RINGS * 2 * WORKS * COST_ROUNDS * MARKS +
+                   (uint64_t)RINGS * CHAINS * SPAN_ROUNDS * 2 * MARKS +
+                   (uint64_t)RINGS * 2 * CHAINS * STATE_ROUNDS * MARKS <= RING_OUT,
+               "the ring output fits");
+_Static_assert(sizeof(_Atomic uint64_t) == 8 && _Alignof(_Atomic uint64_t) == 8, "ring word");
 
 /* A state word: the sequence number from bit 24, the request slot in bits 8 to 23, the state in bits 0 to 7. */
-enum { FLUSH = 255, QUIT = 254 };
+enum { FLUSH = 255, QUIT = 254, RING = 253 };
+/* A ring word: the 32-bit sequence number in bits 0 to 31, the 32-bit payload in bits 32 to 63. */
+#define RING_FLUSH UINT32_MAX
 struct seen {
     uint64_t tsc, word;
 };
@@ -65,13 +82,19 @@ static _Alignas(LINES) _Atomic uint64_t state;
 static _Alignas(LINES) struct {
     _Atomic uint64_t word;
     size_t count;
+    const uint64_t *out;
 } flushed;
 static _Alignas(LINES) struct {
     uint64_t *volatile cursor; /* in memory between two marks, as in poll.rs */
     volatile uint64_t sequence;
+    volatile uint32_t ring_sequence[RINGS];
 } server;
 static _Alignas(LINES) struct seen *seen;
 static uint64_t *made; /* the server thread's stamp of each state, and one at the end */
+static const uint32_t ring_sizes[RINGS] = {RING_4K, RING_64K};
+static _Atomic uint64_t *rings[RINGS];
+static uint64_t *ring_out, *ring_out_end;
+static int stall_ring;
 static _Alignas(PAGE) uint64_t table[TABLE], fresh[TABLE];
 
 __attribute__((noreturn)) static void fail(const char *what, int error) {
@@ -113,6 +136,19 @@ INLINE void publish(uint64_t i) {
     atomic_store_explicit(&state, sequence << 24 | (i & 1023) << 8 | (i & 1), memory_order_release);
 }
 
+INLINE int ring_of(const enum kind kind) { return kind == RING_STORE_4K ? 0 : kind == RING_STORE_64K ? 1 : -1; }
+
+INLINE uint32_t ring_payload(uint64_t i) {
+    return 1u | (uint32_t)(i & 1023) << 2 | (uint32_t)i << 12;
+}
+
+INLINE void ring_put(const int ring, uint32_t payload) {
+    const uint32_t mask = (ring ? RING_64K : RING_4K) - 1;
+    uint32_t sequence = server.ring_sequence[ring];
+    atomic_store_explicit(&rings[ring][sequence & mask], (uint64_t)payload << 32 | sequence, memory_order_release);
+    server.ring_sequence[ring] = sequence + 1;
+}
+
 INLINE void mark(const enum kind kind, uint64_t i) {
     if (kind == RDTSC || kind == RDTSCP || kind == LFENCE_RDTSC) (void)stamp(kind);
     if (kind == RDTSC_STORE) { /* Recorder::append */
@@ -124,6 +160,8 @@ INLINE void mark(const enum kind kind, uint64_t i) {
         }
     }
     if (kind == STATE_STORE) publish(i);
+    if (kind == RING_STORE_4K) ring_put(0, ring_payload(i));
+    if (kind == RING_STORE_64K) ring_put(1, ring_payload(i));
     /* No instruction. */
     __asm__ volatile("# mark %c0" : : "i"(kind) : "rax", "rcx", "rdx", "memory");
 }
@@ -162,43 +200,55 @@ INLINE uint64_t marked(const enum kind kind, const int burst, uint64_t x, int st
     NOINLINE uint64_t spread_##KIND(uint64_t x, int steps) { return marked(KIND, 0, x, steps); } \
     NOINLINE uint64_t burst_##KIND(uint64_t x, int steps) { return marked(KIND, 1, x, steps); }
 LOOP(NO_MARK) LOOP(NO_MARK_AGAIN) LOOP(RDTSC) LOOP(RDTSCP) LOOP(LFENCE_RDTSC) LOOP(RDTSC_STORE) LOOP(STATE_STORE)
+LOOP(RING_STORE_4K) LOOP(RING_STORE_64K)
 static uint64_t (*const loops[2][KINDS])(uint64_t, int) = {
     {spread_NO_MARK, spread_NO_MARK_AGAIN, spread_RDTSC, spread_RDTSCP, spread_LFENCE_RDTSC, spread_RDTSC_STORE,
-     spread_STATE_STORE},
+     spread_STATE_STORE, spread_RING_STORE_4K, spread_RING_STORE_64K},
     {burst_NO_MARK, burst_NO_MARK_AGAIN, burst_RDTSC, burst_RDTSCP, burst_LFENCE_RDTSC, burst_RDTSC_STORE,
-     burst_STATE_STORE}};
+     burst_STATE_STORE, burst_RING_STORE_4K, burst_RING_STORE_64K}};
 
 INLINE uint64_t spans(const enum kind kind, const int length, uint64_t x, uint32_t *ticks) {
     for (int i = 0; i < MARKS; i++) {
         _mm_lfence();
         x = work(x, 1 + i % 8);
-        uint32_t start = stamp(kind);
-        x = chain(x, length);
-        ticks[i] = stamp(kind) - start;
+        if (kind == RING_STORE_4K || kind == RING_STORE_64K) {
+            mark(kind, (uint64_t)(2 * i));
+            x = chain(x, length);
+            mark(kind, (uint64_t)(2 * i + 1));
+        } else {
+            uint32_t start = stamp(kind);
+            x = chain(x, length);
+            ticks[i] = stamp(kind) - start;
+        }
     }
     return x;
 }
 NOINLINE uint64_t run_spans(enum kind kind, int length, uint64_t x, uint32_t *ticks) {
 #define SPANS(LENGTH, KIND) if (kind == KIND && length == LENGTH) return spans(KIND, LENGTH, x, ticks);
     LENGTHS(SPANS, RDTSC) LENGTHS(SPANS, RDTSCP) LENGTHS(SPANS, LFENCE_RDTSC) LENGTHS(SPANS, ORDERED)
+    LENGTHS(SPANS, RING_STORE_4K) LENGTHS(SPANS, RING_STORE_64K)
     abort();
 }
 
-INLINE uint64_t states(const int clocked, const int length, uint64_t x) {
+INLINE uint64_t states(const enum kind kind, const int clocked, const int length, uint64_t x) {
     for (uint64_t i = 0; i < MARKS; i++) {
         if (clocked) {
             _mm_lfence();
             made[i] = __rdtsc();
         }
-        publish(i);
+        if (kind == STATE_STORE) publish(i);
+        else ring_put(kind == RING_STORE_64K, (uint32_t)i);
         x = chain(x, length);
     }
     made[MARKS] = fenced_tsc();
     return x;
 }
-NOINLINE uint64_t run_states(int clocked, int length, uint64_t x) {
-#define STATES(LENGTH, CLOCKED) if (clocked == CLOCKED && length == LENGTH) return states(CLOCKED, LENGTH, x);
-    LENGTHS(STATES, 0) LENGTHS(STATES, 1)
+NOINLINE uint64_t run_states(enum kind kind, int clocked, int length, uint64_t x) {
+#define STATES(LENGTH, KIND, CLOCKED) \
+    if (kind == KIND && clocked == CLOCKED && length == LENGTH) return states(KIND, CLOCKED, LENGTH, x);
+    LENGTHS(STATES, STATE_STORE, 0) LENGTHS(STATES, STATE_STORE, 1)
+    LENGTHS(STATES, RING_STORE_4K, 0) LENGTHS(STATES, RING_STORE_4K, 1)
+    LENGTHS(STATES, RING_STORE_64K, 0) LENGTHS(STATES, RING_STORE_64K, 1)
     abort();
 }
 
@@ -207,6 +257,9 @@ NOINLINE uint64_t run_states(int clocked, int length, uint64_t x) {
 static void *poll_states(void *unused) {
     uint64_t last = 0;
     size_t count = 0;
+    uint32_t ring_next[RINGS] = {0};
+    uint64_t *out = ring_out;
+    int stall = stall_ring;
     for (;;) {
         uint64_t word = atomic_load_explicit(&state, memory_order_acquire);
         if (word == last) continue;
@@ -220,6 +273,41 @@ static void *poll_states(void *unused) {
             count = 0;
             continue;
         }
+        if ((word & 255) == RING) {
+            if (count) fail("unflushed states before ring", 0);
+            int ring = (int)((word >> 8) & 65535);
+            if (ring >= RINGS) fail("bad ring index", 0);
+            _Atomic uint64_t *r = rings[ring];
+            uint32_t size = ring_sizes[ring], next = ring_next[ring];
+            uint64_t *batch = out;
+            atomic_store_explicit(&flushed.word, word, memory_order_release);
+            for (;;) {
+                uint64_t rw = atomic_load_explicit(&r[next & (size - 1)], memory_order_acquire);
+                uint32_t seq = (uint32_t)rw;
+                if (seq == (uint32_t)(next - size)) continue;
+                if (seq != next) fail("the ring overran the poll thread", 0);
+                _mm_lfence();
+                uint32_t rtime = (uint32_t)__rdtsc();
+                next++;
+                uint32_t payload = (uint32_t)(rw >> 32);
+                if (payload == RING_FLUSH) {
+                    ring_next[ring] = next;
+                    flushed.out = batch;
+                    flushed.count = (size_t)(out - batch);
+                    atomic_store_explicit(&flushed.word, rw, memory_order_release);
+                    break;
+                }
+                if (out == ring_out_end) fail("ring output overflow", 0);
+                *out++ = (uint64_t)payload << 32 | rtime;
+                if (stall && !ring) {
+                    stall = 0;
+                    struct timespec pause = {.tv_sec = 0, .tv_nsec = 50000000};
+                    while (nanosleep(&pause, &pause))
+                        if (errno != EINTR) fail("nanosleep", errno);
+                }
+            }
+            continue;
+        }
         if (count == MARKS) fail("more states seen than made", 0);
         seen[count++] = (struct seen){time, word};
     }
@@ -231,6 +319,35 @@ static size_t flush(void) {
     atomic_store_explicit(&state, word, memory_order_release);
     while (atomic_load_explicit(&flushed.word, memory_order_acquire) != word) _mm_pause();
     return flushed.count;
+}
+
+/* Switches the poll thread from `state` to ring `ring`, waiting until it is following the ring. */
+static void follow_ring(int ring) {
+    uint64_t word = ++server.sequence << 24 | (uint64_t)ring << 8 | RING;
+    atomic_store_explicit(&state, word, memory_order_release);
+    while (atomic_load_explicit(&flushed.word, memory_order_acquire) != word) _mm_pause();
+}
+
+/* Flushes ring `ring` so the poll thread returns to `state`; returns its output slice. */
+static const uint64_t *flush_ring(int ring, size_t *count) {
+    uint32_t sequence = server.ring_sequence[ring];
+    uint64_t word = (uint64_t)RING_FLUSH << 32 | sequence;
+    ring_put(ring, RING_FLUSH);
+    while (atomic_load_explicit(&flushed.word, memory_order_acquire) != word) _mm_pause();
+    if (count) *count = flushed.count;
+    return flushed.out;
+}
+
+/* Flushes ring `ring` and fails unless the poll thread saw every expected payload in order. */
+static const uint64_t *check_ring(int ring, size_t expected, int formatted) {
+    size_t count;
+    const uint64_t *out = flush_ring(ring, &count);
+    if (count != expected) fail("ring word count mismatch", 0);
+    for (size_t j = 0; j < expected; j++) {
+        uint32_t want = formatted ? ring_payload(j) : (uint32_t)j;
+        if ((uint32_t)(out[j] >> 32) != want) fail("ring payload mismatch", 0);
+    }
+    return out;
 }
 
 /* ---- counters ---- */
@@ -328,12 +445,14 @@ static void cost(void) {
             uint64_t expected = 0;
             for (int i = 0; i < LOOPS; i++) {
                 int loop = (r / 2 + (r % 2 ? LOOPS - 1 - i : i)) % LOOPS; /* each at each place, both ways round */
-                int burst = loop / KINDS, kind = loop % KINDS;
+                int burst = loop / KINDS, kind = loop % KINDS, ring = ring_of(kind);
+                if (ring >= 0) follow_ring(ring);
                 memcpy(table, fresh, sizeof table);
                 struct counts c = begin();
                 uint64_t result = loops[burst][kind](seed, steps_of[w]);
                 end(&c, each[w][burst][kind][r]);
                 if (kind == STATE_STORE) missed[w][burst] += MARKS - flush();
+                if (ring >= 0) (void)check_ring(ring, MARKS, 1);
                 if (!i) expected = result;
                 if (result != expected) fail("the loops' results differ", 0);
             }
@@ -355,7 +474,7 @@ static void cost(void) {
 }
 
 static uint64_t span(uint64_t x) {
-    static const enum kind kinds[] = {ORDERED, RDTSC, RDTSCP, LFENCE_RDTSC};
+    static const enum kind kinds[] = {ORDERED, RDTSC, RDTSCP, LFENCE_RDTSC, RING_STORE_4K, RING_STORE_64K};
     static double each[COUNT(kinds)][CHAINS][SPAN_ROUNDS * MARKS], whole[COUNT(kinds)][CHAINS][SPAN_ROUNDS][UNITS];
     static double v[SPAN_ROUNDS];
     double medians[COUNT(kinds)][CHAINS];
@@ -363,10 +482,19 @@ static uint64_t span(uint64_t x) {
     for (int r = 0; r < SPAN_ROUNDS; r++)
         for (size_t k = 0; k < COUNT(kinds); k++)
             for (int l = 0; l < CHAINS; l++) {
+                int ring = ring_of(kinds[k]);
+                if (ring >= 0) follow_ring(ring);
                 struct counts c = begin();
                 x = run_spans(kinds[k], lengths[l], x, ticks);
                 end(&c, whole[k][l][r]);
-                for (int i = 0; i < MARKS; i++) each[k][l][r * MARKS + i] = ticks[i];
+                if (ring >= 0) {
+                    const uint64_t *out = check_ring(ring, 2 * MARKS, 1);
+                    for (int i = 0; i < MARKS; i++)
+                        each[k][l][r * MARKS + i] =
+                            (double)(int32_t)((uint32_t)out[2 * i + 1] - (uint32_t)out[2 * i]);
+                } else {
+                    for (int i = 0; i < MARKS; i++) each[k][l][r * MARKS + i] = ticks[i];
+                }
             }
     for (size_t k = 0; k < COUNT(kinds); k++)
         for (int l = 0; l < CHAINS; l++) {
@@ -389,45 +517,72 @@ static uint64_t span(uint64_t x) {
 
 static uint64_t state_trials(uint64_t x) {
     enum { LATE, TRUE_DWELL, SEEN_DWELL, DWELL_ERROR, MEAN_DWELL, METRICS };
+    static const enum kind kinds[] = {STATE_STORE, RING_STORE_4K, RING_STORE_64K};
+    static const char *const variants[COUNT(kinds)][2] = {
+        {"unclocked", "clocked"},
+        {"ring_4k_unclocked", "ring_4k_clocked"},
+        {"ring_64k_unclocked", "ring_64k_clocked"},
+    };
     static const char *const metrics[] = {"lateness", "dwell", "seen_dwell", "seen_less_dwell", "mean_dwell"};
-    static double v[CHAINS][2][METRICS][STATE_ROUNDS * MARKS];
-    size_t n[CHAINS][2][METRICS] = {0}, missed[CHAINS][2] = {0}, early[CHAINS] = {0};
-#define ADD(metric, value) v[l][clocked][metric][n[l][clocked][metric]++] = (double)(int64_t)(value)
+    static double v[COUNT(kinds)][CHAINS][2][METRICS][STATE_ROUNDS * MARKS];
+    size_t n[COUNT(kinds)][CHAINS][2][METRICS] = {0}, missed[COUNT(kinds)][CHAINS][2] = {0};
+    size_t early[COUNT(kinds)][CHAINS] = {0};
+#define ADD(metric, value) v[s][l][clocked][metric][n[s][l][clocked][metric]++] = (double)(int64_t)(value)
     for (int r = 0; r < STATE_ROUNDS; r++)
         for (int l = 0; l < CHAINS; l++)
-            for (int clocked = 0; clocked < 2; clocked++) {
-                uint64_t first = server.sequence + 1, start = fenced_tsc();
-                x = run_states(clocked, lengths[l], x);
-                size_t count = flush(), next = 0; /* the state after the last one seen */
-                v[l][clocked][MEAN_DWELL][n[l][clocked][MEAN_DWELL]++] = (double)(made[MARKS] - start) / MARKS;
-                for (size_t j = 0; j < count; j++) {
-                    size_t i = (seen[j].word >> 24) - first;
-                    if (i < next || i >= MARKS) fail("a state out of sequence", 0);
-                    missed[l][clocked] += i - next;
-                    next = i + 1;
-                    if (clocked) {
-                        ADD(LATE, seen[j].tsc - made[i]);
-                        early[l] += (int64_t)(seen[j].tsc - made[i]) < 0;
+            for (size_t s = 0; s < COUNT(kinds); s++)
+                for (int clocked = 0; clocked < 2; clocked++) {
+                    int ring = ring_of(kinds[s]);
+                    if (ring >= 0) follow_ring(ring);
+                    uint64_t first = server.sequence + 1, start = fenced_tsc();
+                    x = run_states(kinds[s], clocked, lengths[l], x);
+                    v[s][l][clocked][MEAN_DWELL][n[s][l][clocked][MEAN_DWELL]++] =
+                        (double)(made[MARKS] - start) / MARKS;
+                    if (ring >= 0) {
+                        const uint64_t *out = check_ring(ring, MARKS, 0);
+                        for (int i = 0; i < MARKS; i++) {
+                            if (clocked) {
+                                int32_t late = (int32_t)((uint32_t)out[i] - (uint32_t)made[i]);
+                                ADD(LATE, late);
+                                early[s][l] += late < 0;
+                            }
+                            if (i + 1 == MARKS) continue;
+                            int32_t dwell = (int32_t)((uint32_t)out[i + 1] - (uint32_t)out[i]);
+                            ADD(SEEN_DWELL, dwell);
+                            if (clocked) ADD(DWELL_ERROR, (int64_t)dwell - (int64_t)(made[i + 1] - made[i]));
+                        }
+                    } else {
+                        size_t count = flush(), next = 0; /* the state after the last one seen */
+                        for (size_t j = 0; j < count; j++) {
+                            size_t i = (seen[j].word >> 24) - first;
+                            if (i < next || i >= MARKS) fail("a state out of sequence", 0);
+                            missed[s][l][clocked] += i - next;
+                            next = i + 1;
+                            if (clocked) {
+                                ADD(LATE, seen[j].tsc - made[i]);
+                                early[s][l] += (int64_t)(seen[j].tsc - made[i]) < 0;
+                            }
+                            if (j + 1 == count || seen[j + 1].word >> 24 != (seen[j].word >> 24) + 1) continue;
+                            uint64_t dwell = seen[j + 1].tsc - seen[j].tsc;
+                            ADD(SEEN_DWELL, dwell);
+                            if (clocked) ADD(DWELL_ERROR, dwell - (made[i + 1] - made[i]));
+                        }
+                        missed[s][l][clocked] += MARKS - next;
                     }
-                    if (j + 1 == count || seen[j + 1].word >> 24 != (seen[j].word >> 24) + 1) continue;
-                    uint64_t dwell = seen[j + 1].tsc - seen[j].tsc;
-                    ADD(SEEN_DWELL, dwell);
-                    if (clocked) ADD(DWELL_ERROR, dwell - (made[i + 1] - made[i]));
+                    for (int i = 0; clocked && i < MARKS; i++) ADD(TRUE_DWELL, made[i + 1] - made[i]);
                 }
-                missed[l][clocked] += MARKS - next;
-                for (int i = 0; clocked && i < MARKS; i++) ADD(TRUE_DWELL, made[i + 1] - made[i]);
-            }
     for (int l = 0; l < CHAINS; l++)
-        for (int clocked = 0; clocked < 2; clocked++) {
-            const char *name = clocked ? "clocked" : "unclocked";
-            for (int m = 0; m < METRICS; m++)
-                if (clocked || m == SEEN_DWELL || m == MEAN_DWELL)
-                    row("state", 3 * lengths[l], name, metrics[m], TSC, v[l][clocked][m], n[l][clocked][m]);
-            printf("# state %d %s: missed %zu of %d states", 3 * lengths[l], name, missed[l][clocked],
-                   STATE_ROUNDS * MARKS);
-            if (clocked) printf(", %zu stamped by the poll thread before the server thread", early[l]);
-            printf("\n");
-        }
+        for (size_t s = 0; s < COUNT(kinds); s++)
+            for (int clocked = 0; clocked < 2; clocked++) {
+                const char *name = variants[s][clocked];
+                for (int m = 0; m < METRICS; m++)
+                    if (clocked || m == SEEN_DWELL || m == MEAN_DWELL)
+                        row("state", 3 * lengths[l], name, metrics[m], TSC, v[s][l][clocked][m], n[s][l][clocked][m]);
+                printf("# state %d %s: missed %zu of %d states", 3 * lengths[l], name, missed[s][l][clocked],
+                       STATE_ROUNDS * MARKS);
+                if (clocked) printf(", %zu stamped by the poll thread before the server thread", early[s][l]);
+                printf("\n");
+            }
     return x;
 }
 
@@ -459,8 +614,9 @@ static uint64_t raw_ns(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) {
-        fprintf(stderr, "usage: mark-cost SERVER_CPU POLL_CPU\n");
+    int overrun = argc == 4 && !strcmp(argv[3], "overrun");
+    if (argc != 3 && !overrun) {
+        fprintf(stderr, "usage: mark-cost SERVER_CPU POLL_CPU [overrun]\n");
         return 2;
     }
     int server_cpu = cpu_of(argv[1]), poll_cpu = cpu_of(argv[2]), error;
@@ -474,6 +630,15 @@ int main(int argc, char **argv) {
     if (sched_setaffinity(0, sizeof cpus, &cpus)) fail("sched_setaffinity to SERVER_CPU", errno);
     seen = map(MARKS * sizeof *seen);
     made = map((MARKS + 1) * sizeof *made);
+    for (int r = 0; r < RINGS; r++) {
+        uint32_t size = ring_sizes[r];
+        rings[r] = map(size * sizeof *rings[r]);
+        for (uint32_t i = 0; i < size; i++) atomic_init(&rings[r][i], (uint32_t)(i - size));
+    }
+    size_t ring_out_cap = overrun ? 4 * RING_4K : RING_OUT;
+    ring_out = map(ring_out_cap * sizeof *ring_out);
+    ring_out_end = ring_out + ring_out_cap;
+    stall_ring = overrun;
     /* A CPU it can't have fails here: nothing ever waits for a thread that isn't there. */
     pthread_t poller;
     pthread_attr_t attr;
@@ -483,6 +648,14 @@ int main(int argc, char **argv) {
         fail("pthread_attr_setaffinity_np", error);
     if ((error = pthread_create(&poller, &attr, poll_states, NULL))) fail("pthread_create on POLL_CPU", error);
     flush();
+
+    if (overrun) {
+        follow_ring(0);
+        for (int i = 0; i < 3 * RING_4K; i++) ring_put(0, ring_payload(i));
+        (void)flush_ring(0, NULL);
+        fprintf(stderr, "overrun was not noticed\n");
+        return 3;
+    }
 
     unsigned int brand[13] = {0}, a, b, c, d;
     for (int i = 0; i < 3; i++)
