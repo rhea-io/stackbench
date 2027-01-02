@@ -1097,7 +1097,7 @@ net.inet.tcp.hpts.maxsleep=51200
         require(server.mtu == MTU, f"tas runs at MTU {MTU}, not {server.mtu}")
         buffer = tas_buffer(server.buffers, server.fixed)
         native.daemon = daemon([f"{runtime}/bin/tas-dp", f"--ip-addr={server.address}/{server.prefix}",
-                                f"--fp-cores-max={workers}", "--nic-rx-descriptor=16384", "--nic-tx-descriptor=1024",
+                                f"--fp-cores-max={workers}", "--nic-rx-descriptor=8192", "--nic-tx-descriptor=1024",
                                 "--tcp-link-bw=25", f"--shm-len={tas_shared_gib(server.connections, buffer) << 30}",
                                 f"--tcp-rxbuf-len={buffer}", f"--tcp-txbuf-len={buffer}",
                                 "--dpdk-extra=-a", "--dpdk-extra=" + server.pci, "--dpdk-extra=--socket-mem=1024",
