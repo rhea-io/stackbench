@@ -1757,13 +1757,13 @@ impl Owner {
         }
     }
 
-    /// `push` run by a write call: marked in ring mode, not for setsockopt or shutdown.
+    /// `push` run by a write call: marked in stretch `all` mode, not for setsockopt or shutdown.
     fn push_for_write(&mut self, id: ConnId) {
         #[cfg(feature = "poll-record")]
-        self.poll.ring_mark(crate::poll::Sub::Push, 0);
+        self.poll.push_in();
         self.push(id);
         #[cfg(feature = "poll-record")]
-        self.poll.ring_mark(crate::poll::Sub::Resume, 0);
+        self.poll.push_out();
     }
 
     /// A write call to connection `id` ends, having written some: push it.
@@ -1777,9 +1777,14 @@ impl Owner {
     /// Full drives, again while the last received its whole budget and
     /// reports more work, until SERVICE_RECEIVE_BUDGET frames are in, and
     /// the events they raised; the last drive's report, and whether events
-    /// remain.
-    fn service(&mut self) -> (Option<DriveReport>, bool) {
+    /// remain. `SWITCH` is true only from epoll_wait().
+    #[inline(always)]
+    fn service<const SWITCH: bool>(&mut self) -> (Option<DriveReport>, bool) {
         let now = self.cycles();
+        #[cfg(feature = "poll-record")]
+        if SWITCH && now >= self.poll.switch_at {
+            self.poll.switch(now);
+        }
         self.serve(now)
     }
 
@@ -1804,10 +1809,10 @@ impl Owner {
     #[inline(never)]
     fn serve_now(&mut self, now: u64) {
         #[cfg(feature = "poll-record")]
-        self.poll.ring_mark(crate::poll::Sub::Serve, 0);
+        let before = self.poll.serve_in(now);
         self.serve(now);
         #[cfg(feature = "poll-record")]
-        self.poll.ring_mark(crate::poll::Sub::Resume, 0);
+        self.poll.serve_out(now, before);
     }
 
     /// `service`, started at TSC `now`.
@@ -1823,13 +1828,15 @@ impl Owner {
         #[cfg(feature = "poll-record")]
         let mut drive_start = now;
         let report = loop {
+            #[cfg(feature = "poll-record")]
+            let drive_before = self.poll.cursor_now();
             let report = self.drive::<false>();
             let Some(r) = report else {
                 break report;
             };
             #[cfg(feature = "poll-record")]
             if r.received != 0 {
-                self.poll.round(drive_start, r.received);
+                self.poll.round(drive_before, drive_start, r.received);
             }
             received += r.received;
             if r.received < WORK_BUDGET.receive
@@ -1937,7 +1944,7 @@ impl Owner {
     /// that does not (ntcp_mux_read).
     fn block(&mut self) {
         let _errno = errno::KeepErrno::new();
-        let (report, more) = self.service();
+        let (report, more) = self.service::<false>();
         if !more && !report.is_some_and(|r| r.more_work) {
             self.idle(report, None);
         }
@@ -2566,7 +2573,7 @@ impl Owner {
             return Ok(0);
         }
         #[cfg(feature = "poll-record")]
-        self.poll.ring_mark(crate::poll::Sub::ReadIn, 0);
+        self.poll.read_in();
         self.serve_between();
         let result = self.read_body(fd, wanted, buffers);
         #[cfg(feature = "poll-record")]
@@ -2719,16 +2726,13 @@ impl Owner {
             return Ok(0);
         }
         #[cfg(feature = "poll-record")]
-        self.poll.ring_io(2, fd, 0);
+        self.poll.write_in(fd);
         // Before the write's own drive count is taken: a full drive here
         // takes ACKs in as a wait's would.
         let _entry = self.serve_between();
         let result = self.write_body(fd, wanted, buffers);
         #[cfg(feature = "poll-record")]
-        match result {
-            Ok(total) => self.poll.write(_entry, fd, total),
-            Err(_) => self.poll.ring_mark(crate::poll::Sub::WriteOut, 0),
-        }
+        self.poll.write(_entry, fd, result.ok());
         result.map(|total| total as isize)
     }
 
@@ -2767,11 +2771,8 @@ impl Owner {
                 let stale = socket.blocked_write == service + 1;
                 socket.blocked_write = 0;
                 if stale {
-                    #[cfg(feature = "poll-record")]
-                    self.poll.ring_mark(crate::poll::Sub::Serve, 0);
-                    self.service();
-                    #[cfg(feature = "poll-record")]
-                    self.poll.ring_mark(crate::poll::Sub::Resume, 0);
+                    let now = self.cycles();
+                    self.serve_now(now);
                     continue;
                 }
             }
@@ -3034,7 +3035,7 @@ impl Owner {
             if !pending || self.stopped || deadline.is_some_and(|d| self.now() >= d) {
                 return;
             }
-            let (report, more) = self.service();
+            let (report, more) = self.service::<false>();
             if !more && !report.is_some_and(|r| r.more_work) {
                 self.idle(report, deadline);
             }
@@ -3426,7 +3427,7 @@ impl Owner {
         // there until a drive finds events (its own tick) or the timeout.
         // The tick a pass's last drive read and gave ntcp (neither drain nor
         // collect reads the clock).
-        let (mut report, mut more) = self.service();
+        let (mut report, mut more) = self.service::<true>();
         let first = self.last_tick;
         self.collect(epfd, &mut out, max);
         if !out.is_empty() {
@@ -3452,7 +3453,7 @@ impl Owner {
             if !more && !report.is_some_and(|r| r.more_work) {
                 self.idle(report, deadline);
             }
-            (report, more) = self.service();
+            (report, more) = self.service::<true>();
             tick = self.last_tick;
             self.collect(epfd, &mut out, max);
             if !out.is_empty() {
@@ -3473,7 +3474,7 @@ impl Owner {
     }
 
     pub fn sync(&mut self) -> Result<i32> {
-        self.service();
+        self.service::<false>();
         if self.stopped && self.net.is_stopped() {
             return Err(libc::ENETDOWN);
         }

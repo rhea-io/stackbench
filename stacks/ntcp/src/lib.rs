@@ -1344,19 +1344,15 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
 }
 
 /// SB_EXTRA_MARKS of the calling thread's owner (poll.rs), and in `*cursor`
-/// (rdtsc mode) or `*ring` (ring mode) where the caller writes them, setting
-/// the other (or both when 0) to NULL.
+/// the address of the recorder's cursor cell (or NULL when 0).
 ///
 /// # Safety
-/// `cursor` and `ring` are writable. What is written is good until
-/// ntcp_mux_thread_fini, and only on this thread between two calls.
+/// `cursor` is writable. What is written is good until ntcp_mux_thread_fini,
+/// and only on this thread between two calls.
 #[cfg(feature = "poll-record")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_mux_extra_marks(
-    cursor: *mut *mut *mut u64,
-    ring: *mut *mut c_void,
-) -> c_int {
-    if cursor.is_null() || ring.is_null() {
+pub unsafe extern "C" fn ntcp_mux_extra_marks(cursor: *mut *mut *mut u64) -> c_int {
+    if cursor.is_null() {
         return -libc::EFAULT;
     }
     let (current, busy) = ENTRY.with(|e| (e.current.get(), e.busy.get()));
@@ -1366,28 +1362,41 @@ pub unsafe extern "C" fn ntcp_mux_extra_marks(
     if busy {
         return -libc::EBUSY;
     }
-    // SAFETY: ntcp_mux_thread_init's Box, and no call runs on it. Both
-    // pointers come from ENTRY's own pointer without an intermediate
-    // reference, so on_owner's later borrows leave them valid.
+    // SAFETY: ntcp_mux_thread_init's Box, and no call runs on it.
     unsafe {
         let poll = &raw mut (*current).owner.poll;
         let extra = (*poll).extra();
-        let ring_ptr = (*poll).ring;
-        let cursor_ptr = (*poll).cursor;
         if extra == 0 {
             cursor.write(std::ptr::null_mut());
-            ring.write(std::ptr::null_mut());
-        } else if !ring_ptr.is_null() {
-            assert!(cursor_ptr.is_null(), "poll-record: both cursor and ring");
-            cursor.write(std::ptr::null_mut());
-            ring.write(ring_ptr.cast());
         } else {
-            assert!(!cursor_ptr.is_null(), "poll-record: no recorder");
-            cursor.write(&raw mut (*poll).cursor);
-            ring.write(std::ptr::null_mut());
+            cursor.write((*poll).cursor_ptr());
         }
         extra as c_int
     }
+}
+
+/// In `*cursor` the address of the recorder's cursor for REQUESTs: null at that
+/// address outside a stretch, for ever without SB_MARK_STRETCH.
+///
+/// # Safety
+/// `cursor` is writable. What is written is good until ntcp_mux_thread_fini,
+/// and only on this thread between two calls.
+#[cfg(feature = "poll-record")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ntcp_mux_mark_stretch(cursor: *mut *mut *mut u64) -> c_int {
+    if cursor.is_null() {
+        return -libc::EFAULT;
+    }
+    let (current, busy) = ENTRY.with(|e| (e.current.get(), e.busy.get()));
+    if current.is_null() {
+        return -libc::ENOTSUP;
+    }
+    if busy {
+        return -libc::EBUSY;
+    }
+    // SAFETY: ntcp_mux_thread_init's Box, and no call runs on it.
+    unsafe { cursor.write((*(&raw const (*current).owner.poll)).stretch_cursor_ptr()) };
+    0
 }
 
 /// Drop the calling thread's owner and its Network, after recording its
