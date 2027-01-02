@@ -12,7 +12,11 @@ mtd on ntcp also takes modes that measure what recording costs (meta.json's "cal
   "sniff-only": the sniffer as in "discard", and the server as in "off", without SB_MARKS.
   "marks-only": the server as in "discard", and no sniffer: the CPUs are those of "off".
   "discard-2", "discard-4", "discard-8": "discard", whose server makes as many extra marks per request.
-SB_EXTRA_MARKS tells the server that number, 0 in its "discard" and "marks-only". "off" and "keep" don't set it.
+  "ring", "ring-2", "ring-4": "discard" / "discard-2" / "discard-4", whose server writes marks without a clock into a
+    ring and a poll thread on one more CPU (between base and the sniffer's, named in SB_MARK_RING) adds the times.
+  "burst-times": the CPUs of "off" and no marks or sniffer; SB_BURST_TIMES=1 times each DPDK RX burst on the server.
+SB_EXTRA_MARKS tells the server that number, 0 in its "discard", "marks-only" and "ring". "off", "keep", "sniff-only"
+and "burst-times" don't set it.
 The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
 Where another thread than the server's polls the NIC (POLLERS), it stamps the receive bursts into the shared memory
 SB_SHM, and the server writes them into its marks. On Linux, gVisor and Caladan nothing stamps bursts: the marks are
@@ -74,8 +78,8 @@ def recorder_cpus(meta, stack):
 
 
 def calibration_modes(meta, app, stack):
-    """The modes of <app> on <stack> that measure the recorder's cost: whether the sniffer runs, and the server's extra
-    marks per request (None: it makes no marks at all)."""
+    """The modes of <app> on <stack> that measure the recorder's cost: whether the sniffer runs, the server's extra
+    marks per request (None: it makes no marks at all), and optional ring / burst_times flags."""
     return meta["record"][stack].get("calibration", {}).get(app, {})
 
 
@@ -180,8 +184,17 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
     measured = calibration.get(mode)
     sniffs = mode != "off" and (measured is None or measured["sniffer"])
     marks = mode != "off" and (measured is None or measured["extra_marks"] is not None)
+    ring = measured.get("ring", False) if measured is not None else False
+    burst_times = measured.get("burst_times", False) if measured is not None else False
+    require(type(ring) is bool and type(burst_times) is bool,
+            f"app: calibration mode {mode!r} has non-boolean ring/burst_times")
+    require(not (ring and burst_times), f"app: calibration mode {mode!r} sets both ring and burst_times")
+    require(not ring or (marks and sniffs and loader is None),
+            f"app: ring mode {mode!r} requires marks, sniffer and no loader")
+    require(not burst_times or (not marks and not sniffs),
+            f"app: burst_times mode {mode!r} must have neither marks nor sniffer")
     cpus, base = given.get("cpus"), base_cpus(meta, stack)
-    used = base + recorder_cpus(meta, stack) if sniffs else base
+    used = base + (recorder_cpus(meta, stack) if sniffs else 0) + (1 if ring else 0)
     check_cpus(cpus, used, core)
     given["cpus"] = cpus[:base]
     # Root starts the server, as it does the sniffer, even where another user runs this, as a Worker's planner does.
@@ -200,6 +213,8 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
         server["stop_timeout_s"] = STOP_TIMEOUT_S
     if measured is not None and marks:
         server["env"]["SB_EXTRA_MARKS"] = str(measured["extra_marks"])
+    if burst_times:
+        server["env"]["SB_BURST_TIMES"] = "1"
     if not sniffs:
         return json.dumps(cell, indent=1) + "\n"
     if stack != "ntcp":  # its own recorder has them from its configuration; frameworks/record has only these
@@ -213,8 +228,11 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
         shm = f"/stackbench-{stack}-{quote(given['dir'], safe='')}"
         poller["env"]["SB_SHM"] = server["env"]["SB_SHM"] = shm
         cell["leftovers"].append("/dev/shm" + shm)
-    # Either line fails if meta.json's recorder_cpus does not match.
-    if loader is None:
+    # Each unpacking fails if meta.json's recorder_cpus does not match.
+    if ring:
+        poll_cpu, sniffer_cpu = cpus[base:used]
+        server["env"]["SB_MARK_RING"] = str(poll_cpu)
+    elif loader is None:
         sniffer_cpu, = cpus[base:used]
     else:
         reader_cpu, sniffer_cpu = cpus[base:used]

@@ -201,9 +201,12 @@ let
             "query: options.record.delay_ms must be an integer in 0..${toString uint32Max}";
           true;
       daemon = stackMeta.daemon_base + stackMeta.daemon_per_owner * threads;
-      # A calibration mode without the sniffer has the CPUs of "off".
-      withRecorder = recording && (!sniffed || calibration.${recordOpt}.sniffer or true);
-      extraCpus = if withRecorder then recordMeta.recorder_cpus else 0;
+      calMode = if recording && sniffed then calibration.${recordOpt} or null else null;
+      ringMode = calMode != null && (calMode.ring or false);
+      burstTimesMode = calMode != null && (calMode.burst_times or false);
+      # A calibration mode without the sniffer has the CPUs of "off"; a ring mode adds one CPU for its poll thread.
+      withRecorder = recording && (!sniffed || (calMode == null || calMode.sniffer));
+      extraCpus = (if withRecorder then recordMeta.recorder_cpus else 0) + (if ringMode then 1 else 0);
     in
     assert lib.assertMsg (role == "server")
       "query: unsupported role '${role}' (expected \"server\")";
@@ -219,6 +222,12 @@ let
       (builtins.isInt mtu && mtu >= stackMeta.mtu_min
         && (stackMeta.mtu_max == null || mtu <= stackMeta.mtu_max))
       "query: mtu must be an integer in ${toString stackMeta.mtu_min}..${if stackMeta.mtu_max == null then "inf" else toString stackMeta.mtu_max}";
+    assert lib.assertMsg (!(ringMode && burstTimesMode))
+      "query: calibration mode '${toString recordOpt}' sets both ring and burst_times";
+    assert lib.assertMsg (!ringMode || (withRecorder && calMode.extra_marks != null))
+      "query: ring mode '${toString recordOpt}' requires sniffer and extra_marks";
+    assert lib.assertMsg (!burstTimesMode || (!withRecorder && calMode.extra_marks == null))
+      "query: burst_times mode '${toString recordOpt}' must have neither sniffer nor extra_marks";
     {
       version = 1;
       needs = {
