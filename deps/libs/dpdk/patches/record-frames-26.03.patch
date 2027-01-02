@@ -1,0 +1,41 @@
+Record every frame of a port (frameworks/record/sb_frames.h): the include and its two hooks.
+
+diff --git a/lib/ethdev/rte_ethdev.c b/lib/ethdev/rte_ethdev.c
+index 2edc7a3..e2ed3b9 100644
+--- a/lib/ethdev/rte_ethdev.c
++++ b/lib/ethdev/rte_ethdev.c
+@@ -36,6 +36,7 @@
+ #include "ethdev_private.h"
+ #include "ethdev_trace.h"
+ #include "sff_telemetry.h"
++#include "sb_frames.h"
+ 
+ #define ETH_XSTATS_ITER_NUM	0x100
+ 
+@@ -1330,6 +1331,7 @@ rte_eth_dev_configure(uint16_t port_id, uint16_t nb_rx_q, uint16_t nb_tx_q,
+ 	struct rte_eth_dev *dev;
+ 	struct rte_eth_dev_info dev_info;
+ 	struct rte_eth_conf orig_conf;
++	struct rte_eth_conf sb_conf;
+ 	int diag;
+ 	int ret;
+ 	uint16_t old_mtu;
+@@ -1344,6 +1346,8 @@ rte_eth_dev_configure(uint16_t port_id, uint16_t nb_rx_q, uint16_t nb_tx_q,
+ 		return -EINVAL;
+ 	}
+ 
++	dev_conf = sb_frames_configure(dev_conf, &sb_conf);
++
+ 	if (dev->dev_ops->dev_configure == NULL)
+ 		return -ENOTSUP;
+ 
+@@ -1855,6 +1859,9 @@ rte_eth_dev_start(uint16_t port_id)
+ 
+ 	/* expose selection of PMD fast-path functions */
+ 	eth_dev_fp_ops_setup(rte_eth_fp_ops + port_id, dev);
++	sb_frames_start(rte_eth_fp_ops + port_id, port_id,
++			dev->data->rx_queues, dev->data->nb_rx_queues,
++			dev->data->tx_queues, dev->data->nb_tx_queues);
+ 
+ 	rte_ethdev_trace_start(port_id);
+ 	return 0;

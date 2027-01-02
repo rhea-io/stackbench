@@ -6,6 +6,8 @@
 , dpdk_option ? ""
 , sanitizer ? ""
 , compiler ? "gcc"
+  # The recorder of every frame (frameworks/record/sb_frames.h) in 26.03, off at run time without SB_FRAMES.
+, record_frames ? false
 }:
 let
   profilingOption = if profiling then "ON" else "OFF";
@@ -57,7 +59,7 @@ selectedStdenv.mkDerivation {
   }.${version};
 
   patches =
-    if legacy then [
+    (if legacy then [
       ./patches/rpath.patch
       ./patches/pmdinfogen-deduplicate.patch
       ./patches/e1000-ledctl-mmio.patch
@@ -72,7 +74,11 @@ selectedStdenv.mkDerivation {
       ./patches/packed-indirect-id.patch
       ./patches/vfio-user-map-capacity-26.03.patch
       ./patches/mlx5-rx-mempool-range-26.03.patch
-    ];
+    ]) ++ pkgs.lib.optional record_frames ./patches/record-frames-26.03.patch;
+  ${if record_frames then "NIX_CFLAGS_COMPILE" else null} = "-I${pkgs.lib.fileset.toSource {
+    root = ../../../frameworks/record;
+    fileset = ../../../frameworks/record/sb_frames.h;
+  }}";
 
   # disable all hardening and enable native binary for performance benchmarking
   NIX_ENFORCE_NO_NATIVE = 0;
