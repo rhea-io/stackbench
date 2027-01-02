@@ -9,8 +9,8 @@ LAUNCHER is the cell's own (launch), of the application APP. Its input gains "re
     SPDK's target also writes a record of each PDU to <dir>/pdus.bin.
   "discard": the same processes, which write to /dev/null.
 mtd on ntcp also takes modes that measure what recording costs (meta.json's "calibration"). Of these, F-Stack and TAS
-have "burst-times", and TAS, Caladan, IX and VPP "sniff-only". Only the "stretch-*", "keep-set" and "keep-stamps" modes
-keep anything:
+have "burst-times", and TAS, Caladan, IX and VPP "sniff-only". Only the "stretch-*", "keep-set", "keep-stamps" and
+"keep-frames" modes keep anything:
   "sniff-only": the sniffer as in "discard", and the server as in "off", without SB_MARKS.
   "marks-only": the server as in "discard", and no sniffer: the CPUs are those of "off".
   "discard-2", "discard-4", "discard-8": "discard", whose server makes as many extra marks per request.
@@ -27,15 +27,18 @@ keep anything:
   "stamps-set": "marks-set" beside LOADER (1 recorder CPU) and no sniffer; SB_ARRIVALS=/dev/null logs the NIC receive
     time of each frame with data, writing to /dev/null.
   "keep-stamps": "keep-set" with SB_ARRIVALS=<dir>/arrivals.bin, also writing arrivals.bin to <dir>.
+  "frames-set": "stamps-set" with SB_FRAMES=/dev/null instead of SB_ARRIVALS: DPDK records every frame of the port
+    (frameworks/record/sb_frames.h).
+  "keep-frames": "keep-stamps" with SB_FRAMES=<dir>/frames.bin instead of SB_ARRIVALS.
 SB_EXTRA_MARKS tells the server that number, 0 in its "discard" and "marks-only". "off", "keep", "sniff-only",
-"stretch-*", "burst-times", "*-set" and "keep-stamps" don't set it.
+"stretch-*", "burst-times", "*-set", "keep-stamps" and "keep-frames" don't set it.
 The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
 Where another thread than the server's polls the NIC (POLLERS), it stamps the receive bursts into the shared memory
 SB_SHM, and the server writes them into its marks. On Linux, gVisor and Caladan nothing stamps bursts: the marks are
 the server's calls alone.
-mTCP's network thread shares the server's CPU. There, and in ntcp's "discard-set", "keep-set", "stamps-set" and
-"keep-stamps" on masstree, the server starts LOADER (linux_record.c, without a port), which records on a CPU of its
-own, before the sniffer's, when the server's thread did not have its CPU: <dir>/taken.bin.
+mTCP's network thread shares the server's CPU. There, and in ntcp's "discard-set", "keep-set", "stamps-set",
+"keep-stamps", "frames-set" and "keep-frames" on masstree, the server starts LOADER (linux_record.c, without a port),
+which records on a CPU of its own, before the sniffer's, when the server's thread did not have its CPU: <dir>/taken.bin.
 
 linux.py is Linux's other recorder, with eBPF and without the sniffer (launch-record.masstree.linux.ebpf). Its "record"
 is null or false (off) or an object (options()): {"duration_ms": <int >= 1>, "delay_ms"?: <int >= 0>}, with "delay_ms"
@@ -203,6 +206,7 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
     burst_times = measured.get("burst_times", False) if measured is not None else False
     mark_set = measured.get("set", False) if measured is not None else False
     stamps = measured.get("stamps", False) if measured is not None else False
+    frames = measured is not None and measured.get("frames", False)
     keep_flag = measured.get("keep", False) if measured is not None else False
     idle = measured is not None and measured.get("idle", False)
     sniffs = mode != "off" and (measured is None or measured["sniffer"])
@@ -266,6 +270,8 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
         server["env"]["SB_MARK_SET"] = "1"
     if stamps:
         server["env"]["SB_ARRIVALS"] = output("arrivals.bin")
+    if frames:
+        server["env"]["SB_FRAMES"] = output("frames.bin")
     if stretch is not None:
         server["env"]["SB_MARK_STRETCH"] = ",".join(map(str, [*stretch, 0]))  # 0: a seed of its own for each run
     if burst_times:
