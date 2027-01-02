@@ -17,10 +17,11 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 SOURCE = Path(__file__).resolve().parents[2] / "launch" / "sniffer" / "events.cc"
-PARTS = """execution.receive execution.read execution.turn execution.write queueing.earlier_requests queueing.later_requests
+PARTS = """execution.receive execution.read execution.turn execution.write queueing.earlier_requests
+queueing.later_requests_same_connection queueing.later_requests_other_connections
 queueing.frames_without_data queueing.freeing queueing.other waiting.poll preemption.stopped preemption.cpu_taken
 queueing.answer_waits not_assigned.hand_over""".split()
-RX, RD, TURN, WR, EARLIER, LATER, NO_DATA, FREEING, REST, POLL, STOPPED, TAKEN, WAITS, HAND_OVER = PARTS
+RX, RD, TURN, WR, EARLIER, TOGETHER, LATER, NO_DATA, FREEING, REST, POLL, STOPPED, TAKEN, WAITS, HAND_OVER = PARTS
 ROUND, READ, WRITE = range(3)
 RX_END, READ_IN, WRITE_OUT, REQUEST, EMPTY, FREE, TX_RESULT, EPOCH = 0, 1, 2, 3, 4, 5, 12, 19
 FIRST_FD, EPOCH_US, NS_PER_TICK = 1022, 1_000_000_000, 10  # The slot field wraps after slot 1. 100 MHz.
@@ -91,11 +92,11 @@ def on_paper():
         call(at + 290, WRITE, 1, 138), sent(2), mark(at + 310, EMPTY)]
     arrivals = [(one - 5, 0, 27), (one + 24, 0, 19), (one + 45, 0, 1), (two + 20, 1, 27),
                 (at + 10, 0, 18), (at + 20, 1, 19), (at + 30, 0, 85), (at + 180, 1, 19)]
-    expected = {(0, 0): (24, 56, [1.25, 5, 10, 15, 0, 2.5, 3.75 + 2.5, 0, 6, 0, 0, 0, 0, 10]),
-                (0, 1): (at - one + 10, 300, [10, 7, 30, 15, 0, 20 + 7 + 20 + 5 + 20 + 10, 10, 10, 6, 40, 0, 10, 60, 20]),
-                (0, 2): (at - one + 30, 280, [10, 7, 20, 15, 20 + 7 + 30 + 5 + 10, 20, 10, 10, 6, 20, 0, 10, 60, 20]),
-                (1, 0): (at - one + 20, 290, [10, 5, 30, 10, 10 + 7 + 30 + 15, 10 + 7 + 20 + 15 + 20 + 5 + 20 + 10, 10, 10, 6, 30, 0, 10, 0, 0]),
-                (1, 1): (at - one + 180, 130, [20, 5, 20, 10, 20 + 5 + 30 + 10, 0, 0, 0, 0, 0, 0, 10, 0, 0])}
+    expected = {(0, 0): (24, 56, [1.25, 5, 10, 15, 0, 0, 2.5, 3.75 + 2.5, 0, 6, 0, 0, 0, 0, 10], 1),
+                (0, 1): (at - one + 10, 300, [10, 7, 30, 15, 0, 10 + 7 + 20 + 15, 10 + 20, 10, 10, 6, 40, 0, 10, 60, 20], 2),
+                (0, 2): (at - one + 30, 280, [10, 7, 20, 15, 20 + 7 + 30 + 15, 0, 20, 10, 10, 6, 20, 0, 10, 60, 20], 2),
+                (1, 0): (at - one + 20, 290, [10, 5, 30, 10, 10 + 7 + 30 + 15, 20 + 5 + 20 + 10, 10 + 7 + 20 + 15, 10, 10, 6, 30, 0, 10, 0, 0], 2),
+                (1, 1): (at - one + 180, 130, [20, 5, 20, 10, 20 + 5 + 30 + 10, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0], 2)}
     return NS(version=4, role=0, loss=0, slots=2, words=words, arrivals_version=1, arrivals=arrivals, first=one, last=at + 400,
               wrap=at + 20, window=(one, at + 300), pairs=[one - 1000, one + 1000, two, at + 9000], taken=[(at + 240, at + 250, 1)], taken_begin=one, taken_end=at + 1000, gaps=[],
               expected=expected, refusal="")
@@ -222,6 +223,7 @@ def simulate(seed):
         if c.read == 27 and not c.wrote: spend(REST); return write(c, 9)
         group = [q for q in c.requests[c.started:] if q.end <= c.read]
         seen["several requests per read"] += len(group) > 1
+        for q in group: q.read = len(group)
         seen["request over two reads"] += any(q.start < c.read - n for q in group)
         if not group: spend(REST)
         started = []
@@ -269,11 +271,13 @@ def simulate(seed):
             if t >= w or not shares: parts[REST if label in (RD, WR) else label] += 1
             else:
                 for p, share in shares:
-                    parts[NO_DATA if not p else label if p is q else EARLIER if p.arrival < q.arrival else LATER] += share
-        expected[q.slot, q.number] = q.arrival[0] - window[0], q.batch.h2 - q.arrival[0], list(parts.values())
+                    parts[NO_DATA if not p else label if p is q else EARLIER if p.arrival < q.arrival else
+                          TOGETHER if p.write is q.write else LATER] += share
+        expected[q.slot, q.number] = q.arrival[0] - window[0], q.batch.h2 - q.arrival[0], list(parts.values()), q.read
     absolute = lambda pieces: [(tsc(a), tsc(b), *kind) for a, b, *kind in pieces]
     return NS(version=4, role=0, loss=0, slots=4, words=words, arrivals_version=1, arrivals=arrivals + now.fresh, first=tsc(0), last=tsc(last),
-              wrap=tsc(4990), refusal="words in arrivals.bin" if now.fresh else "" if expected else "no request in the measurement window", window=tuple(map(tsc, window)), pairs=[tsc(-1000), tsc(jump - 1), tsc(jump), tsc(last + 9000)],
+              wrap=tsc(4990), refusal="words in arrivals.bin" if now.fresh else "" if expected else "no request in the measurement window",
+              window=tuple(map(tsc, window)), pairs=[tsc(-1000), tsc(jump - 1), tsc(jump), tsc(last + 9000)],
               taken=absolute(taken), taken_begin=tsc(2000), taken_end=tsc(len(log)) + 9, gaps=absolute(gaps), expected=expected, seen=seen)
 
 
@@ -302,16 +306,20 @@ class EventsTest(unittest.TestCase):
             arrival = int(row["arrival"])
             got[int(row["slot"]), int(row["request"])] = arrival, int(row["end"]) - arrival, [float(row[p]) for p in PARTS]
         self.assertEqual(got.keys(), r.expected.keys())
-        for key, (arrival, total, parts) in r.expected.items():
+        for key, (arrival, total, parts, _) in r.expected.items():
             self.assertEqual(got[key][:2], (arrival, total), key)
             self.assertAlmostEqual(sum(parts), total, msg=key)
             for name, a, b in zip(PARTS, got[key][2], parts): self.assertAlmostEqual(a, b * NS_PER_TICK, 2, (key, name))
-        totals = sorted(total for _, total, _ in r.expected.values())
+        totals = sorted(total for _, total, *_ in r.expected.values())
         ranked = lambda share: totals[math.ceil(len(totals) * share / 1000) - 1]
         *rows, last = csv.DictReader(io.StringIO(run.stdout))
         for i, (column, low, high) in enumerate([("mean_ns", 0, 1000), ("around_p50_mean_ns", 495, 505), ("around_p99_mean_ns", 989, 991)]):
-            band = [[*parts, total] for _, total, parts in r.expected.values() if (not low or ranked(low) <= total) and total <= ranked(high)]
-            for row, values in zip([*rows, last], zip(*band), strict=True):
+            band = [[*parts, total, n] for _, total, parts, n in r.expected.values()
+                    if (not low or ranked(low) <= total) and total <= ranked(high)]
+            *values, sizes = zip(*band)
+            reads = f"={100 * sum(n > 1 for n in sizes) / len(band):.2f}%/{sum(sizes) / len(band):.3f}"
+            self.assertIn(reads, run.stderr.split("per read of a request:")[1].split()[i])
+            for row, values in zip([*rows, last], values, strict=True):
                 self.assertAlmostEqual(float(row[column]), sum(values) * NS_PER_TICK / len(band), 2)
             self.assertEqual(last["requests"].split("/")[i], str(len(band)))
 
