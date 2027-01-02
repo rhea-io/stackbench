@@ -11,8 +11,8 @@ name = "net.core.gro_normal_batch"
 value = 8
 authors_default = 8
 neighbors = [16, 4]
-how_changed = "Run sysctl -w net.core.gro_normal_batch=<n> (minimum 1). No rebuild."
-readback = "sysctl -n net.core.gro_normal_batch reads the kernel variable in use."
+how_changed = "Launcher option gro_normal_batch, a sysctl that is put back after the Run."
+readback = "The sysctl is read back before the client starts. The launcher compares it with the request after the Run."
 source = "https://github.com/torvalds/linux/commit/6570bc79c0dfff0f228b7afd2de720fb4e84d61d and commit 323ebb61e32b, net/core/gro.c:15, net/core/sysctl_net_core.c:625-630, include/net/gro.h:444-452"
 quote = "gro_normal_batch is left untouched as it's very individual for every single system configuration and might be tuned in manual order to achieve an optimal performance."
 reason = "This controls how many packets go up the stack together when GRO leaves them separate, as it does for Masstree's one-packet requests."
@@ -22,8 +22,8 @@ name = "net.core.busy_poll"
 value = 0
 authors_default = 0
 neighbors = [50, 100]
-how_changed = "Run sysctl -w net.core.busy_poll=<us>. No rebuild. Despite the note in net.rst, epoll_wait needs no SO_BUSY_POLL when it has a NAPI ID."
-readback = "sysctl -n net.core.busy_poll gives the timeout. The counter in nstat -az TcpExtBusyPollRxPackets rises only when busy polling receives packets."
+how_changed = "Launcher option busy_poll, a sysctl that is put back after the Run. Despite the note in net.rst, epoll_wait needs no SO_BUSY_POLL when it has a NAPI ID."
+readback = "The sysctl is read back before the client starts. The launcher compares it with the request after the Run. The counter in nstat -az TcpExtBusyPollRxPackets rises only when busy polling receives packets."
 source = "Documentation/networking/napi.rst:201-204, fs/eventpoll.c:403-409,1834-1844,1868-1871, include/net/busy_poll.h:35-38. Documentation/admin-guide/sysctl/net.rst:196-207 recommends 'For several sockets 50, for several hundreds 100.'"
 quote = "Busy polling allows a user process to check for incoming packets before the device interrupt fires. As is the case with any busy polling it trades off CPU cycles for lower latency ..."
 reason = "Masstree's 1 ms epoll_wait can poll the card before sleeping, while SPDK's zero-timeout call returns before the busy loop."
@@ -33,9 +33,9 @@ name = "--enable-busy-polling"
 value = "off"
 authors_default = "none (our adapter)"
 neighbors = ["on"]
-how_changed = "In launch/stacks/native.py:1165-1167, set native.args = ['--enable-busy-polling'] in render() for linux. Masstree forwards native_args after -- and SPDK via --socket-mux-extras. No rebuild."
-readback = "The adapter prints 'enable epoll busy polling' at startup when it sets the flag."
-source = "Our adapter, frameworks/socket-mux/src/linux.c:28,134,157-160,714-715. See launch/masstree_server.py:21 and launch/spdk_server.py:96."
+how_changed = "Launcher option enable_busy_polling, passed as --enable-busy-polling to the applications on socket-mux."
+readback = "The adapter prints 'enable epoll busy polling' when it sets the flag and nothing otherwise. The launcher compares it with the request after the Run."
+source = "Our adapter, frameworks/socket-mux/src/linux.c (busy_polling_enabled, linux_init_global(), mux_epoll_wait()). See launch/masstree_server.py argv() and launch/spdk_server.py argv()."
 reason = "Masstree's epoll_wait returns immediately instead of waiting up to 1 ms (SPDK already passes zero), which also leaves net.core.busy_poll without effect."
 
 [settings.gro_flush_timeout]
@@ -43,8 +43,8 @@ name = "/sys/class/net/<iface>/gro_flush_timeout"
 value = 0
 authors_default = 0
 neighbors = [2000, 1000, 4000]
-how_changed = "Write nanoseconds to /sys/class/net/<iface>/gro_flush_timeout. No rebuild. Used alone, this leaves the card's interrupts unchanged."
-readback = "cat /sys/class/net/<iface>/gro_flush_timeout reads the device's active timeout."
+how_changed = "Launcher option gro_flush_timeout, in ns, put back after the Run. Used alone, this leaves the card's interrupts unchanged."
+readback = "The interface's file in sysfs is read back before the client starts. The launcher compares it with the request after the Run."
 source = "https://github.com/torvalds/linux/commit/3b47d30396ba and commit 6f8b12d661d0, net/core/net-sysfs.c:403-418, net/ipv4/tcp_offload.c:279-288"
 quote = "Setting a timer of 2000 nsec is enough to increase GRO packet sizes and reduce number of ACK packets."
 reason = "The timer never holds PSH packets and can reduce ACKs by letting GRO merge more data, but the author warns this 'can decrease QPS'."
@@ -54,8 +54,8 @@ name = "net.core.busy_read"
 value = 0
 authors_default = 0
 neighbors = [50, 100]
-how_changed = "Run sysctl -w net.core.busy_read=<us> before starting the server. Each new socket copies the value into sk_ll_usec. No rebuild."
-readback = "sysctl -n net.core.busy_read shows only the default for new sockets. Check nstat -az TcpExtBusyPollRxPackets for packets received by busy polling."
+how_changed = "Launcher option busy_read, a sysctl that is put back after the Run. Each new socket copies the value into sk_ll_usec."
+readback = "The sysctl, the default for new sockets, is read back before the client starts. The launcher compares it with the request after the Run. Check nstat -az TcpExtBusyPollRxPackets for packets received by busy polling."
 source = "Documentation/admin-guide/sysctl/net.rst:183-192, net/core/sock.c:3491,3510-3517, net/ipv4/tcp.c:2571-2574, include/net/busy_poll.h:105-114, net/core/dev.c:6271-6281"
 quote = "Low latency busy poll timeout for socket reads. ... a value of 50 is recommended."
 reason = "An empty nonblocking read makes one busy-poll attempt on the card's queue before returning, which matters more for SPDK because Masstree seldom reads an empty socket."

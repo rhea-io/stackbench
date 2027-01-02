@@ -9,8 +9,8 @@ name = "batch (maximum RX packets processed per pass)"
 value = 64
 authors_default = 64
 neighbors = [32, 128]
-how_changed = "Change batch in the ix.cfg template at launch/stacks/native.py:900. No IX rebuild."
-readback = "ix.cfg gives the requested cap. At runtime /dev/shm/ix reports only a moving average of packets processed per pass."
+how_changed = "Launcher option batch, a line in ix.cfg."
+readback = "At start the server prints sb: setting batch=<value in force>. The launcher compares it with the request after the Run. /dev/shm/ix reports only a moving average of packets processed per pass."
 source = "https://files.usenix.org/s3fs-public/cdn/osdi14-paper-belay.pdf (OSDI '14, §6, p. 60, USR memcached)"
 quote = "At higher load, larger values of B improve throughput, by 29% between B = 1 to B = 16. For this workload, B ≥ 16 maximizes throughput."
 reason = "Under load, a smaller cap can keep more data in cache and refill the transmit queue sooner, while a larger one takes a whole 128 KiB write of SPDK (about 90 frames at MTU 1500) in one pass."

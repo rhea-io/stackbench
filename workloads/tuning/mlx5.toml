@@ -5,30 +5,30 @@
 name = "DPDK mlx5"
 version = "26.03"
 stacks = ["demikernel-fixed", "fstack-fixed", "iip-fixed", "ix-fixed", "mtcp-fixed", "ntcp", "seastar-fixed", "tas-fixed", "vpp"]
-build = "Eight stacks use five patches (deps/libs/dpdk/default.nix:53-75). ntcp uses its nixpkgs recipe with only mlx5-stats-fail-loud.patch (stacks/ntcp/default.nix:46-80). None changes these settings."
+build = "Eight stacks use the six patches for 26.03 in deps/libs/dpdk/default.nix. ntcp uses its nixpkgs recipe with mlx5-stats-fail-loud.patch and mlx5-print-in-force.patch (stacks/ntcp/default.nix). None changes these settings."
 today = "All nine omit these arguments. Only ix-fixed and ntcp pass dv_flow_en=1, the default here (launch/stacks/__init__.py:438, drivers/net/mlx5/linux/mlx5_os.c:3549-3557)."
-how_changed = "Replace k=v with one startup argument. First update the expected arguments for check_eal_devices() (launch/parts.py:338-339, launch/stack_ntcp.py:84, launch/stacks/native.py:559-598). The TAS and VPP daemons bypass this check."
-readback = "The planned mlx5 startup line must show RX 0 cqe_comp_en and TX 0 inlen_send, queue path, UAR mapping, db_nc and db_heu after creation, since /eal/params and the command line only show requests."
+how_changed = "Launcher options of the same names. eal_device() (launch/stacks/__init__.py) builds the device argument of all nine stacks, and check_eal_devices() expects exactly that one. fstack-fixed gets it through extra_eal_args, because allow= is split at commas."
+readback = "Each port prints sb: mlx5 port=<p> cqe_comp_en=<0|1> inlen_send=<bytes> doorbell=<bf|nc|unknown> once it has started (deps/libs/dpdk/patches/mlx5-print-in-force.patch). The launcher compares it with the request after the Run. /eal/params and the command line only show the request."
 
 # The launcher writes these arguments in launch/stacks/native.py.
 [driver.set]
-demikernel-fixed = 'catnip.yaml dpdk.eal_init entries "-a", "<pci>,k=v" (1060-1061)'
-fstack-fixed = 'In fstack.ini replace allow= with extra_eal_args=-a <pci>,k=v (993). Update launch/stack_fstack.py:17-21 eal_argv() too. Only allow= splits on commas (stacks/fstack/lib/ff_config.c:1231-1239,1330-1342).'
-iip-fixed = '-a <pci>,k=v before -- (932)'
-ix-fixed = 'ix.cfg devices="<pci>,dv_flow_en=1,k=v" (893-898)'
-mtcp-fixed = 'mtcp.conf eal_allow = <pci>,k=v (928)'
-ntcp = 'ntcp.json "devargs": "dv_flow_en=1,k=v" (1084)'
-seastar-fixed = '--dpdk-allow <pci>,k=v (955)'
-tas-fixed = '--dpdk-extra=-a --dpdk-extra=<pci>,k=v (1105)'
-vpp = 'startup.conf dpdk { dev <pci> { ... devargs k=v } } (1155, stacks/vpp/src/plugins/dpdk/device/init.c:1069,1500-1504)'
+demikernel-fixed = 'render() writes catnip.yaml dpdk.eal_init entries "-a", "<pci>,k=v"'
+fstack-fixed = 'In fstack.ini render() replaces allow= with extra_eal_args=--allow=<pci>,k=v; launch/stack_fstack.py FStack.eal_argv() parses both. Only allow= splits on commas (stacks/fstack/lib/ff_config.c dpdk_args_setup()).'
+iip-fixed = 'render() passes -a <pci>,k=v before --'
+ix-fixed = 'render() writes ix.cfg devices="<pci>,dv_flow_en=1,k=v"'
+mtcp-fixed = 'render() writes mtcp.conf eal_allow = <pci>,k=v'
+ntcp = 'render() writes ntcp.json "devargs": "dv_flow_en=1,k=v"'
+seastar-fixed = 'render() passes --dpdk-allow <pci>,k=v'
+tas-fixed = 'render() passes --dpdk-extra=-a --dpdk-extra=<pci>,k=v'
+vpp = 'render() writes startup.conf dpdk { dev <pci> { ... devargs k=v } } (stacks/vpp/src/plugins/dpdk/device/init.c:1069,1500-1504)'
 
 [settings.txqs_min_inline]
 name = "txqs_min_inline"
 value = 8
 authors_default = 8
 neighbors = [0]
-how_changed = "Set txqs_min_inline=0. With one TX queue, 1 does the same, and today's 8 leaves only the L2 header inline (drivers/net/mlx5/mlx5_txq.c:795-804,858-895)."
-readback = "Print TX inlen_send in bytes. Expect 18 today and 290 with full inlining (txq_inline_max). Both show INLINE in /ethdev/tx_queue (drivers/net/mlx5/mlx5_tx.c:539-553,742-743)."
+how_changed = "txqs_min_inline=0. The launcher takes only 0 and 8; with one TX queue the driver treats 1 like 0, and today's 8 leaves only the L2 header inline (drivers/net/mlx5/mlx5_txq.c:795-804,858-895)."
+readback = "inlen_send: 18 today, 290 with full inlining (txq_inline_max). Both show INLINE in /ethdev/tx_queue (drivers/net/mlx5/mlx5_tx.c:539-553,742-743)."
 source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (doc/guides/nics/mlx5.rst:377-383)"
 quote = "The copying data into WQE improves latency and can improve PPS performance when PCI back pressure is detected and may be useful for scenarios involving heavy traffic on many queues. Because additional software logic is necessary to handle this mode, this option should be used with care, as it may lower performance when back pressure is not expected."
 reason = "Inlining small Masstree replies saves a PCIe read and may lower p50 at low load, but copying costs CPU cycles at peak."
@@ -39,8 +39,8 @@ value = 1
 value_by_stack = { fstack-fixed = 0 }
 authors_default = 1
 neighbors = [0]
-how_changed = "Set rxq_cqe_comp_en=0 on eight stacks, including ntcp. Skip fstack-fixed: it requests RX timestamps (stacks/fstack/lib/ff_dpdk_if.c:1360-1363), and the driver then leaves compression off whatever the argument says (drivers/net/mlx5/mlx5_devx.c:445-446)."
-readback = "Print the created RX CQ's cq_attr.cqe_comp_en on DevX or the MLX5DV_CQ_INIT_ATTR_MASK_COMPRESSED_CQE bit in cq_attr.mlx5.comp_mask on Verbs."
+how_changed = "rxq_cqe_comp_en=0 on eight stacks, including ntcp. fstack-fixed has no such option: it requests RX timestamps (stacks/fstack/lib/ff_dpdk_if.c:1360-1363), and the driver then leaves compression off whatever the argument says (drivers/net/mlx5/mlx5_devx.c:445-446)."
+readback = "cqe_comp_en, as the RX CQ was created."
 source = "https://doc.dpdk.org/guides-26.03/nics/mlx5.html (doc/guides/nics/mlx5.rst:212-213)"
 quote = "A nonzero value enables the compression of CQE on RX side. This feature allows to save PCI bandwidth and improve performance. Enabled by default."
 reason = "At 25 GbE on PCIe 3.0 x8, skipping decompression may save enough CPU time to raise Masstree peak throughput despite the extra PCIe writes."
@@ -50,8 +50,8 @@ name = "sq_db_nc"
 value = 0
 authors_default = "0 in effect for DevX queues: unset asks for write combining (BF), only 1 for a non-cached mapping (NC) (drivers/common/mlx5/mlx5_common.c:354,1359-1360). The guide's x86 default of 1 holds only for Verbs queues (doc/guides/platform/mlx5.rst:704-706). Read from source, not yet measured."
 neighbors = [1]
-how_changed = "Set sq_db_nc=1. The environment variable MLX5_SHUT_UP_BF doesn't work here: DPDK overwrites it (drivers/common/mlx5/linux/mlx5_common_os.c:758-772), also where demikernel-fixed sets it."
-readback = "Print the TX path and the TX UAR mapping (BF or NC) after mlx5_devx_alloc_uar() fallbacks, with db_nc and db_heu. db_nc alone can't tell: Linux 6.8 numbers dynamic UAR mappings from 9 (drivers/infiniband/hw/mlx5/mlx5_ib.h:119) and DPDK takes only 3 as NC (drivers/common/mlx5/mlx5_common.h:465-473), so it should read 0 for both."
+how_changed = "sq_db_nc=1. The environment variable MLX5_SHUT_UP_BF doesn't work here: DPDK overwrites it (drivers/common/mlx5/linux/mlx5_common_os.c:758-772), also where demikernel-fixed sets it."
+readback = "doorbell, the type of the UAR allocation that succeeded. The driver's db_nc can't tell: Linux 6.8 numbers dynamic UAR mappings from 9 (drivers/infiniband/hw/mlx5/mlx5_ib.h:119) and DPDK takes only 3 as NC (drivers/common/mlx5/mlx5_common.h:465-473), so it should read 0 for both."
 source = "https://doc.dpdk.org/guides-26.03/platform/mlx5.html (doc/guides/platform/mlx5.rst:681-683)"
 quote = "The type of mapping may slightly affect the send queue performance, the optimal choice strongly relied on the host architecture and should be deduced practically."
 reason = "At low load almost every answer rings the doorbell, so its cost may show in Masstree's p50. The guide gives no direction for our case, since the write barrier stays with both mappings."

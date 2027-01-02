@@ -9,9 +9,9 @@ name = "force_poll() every N zero-timeout mux_epoll_wait() calls"
 value = 1
 authors_default = "none (socket-mux only)"
 neighbors = [2, 4]
-how_changed = "Add a constant N at frameworks/socket-mux/src/seastar.cc:721 and force a poll every Nth zero-timeout wait. Keep every yield. This needs a rebuild of socket-mux."
-readback = "No runtime readback."
-source = "frameworks/socket-mux/src/seastar.cc:721"
+how_changed = "Launcher option force_poll_cadence: seastar.cc forces a poll at every Nth zero-timeout wait and keeps every yield."
+readback = "At start the server prints sb: setting force_poll_cadence=<value in force>. The launcher compares it with the request after the Run."
+source = "frameworks/socket-mux/src/seastar.cc (force_poll_cadence, mux_init(), mux_epoll_wait())"
 quote = "if (!timeout) ss::engine().force_poll();"
 reason = "Fewer forced polls can save timer system calls and busy waits on linux-aio in SPDK and when Masstree still has ready work."
 
@@ -20,9 +20,9 @@ name = "native_send_queue_space (bytes per write)"
 value = 212992
 authors_default = "none (socket-mux only)"
 neighbors = [425984]
-how_changed = "Change the constant at frameworks/socket-mux/src/seastar.cc:64. This needs a rebuild of socket-mux."
-readback = "No runtime readback."
-source = "frameworks/socket-mux/src/seastar.cc:311"
+how_changed = "Launcher option native_send_queue_space."
+readback = "At start the server prints sb: setting native_send_queue_space=<value in force>. The launcher compares it with the request after the Run."
+source = "frameworks/socket-mux/src/seastar.cc (native_send_queue_space, mux_init(), vector_io())"
 quote = "total = std::min(total, native_send_queue_space);"
 reason = "Doubling the cap lets SPDK send up to three queued 131,096-byte read replies in one write, while small Masstree replies already fit."
 

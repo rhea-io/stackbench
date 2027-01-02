@@ -4,27 +4,27 @@
 [stack]
 name = "iip-fixed"
 
-[settings.sync_rx_budget]
+[settings.receive_budget]
 name = "SYNC_RX_BUDGET"
 value = 300
 authors_default = "None. The iip-dpdk loop takes one burst of up to 32 frames per port."
-neighbors = [160, 512]
-how_changed = "Edit frameworks/socket-mux/src/iip.c:100 and rebuild socket-mux."
-readback = "No runtime readback."
-source = "frameworks/socket-mux/src/iip.c:552"
+neighbors = [150, 600]
+how_changed = "Launcher option receive_budget. With bursts of 32 frames, 150, 300 and 600 stop at 160, 320 and 608 frames."
+readback = "At start the server prints sb: setting receive_budget=<value in force>. The launcher compares it with the request after the Run."
+source = "frameworks/socket-mux/src/iip.c (SYNC_RX_BUDGET, sync_rx_budget, mux_sync())"
 quote = "burst >= ETH_RX_BATCH && received < SYNC_RX_BUDGET"
-reason = "In bursts of 32, 300 allows 320 frames, so 160 can let Masstree start on its 256 requests sooner, while 512 can drain more SPDK writes (about 90 frames each)."
+reason = "With bursts of 32 frames, 150, 300 and 600 stop at 160, 320 and 608 frames, so 150 (160 frames) can let Masstree start on its 256 requests sooner, while 600 (608 frames) can drain more SPDK writes (about 90 frames each)."
 
-[settings.sync_gap_ns]
+[settings.receive_gap_ns]
 name = "SYNC_GAP_NS"
 value = 200000
 authors_default = "None (socket-mux only)."
-neighbors = [100000, 50000]
-how_changed = "Edit frameworks/socket-mux/src/iip.c:110 (ns since the last sync began) and rebuild socket-mux."
-readback = "No runtime readback."
-source = "frameworks/socket-mux/src/iip.c:582"
+neighbors = [100000, 400000]
+how_changed = "Launcher option receive_gap_ns, in ns since the last sync began."
+readback = "At start the server prints sb: setting receive_gap_ns=<value in force>. The launcher compares it with the request after the Run."
+source = "frameworks/socket-mux/src/iip.c (SYNC_GAP_NS, sync_gap, sync_between())"
 quote = "A recv or send syncs first once SYNC_GAP_NS passed since the last sync."
-reason = "Polling after 50–100 µs can flush replies mid-turn for Masstree or SPDK, while 400 µs risks overflow because 1,024 full frames arrive in about 500 µs at 25 Gb/s and small frames arrive faster."
+reason = "Polling after 100 µs can flush replies mid-turn for Masstree or SPDK, while 400 µs risks overflow because 1,024 full frames arrive in about 500 µs at 25 Gb/s and small frames arrive faster."
 
 [excluded]
 items = [

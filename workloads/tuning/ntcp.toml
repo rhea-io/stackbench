@@ -6,25 +6,25 @@
 name = "ntcp"
 driver = "dpdk (26.03, mlx5)"
 
-[settings.call_receive_gap_ns]
-name = "CALL_RECEIVE_GAP_NS"
+[settings.receive_gap_ns]
+name = "DEFAULT_RECEIVE_GAP_NS"
 value = 200000
 authors_default = "none (our adapter)"
 neighbors = [100000, 400000]
-how_changed = "Change the constant in stacks/ntcp/src/owner.rs:176 and rebuild stacks/ntcp."
-readback = "Nothing records the value at run time. poll_gap in ntcp-status.json measures actual gaps between services."
-source = "stacks/ntcp/src/owner.rs:165-176 and StackBench commit 60e5de703"
+how_changed = "Launcher option receive_gap_ns."
+readback = "ntcp-status.json names the value in force under settings. The launcher compares it with the request after the Run. poll_gap measures actual gaps between services."
+source = "stacks/ntcp/src/config.rs DEFAULT_RECEIVE_GAP_NS, stacks/ntcp/src/owner.rs Owner::serve_between(), and StackBench commit 60e5de703"
 quote = "One drive of WORK_BUDGET per 200 µs took in at most ~320K frames/s, under the ~440K/s that overflowed it: the call's service drives as a wait's does, up to SERVICE_RECEIVE_BUDGET frames."
 reason = "Polling sooner inside reads and writes takes time from the application but helps keep the 1,024-frame ring from filling in about 0.5 ms at 25 Gb/s with full-size frames."
 
-[settings.service_receive_budget]
-name = "SERVICE_RECEIVE_BUDGET"
+[settings.receive_budget]
+name = "DEFAULT_RECEIVE_BUDGET"
 value = 300
 authors_default = "none (our adapter)"
 neighbors = [150, 600]
-how_changed = "Change the constant in stacks/ntcp/src/owner.rs:163 and rebuild stacks/ntcp. With full drives, 150, 300 and 600 stop at 192, 320 and 640 frames respectively."
-readback = "Nothing records the value at run time. drives_service and received_per_drive in ntcp-status.json count drives and their sizes."
-source = "StackBench commit b2dffe864 and stacks/ntcp/src/owner.rs:154-163,1812-1826"
+how_changed = "Launcher option receive_budget. With full drives of 64 frames, 150, 300 and 600 stop at 192, 320 and 640 frames."
+readback = "ntcp-status.json names the value in force under settings. The launcher compares it with the request after the Run. drives_service and received_per_drive count drives and their sizes."
+source = "StackBench commit b2dffe864, stacks/ntcp/src/config.rs DEFAULT_RECEIVE_BUDGET, and stacks/ntcp/src/owner.rs Owner::serve()"
 quote = "Under saturation the backlog sat in the NIC's RX ring and overflowed (12% of arrivals dropped on mlx5 at depth 32 x 256 connections) instead of moving into the connections' receive queues, which TCP's window bounds."
 reason = "Only 150 cuts into Masstree's 256 outstanding requests, while 600 can drain more of SPDK's incoming frames before the application runs."
 
@@ -33,19 +33,19 @@ name = "WORK_BUDGET.receive"
 value = 64
 authors_default = "64 in dpdk_echo (caller chooses)"
 neighbors = [32, 128]
-how_changed = "Change only the first WorkBudget::new argument in stacks/ntcp/src/owner.rs:152. Match the last histogram bucket and assertion at lines 668-670 and the launcher buckets in launch/stacks/native.py:187-188, then rebuild stacks/ntcp."
-readback = "Nothing records the value at run time. received_per_drive in ntcp-status.json counts frames by range."
-source = "constant of our adapter, stacks/ntcp/src/owner.rs:152,1821-1826. See crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs:53 and crates/adapters/ntcp-native/src/driver.rs:2242-2267."
-reason = "A drive can take two 64-frame bursts at 128, but unread fast-path data ends the drive after one burst and the shim then returns to the application early."
+how_changed = "Launcher option work_budget_receive, the frames of one drive. Above 64 received_per_drive has an eighth range, 65-128."
+readback = "ntcp-status.json names the value in force under settings. The launcher compares it with the request after the Run. received_per_drive counts frames by range."
+source = "constant of our adapter, stacks/ntcp/src/owner.rs (WORK_BUDGET, Owner::serve()) and stacks/ntcp/src/config.rs DEFAULT_WORK_BUDGET_RECEIVE. See crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs:53 and crates/adapters/ntcp-native/src/driver.rs:2242-2267."
+reason = "32 hands frames to the application in smaller steps. At 128 one drive can take two 64-frame bursts, but with unread fast-path data it ends after one burst and the service goes on with another drive until receive_budget is reached, so 128 may change little for Masstree."
 
 [settings.flush_bytes]
 name = "FLUSH_BYTES"
 value = 262144
 authors_default = "none (our adapter)"
 neighbors = [131072, 524288]
-how_changed = "Change the constant in benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1260 and rebuild SPDK for ntcp."
-readback = "Nothing records the threshold at run time."
-source = "benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1256-1261,1327-1338"
+how_changed = "Launcher option flush_bytes, for SPDK only."
+readback = "At start the server prints sb: setting flush_bytes=<value in force>. The launcher compares it with the request after the Run."
+source = "benchmarks/spdk/src/userspace_tcp/userspace_tcp.c (FLUSH_BYTES, utcp_flush_bytes, utcp_settings_init(), _sock_flush())"
 quote = "These adapters copy and send all that one call offers and receive only between calls: 32 answers of 128 KiB (IOV_BATCH_SIZE) take longer than a receive ring of 1,024 frames lasts at 25 Gb/s (0.5 ms)."
 reason = "Only SPDK uses this threshold, which includes the whole vector that reaches it and trades fewer send calls against longer gaps between receive polls."
 
@@ -54,8 +54,8 @@ name = "tx_flush_threshold"
 value = 8
 authors_default = 8
 neighbors = [4, 16]
-how_changed = "Make net mutable in stacks/ntcp/src/lib.rs:595 and call net.set_fast_path_tx_flush_threshold(n) after construction, before boxing it. Rebuild stacks/ntcp."
-readback = "Nothing records the threshold at run time. ntcp-status.json shows fast_path.active and the actual TX counts in accepted_per_burst."
+how_changed = "Launcher option tx_flush_threshold, handed to ntcp's setter before the owner starts."
+readback = "ntcp has no function to read it, so ntcp-status.json repeats the value given to the setter. The launcher also requires the fast path to be supported, because the setter does nothing without it. accepted_per_burst shows the actual TX counts."
 source = "crates/adapters/ntcp-native/src/fast_path.rs:56-57,2723-2738,7852-7877,9821-9835 and crates/io/ntcp-io-dpdk/src/native.rs:1162,1294"
 quote = "Unrelated sends with `active_fast_rx_live == 0` flush immediately, as does the last replied connection in the burst (`B = 1` adds zero latency), every `tx_flush_threshold` frames, or the next `drive`."
 reason = "When Masstree has several replies to send from one receive burst, a smaller batch sends the first replies sooner while a larger one saves NIC doorbells."

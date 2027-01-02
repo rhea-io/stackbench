@@ -9,8 +9,8 @@ name = "TX_LIMIT"
 value = 960
 authors_default = "none (socket-mux only)"
 neighbors = [480]
-how_changed = "Change TX_LIMIT at frameworks/socket-mux/src/demikernel.c:33 and rebuild socket-mux. Keep the 256 reserved slots, ring size and buffer pool unchanged."
-readback = "No runtime readback. CATNIP_PUSHES at launch/stacks/native.py:832 only sizes the buffer pool."
+how_changed = "Launcher option tx_limit. The 256 reserved slots, ring size and buffer pool stay the same."
+readback = "At start the server prints sb: setting tx_limit=<value in force>. The launcher compares it with the request after the Run."
 source = "stacks/demikernel/CHANGES.md:189"
 quote = "They allow one push per socket for up to 256 active benchmark connections, plus 704 shared extra pushes, for at most 960 outstanding across sockets."
 reason = "One SPDK read reply takes 90 pushes at a peer MSS of 1460 bytes, so cutting the cap across 16 data sockets from 720 to 240 can force earlier polls."

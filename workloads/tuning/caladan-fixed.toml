@@ -10,8 +10,8 @@ name = "runtime_spinning_kthreads"
 value = 0
 authors_default = 0
 neighbors = [1]
-how_changed = "Add runtime_spinning_kthreads 1 to runtime.config in launch/stacks/native.py:1109-1115. No rebuild."
-readback = "The startup line 'cfg: provisioned 1 cores (1 guaranteed, 0 burstable, N spinning)' prints the same unclamped N that controls voluntary parking (stacks/caladan/runtime/cfg.c:494-496 and stacks/caladan/runtime/kthread.c:232-239)."
+how_changed = "Launcher option runtime_spinning_kthreads, a line in runtime.config."
+readback = "The startup line 'cfg: provisioned 1 cores (1 guaranteed, 0 burstable, N spinning)' prints the same unclamped N that controls voluntary parking (stacks/caladan/runtime/cfg.c:494-496). The launcher compares it with the request after the Run."
 source = "Shenango, NSDI 2019, §7.3 Microbenchmarks, p. 372, Figure 6 (https://www.usenix.org/system/files/nsdi19-ousterhout.pdf). See stacks/caladan/apps/bench/tbench.config:5-7."
 quote = "Waking sleeping kthreads and preempting running kthreads, however, do incur some overhead, due to the use of Linux system calls (§6.1)."
 reason = "With 1, the sole kthread keeps polling for packets on its guaranteed core through idle periods, which may lower Masstree's p50 by avoiding wakeups."
@@ -21,9 +21,9 @@ name = "FLUSH_BYTES"
 value = 262144
 authors_default = "none (our adapter)"
 neighbors = [131072, 524288]
-how_changed = "Change FLUSH_BYTES in benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1260 and rebuild the SPDK target. The flush includes the whole iovec that reaches the threshold."
-readback = "Nothing prints the threshold. If SPDK_MUX_STATS names a file, its tx_flushes, tx_left_queued and tx_bytes show only the effects (benchmarks/spdk/src/nvmf_main.c:67-77,109-112)."
-source = "constant of our adapter, benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:1256-1261,1327-1338 (USE_CALADAN)"
+how_changed = "Launcher option flush_bytes, for SPDK only. The flush includes the whole iovec that reaches the threshold."
+readback = "At start the server prints sb: setting flush_bytes=<value in force>. The launcher compares it with the request after the Run."
+source = "constant of our adapter, benchmarks/spdk/src/userspace_tcp/userspace_tcp.c (FLUSH_BYTES, utcp_flush_bytes, utcp_settings_init(), _sock_flush(), USE_CALADAN)"
 reason = "Only SPDK is affected, and sending more bytes per call can save calls but risks filling the 1,024-frame receive ring before the next poll."
 
 [excluded]

@@ -10,9 +10,9 @@ name = "MAX_EVENTS_PER_POLL"
 value = 32
 authors_default = 32
 neighbors = [16]
-how_changed = "Change the constant in benchmarks/spdk/src/userspace_tcp/sock_internal.h:22 and rebuild SPDK for TAS. SPDK itself requests at most 32."
-readback = "Nothing reports the limit at run time."
-source = "constant of our adapter, benchmarks/spdk/src/userspace_tcp/userspace_tcp.c:158-161. SPDK default in benchmarks/spdk/upstream/include/spdk_internal/sock.h:22. See stacks/tas/lib/sockets/epoll.c:235 and stacks/tas/lib/sockets/context.c:169-176."
+how_changed = "Launcher option max_events_per_poll, for SPDK only, which itself requests at most 32. The arrays stay at 32."
+readback = "At start the server prints sb: setting max_events_per_poll=<value in force>. The launcher compares it with the request after the Run."
+source = "constant of our adapter, benchmarks/spdk/src/userspace_tcp/userspace_tcp.c (MAX_EVENTS_PER_POLL, utcp_max_events_per_poll, utcp_settings_init(), utcp_poller_poll()). SPDK default in benchmarks/spdk/upstream/include/spdk_internal/sock.h:22. See stacks/tas/lib/sockets/epoll.c:235 and stacks/tas/lib/sockets/context.c:169-176."
 reason = "A limit of 16 still covers all SPDK data sockets and cuts TAS from two queue polls to one per group wait, even when no socket is ready."
 
 [excluded]
