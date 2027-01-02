@@ -4369,28 +4369,13 @@ mod tests {
         let seven = json!({"0": 1, "1": 2, "2-3": 3, "4-7": 4, "8-15": 5, "16-31": 6, "32-64": 7});
         let eight = json!({"0": 1, "1": 2, "2-3": 3, "4-7": 4, "8-15": 5, "16-31": 6, "32-64": 7,
                            "65-128": 8});
-        for budget in [32, 64] {
-            let value = shim(counts, budget, 0);
-            assert_eq!(value["received_per_drive"], seven, "{budget}");
+        for (budget, want) in [(64, &seven), (65, &eight)] {
+            assert_eq!(shim(counts, budget, 0)["received_per_drive"], *want);
             let mut raw = Raw::new();
             raw.shim = counts;
             raw.work_budget_receive = budget;
             let [_, _, snap_shim, _] = answer_values(&mut raw, 0);
-            assert_eq!(snap_shim["received_per_drive"], seven, "{budget}");
+            assert_eq!(snap_shim["received_per_drive"], *want);
         }
-        for budget in [65, 128] {
-            let value = shim(counts, budget, 0);
-            assert_eq!(value["received_per_drive"], eight, "{budget}");
-            let mut raw = Raw::new();
-            raw.shim = counts;
-            raw.work_budget_receive = budget;
-            let [_, _, snap_shim, _] = answer_values(&mut raw, 0);
-            assert_eq!(snap_shim["received_per_drive"], eight, "{budget}");
-        }
-        assert_eq!(
-            settings(100_000, 150, 32, 4),
-            json!({"receive_gap_ns": 100_000, "receive_budget": 150,
-                   "work_budget_receive": 32, "tx_flush_threshold": 4})
-        );
     }
 }

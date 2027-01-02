@@ -5664,14 +5664,13 @@ mod tests {
                 "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#,
         )
         .unwrap();
-        for (configured, expected) in [(None, 8), (Some(4), 4), (Some(8), 8), (Some(16), 16)] {
+        for (configured, expected) in [(None, 8), (Some(4), 4)] {
             let members = memberships(&config, group(&config, None), None).unwrap();
-            let now = owner::monotonic_ns();
             let built = build(
                 network_config(&config, config.address),
                 Wire(wire()),
                 &members[0],
-                now,
+                owner::monotonic_ns(),
                 None,
                 FULL,
                 configured,

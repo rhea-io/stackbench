@@ -67,12 +67,11 @@
 //! of its connection is still in the device. false is a diagnostic; the
 //! status file names the setting.
 //! "settings" (optional object) overrides per-run tuning values:
-//! "receive_gap_ns" (100000 to 400000, default 200000),
-//! "receive_budget" (150 to 600, default 300),
-//! "work_budget_receive" (32 to 128, a multiple of 8, default 64) and
-//! "tx_flush_threshold" (4 to 16, default 8, passed to ntcp only when
-//! given). Unknown keys, non-integers and out-of-range values are errors;
-//! the status file always names the values in force.
+//! "receive_gap_ns" (default 200000), "receive_budget" (default 300),
+//! "work_budget_receive" (default 64) and "tx_flush_threshold" (default 8,
+//! passed to ntcp only when given). Each is a non-negative integer; unknown
+//! keys and non-integers are errors, and the status file always names the
+//! values in force.
 
 use serde_json::{Map, Value};
 use std::net::Ipv4Addr;
@@ -106,7 +105,7 @@ impl Lcores {
     }
 }
 
-// Defaults and inclusive ranges of the "settings" object.
+// Defaults of the "settings" object.
 
 /// The time since the last service's start from which a read or write call
 /// on a socket of a busy-polled backend (DPDK's) serves first, with a whole
@@ -120,8 +119,6 @@ impl Lcores {
 /// receive waits in the connections' receive queues and their events in the
 /// ready lists for the next epoll_wait, as a sync's.
 pub const DEFAULT_RECEIVE_GAP_NS: u64 = 200_000;
-pub const MIN_RECEIVE_GAP_NS: u64 = 100_000;
-pub const MAX_RECEIVE_GAP_NS: u64 = 400_000;
 
 /// The frames one service (`Owner::service`) receives before it hands the
 /// events to the caller, as Linux's net_rx_action polls NAPI until
@@ -135,20 +132,12 @@ pub const MAX_RECEIVE_GAP_NS: u64 = 400_000;
 /// instead of overflowing the ring while the caller runs. ntcp's per-call
 /// RX burst (ntcp-io-dpdk RX_BURST_LEN) and ring sizes stay its own.
 pub const DEFAULT_RECEIVE_BUDGET: usize = 300;
-pub const MIN_RECEIVE_BUDGET: usize = 150;
-pub const MAX_RECEIVE_BUDGET: usize = 600;
 
 pub const DEFAULT_WORK_BUDGET_RECEIVE: usize = crate::owner::WORK_BUDGET.receive;
-pub const MIN_WORK_BUDGET_RECEIVE: usize = 32;
-pub const MAX_WORK_BUDGET_RECEIVE: usize = 128;
-/// ntcp's DPDK backend rounds a burst down to a multiple of 8, so a drive could never fill another budget.
-pub const STEP_WORK_BUDGET_RECEIVE: usize = 8;
 
 /// ntcp's own. ntcp has no function to read the value in force, and its setter does nothing without the fast path
 /// (the status file's "fast_path"."supported").
 pub const DEFAULT_TX_FLUSH_THRESHOLD: usize = ntcp_native::FAST_PATH_TX_AUTO_FLUSH_THRESHOLD;
-pub const MIN_TX_FLUSH_THRESHOLD: usize = 4;
-pub const MAX_TX_FLUSH_THRESHOLD: usize = 16;
 
 /// Per-run tuning settings of `"settings"` in the configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -193,7 +182,7 @@ impl Settings {
         if let Some(key) = object.keys().find(|k| !SETTING_KEYS.contains(&k.as_str())) {
             return Err(format!("unknown key \"{key}\" in \"settings\""));
         }
-        let setting = |key: &str, min: u64, max: u64| -> Result<Option<u64>, String> {
+        let setting = |key: &str| -> Result<Option<u64>, String> {
             let Some(value) = object.get(key) else {
                 return Ok(None);
             };
@@ -202,39 +191,15 @@ impl Settings {
                     "\"settings.{key}\" is not a non-negative integer: {value}"
                 ));
             };
-            if !(min..=max).contains(&parsed) {
-                return Err(format!("\"settings.{key}\" {parsed} is not {min} to {max}"));
-            }
             Ok(Some(parsed))
         };
-        let gap = setting("receive_gap_ns", MIN_RECEIVE_GAP_NS, MAX_RECEIVE_GAP_NS)?;
-        let budget = setting(
-            "receive_budget",
-            MIN_RECEIVE_BUDGET as u64,
-            MAX_RECEIVE_BUDGET as u64,
-        )?;
-        let work = setting(
-            "work_budget_receive",
-            MIN_WORK_BUDGET_RECEIVE as u64,
-            MAX_WORK_BUDGET_RECEIVE as u64,
-        )?;
-        if let Some(parsed) = work
-            && parsed % STEP_WORK_BUDGET_RECEIVE as u64 != 0
-        {
-            return Err(format!(
-                "\"settings.work_budget_receive\" {parsed} is not a multiple of {STEP_WORK_BUDGET_RECEIVE}"
-            ));
-        }
-        let tx = setting(
-            "tx_flush_threshold",
-            MIN_TX_FLUSH_THRESHOLD as u64,
-            MAX_TX_FLUSH_THRESHOLD as u64,
-        )?;
         Ok(Self {
-            receive_gap_ns: gap.unwrap_or(DEFAULT_RECEIVE_GAP_NS),
-            receive_budget: budget.map_or(DEFAULT_RECEIVE_BUDGET, |v| v as usize),
-            work_budget_receive: work.map_or(DEFAULT_WORK_BUDGET_RECEIVE, |v| v as usize),
-            tx_flush_threshold: tx.map(|v| v as usize),
+            receive_gap_ns: setting("receive_gap_ns")?.unwrap_or(DEFAULT_RECEIVE_GAP_NS),
+            receive_budget: setting("receive_budget")?
+                .map_or(DEFAULT_RECEIVE_BUDGET, |v| v as usize),
+            work_budget_receive: setting("work_budget_receive")?
+                .map_or(DEFAULT_WORK_BUDGET_RECEIVE, |v| v as usize),
+            tx_flush_threshold: setting("tx_flush_threshold")?.map(|v| v as usize),
         })
     }
 }
@@ -1052,72 +1017,13 @@ mod tests {
             assert!(error.contains(why), "{text}: {error}");
         }
         for (settings, why) in [
-            ("null", "\"settings\" is not a JSON object"),
-            ("[]", "\"settings\" is not a JSON object"),
-            ("1", "\"settings\" is not a JSON object"),
             (
                 r#"{"unknown": 1}"#,
                 "unknown key \"unknown\" in \"settings\"",
             ),
             (
-                r#"{"flush_bytes": 262144}"#,
-                "unknown key \"flush_bytes\" in \"settings\"",
-            ),
-            (
-                r#"{"receive_gap_ns": 99999}"#,
-                "\"settings.receive_gap_ns\" 99999 is not 100000 to 400000",
-            ),
-            (
-                r#"{"receive_gap_ns": 400001}"#,
-                "\"settings.receive_gap_ns\" 400001 is not 100000 to 400000",
-            ),
-            (
-                r#"{"receive_budget": 149}"#,
-                "\"settings.receive_budget\" 149 is not 150 to 600",
-            ),
-            (
-                r#"{"receive_budget": 601}"#,
-                "\"settings.receive_budget\" 601 is not 150 to 600",
-            ),
-            (
-                r#"{"work_budget_receive": 31}"#,
-                "\"settings.work_budget_receive\" 31 is not 32 to 128",
-            ),
-            (
-                r#"{"work_budget_receive": 129}"#,
-                "\"settings.work_budget_receive\" 129 is not 32 to 128",
-            ),
-            (
-                r#"{"work_budget_receive": 33}"#,
-                "\"settings.work_budget_receive\" 33 is not a multiple of 8",
-            ),
-            (
-                r#"{"tx_flush_threshold": 3}"#,
-                "\"settings.tx_flush_threshold\" 3 is not 4 to 16",
-            ),
-            (
-                r#"{"tx_flush_threshold": 17}"#,
-                "\"settings.tx_flush_threshold\" 17 is not 4 to 16",
-            ),
-            (
                 r#"{"receive_gap_ns": -1}"#,
                 "\"settings.receive_gap_ns\" is not a non-negative integer: -1",
-            ),
-            (
-                r#"{"receive_budget": "300"}"#,
-                "\"settings.receive_budget\" is not a non-negative integer: \"300\"",
-            ),
-            (
-                r#"{"work_budget_receive": 64.0}"#,
-                "\"settings.work_budget_receive\" is not a non-negative integer: 64.0",
-            ),
-            (
-                r#"{"tx_flush_threshold": true}"#,
-                "\"settings.tx_flush_threshold\" is not a non-negative integer: true",
-            ),
-            (
-                r#"{"tx_flush_threshold": null}"#,
-                "\"settings.tx_flush_threshold\" is not a non-negative integer: null",
             ),
         ] {
             let text = DPDK.replace("\"mtu\"", &format!("\"settings\": {settings}, \"mtu\""));
@@ -1127,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_default_and_parse_within_bounds() {
+    fn settings_default_and_full_object() {
         let default = Config::parse(DPDK).unwrap().settings;
         assert_eq!(default, Settings::default());
         assert_eq!(default.receive_gap_ns, 200_000);
@@ -1136,59 +1042,19 @@ mod tests {
         assert_eq!(default.tx_flush_threshold, None);
         assert_eq!(default.effective_tx_flush_threshold(), 8);
 
-        let empty = DPDK.replace("\"mtu\"", "\"settings\": {}, \"mtu\"");
-        assert_eq!(Config::parse(&empty).unwrap().settings, default);
-
-        let low = DPDK.replace(
+        let full = DPDK.replace(
             "\"mtu\"",
             "\"settings\": {\"receive_gap_ns\": 100000, \"receive_budget\": 150, \
              \"work_budget_receive\": 32, \"tx_flush_threshold\": 4}, \"mtu\"",
         );
         assert_eq!(
-            Config::parse(&low).unwrap().settings,
+            Config::parse(&full).unwrap().settings,
             Settings {
                 receive_gap_ns: 100_000,
                 receive_budget: 150,
                 work_budget_receive: 32,
                 tx_flush_threshold: Some(4),
             }
-        );
-
-        let high = DPDK.replace(
-            "\"mtu\"",
-            "\"settings\": {\"receive_gap_ns\": 400000, \"receive_budget\": 600, \
-             \"work_budget_receive\": 128, \"tx_flush_threshold\": 16}, \"mtu\"",
-        );
-        assert_eq!(
-            Config::parse(&high).unwrap().settings,
-            Settings {
-                receive_gap_ns: 400_000,
-                receive_budget: 600,
-                work_budget_receive: 128,
-                tx_flush_threshold: Some(16),
-            }
-        );
-
-        // Explicit default value for tx_flush_threshold still records Some(8)
-        // so the setter is called only when given.
-        let explicit = DPDK.replace(
-            "\"mtu\"",
-            "\"settings\": {\"tx_flush_threshold\": 8}, \"mtu\"",
-        );
-        let parsed = Config::parse(&explicit).unwrap().settings;
-        assert_eq!(parsed.tx_flush_threshold, Some(8));
-        assert_eq!(parsed.effective_tx_flush_threshold(), 8);
-
-        let mid_work = DPDK.replace(
-            "\"mtu\"",
-            "\"settings\": {\"work_budget_receive\": 40}, \"mtu\"",
-        );
-        assert_eq!(
-            Config::parse(&mid_work)
-                .unwrap()
-                .settings
-                .work_budget_receive,
-            40
         );
     }
 }

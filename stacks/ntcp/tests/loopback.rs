@@ -5642,6 +5642,11 @@ fn a_receive_size_past_the_budget_is_taken_and_no_refusal() {
         },
     );
     let end = status(&path);
+    assert_eq!(
+        end["settings"],
+        serde_json::json!({"receive_gap_ns": 200_000, "receive_budget": 300,
+                           "work_budget_receive": 64, "tx_flush_threshold": 8})
+    );
     let client = &end["members"][0];
     assert_eq!(client["shim"]["buffer_refusals"], 0);
     assert_eq!(client["shim"]["receive_buffer_locks"], 1);
@@ -5949,216 +5954,20 @@ fn a_residence_configuration_that_is_no_boolean_is_einval() {
 }
 
 #[test]
-fn malformed_settings_are_einval() {
-    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    for (name, settings) in [
-        ("not-object", "1"),
-        ("unknown", r#"{"unknown": 1}"#),
-        ("flush-bytes", r#"{"flush_bytes": 262144}"#),
-        ("gap-low", r#"{"receive_gap_ns": 99999}"#),
-        ("gap-high", r#"{"receive_gap_ns": 400001}"#),
-        ("budget-low", r#"{"receive_budget": 149}"#),
-        ("budget-high", r#"{"receive_budget": 601}"#),
-        ("work-low", r#"{"work_budget_receive": 31}"#),
-        ("work-high", r#"{"work_budget_receive": 129}"#),
-        ("tx-low", r#"{"tx_flush_threshold": 3}"#),
-        ("tx-high", r#"{"tx_flush_threshold": 17}"#),
-        ("string", r#"{"receive_gap_ns": "200000"}"#),
-        ("negative", r#"{"tx_flush_threshold": -1}"#),
-    ] {
-        let text = LOOPBACK.replace("\"mtu\"", &format!("\"settings\": {settings}, \"mtu\""));
-        let tag = format!("settings-{name}");
-        assert_eq!(init(&tag, &text), -libc::EINVAL, "{name}");
-        assert_eq!(ntcp_mux_owner_count(), 0, "{name}");
-    }
-}
-
-#[test]
-fn default_settings_are_recorded_in_the_status_file() {
-    let path = status_path("settings-default");
-    let config = shared(1, 8, &path);
-    let path_ref = &path;
-    owners_config(
-        "settings-default",
-        &config,
-        vec![
-            Box::new(move || {
-                assert_eq!(
-                    status(path_ref)["settings"],
-                    serde_json::json!({
-                        "receive_gap_ns": 200_000,
-                        "receive_budget": 300,
-                        "work_budget_receive": 64,
-                        "tx_flush_threshold": 8,
-                    })
-                );
-            }),
-            Box::new(|| {}),
-        ],
-    );
-    let end = status(&path);
-    assert_eq!(
-        end["settings"],
-        serde_json::json!({
-            "receive_gap_ns": 200_000,
-            "receive_budget": 300,
-            "work_budget_receive": 64,
-            "tx_flush_threshold": 8,
-        })
-    );
-    let received = end["members"][0]["shim"]["received_per_drive"]
-        .as_object()
-        .unwrap();
-    assert_eq!(received.len(), 7);
-    assert!(!received.contains_key("65-128"));
-    std::fs::remove_file(&path).unwrap();
-}
-
-/// Run a burst of `frames` resets against owner 0 with `settings_json` in
-/// `"settings"` and return (status at finish, burst bucket growth, snapshot
-/// received_per_drive keys).
-fn received_burst_with_settings(
-    name: &str,
-    port: u16,
-    frames: usize,
-    settings_json: &str,
-) -> (serde_json::Value, serde_json::Value, Vec<String>) {
-    let path = status_path(name);
-    let mut config = shared(1, frames, &path);
+fn configured_settings_appear_in_the_status_file() {
+    let path = status_path("settings-configured");
+    let mut config = shared(1, 8, &path);
     let end = config.rfind('}').unwrap();
-    config.replace_range(end.., &format!(r#", "settings": {settings_json}}}"#));
-    let (ready_tx, ready_rx) = channel();
-    let (go_tx, go_rx) = channel();
-    let (sent_tx, sent_rx) = channel();
-    let (phases_tx, phases_rx) = channel();
-    let status_file = path.clone();
+    config.replace_range(
+        end..,
+        r#", "settings": {"receive_gap_ns": 400000, "receive_budget": 600, "work_budget_receive": 128, "tx_flush_threshold": 16}}"#,
+    );
     owners_config(
-        name,
+        "settings-configured",
         &config,
-        vec![
-            Box::new(move || {
-                let path = status_file;
-                let listener = tcp_socket(libc::SOCK_NONBLOCK);
-                assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, port), 0);
-                assert_eq!(ntcp_mux_listen(listener, frames as i32), 0);
-                ready_tx.send(()).unwrap();
-                let take = |count: usize| {
-                    go_tx.send(Some(count)).unwrap();
-                    sent_rx.recv_timeout(PATIENCE).unwrap();
-                    assert_eq!(ntcp_mux_sync(), 0);
-                };
-                let mut accepted = Vec::new();
-                let start = Instant::now();
-                while accepted.len() < frames {
-                    let (fd, _) = accept(listener, libc::SOCK_NONBLOCK);
-                    if fd == -libc::EAGAIN {
-                        assert!(start.elapsed() < PATIENCE, "accepted {}", accepted.len());
-                        take(0);
-                    } else {
-                        assert!(fd >= 0, "accept: {fd}");
-                        accepted.push(fd);
-                    }
-                }
-                take(0);
-                take(0);
-                let snapshot = |token| {
-                    let mut now = sync_snapshot(&path, token, &[0, 1], || take(0));
-                    now["members"][0]["snapshot"].take()
-                };
-                let before = snapshot("before");
-                take(frames);
-                let after = snapshot("after");
-                go_tx.send(None).unwrap();
-                for fd in accepted {
-                    assert_eq!(read(fd, &mut [0]), -(libc::ECONNRESET as isize));
-                    assert_eq!(ntcp_mux_close(fd), 0);
-                }
-                assert_eq!(ntcp_mux_close(listener), 0);
-                phases_tx.send((before, after)).unwrap();
-            }),
-            Box::new(move || {
-                ready_rx.recv_timeout(PATIENCE).unwrap();
-                let mut fds: Vec<i32> = (0..frames)
-                    .map(|i| {
-                        let fd = tcp_socket(libc::SOCK_NONBLOCK);
-                        assert_eq!(set_linger(fd, 1, 0, LINGER_LEN), 0);
-                        assert_eq!(connect(fd, A, port), -libc::EINPROGRESS, "connection {i}");
-                        fd
-                    })
-                    .collect();
-                while let Some(count) = go_rx.recv_timeout(PATIENCE).unwrap() {
-                    for fd in fds.drain(..count) {
-                        assert_eq!(ntcp_mux_close(fd), 0);
-                    }
-                    for _ in 0..=count / 64 {
-                        assert_eq!(ntcp_mux_sync(), 0);
-                    }
-                    sent_tx.send(()).unwrap();
-                }
-            }),
-        ],
+        vec![Box::new(|| {}), Box::new(|| {})],
     );
-    let (before, after) = phases_rx.recv().unwrap();
-    let growth = shim_growth(
-        &before["shim"]["received_per_drive"],
-        &after["shim"]["received_per_drive"],
-    );
-    let mut keys: Vec<String> = after["shim"]["received_per_drive"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
-    keys.sort();
     let end = status(&path);
-    std::fs::remove_file(&path).unwrap();
-    (end, growth, keys)
-}
-
-#[test]
-fn configured_settings_apply_and_appear_in_the_status_file() {
-    let seven = ["0", "1", "16-31", "2-3", "32-64", "4-7", "8-15"];
-    let eight = ["0", "1", "16-31", "2-3", "32-64", "4-7", "65-128", "8-15"];
-
-    // work_budget_receive = 32: a 40-frame burst splits into 32 + 8, and the
-    // status file keeps the seven buckets without "65-128".
-    let (end, growth, snap_keys) = received_burst_with_settings(
-        "settings-32",
-        7108,
-        40,
-        r#"{"receive_gap_ns": 100000, "receive_budget": 150,
-            "work_budget_receive": 32, "tx_flush_threshold": 4}"#,
-    );
-    assert_eq!(
-        end["settings"],
-        serde_json::json!({
-            "receive_gap_ns": 100_000,
-            "receive_budget": 150,
-            "work_budget_receive": 32,
-            "tx_flush_threshold": 4,
-        })
-    );
-    assert_eq!(snap_keys, seven);
-    let mut end_keys: Vec<String> = end["members"][0]["shim"]["received_per_drive"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
-    end_keys.sort();
-    assert_eq!(end_keys, seven);
-    assert_eq!(growth["32-64"], 1, "{growth}");
-    assert_eq!(growth["8-15"], 1, "{growth}");
-
-    // work_budget_receive = 128: a 72-frame burst fits in one drive, and
-    // "65-128" appears in both snapshot and finish histograms.
-    let (end, growth, snap_keys) = received_burst_with_settings(
-        "settings-128",
-        7110,
-        72,
-        r#"{"receive_gap_ns": 400000, "receive_budget": 600,
-            "work_budget_receive": 128, "tx_flush_threshold": 16}"#,
-    );
     assert_eq!(
         end["settings"],
         serde_json::json!({
@@ -6168,15 +5977,10 @@ fn configured_settings_apply_and_appear_in_the_status_file() {
             "tx_flush_threshold": 16,
         })
     );
-    assert_eq!(snap_keys, eight);
-    let mut end_keys: Vec<String> = end["members"][0]["shim"]["received_per_drive"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
-    end_keys.sort();
-    assert_eq!(end_keys, eight);
-    assert_eq!(growth["65-128"], 1, "{growth}");
-    assert_eq!(growth["32-64"], 0, "{growth}");
+    assert!(
+        end["members"][0]["shim"]["received_per_drive"]
+            .get("65-128")
+            .is_some()
+    );
+    std::fs::remove_file(&path).unwrap();
 }

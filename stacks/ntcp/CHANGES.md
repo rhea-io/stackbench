@@ -44,4 +44,4 @@ With the sniffer on and reads stamped as they return, server-internal time on Ma
 
 ### I6 · Take the receive gap, both receive budgets and the TX flush threshold from `ntcp.json`
 - **Reason** — Tuning trials vary them without rebuilding the server.
-- **Change** — The optional `"settings"` object can give `receive_gap_ns`, `receive_budget`, `work_budget_receive` and `tx_flush_threshold`. The server refuses unknown names and values out of range. `ntcp-status.json` lists the values under `settings`. ntcp has no function to read `tx_flush_threshold`, so the file repeats the value given to its setter.
+- **Change** — The optional `"settings"` object can give `receive_gap_ns`, `receive_budget`, `work_budget_receive` and `tx_flush_threshold`. The server refuses unknown names and non-integers. `ntcp-status.json` lists the values under `settings`. ntcp has no function to read `tx_flush_threshold`, so the file repeats the value given to its setter.
