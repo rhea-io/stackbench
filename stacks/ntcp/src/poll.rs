@@ -1017,7 +1017,7 @@ impl Recorder {
     #[inline(never)]
     fn record_epoch(&mut self, now: u64, hi: u32) {
         self.round_hi = hi;
-        self.store_at(self.cur(), mark_word(now, Sub::Epoch, hi));
+        self.store_at(self.cur(), mark_word(now, Sub::Epoch, hi & 0xff_ffff));
     }
 
     #[cold]
@@ -2270,9 +2270,10 @@ fn mark_set_words_match_every_path() {
     let server: SocketAddrV4 = "192.0.2.1:2117".parse().unwrap();
     let path = PathBuf::from("/dev/null");
     let mut r = Recorder::open(3_000_000_000, *server.ip(), path, PAGE, None, true).unwrap();
-    let base = 1u64 << 32;
+    // A clock that has run for more than 2^56 cycles: EPOCH has room for bits 32-55.
+    let base = (1u64 << 56) + (1 << 32);
     r.stream.as_mut().unwrap().start = [base, 100];
-    r.round_hi = 1;
+    r.round_hi = (base >> 32) as u32;
     r.accept(5, server, "192.0.2.2:4660".parse().unwrap());
     assert_eq!(r.stretch_cursor_ptr(), NO_WORDS.as_ptr());
     assert_eq!(r.set_cursor_ptr(), r.cursor_ptr());
@@ -2371,7 +2372,7 @@ fn mark_set_words_match_every_path() {
     ]);
 
     // EPOCH when the upper 32 bits change before a ROUND; none on a second ROUND in that half.
-    let next_half = (2u64 << 32) + 50;
+    let next_half = base + (1 << 32) + 50;
     r.service_in(next_half);
     r.round(r.cursor_now(), next_half, 3);
     r.sent(12);
