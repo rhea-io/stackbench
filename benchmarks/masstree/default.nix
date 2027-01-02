@@ -67,6 +67,7 @@ let
         inherit ntcp_rx_poll_window;
         # ntcp records in its socket layer; mtd adds only SB_EXTRA_MARKS' marks (record.hh).
         ntcp_poll_record = latency_record;
+        ntcp_record_frames = latency_record;
         ntcp_loopback = false;
       });
       # Older stacks expose their actual DPDK as an input rather than passthru
