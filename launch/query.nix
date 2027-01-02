@@ -225,11 +225,15 @@ let
       stretchMode = calMode != null && (calMode.stretch or null) != null;
       burstTimesMode = calMode != null && (calMode.burst_times or false);
       setMode = calMode != null && (calMode.set or false);
-      # A calibration mode without the sniffer has the CPUs of "off"; a mode's own recorder_cpus replaces the stack's.
-      withRecorder = recording && (!sniffed || (calMode == null || calMode.sniffer));
+      stampsMode = calMode != null && (calMode.stamps or false);
+      # A calibration mode without the sniffer uses its own recorder_cpus (0 when omitted); with the sniffer, its own replaces the stack's.
+      withSniffer = recording && (!sniffed || (calMode == null || calMode.sniffer));
       modeRecorderCpus =
-        if calMode != null && calMode ? recorder_cpus then calMode.recorder_cpus else recordMeta.recorder_cpus;
-      extraCpus = if withRecorder then modeRecorderCpus else 0;
+        if calMode != null && calMode ? recorder_cpus then calMode.recorder_cpus
+        else if withSniffer then recordMeta.recorder_cpus
+        else 0;
+      extraCpus = if recording then modeRecorderCpus else 0;
+      snifferCpus = if withSniffer then 1 else 0;
     in
     assert lib.assertMsg (role == "server")
       "query: unsupported role '${role}' (expected \"server\")";
@@ -245,17 +249,23 @@ let
       (builtins.isInt mtu && mtu >= stackMeta.mtu_min
         && (stackMeta.mtu_max == null || mtu <= stackMeta.mtu_max))
       "query: mtu must be an integer in ${toString stackMeta.mtu_min}..${if stackMeta.mtu_max == null then "inf" else toString stackMeta.mtu_max}";
-    assert lib.assertMsg (!withRecorder || (builtins.isInt modeRecorderCpus && modeRecorderCpus >= 0))
+    assert lib.assertMsg (!recording || (builtins.isInt modeRecorderCpus && modeRecorderCpus >= 0))
       "query: recorder_cpus for '${toString recordOpt}' must be a non-negative integer";
+    assert lib.assertMsg (!sniffed || !recording || modeRecorderCpus == snifferCpus || modeRecorderCpus == snifferCpus + 1)
+      "query: recorder_cpus for '${toString recordOpt}' must be ${toString snifferCpus} or ${toString (snifferCpus + 1)}";
+    assert lib.assertMsg (calMode == null || builtins.isBool (calMode.stamps or false))
+      "query: calibration mode '${toString recordOpt}' has non-boolean stamps";
+    assert lib.assertMsg (!stampsMode || setMode)
+      "query: stamps mode '${toString recordOpt}' requires set";
     assert lib.assertMsg (!(stretchMode && burstTimesMode))
       "query: calibration mode '${toString recordOpt}' sets both stretch and burst_times";
     assert lib.assertMsg (!(setMode && (stretchMode || burstTimesMode)))
       "query: calibration mode '${toString recordOpt}' combines set with stretch or burst_times";
     assert lib.assertMsg (!setMode || calMode.extra_marks == null)
       "query: set mode '${toString recordOpt}' must not set extra_marks";
-    assert lib.assertMsg (!stretchMode || (withRecorder && calMode.extra_marks == null && builtins.elem (builtins.head calMode.stretch) [ "none" "least" "all" ]))
+    assert lib.assertMsg (!stretchMode || (withSniffer && calMode.extra_marks == null && builtins.elem (builtins.head calMode.stretch) [ "none" "least" "all" ]))
       "query: stretch mode '${toString recordOpt}' requires sniffer, no extra_marks and set in none/least/all";
-    assert lib.assertMsg (!burstTimesMode || (!withRecorder && calMode.extra_marks == null))
+    assert lib.assertMsg (!burstTimesMode || (!withSniffer && extraCpus == 0 && calMode.extra_marks == null))
       "query: burst_times mode '${toString recordOpt}' must have neither sniffer nor extra_marks";
     {
       version = 1;

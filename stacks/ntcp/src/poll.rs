@@ -16,25 +16,31 @@
 //! SB_MARK_STRETCH and SB_BURST_TIMES) records the complete set of marks into an SBMARKS v4
 //! file (`events_file`). SB_RECORD (only with SB_MARK_SET=1) runs the external recorder of
 //! who else had this thread's CPU, with arguments tid, SB_SERVER, SB_READER and SB_OUT.
+//! SB_ARRIVALS=<file> or /dev/null (only with SB_MARK_SET=1) logs each data frame's hardware
+//! receive timestamp into an SBARRIV v1 file (`arrivals`).
 //!
 //! SB_BURST_TIMES=1 (without SB_MARKS) prints per-burst-size RDTSC totals.
 
+use crate::arrivals::{self, Accepted, ClockPair};
+use crate::engine::Engine;
 use crate::events_file;
 use crate::owner::tsc;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::IntoRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::{AtomicPtr, AtomicU64};
 use std::time::Duration;
 
 const PAGE: usize = 4096; // Linux x86_64
 // 8 GiB, whatever SB_EXTRA_MARKS: 97.6M requests of 3 + 8 marks, 101 s at 957,938/s.
 const BYTES: usize = if cfg!(test) { PAGE } else { 8 << 30 };
+// 2 GiB arrival log ring, never unmapped.
+const ARRIVAL_WORDS: usize = 1 << 28;
 const SLOTS: usize = 1 << 10;
 /// Three hours of stretches 42 ms apart, 10 MiB.
 const STRETCH_CAP: usize = if cfg!(test) { 64 } else { 1 << 18 };
@@ -380,6 +386,46 @@ fn clocks() -> io::Result<[u64; 2]> {
     ])
 }
 
+fn write_words(out: &mut impl Write, words: &[u64]) -> io::Result<()> {
+    const { assert!(cfg!(target_endian = "little")) };
+    // SAFETY: initialized u64s are contiguous little-endian bytes on x86_64.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), size_of_val(words)) };
+    out.write_all(bytes)
+}
+
+fn read_clock_pair(net: &dyn Engine, hz: u64) -> io::Result<ClockPair> {
+    assert!(hz != 0, "poll-record: zero tsc_hz");
+    let mut best: Option<(u64, u64, u64)> = None;
+    for _ in 0..8 {
+        let before = tsc();
+        let card = match net.read_device_clock() {
+            Some(Ok(ticks)) => ticks,
+            Some(Err(e)) => {
+                return Err(io::Error::new(e.kind(), format!("read_device_clock: {e}")));
+            }
+            None => {
+                return Err(io::Error::other("SB_ARRIVALS: backend has no device clock"));
+            }
+        };
+        let after = tsc();
+        let span = after.saturating_sub(before);
+        if best.is_none_or(|(best_span, _, _)| span < best_span) {
+            best = Some((span, before.midpoint(after), card));
+        }
+    }
+    let (_, mid, card) = best.expect("8 readings");
+    let [ref_tsc, ref_unix_ns] = clocks()?;
+    let delta_ns = (i128::from(mid) - i128::from(ref_tsc)) * 1_000_000_000 / i128::from(hz);
+    let unix_ns = u64::try_from(i128::from(ref_unix_ns) + delta_ns)
+        .expect("poll-record: clock pair unix_ns out of range");
+    Ok(ClockPair {
+        tsc: mid,
+        card,
+        unix_ns,
+    })
+}
+
 // Only endpoints are in network order, padded to one word.
 fn endpoint(addr: SocketAddrV4) -> u64 {
     let [a, b, c, d] = addr.ip().octets();
@@ -508,6 +554,7 @@ pub struct Recorder {
     pending: u64,
     mode: Mode,
     nested: bool,
+    arrivals: bool,
     round_hi: u32,
     open_write: *mut u64,
     open_write_word: u64,
@@ -529,6 +576,7 @@ impl Default for Recorder {
             pending: 0,
             mode: Mode::Off,
             nested: false,
+            arrivals: false,
             round_hi: 0,
             open_write: std::ptr::null_mut(),
             open_write_word: 0,
@@ -537,6 +585,14 @@ impl Default for Recorder {
             burst_times: None,
         }
     }
+}
+
+struct Arrivals {
+    path: PathBuf,
+    words: Option<&'static [AtomicU64]>,
+    accepted: Vec<Accepted>,
+    start: ClockPair,
+    stop: Option<(ntcp_native::ArrivalCounts, u64, ClockPair)>,
 }
 
 struct Stream {
@@ -554,6 +610,7 @@ struct Stream {
     cpu: u32,
     tid: u32,
     taken: Option<Child>,
+    arrivals: Option<Arrivals>,
 }
 
 impl Drop for Stream {
@@ -615,6 +672,7 @@ impl Recorder {
             }
         };
         let record_prog = std::env::var_os("SB_RECORD");
+        let arrivals_path = std::env::var_os("SB_ARRIVALS");
         let path = std::env::var_os("SB_MARKS");
         if burst_times && path.is_some() {
             let why = format!("SB_BURST_TIMES=1 cannot be used with SB_MARKS={path:?}");
@@ -651,6 +709,13 @@ impl Recorder {
         if record_prog.is_some() && !mark_set {
             let why = "SB_RECORD requires SB_MARK_SET=1";
             return Err(io::Error::other(why));
+        }
+        if arrivals_path.is_some() && !mark_set {
+            let why = "SB_ARRIVALS requires SB_MARK_SET=1";
+            return Err(io::Error::other(why));
+        }
+        if arrivals_path.as_deref().is_some_and(|p| p.is_empty()) {
+            return Err(io::Error::other("SB_ARRIVALS is empty"));
         }
         if extra != 0 && path.as_deref() != Some("/dev/null".as_ref()) {
             let why = format!("SB_EXTRA_MARKS={extra} needs SB_MARKS=/dev/null, not {path:?}");
@@ -708,8 +773,60 @@ impl Recorder {
             s.start = start;
             recorder.round_hi = (start[0] >> 32) as u32;
         }
-        recorder.stream.as_mut().expect("a new recording").extra = extra;
+        let s = recorder.stream.as_mut().expect("a new recording");
+        s.extra = extra;
+        s.arrivals = arrivals_path.map(|path| Arrivals {
+            path: path.into(),
+            words: None,
+            accepted: Vec::with_capacity(SLOTS),
+            start: ClockPair::default(),
+            stop: None,
+        });
         Ok(recorder)
+    }
+
+    #[inline(always)]
+    pub fn has_arrivals(&self) -> bool {
+        self.arrivals
+    }
+
+    pub fn log_arrivals(&mut self, net: &mut dyn Engine) -> io::Result<()> {
+        let Some(s) = self.stream.as_mut() else {
+            return Ok(());
+        };
+        let Some(arr) = s.arrivals.as_mut() else {
+            return Ok(());
+        };
+        let hz = s.hz;
+        let ptr = map_prefaulted(ARRIVAL_WORDS * size_of::<u64>(), false)?;
+        // SAFETY: map_prefaulted returns a zeroed, page-aligned, writable mapping of
+        // ARRIVAL_WORDS u64s; it is never unmapped, so &'static is valid.
+        let words: &'static [AtomicU64] =
+            unsafe { std::slice::from_raw_parts(ptr.cast::<AtomicU64>(), ARRIVAL_WORDS) };
+        let (writer, _reader) = ntcp_native::arrival_ring(words)
+            .map_err(|e| io::Error::other(format!("arrival_ring: {e}")))?;
+        net.set_arrival_log(Some(writer))
+            .map_err(|e| io::Error::other(format!("set_arrival_log: {e}")))?;
+        arr.start = read_clock_pair(net, hz)?;
+        arr.words = Some(words);
+        self.arrivals = true;
+        Ok(())
+    }
+
+    pub fn clock_pair(&self, net: &dyn Engine) -> io::Result<ClockPair> {
+        let hz = self.stream.as_ref().expect("poll-record: stream").hz;
+        read_clock_pair(net, hz)
+    }
+
+    pub fn stop_arrivals(
+        &mut self,
+        counts: ntcp_native::ArrivalCounts,
+        position: u64,
+        stop: ClockPair,
+    ) {
+        let s = self.stream.as_mut().expect("poll-record: stream");
+        let arr = s.arrivals.as_mut().expect("poll-record: arrivals");
+        arr.stop = Some((counts, position, stop));
     }
 
     /// SB_EXTRA_MARKS, 0 while not recording.
@@ -772,6 +889,7 @@ impl Recorder {
             cpu,
             tid,
             taken: None,
+            arrivals: None,
         });
         let (mode, initial_cursor) = if let Some(cfg) = stretch_cfg {
             let accept_ticks = us_to_ticks(cfg.accept_us, hz)?;
@@ -836,6 +954,7 @@ impl Recorder {
             pending: 0,
             mode,
             nested: false,
+            arrivals: false,
             round_hi,
             open_write: std::ptr::null_mut(),
             open_write_word: 0,
@@ -865,6 +984,24 @@ impl Recorder {
         // Retain every peer through close. A reused fd would alias an earlier slot.
         assert_eq!(fd, s.base + s.peers.len(), "poll-record: fd gap or reuse");
         s.peers.push(endpoint(peer));
+    }
+
+    pub fn accept_arrivals(&mut self, fd: usize, position: u64, base: ntcp_native::ArrivalBase) {
+        let s = self
+            .stream
+            .as_mut()
+            .expect("poll-record: accept_arrivals without stream");
+        let arr = s
+            .arrivals
+            .as_mut()
+            .expect("poll-record: accept_arrivals without arrivals");
+        let unix_ns = clocks().expect("poll-record: CLOCK_REALTIME")[1];
+        arr.accepted.push(Accepted {
+            position,
+            base,
+            slot: (fd & (SLOTS - 1)) as u16,
+            unix_ns,
+        });
     }
 
     #[inline(always)]
@@ -1140,6 +1277,21 @@ impl Recorder {
     }
 
     #[inline(always)]
+    pub fn round_at(&mut self, now: u64, received: usize, position: u64) {
+        debug_assert_eq!(self.mode, Mode::Set);
+        debug_assert!(self.arrivals);
+        let word = arrivals::temp_round(now, received, position);
+        if self.pending != 0 {
+            self.flush_pending();
+        }
+        let hi = (now >> 32) as u32;
+        if hi != self.round_hi {
+            self.record_epoch(now, hi);
+        }
+        self.store_at(self.cur(), word);
+    }
+
+    #[inline(always)]
     pub fn read_in(&mut self) {
         let cur = self.cur();
         if cur.is_null() || matches!(self.mode, Mode::Marks | Mode::Set) {
@@ -1348,6 +1500,98 @@ impl Recorder {
         Some((s, st, words))
     }
 
+    fn convert_arrivals(&mut self) -> Option<(arrivals::Summary, io::Result<()>)> {
+        let cur = self.cur();
+        let s = self.stream.as_mut()?;
+        let arr = s.arrivals.as_ref()?;
+        assert!(!cur.is_null(), "poll-record: null cursor in mark-set");
+        // SAFETY: cur follows the initialized prefix of s.words.
+        let marks_len = unsafe { cur.offset_from_unsigned(s.words) };
+        // SAFETY: s.words[..marks_len] holds the recorded mark-set words, exclusively owned here.
+        let marks = unsafe { std::slice::from_raw_parts_mut(s.words, marks_len) };
+        let words = arr.words.expect("poll-record: log_arrivals was not called");
+        let (counts, position, stop_pair) =
+            arr.stop.expect("poll-record: stop_arrivals was not called");
+        assert!(
+            position <= words.len() as u64,
+            "poll-record: arrival position {position} exceeds buffer {}",
+            words.len()
+        );
+        // SAFETY: ArrivalWriter was removed before finish; no concurrent writes occur, and
+        // AtomicU64 has the same layout as u64.
+        let log =
+            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u64>(), position as usize) };
+        let mut summary = None;
+        let write_res = if arr.path == Path::new("/dev/null") {
+            let res = arrivals::convert(
+                log,
+                &arr.accepted,
+                marks,
+                arr.start,
+                stop_pair,
+                counts,
+                |_| {},
+            );
+            let header = arrivals::header(res.words, arr.start, stop_pair);
+            summary = Some(res);
+            write_file(&arr.path, |file| write_words(file, &header))
+        } else {
+            let marks = &mut *marks;
+            write_file(&arr.path, |file| {
+                let mut chunk = Vec::<u64>::with_capacity(1 << 13);
+                let mut write_err = file.write_all(&[0u8; 72]).err();
+                let res = arrivals::convert(
+                    log,
+                    &arr.accepted,
+                    marks,
+                    arr.start,
+                    stop_pair,
+                    counts,
+                    |w| {
+                        if write_err.is_some() {
+                            return;
+                        }
+                        chunk.push(w);
+                        if chunk.len() == chunk.capacity() {
+                            if let Err(e) = write_words(file, &chunk) {
+                                write_err = Some(e);
+                            }
+                            chunk.clear();
+                        }
+                    },
+                );
+                if write_err.is_none() && !chunk.is_empty() {
+                    write_err = write_words(file, &chunk).err();
+                }
+                let header = arrivals::header(res.words, arr.start, stop_pair);
+                if write_err.is_none() {
+                    write_err = file
+                        .seek(SeekFrom::Start(0))
+                        .and_then(|_| write_words(file, &header))
+                        .err();
+                }
+                summary = Some(res);
+                match write_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            })
+        };
+        let summary = match summary {
+            Some(summary) => summary,
+            None => arrivals::convert(
+                log,
+                &arr.accepted,
+                marks,
+                arr.start,
+                stop_pair,
+                counts,
+                |_| {},
+            ),
+        };
+        Some((summary, write_res))
+    }
+
     fn finish_set(&mut self, received: u64, tx_packets: u64) -> io::Result<()> {
         assert!(
             self.pending == 0 && !self.nested,
@@ -1358,6 +1602,7 @@ impl Recorder {
         let taken_res = taken.map(stop_taken).transpose();
         self.sent(tx_packets);
         let stop = clocks()?;
+        let arr_result = self.convert_arrivals();
         let (s, words) = self.recorded().expect("a mark-set recording");
         let mut rounds = 0u64;
         let mut frames = 0u64;
@@ -1440,18 +1685,67 @@ impl Recorder {
              frees={frees} empties={empties} epochs={epochs} tx_results={tx_results} sent={sent} \
              continued={continued}"
         );
-        if let Err(write) = write_res {
-            if let Err(taken) = taken_res {
-                eprintln!("ntcp: poll-record: {taken}");
+        let (arr_write_err, arr_valid_err) = if let Some((summary, arr_write_res)) = arr_result {
+            let arr_valid = summary.valid();
+            eprintln!(
+                "ntcp: arrivals valid={arr_valid} words={} short={} long={} held={} pruned={} \
+                 early_connections={} early_frames={} early_bytes={} last_early_unix_us={} \
+                 odd={} broken={} dropped={} unstamped={} data_frames={} card_hz={}",
+                summary.words,
+                summary.short,
+                summary.long,
+                summary.held,
+                summary.pruned,
+                summary.early_connections,
+                summary.early_frames,
+                summary.early_bytes,
+                summary.last_early_unix_us,
+                summary.odd,
+                summary.broken,
+                summary.dropped,
+                summary.unstamped,
+                summary.data_frames,
+                summary.card_hz,
+            );
+            for o in &summary.odd_frames {
+                eprintln!(
+                    "ntcp: arrival-odd unix_us={} slot={} len={} added={}",
+                    o.unix_us, o.slot, o.len, o.added,
+                );
             }
-            return Err(write);
+            let valid_err = (!arr_valid).then(|| {
+                io::Error::other(format!(
+                    "arrivals invalid: broken={} dropped={} unstamped={}",
+                    summary.broken, summary.dropped, summary.unstamped
+                ))
+            });
+            (arr_write_res.err(), valid_err)
+        } else {
+            (None, None)
+        };
+        let mut first_err = None;
+        for err in [
+            write_res.err(),
+            arr_write_err,
+            taken_res.err(),
+            (!valid).then(|| {
+                io::Error::other(format!("mark-set frames {frames} != received {received}"))
+            }),
+            arr_valid_err,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if first_err.is_none() {
+                first_err = Some(err);
+            } else {
+                eprintln!("ntcp: poll-record: {err}");
+            }
         }
-        taken_res?;
-        if !valid {
-            let why = format!("mark-set frames {frames} != received {received}");
-            return Err(io::Error::other(why));
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     pub fn finish(&mut self, received: u64, tx_packets: u64) -> io::Result<()> {

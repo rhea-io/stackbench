@@ -9,6 +9,8 @@
 //! never sets errno. Panics abort (panic = "abort", and an extern "C"
 //! function aborts on unwinding), so none unwinds across the C ABI.
 
+#[cfg(feature = "poll-record")]
+mod arrivals;
 mod config;
 #[cfg(feature = "dpdk")]
 mod dpdk;
@@ -1210,6 +1212,20 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
     } else {
         None
     };
+    #[cfg(feature = "poll-record")]
+    let mut poll = poll::Recorder::start(owner::tsc_hz(), config).map_err(|e| {
+        built((
+            e.raw_os_error().unwrap_or(libc::EINVAL),
+            format!("poll-record: {e}"),
+        ))
+    })?;
+    #[cfg(feature = "poll-record")]
+    poll.log_arrivals(&mut *net).map_err(|e| {
+        built((
+            e.raw_os_error().unwrap_or(libc::EINVAL),
+            format!("poll-record: {e}"),
+        ))
+    })?;
     #[cfg_attr(not(feature = "dpdk"), allow(unused_mut))]
     let mut owner = Owner::new(
         address,
@@ -1220,12 +1236,7 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
         wake,
         answerer,
         #[cfg(feature = "poll-record")]
-        poll::Recorder::start(owner::tsc_hz(), config).map_err(|e| {
-            built((
-                e.raw_os_error().unwrap_or(libc::EINVAL),
-                format!("poll-record: {e}"),
-            ))
-        })?,
+        poll,
     );
     #[cfg(feature = "dpdk")]
     if let Some(probe) = probe {
@@ -1459,7 +1470,11 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
     let result = {
         let received = counts.0["received"].as_u64().expect("received frames");
         let tx_packets = current.owner.tx_packets();
-        if let Err(e) = current.owner.poll.finish(received, tx_packets) {
+        let finished = current
+            .owner
+            .stop_arrivals()
+            .and_then(|()| current.owner.poll.finish(received, tx_packets));
+        if let Err(e) = finished {
             diagnose("poll-record", &e);
             -e.raw_os_error().unwrap_or(libc::EIO)
         } else {

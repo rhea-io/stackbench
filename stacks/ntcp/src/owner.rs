@@ -1515,6 +1515,19 @@ impl Owner {
         self.net.tx_packets().copied().unwrap_or(0)
     }
 
+    #[cfg(feature = "poll-record")]
+    pub fn stop_arrivals(&mut self) -> std::io::Result<()> {
+        if !self.poll.has_arrivals() {
+            return Ok(());
+        }
+        let counts = self.net.arrival_counts();
+        let position = self.net.arrival_position();
+        let stop = self.poll.clock_pair(&*self.net)?;
+        let _ = self.net.set_arrival_log(None);
+        self.poll.stop_arrivals(counts, position, stop);
+        Ok(())
+    }
+
     /// The packets sent since the last call, after the words of the call or drive that sent them.
     #[cfg(feature = "poll-record")]
     #[inline(always)]
@@ -1866,7 +1879,12 @@ impl Owner {
             #[cfg(feature = "poll-record")]
             {
                 if r.received != 0 {
-                    self.poll.round(drive_before, drive_start, r.received);
+                    if self.poll.has_arrivals() {
+                        self.poll
+                            .round_at(drive_start, r.received, self.net.arrival_position());
+                    } else {
+                        self.poll.round(drive_before, drive_start, r.received);
+                    }
                 }
                 if !self.poll.found_nothing() {
                     self.record_sent();
@@ -2507,6 +2525,20 @@ impl Owner {
             let _ = self.net.close(id);
             return Err(errno::of(&e));
         }
+        #[cfg(feature = "poll-record")]
+        let arrival = if self.poll.has_arrivals() {
+            let position = self.net.arrival_position();
+            let base = match self.net.arrival_base(id) {
+                Ok(base) => base,
+                Err(e) => {
+                    let _ = self.net.close(id);
+                    return Err(errno::of(&e));
+                }
+            };
+            Some((position, base))
+        } else {
+            None
+        };
         let new = match self.allocate(Descriptor::Socket(socket)) {
             Ok(new) => new,
             Err(e) => {
@@ -2525,7 +2557,12 @@ impl Owner {
         self.socket_mut(new)?.read_drain = self.drains + 1;
         self.read_left = true;
         #[cfg(feature = "poll-record")]
-        self.poll.accept(new, ipv4(info.local), peer);
+        {
+            self.poll.accept(new, ipv4(info.local), peer);
+            if let Some((position, base)) = arrival {
+                self.poll.accept_arrivals(new, position, base);
+            }
+        }
         Ok((new as i32, peer))
     }
 
