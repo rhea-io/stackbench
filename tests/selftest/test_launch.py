@@ -714,7 +714,7 @@ class PlanTest(Host):
             import record
         null, kept = lambda name: "/dev/null", lambda name: str(self.dir / name)
         files = ["sniff.bin", "marks.bin", "taken.bin", "frames.bin"]
-        ntcp, fstack = dict(SB_MARK_SET="1"), dict(SB_ADDRESS="10.10.1.2", SB_PORT="2117", SB_CARD=PCI)
+        ntcp, fstack = {}, dict(SB_ADDRESS="10.10.1.2", SB_PORT="2117", SB_CARD=PCI)
         for on, mode, cpus, path, reader, sniffer, packed, more in (
                 ("ntcp", "frames-set", [1, 2, 3], null, "3", [], [], ntcp),
                 ("ntcp", "keep-frames", [1, 2, 3, 4], kept, "3", [[4]], files, ntcp),

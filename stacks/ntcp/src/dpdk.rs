@@ -317,10 +317,6 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
     // (ENOTSUP), and the mlx5 PMD registers the mbuf timestamp field at
     // queue setup, which each queue's attach() looks up.
     port_config.rx_timestamps = config.residence;
-    #[cfg(feature = "poll-record")]
-    {
-        port_config.arrival_stamps = std::env::var_os("SB_ARRIVALS").is_some();
-    }
     check_room(&port_config).map_err(|why| (libc::EINVAL, format!("DPDK port {device}: {why}")))?;
     let port = Port::start(eal, port_config.clone())
         .map_err(|e| failed(format!("start DPDK port {device}"), e))?;

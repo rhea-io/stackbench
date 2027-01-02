@@ -1832,13 +1832,13 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                     continue;
                 }
 
-                RECORD_REQUEST(c); RECORD_EXTRA(2) ti->rcu_start();
+                RECORD_REQUEST(c); ti->rcu_start();
 
 #if defined (TRACEPOINT_ENABLED)
                 start = __rdtsc();
 #endif
                 ret = onego(q, request, c->recent_string(xposition), *ti);
-                transactions++; RECORD_EXTRA(4)
+                transactions++;
 #if defined (TRACEPOINT_ENABLED)
                 end = __rdtsc();
                 if (lttng_ust_tracepoint_enabled(masstree, operation)) {
@@ -1851,7 +1851,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                     ti->rcu_stop();
                 }
 
-                msgpack::unparse(*c->kvout, request); RECORD_REPLY(c) RECORD_EXTRA(2)
+                msgpack::unparse(*c->kvout, request); RECORD_REPLY(c)
                 request.clear();
 #if defined(SOCKET_MUX_USE_COMPLETION)
 #line 1852
@@ -1878,7 +1878,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                         ready.push_back(c);
                     }
 #endif
-                    response++; RECORD_EXTRA(4)
+                    response++;
                     continue;
                 }
                 // char buffer[128];

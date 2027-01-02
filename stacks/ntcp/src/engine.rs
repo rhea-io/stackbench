@@ -318,25 +318,6 @@ pub trait Engine {
     fn tx_packets(&self) -> Option<&u64> {
         None
     }
-    #[cfg(feature = "poll-record")]
-    fn set_arrival_log(
-        &mut self,
-        _log: Option<ntcp_native::ArrivalWriter>,
-    ) -> Result<Option<ntcp_native::ArrivalWriter>> {
-        unreachable!()
-    }
-    #[cfg(feature = "poll-record")]
-    fn arrival_base(&self, _id: ConnId) -> Result<ntcp_native::ArrivalBase> {
-        unreachable!()
-    }
-    #[cfg(feature = "poll-record")]
-    fn arrival_position(&self) -> u64 {
-        unreachable!()
-    }
-    #[cfg(feature = "poll-record")]
-    fn arrival_counts(&self) -> ntcp_native::ArrivalCounts {
-        unreachable!()
-    }
     fn shutdown_write(&mut self, id: ConnId) -> Result<()>;
     fn close(&mut self, id: ConnId) -> Result<()>;
     fn abort(&mut self, id: ConnId) -> Result<()>;
@@ -508,25 +489,6 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn tx_packets(&self) -> Option<&u64> {
         self.backend().tx_packets()
-    }
-    #[cfg(feature = "poll-record")]
-    fn set_arrival_log(
-        &mut self,
-        log: Option<ntcp_native::ArrivalWriter>,
-    ) -> Result<Option<ntcp_native::ArrivalWriter>> {
-        Network::set_arrival_log(self, log)
-    }
-    #[cfg(feature = "poll-record")]
-    fn arrival_base(&self, id: ConnId) -> Result<ntcp_native::ArrivalBase> {
-        Network::arrival_base(self, id)
-    }
-    #[cfg(feature = "poll-record")]
-    fn arrival_position(&self) -> u64 {
-        Network::arrival_position(self)
-    }
-    #[cfg(feature = "poll-record")]
-    fn arrival_counts(&self) -> ntcp_native::ArrivalCounts {
-        Network::arrival_counts(self)
     }
     fn shutdown_write(&mut self, id: ConnId) -> Result<()> {
         Network::shutdown_write(self, id)
@@ -739,7 +701,7 @@ impl Backend for ntcp_io_dpdk::HostedQueue {
         None
     }
     fn read_device_clock(&self) -> Option<io::Result<u64>> {
-        // Only with the port's rx_timestamps or arrival_stamps.
+        // Only with the port's rx_timestamps.
         self.clock().map(|_| self.read_clock())
     }
     fn rx_timestamps(&self) -> Option<io::Result<RxTimestamps>> {

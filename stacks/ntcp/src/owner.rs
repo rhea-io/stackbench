@@ -1510,33 +1510,6 @@ impl Owner {
         self.net.tx_external()
     }
 
-    #[cfg(feature = "poll-record")]
-    pub fn tx_packets(&self) -> u64 {
-        self.net.tx_packets().copied().unwrap_or(0)
-    }
-
-    #[cfg(feature = "poll-record")]
-    pub fn stop_arrivals(&mut self) -> std::io::Result<()> {
-        if !self.poll.has_arrivals() {
-            return Ok(());
-        }
-        let counts = self.net.arrival_counts();
-        let position = self.net.arrival_position();
-        let stop = self.poll.clock_pair(&*self.net)?;
-        let _ = self.net.set_arrival_log(None);
-        self.poll.stop_arrivals(counts, position, stop);
-        Ok(())
-    }
-
-    /// The packets sent since the last call, after the words of the call or drive that sent them.
-    #[cfg(feature = "poll-record")]
-    #[inline(always)]
-    fn record_sent(&mut self) {
-        if self.poll.is_set() {
-            self.poll.sent(self.poll.packets());
-        }
-    }
-
     /// Whether a listener opened or closed since the last call.
     pub fn take_listeners_changed(&mut self) -> bool {
         std::mem::take(&mut self.listeners_changed)
@@ -1786,35 +1759,23 @@ impl Owner {
         }
     }
 
-    /// `push` run by a write call: marked in stretch `all` mode, not for setsockopt or shutdown.
-    fn push_for_write(&mut self, id: ConnId) {
-        #[cfg(feature = "poll-record")]
-        self.poll.push_in();
-        self.push(id);
-        #[cfg(feature = "poll-record")]
-        self.poll.push_out();
-    }
-
     /// A write call to connection `id` ends, having written some: push it.
     fn written(&mut self, id: ConnId) {
         if let Some(probe) = &mut self.probe {
             probe.written(id);
         }
-        self.push_for_write(id);
+        self.push(id);
     }
 
     /// Full drives, again while the last received its whole budget and
     /// reports more work, until SERVICE_RECEIVE_BUDGET frames are in, and
     /// the events they raised; the last drive's report, and whether events
-    /// remain. `SWITCH` is true only from epoll_wait().
+    /// remain. `WAIT` is true only from epoll_wait().
     #[inline(always)]
-    fn service<const SWITCH: bool>(&mut self) -> (Option<DriveReport>, bool) {
+    fn service<const WAIT: bool>(&mut self) -> (Option<DriveReport>, bool) {
         let now = self.cycles();
         #[cfg(feature = "poll-record")]
-        if SWITCH {
-            if now >= self.poll.switch_at {
-                self.poll.switch(now);
-            }
+        if WAIT {
             self.poll.service_in(now);
         } else {
             self.poll.service_apart();
@@ -1848,13 +1809,13 @@ impl Owner {
                 None => crate::poll::read_opening(now),
                 Some(fd) => crate::poll::write_opening(now, fd),
             };
-            self.poll.serve_in(now, opening)
+            self.poll.serve_in(opening)
         };
         #[cfg(not(feature = "poll-record"))]
         let _ = fd;
         self.serve(now);
         #[cfg(feature = "poll-record")]
-        self.poll.serve_out(now, before, tsc);
+        self.poll.serve_out(before, tsc);
     }
 
     /// `service`, started at TSC `now`.
@@ -1870,25 +1831,13 @@ impl Owner {
         #[cfg(feature = "poll-record")]
         let mut drive_start = now;
         let report = loop {
-            #[cfg(feature = "poll-record")]
-            let drive_before = self.poll.cursor_now();
             let report = self.drive::<false>();
             let Some(r) = report else {
                 break report;
             };
             #[cfg(feature = "poll-record")]
-            {
-                if r.received != 0 {
-                    if self.poll.has_arrivals() {
-                        self.poll
-                            .round_at(drive_start, r.received, self.net.arrival_position());
-                    } else {
-                        self.poll.round(drive_before, drive_start, r.received);
-                    }
-                }
-                if !self.poll.found_nothing() {
-                    self.record_sent();
-                }
+            if r.received != 0 {
+                self.poll.round(drive_start, r.received);
             }
             received += r.received;
             if r.received < WORK_BUDGET.receive
@@ -2525,20 +2474,6 @@ impl Owner {
             let _ = self.net.close(id);
             return Err(errno::of(&e));
         }
-        #[cfg(feature = "poll-record")]
-        let arrival = if self.poll.has_arrivals() {
-            let position = self.net.arrival_position();
-            let base = match self.net.arrival_base(id) {
-                Ok(base) => base,
-                Err(e) => {
-                    let _ = self.net.close(id);
-                    return Err(errno::of(&e));
-                }
-            };
-            Some((position, base))
-        } else {
-            None
-        };
         let new = match self.allocate(Descriptor::Socket(socket)) {
             Ok(new) => new,
             Err(e) => {
@@ -2557,12 +2492,7 @@ impl Owner {
         self.socket_mut(new)?.read_drain = self.drains + 1;
         self.read_left = true;
         #[cfg(feature = "poll-record")]
-        {
-            self.poll.accept(new, ipv4(info.local), peer);
-            if let Some((position, base)) = arrival {
-                self.poll.accept_arrivals(new, position, base);
-            }
-        }
+        self.poll.accept(new, ipv4(info.local), peer);
         Ok((new as i32, peer))
     }
 
@@ -2644,15 +2574,10 @@ impl Owner {
             self.socket_mut(fd)?;
             return Ok(0);
         }
-        #[cfg(feature = "poll-record")]
-        self.poll.read_in();
         let _entry = self.serve_between(None);
         let result = self.read_body(fd, wanted, buffers);
         #[cfg(feature = "poll-record")]
-        {
-            self.poll.read(_entry, tsc, fd, result.unwrap_or(0));
-            self.record_sent();
-        }
+        self.poll.read(_entry, tsc, fd, result.unwrap_or(0));
         result.map(|total| total as isize)
     }
 
@@ -2800,17 +2725,12 @@ impl Owner {
             self.socket_mut(fd)?;
             return Ok(0);
         }
-        #[cfg(feature = "poll-record")]
-        self.poll.write_in(fd);
         // Before the write's own drive count is taken: a full drive here
         // takes ACKs in as a wait's would.
         let _entry = self.serve_between(Some(fd));
         let result = self.write_body(fd, wanted, buffers);
         #[cfg(feature = "poll-record")]
-        {
-            self.poll.write(_entry, fd, result.ok());
-            self.record_sent();
-        }
+        self.poll.write(_entry, fd, result.ok());
         result.map(|total| total as isize)
     }
 
@@ -2900,7 +2820,7 @@ impl Owner {
                             self.push_failed(e)
                         };
                         if again {
-                            self.push_for_write(id);
+                            self.push(id);
                         }
                         break;
                     }
@@ -3495,8 +3415,6 @@ impl Owner {
         if max == 0 {
             return Err(libc::EINVAL);
         }
-        #[cfg(feature = "poll-record")]
-        self.poll.epoll::<false>();
         let mut out = std::mem::take(&mut self.ready);
         out.clear();
         // The tick of the first service drive, which sends what the pushes
@@ -3510,8 +3428,6 @@ impl Owner {
         self.collect(epfd, &mut out, max);
         if !out.is_empty() {
             // Found by the first pass: no spin, no timeout to start.
-            #[cfg(feature = "poll-record")]
-            self.record_sent();
             self.shim.events_per_wait[event_bucket(out.len())] += 1;
             self.ready = out;
             return Ok(&self.ready);
@@ -3522,8 +3438,6 @@ impl Owner {
         let mut tick = first;
         loop {
             if deadline.is_some_and(|d| tick >= d) {
-                #[cfg(feature = "poll-record")]
-                self.record_sent();
                 self.shim.empty_epoll_waits += 1;
                 self.waited(first, tick);
                 self.ready = out;
@@ -3531,11 +3445,7 @@ impl Owner {
             }
             // Only before another pass: a caller with work of its own asks with a zero timeout.
             #[cfg(feature = "poll-record")]
-            if self.poll.is_set() {
-                self.poll.empty(self.poll.packets());
-            } else {
-                self.poll.epoll::<true>();
-            }
+            self.poll.empty();
             if !more && !report.is_some_and(|r| r.more_work) {
                 self.idle(report, deadline);
             }
@@ -3543,8 +3453,6 @@ impl Owner {
             tick = self.last_tick;
             self.collect(epfd, &mut out, max);
             if !out.is_empty() {
-                #[cfg(feature = "poll-record")]
-                self.record_sent();
                 self.shim.events_per_wait[event_bucket(out.len())] += 1;
                 self.waited(first, tick);
                 self.ready = out;

@@ -28,7 +28,7 @@ dpdk = ["dep:ntcp-io-dpdk"]
 loopback = []
 rx-poll-window = ["dpdk", "ntcp-io-dpdk/rx-poll-window"]
 # The SBMARKS event recorder (src/poll.rs), off at run time without SB_MARKS.
-poll-record = ["dpdk", "ntcp-native/arrival-log", "ntcp-io-dpdk/arrival-log"]
+poll-record = ["dpdk"]
 
 # The flake input "ntcp" pins the same rev.
 [dependencies]

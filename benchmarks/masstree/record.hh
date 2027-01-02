@@ -5,10 +5,8 @@
 // on existing lines in mtd.cc so always_assert's __LINE__ stays the same.
 #pragma once
 
-// makeMasstree { backend = "ntcp"; latency_record = true; }: SB_EXTRA_MARKS marks per request (0, 2, 4 or 8) in ntcp's
-// recording, to measure what a mark costs. tcp_threadfunc has four sites that every request passes once, with work
-// between them: 2 marks one at every other site, 4 one at each, 8 two at each. One layout of the code serves every
-// count.
+// makeMasstree { backend = "ntcp"; latency_record = true; }: REQUEST and freeing marks in ntcp's
+// SB_MARKS recording (ntcp_mux_mark_set).
 #if defined(MASSTREE_NTCP_EXTRA_MARKS)
 #include <ntcp_mux.h>
 #include <stdint.h>
@@ -16,7 +14,7 @@
 
 #include "record_freeing.hh"
 
-// Set only by the event loop thread in SB_MARK_SET=1 mode; other threads leave it null.
+// Set only by the event loop thread when SB_MARKS is set; other threads leave it null.
 inline thread_local uint64_t** mark_set_cursor = nullptr;
 
 static void record_set_freed(uint64_t begin, uint64_t end) {
@@ -37,19 +35,12 @@ struct extra_marks {
         uint64_t* cursor;
     };
 
-    uint64_t** cursor = nullptr;  // SB_EXTRA_MARKS: ntcp's own marks advance it too. Before count, which sets it.
-    uint64_t** stretch = nullptr; // Never NULL, *stretch is outside a stretch of SB_MARK_STRETCH and without it.
-    uint64_t** set = nullptr;     // SB_MARK_SET=1: ntcp's cursor cell; NULL otherwise. Before asked_set.
-    const int count = ntcp_mux_extra_marks(&cursor);
-    const int asked = ntcp_mux_mark_stretch(&stretch);
+    uint64_t** set = nullptr; // SB_MARKS: ntcp's cursor field; NULL when off. Before asked_set.
     const int asked_set = ntcp_mux_mark_set(&set);
 
     extra_marks() {
-        always_assert(count == 0 || count == 2 || count == 4 || count == 8);
-        always_assert((count == 0) == (cursor == nullptr));
-        always_assert(asked == 0 && stretch != nullptr);
         always_assert(asked_set == 0);
-        always_assert(!set || (*set != nullptr && count == 0 && *stretch == nullptr));
+        always_assert(!set || *set != nullptr);
         if (set) {
             mark_set_cursor = set;
             threadinfo_freed = record_set_freed;
@@ -63,25 +54,7 @@ struct extra_marks {
         }
     }
 
-    // As ntcp's own mark (stacks/ntcp/src/poll.rs): the clock, one 8-byte store, and the cursor's
-    // advance (volatile so each mark does all three itself).
-    __attribute__((always_inline)) void mark() const {
-        uint64_t* volatile* at = cursor;
-        uint64_t* word = *at;
-        *static_cast<volatile uint64_t*>(word) = uint32_t(__rdtsc()) | uint64_t(3) << 32;
-        *at = word + 1;
-    }
-
-    // A site of every count from `least` on.
-    __attribute__((always_inline)) void site(int least) const {
-        if (count >= least) {
-            mark();
-            if (count == 8)
-                mark();
-        }
-    }
-
-    // SB_MARK_SET=1: keep the clock and cursor before parsing a turn that already has bytes buffered.
+    // Keep the clock and cursor before parsing a turn that already has bytes buffered.
     template <typename C>
     __attribute__((always_inline)) turn_mark turn(C* c) const {
         if (set && c->check(0) > 0) {
@@ -91,43 +64,24 @@ struct extra_marks {
         return {0, nullptr};
     }
 
-    // SB_MARK_SET=1: REQUEST with the kept turn clock if no read or write moved the cursor.
-    // SB_MARK_STRETCH: REQUEST (kind 3, subtype 3, arg = slot) when a request's turn starts,
-    // unless the last word is this connection's READ (kind 1) with nonzero bytes (then the turn started there).
-    // Another's can stand there: its answer is kept, and this request was already in the buffer.
-    // Every stretch begins with a word (subtype 20), so word[-1] always exists.
+    // REQUEST with the kept turn clock if no read or write moved the cursor.
     template <typename R>
     __attribute__((always_inline)) void request(int fd, turn_mark t, const R& req) const {
-        if (set) {
-            if (t.tsc) {
-                uint64_t* volatile* at = set;
-                uint64_t* word = *at;
-                if (word == t.cursor) {
-                    uint64_t arg = uint64_t(fd & 1023) | (uint64_t(req[1].as_i() == Cmd_Replace) << 10);
-                    *static_cast<volatile uint64_t*>(word) =
-                        uint32_t(t.tsc) | (uint64_t(3u | (3u << 2)) << 32) | (arg << 40);
-                    *at = word + 1;
-                }
+        if (set && t.tsc) {
+            uint64_t* volatile* at = set;
+            uint64_t* word = *at;
+            if (word == t.cursor) {
+                uint64_t arg = uint64_t(fd & 1023) | (uint64_t(req[1].as_i() == Cmd_Replace) << 10);
+                *static_cast<volatile uint64_t*>(word) =
+                    uint32_t(t.tsc) | (uint64_t(3u | (3u << 2)) << 32) | (arg << 40);
+                *at = word + 1;
             }
-            return;
         }
-        uint64_t* volatile* at = stretch;
-        uint64_t* word = *at;
-        if (__builtin_expect(!word, 1))
-            return;
-        uint64_t last = word[-1], slot = uint64_t(fd & 1023);
-        if (((last >> 32) & 0xfff) == (1 | slot << 2) && (last >> 44) != 0)
-            return;
-        *static_cast<volatile uint64_t*>(word) =
-            uint32_t(__rdtsc()) | (uint64_t(3u | (3u << 2)) << 32) | (slot << 40);
-        *at = word + 1;
     }
 };
 #define RECORD_EXTRA_MARKS extra_marks extra;
-#define RECORD_EXTRA(least) extra.site(least);
 #else
 #define RECORD_EXTRA_MARKS
-#define RECORD_EXTRA(least)
 #endif
 
 #if !defined(MASSTREE_LATENCY_RECORD)

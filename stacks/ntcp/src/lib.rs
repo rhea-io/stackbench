@@ -9,8 +9,6 @@
 //! never sets errno. Panics abort (panic = "abort", and an extern "C"
 //! function aborts on unwinding), so none unwinds across the C ABI.
 
-#[cfg(feature = "poll-record")]
-mod arrivals;
 mod config;
 #[cfg(feature = "dpdk")]
 mod dpdk;
@@ -1213,14 +1211,7 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
         None
     };
     #[cfg(feature = "poll-record")]
-    let mut poll = poll::Recorder::start(owner::tsc_hz(), config).map_err(|e| {
-        built((
-            e.raw_os_error().unwrap_or(libc::EINVAL),
-            format!("poll-record: {e}"),
-        ))
-    })?;
-    #[cfg(feature = "poll-record")]
-    poll.log_arrivals(&mut *net).map_err(|e| {
+    let poll = poll::Recorder::start(owner::tsc_hz(), config).map_err(|e| {
         built((
             e.raw_os_error().unwrap_or(libc::EINVAL),
             format!("poll-record: {e}"),
@@ -1356,63 +1347,7 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
     }
 }
 
-/// SB_EXTRA_MARKS of the calling thread's owner (poll.rs), and in `*cursor`
-/// the address of the recorder's cursor cell (or NULL when 0).
-///
-/// # Safety
-/// `cursor` is writable. What is written is good until ntcp_mux_thread_fini,
-/// and only on this thread between two calls.
-#[cfg(feature = "poll-record")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_mux_extra_marks(cursor: *mut *mut *mut u64) -> c_int {
-    if cursor.is_null() {
-        return -libc::EFAULT;
-    }
-    let (current, busy) = ENTRY.with(|e| (e.current.get(), e.busy.get()));
-    if current.is_null() {
-        return -libc::ENOTSUP;
-    }
-    if busy {
-        return -libc::EBUSY;
-    }
-    // SAFETY: ntcp_mux_thread_init's Box, and no call runs on it.
-    unsafe {
-        let poll = &raw mut (*current).owner.poll;
-        let extra = (*poll).extra();
-        if extra == 0 {
-            cursor.write(std::ptr::null_mut());
-        } else {
-            cursor.write((*poll).cursor_ptr());
-        }
-        extra as c_int
-    }
-}
-
-/// In `*cursor` the address of the recorder's cursor for REQUESTs: null at that
-/// address outside a stretch, for ever without SB_MARK_STRETCH.
-///
-/// # Safety
-/// `cursor` is writable. What is written is good until ntcp_mux_thread_fini,
-/// and only on this thread between two calls.
-#[cfg(feature = "poll-record")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_mux_mark_stretch(cursor: *mut *mut *mut u64) -> c_int {
-    if cursor.is_null() {
-        return -libc::EFAULT;
-    }
-    let (current, busy) = ENTRY.with(|e| (e.current.get(), e.busy.get()));
-    if current.is_null() {
-        return -libc::ENOTSUP;
-    }
-    if busy {
-        return -libc::EBUSY;
-    }
-    // SAFETY: ntcp_mux_thread_init's Box, and no call runs on it.
-    unsafe { cursor.write((*(&raw const (*current).owner.poll)).stretch_cursor_ptr()) };
-    0
-}
-
-/// In `*cursor` the address of the recorder's cursor in `SB_MARK_SET=1` mode,
+/// In `*cursor` the address of the recorder's cursor when `SB_MARKS` is set,
 /// otherwise NULL.
 ///
 /// # Safety
@@ -1432,7 +1367,7 @@ pub unsafe extern "C" fn ntcp_mux_mark_set(cursor: *mut *mut *mut u64) -> c_int 
         return -libc::EBUSY;
     }
     // SAFETY: ntcp_mux_thread_init's Box, and no call runs on it.
-    unsafe { cursor.write((*(&raw const (*current).owner.poll)).set_cursor_ptr()) };
+    unsafe { cursor.write((*current).owner.poll.set_cursor_ptr()) };
     0
 }
 
@@ -1469,12 +1404,7 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
     #[cfg(feature = "poll-record")]
     let result = {
         let received = counts.0["received"].as_u64().expect("received frames");
-        let tx_packets = current.owner.tx_packets();
-        let finished = current
-            .owner
-            .stop_arrivals()
-            .and_then(|()| current.owner.poll.finish(received, tx_packets));
-        if let Err(e) = finished {
+        if let Err(e) = current.owner.poll.finish(received) {
             diagnose("poll-record", &e);
             -e.raw_os_error().unwrap_or(libc::EIO)
         } else {

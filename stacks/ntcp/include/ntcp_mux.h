@@ -269,23 +269,8 @@ int ntcp_mux_fini(void);
 int ntcp_mux_thread_init(int owner);
 int ntcp_mux_thread_fini(void);
 
-/* Only in an archive with the event recorder (src/poll.rs): the calling
- * owner's SB_EXTRA_MARKS, how many marks the caller adds per request. Unless
- * it is 0, sets *cursor to the address of the recorder's cursor (store rdtsc's
- * low 32 bits | 3 << 32 at **cursor and advance *cursor by one word); when it
- * is 0, sets *cursor to NULL. Valid on the owner thread between two calls,
- * before ntcp_mux_thread_fini. */
-int ntcp_mux_extra_marks(uint64_t ***cursor);
-
 /* Only in an archive with the event recorder (src/poll.rs): 0, and in *cursor
- * the address of the recorder's cursor for the caller's REQUEST marks. *cursor
- * is never NULL, **cursor is NULL outside a stretch of SB_MARK_STRETCH, always
- * without it. Valid on the owner thread between two calls, before
- * ntcp_mux_thread_fini. */
-int ntcp_mux_mark_stretch(uint64_t ***cursor);
-
-/* Only in an archive with the event recorder (src/poll.rs): 0, and in *cursor
- * the address of the recorder's cursor in SB_MARK_SET=1 mode, otherwise NULL.
+ * the address of the recorder's cursor when SB_MARKS is set, otherwise NULL.
  * Valid on the owner thread between two calls, before ntcp_mux_thread_fini. */
 int ntcp_mux_mark_set(uint64_t ***cursor);
 
