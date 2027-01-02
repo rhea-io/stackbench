@@ -11,7 +11,7 @@ version has one and gets SPDK's 32 MiB: up to 24 connections in the same pages, 
 """
 from signal import SIGTERM
 
-from stacks.native import TAS_INFO, TAS_SHARED_GIB, tas_buffer, tas_shared_gib
+from stacks.native import TAS_INFO, TAS_SHARED_GIB, check_eal_devices, tas_buffer, tas_shared_gib
 
 from parts import Stack, dpdk_host, dpdk_losses, process
 
@@ -32,6 +32,10 @@ class Tas(Stack):
         return {2048: (tas_shared_gib(given["connections"], buffer) - TAS_SHARED_GIB) * 512}
 
     def host(self, given, configured):
+        nic = given["nic"]
+        eal = [arg[len("--dpdk-extra="):] for arg in configured.daemon.argv if arg.startswith("--dpdk-extra=")]
+        check_eal_devices(eal, nic["pci"], "tas's EAL arguments",
+                          driver=nic["driver"], settings=given.get("tuning"), include_nic_devargs=False)
         return dpdk_host(given, LEFTOVERS) | dict(ring_losses=dpdk_losses(given))
 
     def before(self, given, configured):

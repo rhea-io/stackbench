@@ -456,3 +456,74 @@ def site_roles(stack, owners, site):
     target, observer = owner_cpus[:owners], [site["server"]["observer_cpu"]]
     require(observer[0] not in owner_cpus, f"the observer CPU {observer[0]} is an owner CPU")
     return dict(target=target, helper=[], peer=peer, observer=observer, server=list(target))
+
+
+# Common DPDK mlx5 switches from meta.json, joined by the nine DPDK stacks (fstack excludes rxq_cqe_comp_en).
+MLX5_SETTINGS = _META["mlx5_settings"]
+
+
+def has_fixed(stack):
+    """Whether <stack> has a -fixed build; original stacks with one refuse tuning settings."""
+    return bool(_STACK_META[known(stack)]["has_fixed"])
+
+
+def stack_settings(stack):
+    """Every tuning setting defined for <stack> in meta.json (its own plus mlx5 switches where enabled)."""
+    info = _STACK_META[known(stack)]
+    table = dict(info.get("settings", {}))
+    if info.get("mlx5"):
+        excluded = set(info.get("mlx5_exclude", ()))
+        for name, spec in MLX5_SETTINGS.items():
+            if name not in excluded:
+                table[name] = spec
+    return table
+
+
+def validate_settings(stack, app, fixed, given, *, driver=None, what="stack"):
+    """Validate requested tuning settings <given> for (<stack>, <app>, <fixed>) on NIC <driver>.
+    Refuses unknown names, settings on an original stack that has a -fixed build, wrong application,
+    wrong NIC driver, wrong type, and out-of-range or invalid values."""
+    known(stack)
+    require(type(given) is dict, f"{what} is {json.dumps(given)}, not an object")
+    if not given:
+        return {}
+    table = stack_settings(stack)
+    validated = {}
+    for name, value in given.items():
+        require(name in table, f"{what}: unknown setting {name!r} for {stack}")
+        spec = table[name]
+        require(fixed or not has_fixed(stack),
+                f"{what}: setting {name!r} requires {stack}-fixed, not original {stack}")
+        apps = spec.get("apps")
+        require(apps is None or app in apps,
+                f"{what}: setting {name!r} is only for {', '.join(apps or ())}, not {app}")
+        required_driver = spec.get("driver")
+        require(required_driver is None or driver is None or driver == required_driver,
+                f"{what}: setting {name!r} requires a {required_driver} NIC, not {driver}")
+        if spec["type"] == "integer":
+            # type(), not isinstance(): JSON booleans are not integers
+            require(type(value) is int, f"{what}: setting {name!r} is {json.dumps(value)}, not an integer")
+        else:
+            require(type(value) is str, f"{what}: setting {name!r} is {json.dumps(value)}, not a string")
+        if "values" in spec:
+            require(value in spec["values"],
+                    f"{what}: setting {name!r} value {value!r} is not one of {', '.join(map(str, spec['values']))}")
+        else:
+            require(spec["min"] <= value <= spec["max"],
+                    f"{what}: setting {name!r} value {value} is out of range {spec['min']}..{spec['max']}")
+        validated[name] = value
+    return validated
+
+
+def eal_device(pci, driver=None, settings=None, *, include_nic_devargs=False):
+    """Build EAL's '<pci>[,devarg=value...]' device argument from NICS and requested mlx5 switches."""
+    parts = []
+    if include_nic_devargs and driver is not None:
+        nic_devargs = NICS[driver]["devargs"]
+        if nic_devargs:
+            parts.append(nic_devargs)
+    if settings:
+        for name in MLX5_SETTINGS:
+            if name in settings:
+                parts.append(f"{name}={settings[name]}")
+    return f"{pci},{','.join(parts)}" if parts else pci

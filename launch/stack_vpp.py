@@ -6,11 +6,12 @@ its kernel driver: it binds a whitelisted port to UIO, but none of Mellanox's (d
 dpdk_bind_devices_to_uio()).
 """
 from pathlib import Path
+import re
 from signal import SIGTERM
 
-from stacks.native import VPP_APP_SOCKET, ready_commands, vpp_cli
+from stacks.native import VPP_APP_SOCKET, check_eal_devices, ready_commands, vpp_cli
 
-from parts import Stack, dpdk_host, dpdk_losses, port_mtu, process
+from parts import Stack, dpdk_host, dpdk_losses, port_mtu, process, written
 
 # VPP listens for its CLI and, its session layer enabled, for applications (native.daemon_ready()).
 LISTENS = '[ -S "$1" ] && [ -S "$2" ]'
@@ -40,6 +41,14 @@ class Vpp(Stack):
     # Its buffers and EAL's pools alone are of hugepages, fewer than the live tests' at any size of its rings
     # (native.vpp_rings(): 40 pages a worker at MTU 9000); the connections' fifos are of the kernel's own pages.
     def host(self, given, configured):
+        nic = given["nic"]
+        startup = written(configured, "startup.conf")
+        eal = []
+        for pci, body in re.findall(r"\bdev\s+(\S+)\s*\{([^}]*)\}", startup):
+            found = re.search(r"\bdevargs\s+(\S+)", body)
+            eal.extend(["-a", f"{pci},{found.group(1)}" if found else pci])
+        check_eal_devices(eal, nic["pci"], "vpp's EAL arguments",
+                          driver=nic["driver"], settings=given.get("tuning"), include_nic_devargs=False)
         # VPP configures the port MTU through DPDK (dpdk/device/common.c), which mlx5 leaves on the kernel interface
         files = port_mtu(given)
         return dpdk_host(given, LEFTOVERS) | (dict(files=files) if files else {}) \

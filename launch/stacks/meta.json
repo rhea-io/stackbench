@@ -1,4 +1,26 @@
 {
+  "mlx5_settings": {
+    "txqs_min_inline": {
+      "type": "integer",
+      "default": 8,
+      "values": [8, 0],
+      "driver": "mlx5_core"
+    },
+    "rxq_cqe_comp_en": {
+      "type": "integer",
+      "default": 1,
+      "min": 0,
+      "max": 1,
+      "driver": "mlx5_core"
+    },
+    "sq_db_nc": {
+      "type": "integer",
+      "default": 0,
+      "min": 0,
+      "max": 1,
+      "driver": "mlx5_core"
+    }
+  },
   "stacks": {
     "linux": {
       "owners": [1, 2, 4],
@@ -9,7 +31,41 @@
       "hugepages_2m": 0,
       "hugepages_1g": 0,
       "mtu_min": 68,
-      "mtu_max": null
+      "mtu_max": null,
+      "has_fixed": false,
+      "mlx5": false,
+      "settings": {
+        "gro_normal_batch": {
+          "type": "integer",
+          "default": 8,
+          "min": 4,
+          "max": 16
+        },
+        "busy_poll": {
+          "type": "integer",
+          "default": 0,
+          "min": 0,
+          "max": 100
+        },
+        "busy_read": {
+          "type": "integer",
+          "default": 0,
+          "min": 0,
+          "max": 100
+        },
+        "enable_busy_polling": {
+          "type": "string",
+          "default": "off",
+          "values": ["off", "on"],
+          "apps": ["h2o", "knot", "masstree", "spdk"]
+        },
+        "gro_flush_timeout": {
+          "type": "integer",
+          "default": 0,
+          "min": 0,
+          "max": 4000
+        }
+      }
     },
     "gvisor": {
       "owners": [1, 2],
@@ -20,7 +76,35 @@
       "hugepages_2m": 0,
       "hugepages_1g": 0,
       "mtu_min": 68,
-      "mtu_max": null
+      "mtu_max": null,
+      "has_fixed": true,
+      "mlx5": false,
+      "settings": {
+        "yield_cadence": {
+          "type": "integer",
+          "default": 1,
+          "min": 1,
+          "max": 4,
+          "apps": ["h2o", "knot", "masstree", "spdk"]
+        },
+        "qdisc": {
+          "type": "string",
+          "default": "fifo",
+          "values": ["fifo", "none"]
+        },
+        "packet_buf_size": {
+          "type": "integer",
+          "default": 4194304,
+          "min": 2097152,
+          "max": 8388608
+        },
+        "gogc": {
+          "type": "integer",
+          "default": 100,
+          "min": 100,
+          "max": 400
+        }
+      }
     },
     "ix": {
       "owners": [1, 2, 4],
@@ -31,7 +115,17 @@
       "hugepages_2m": 4096,
       "hugepages_1g": 2,
       "mtu_min": 1500,
-      "mtu_max": 9000
+      "mtu_max": 9000,
+      "has_fixed": true,
+      "mlx5": true,
+      "settings": {
+        "batch": {
+          "type": "integer",
+          "default": 64,
+          "min": 32,
+          "max": 128
+        }
+      }
     },
     "mtcp": {
       "owners": [1, 2],
@@ -42,7 +136,10 @@
       "hugepages_2m": 4096,
       "hugepages_1g": 2,
       "mtu_min": 1500,
-      "mtu_max": 9000
+      "mtu_max": 9000,
+      "has_fixed": true,
+      "mlx5": true,
+      "settings": {}
     },
     "tas": {
       "owners": [1, 2],
@@ -53,7 +150,18 @@
       "hugepages_2m": 4096,
       "hugepages_1g": 0,
       "mtu_min": 1500,
-      "mtu_max": 1500
+      "mtu_max": 1500,
+      "has_fixed": true,
+      "mlx5": true,
+      "settings": {
+        "max_events_per_poll": {
+          "type": "integer",
+          "default": 32,
+          "min": 16,
+          "max": 32,
+          "apps": ["spdk"]
+        }
+      }
     },
     "caladan": {
       "owners": [1, 2],
@@ -64,7 +172,24 @@
       "hugepages_2m": 1927,
       "hugepages_1g": 0,
       "mtu_min": 1500,
-      "mtu_max": 9000
+      "mtu_max": 9000,
+      "has_fixed": true,
+      "mlx5": false,
+      "settings": {
+        "runtime_spinning_kthreads": {
+          "type": "integer",
+          "default": 0,
+          "min": 0,
+          "max": 1
+        },
+        "flush_bytes": {
+          "type": "integer",
+          "default": 262144,
+          "min": 131072,
+          "max": 524288,
+          "apps": ["spdk"]
+        }
+      }
     },
     "seastar": {
       "owners": [1, 2],
@@ -75,7 +200,25 @@
       "hugepages_2m": 4096,
       "hugepages_1g": 0,
       "mtu_min": 1500,
-      "mtu_max": 2026
+      "mtu_max": 2026,
+      "has_fixed": true,
+      "mlx5": true,
+      "settings": {
+        "force_poll_cadence": {
+          "type": "integer",
+          "default": 1,
+          "min": 1,
+          "max": 4,
+          "apps": ["h2o", "knot", "masstree", "spdk"]
+        },
+        "native_send_queue_space": {
+          "type": "integer",
+          "default": 212992,
+          "min": 212992,
+          "max": 425984,
+          "apps": ["h2o", "knot", "masstree", "spdk"]
+        }
+      }
     },
     "vpp": {
       "owners": [1, 2],
@@ -86,7 +229,16 @@
       "hugepages_2m": 4096,
       "hugepages_1g": 0,
       "mtu_min": 1500,
-      "mtu_max": 9000
+      "mtu_max": 9000,
+      "has_fixed": false,
+      "mlx5": true,
+      "settings": {
+        "no_multi_seg": {
+          "type": "string",
+          "default": "off",
+          "values": ["off", "no-multi-seg", "no-multi-seg-fast-free"]
+        }
+      }
     },
     "iip": {
       "owners": [1, 2],
@@ -97,7 +249,23 @@
       "hugepages_2m": 4096,
       "hugepages_1g": 0,
       "mtu_min": 1500,
-      "mtu_max": 9000
+      "mtu_max": 9000,
+      "has_fixed": true,
+      "mlx5": true,
+      "settings": {
+        "receive_budget": {
+          "type": "integer",
+          "default": 300,
+          "min": 150,
+          "max": 600
+        },
+        "receive_gap_ns": {
+          "type": "integer",
+          "default": 200000,
+          "min": 100000,
+          "max": 400000
+        }
+      }
     },
     "fstack": {
       "owners": [1],
@@ -108,7 +276,11 @@
       "hugepages_2m": 4096,
       "hugepages_1g": 0,
       "mtu_min": 1500,
-      "mtu_max": 9000
+      "mtu_max": 9000,
+      "has_fixed": true,
+      "mlx5": true,
+      "mlx5_exclude": ["rxq_cqe_comp_en"],
+      "settings": {}
     },
     "demikernel": {
       "owners": [1],
@@ -119,7 +291,17 @@
       "hugepages_2m": 4096,
       "hugepages_1g": 0,
       "mtu_min": 1500,
-      "mtu_max": 9000
+      "mtu_max": 9000,
+      "has_fixed": true,
+      "mlx5": true,
+      "settings": {
+        "tx_limit": {
+          "type": "integer",
+          "default": 960,
+          "min": 480,
+          "max": 960
+        }
+      }
     },
     "ntcp": {
       "owners": [1, 2, 4],
@@ -130,7 +312,41 @@
       "hugepages_2m": 4096,
       "hugepages_1g": 0,
       "mtu_min": 1500,
-      "mtu_max": 9000
+      "mtu_max": 9000,
+      "has_fixed": false,
+      "mlx5": true,
+      "settings": {
+        "receive_gap_ns": {
+          "type": "integer",
+          "default": 200000,
+          "min": 100000,
+          "max": 400000
+        },
+        "receive_budget": {
+          "type": "integer",
+          "default": 300,
+          "min": 150,
+          "max": 600
+        },
+        "work_budget_receive": {
+          "type": "integer",
+          "default": 64,
+          "values": [64, 32, 128]
+        },
+        "tx_flush_threshold": {
+          "type": "integer",
+          "default": 8,
+          "min": 4,
+          "max": 16
+        },
+        "flush_bytes": {
+          "type": "integer",
+          "default": 262144,
+          "min": 131072,
+          "max": 524288,
+          "apps": ["spdk"]
+        }
+      }
     },
     "rdma": {
       "owners": [1],
@@ -141,7 +357,10 @@
       "hugepages_2m": 0,
       "hugepages_1g": 0,
       "mtu_min": 68,
-      "mtu_max": null
+      "mtu_max": null,
+      "has_fixed": false,
+      "mlx5": false,
+      "settings": {}
     }
   },
   "rdma_modules": ["mlx5_ib", "ib_uverbs", "rdma_ucm"],

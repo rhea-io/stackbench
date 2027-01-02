@@ -336,7 +336,7 @@ class EalStack(Stack):
         nic, prefix = given["nic"], glob.escape(self.file_prefix(given))
         # the live tests' guard: EAL may probe this one port, never the control NIC
         check_eal_devices(self.eal_argv(native), nic["pci"], f"{native.stack}'s EAL arguments",
-                          NICS[nic["driver"]]["devargs"] if self.devargs else "")
+                          driver=nic["driver"], settings=given.get("tuning"), include_nic_devargs=self.devargs)
         # its hugepages' files, in any mount it may take pages from, and its runtime directory
         host = dpdk_host(given, [*(f"{mount}/{prefix}map_*" for mount in HUGEPAGE_MOUNTS.values()),
                                  f"/var/run/dpdk/{prefix}", *self.leftovers])

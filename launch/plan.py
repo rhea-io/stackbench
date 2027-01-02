@@ -26,6 +26,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import launch  # noqa: E402
+import stacks  # noqa: E402
 from stacks import StackError, native, platform, require  # noqa: E402
 
 DEFAULT_STOP_TIMEOUT_S = 10
@@ -33,6 +34,18 @@ DEFAULT_READY_TIMEOUT_S = 60
 DEFAULT_PREFIX = 24
 DEFAULT_MTU = 1500
 PROC_SYS_PREFIX = "/proc/sys/"
+# Linux tuning sysctls go through setup-files / restore-files so plan.py itself saves and restores them
+# even if a Run fails, rather than relying on host.sysctls (which has no restore hook in plan.py).
+LINUX_TUNING_SYSCTLS = ("gro_normal_batch", "busy_poll", "busy_read")
+LINUX_TUNING_SYSCTL_PATHS = frozenset(f"/proc/sys/net/core/{name}" for name in LINUX_TUNING_SYSCTLS)
+SETTINGS_READY_LOG = "settings-ready.log"
+SETTINGS_STDERR_LIMIT = 1000
+SB_SETTING_LINE = re.compile(r"sb: setting ([a-z0-9_]+)=(\S+)\s*$")
+CALADAN_PROVISIONED = re.compile(r"cfg: provisioned \d+ cores \(\d+ guaranteed, \d+ burstable, (\d+) spinning\)")
+MLX5_SETTING_LINE = re.compile(r"sb: mlx5 port=(\d+) cqe_comp_en=([01]) inlen_send=(\d+) doorbell=(bf|nc|unknown)\b")
+# socket-mux on linux (src/linux.c) prints this line if its epolls poll busily, and nothing if they don't.
+BUSY_POLLING_LINE = "enable epoll busy polling"
+MLX5_INLEN_TO_MIN_INLINE = {18: 8, 290: 0}
 UINT32_MAX = (1 << 32) - 1
 SIOCSHWTSTAMP = 0x89B0
 SIOCGHWTSTAMP = 0x89B1
@@ -165,9 +178,10 @@ def _parse_request(cell, text, recorder=False):
 
     app_keys = set(launch.APP_SETTINGS) | set(app_obj.settings) | ({"record"} if recorder else set())
     stack_keys = set(stack_obj.settings)
+    tuning_keys = set(stacks.stack_settings(cell["stack"]))
     sniffed = recorder and _sniffed(cell["stack"], recorder)
     check_record = _check_record_mode if sniffed else _check_minimal_record
-    app_opts, stack_opts = {}, {}
+    app_opts, stack_opts, tuning_opts = {}, {}, {}
     for key, value in options.items():
         if key in ("connections", "mtu"):
             continue
@@ -175,10 +189,14 @@ def _parse_request(cell, text, recorder=False):
             app_opts[key] = check_record(value) if key == "record" else value
         elif key in stack_keys:
             stack_opts[key] = value
+        elif key in tuning_keys:
+            tuning_opts[key] = value
         else:
             raise StackError(f"options has unknown field {key!r}")
     if recorder and "record" not in app_opts:
         app_opts["record"] = "off" if sniffed else None
+    tuning_opts = stacks.validate_settings(cell["stack"], cell["app"], cell.get("fixed", False), tuning_opts,
+                                           driver=nic["driver"], what="options")
 
     legacy = dict(
         dir=workdir,
@@ -191,9 +209,9 @@ def _parse_request(cell, text, recorder=False):
         cpus=cpus,
         nic=nic,
         app=app_opts,
-        stack=stack_opts,
+        stack=stack_opts | tuning_opts,
     )
-    return legacy, app_obj, stack_obj, mac
+    return legacy, app_obj, stack_obj, mac, tuning_opts
 
 
 def _helper_argv(cmd, payload):
@@ -261,7 +279,7 @@ def _recorder_scratch(launched):
     return None
 
 
-def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, recorder):
+def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, recorder, tuning):
     merged_tools = DEFAULT_TOOLS | (tools or {})
     setup_cpus = legacy["cpus"][:1]
     workdir = Path(legacy["dir"])
@@ -269,7 +287,7 @@ def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, re
     sysctls = {}
     non_sysctl_files = {}
     for path, value in launched.get("files", {}).items():
-        if path.startswith(PROC_SYS_PREFIX):
+        if path.startswith(PROC_SYS_PREFIX) and path not in LINUX_TUNING_SYSCTL_PATHS:
             sysctls[path[len(PROC_SYS_PREFIX):].replace("/", ".")] = str(value)
         else:
             non_sysctl_files[path] = str(value)
@@ -386,7 +404,38 @@ def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, re
     ]
     if cell["stack"] == "linux":
         pre_post.append(dict(name="retransmits", argv=_helper_argv("linux-retransmits", {}), privileged=False))
-    return dict(
+    ready_hooks = list(pre_post)
+    done_hooks = list(pre_post)
+    if tuning:
+        if cell["stack"] == "linux":
+            ready_hooks.append(dict(
+                name="read-settings",
+                argv=_helper_argv("read-settings", dict(
+                    stack="linux", interface=legacy["nic"]["interface"], workdir=str(workdir),
+                )),
+                privileged=False,
+            ))
+        elif cell["stack"] == "vpp":
+            cli = [f"{cell['paths']['backendLibs']}/bin/vppctl", "-s", str(workdir / "cli.sock")]
+            ready_hooks.append(dict(
+                name="read-settings",
+                argv=_helper_argv("read-settings", dict(
+                    stack="vpp", cli=cli, workdir=str(workdir),
+                )),
+                privileged=True,
+            ))
+        postprocess.append(dict(
+            name="check-settings",
+            argv=_helper_argv("check-settings", dict(
+                stack=cell["stack"],
+                app=cell["app"],
+                workdir=str(workdir),
+                requested=dict(tuning),
+                status=str(workdir / native.NTCP_STATUS) if cell["stack"] == "ntcp" else None,
+            )),
+            privileged=True,
+        ))
+    result = dict(
         version=1,
         tasks=[*setup_tasks, *process_tasks],
         host=dict(
@@ -395,17 +444,20 @@ def _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, re
             sysctls=sysctls,
         ),
         hooks=dict(
-            ApplicationReady=list(pre_post),
-            WorkloadDone=list(pre_post),
+            ApplicationReady=ready_hooks,
+            WorkloadDone=done_hooks,
             postprocess=postprocess,
         ),
     )
+    if tuning:
+        result["settings"] = dict(tuning)
+    return result
 
 
 def plan(cell, text, root=Path("/"), delegate=None, recorder=False, tools=None):
     """Run cell configuration for a version-1 plan request and return the generic version-1 plan.
     <recorder>: True if <delegate> is the stack's recorder (launch/record/record.py), "ebpf" if it is linux.py."""
-    legacy, app_obj, stack_obj, mac = _parse_request(cell, text, recorder=recorder)
+    legacy, app_obj, stack_obj, mac, tuning = _parse_request(cell, text, recorder=recorder)
     if delegate is None:
         launched = launch.launch(cell, json.dumps(legacy), root, privileged_daemon=True)
     elif callable(delegate):
@@ -416,7 +468,7 @@ def plan(cell, text, root=Path("/"), delegate=None, recorder=False, tools=None):
         require(started.returncode == 0,
                 started.stderr.strip() or f"{delegate} ended with {started.returncode}")
         launched = json.loads(started.stdout)
-    return _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, recorder)
+    return _translate_output(cell, legacy, launched, app_obj, stack_obj, mac, tools, recorder, tuning)
 
 
 # -- Generic setup / readiness / teardown helpers invoked by plan tasks & hooks --
@@ -630,6 +682,151 @@ def _helper_cleanup_leftovers(payload):
     require(not errors, "\n".join(errors))
 
 
+def _parse_vpp_offloads(text, label):
+    """Parse active offload names for '<label>:' in VPP `show hardware-interfaces` output."""
+    lines = text.splitlines()
+    prefix = f"{label}:"
+    for index, line in enumerate(lines):
+        stripped = line.lstrip()
+        if not stripped.startswith(prefix):
+            continue
+        label_indent = len(line) - len(stripped)
+        tokens = stripped[len(prefix):].split()
+        for continuation in lines[index + 1:]:
+            if not continuation.strip():
+                break
+            if len(continuation) - len(continuation.lstrip()) <= label_indent:
+                break
+            tokens.extend(continuation.split())
+        return set() if tokens == ["none"] else set(tokens)
+    return None
+
+
+def _vpp_no_multi_seg(text):
+    rx = _parse_vpp_offloads(text, "rx offload active")
+    tx = _parse_vpp_offloads(text, "tx offload active")
+    require(rx is not None and tx is not None, f"vpp show hardware-interfaces missing active offloads: {text[:200]!r}")
+    if "scatter" in rx or "multi-segs" in tx:
+        return "off"
+    if "mbuf-fast-free" in tx:
+        return "no-multi-seg-fast-free"
+    return "no-multi-seg"
+
+
+def _write_readable(path, text):
+    Path(path).write_text(text)
+    os.chmod(path, 0o644)
+
+
+def _helper_read_settings(payload):
+    stack, workdir = payload["stack"], Path(payload["workdir"])
+    lines = []
+    if stack == "linux":
+        root = Path(payload.get("root", "/"))
+        iface = payload["interface"]
+        files = [
+            *((name, root / "proc/sys/net/core" / name) for name in LINUX_TUNING_SYSCTLS),
+            ("gro_flush_timeout", root / "sys/class/net" / iface / "gro_flush_timeout"),
+        ]
+        for name, path in files:
+            try:
+                value = path.read_text().strip()
+            except FileNotFoundError:
+                continue
+            lines.append(f"sb: setting {name}={value}\n")
+    elif stack == "vpp":
+        out = _run([*payload["cli"], "show", "hardware-interfaces", "native0"]).stdout
+        lines.append(f"sb: setting no_multi_seg={_vpp_no_multi_seg(out)}\n")
+    else:
+        raise StackError(f"read-settings unsupported for stack {stack!r}")
+    _write_readable(workdir / SETTINGS_READY_LOG, "".join(lines))
+
+
+def _record_seen(seen, name, value):
+    values = seen.setdefault(name, [])
+    if not any(type(existing) is type(value) and existing == value for existing in values):
+        values.append(value)
+
+
+def _parse_setting_value(raw, spec):
+    if spec is not None and spec["type"] == "integer" and re.fullmatch(r"-?[0-9]+", raw):
+        return int(raw)
+    return raw
+
+
+def _setting_matches(name, requested, in_force):
+    if name == "sq_db_nc":
+        return in_force == ("nc" if requested else "bf")
+    return type(in_force) is type(requested) and in_force == requested
+
+
+def _helper_check_settings(payload):
+    stack, app = payload["stack"], payload["app"]
+    workdir = Path(payload["workdir"])
+    requested = payload["requested"]
+    table = stacks.stack_settings(stack)
+    seen = {}
+    busy_polling = "off"
+    for path in sorted(workdir.glob("*.log")):
+        if not path.is_file():
+            continue
+        for line in path.read_text(errors="replace").splitlines():
+            match = SB_SETTING_LINE.search(line)
+            if match:
+                name, raw = match.groups()
+                _record_seen(seen, name, _parse_setting_value(raw, table.get(name)))
+            if line.rstrip().endswith(BUSY_POLLING_LINE):
+                busy_polling = "on"
+            if stack == "caladan":
+                caladan_match = CALADAN_PROVISIONED.search(line)
+                if caladan_match:
+                    _record_seen(seen, "runtime_spinning_kthreads", int(caladan_match.group(1)))
+            mlx5_match = MLX5_SETTING_LINE.search(line)
+            if mlx5_match:
+                _, cqe_comp_en, inlen_send, doorbell = mlx5_match.groups()
+                _record_seen(seen, "rxq_cqe_comp_en", int(cqe_comp_en))
+                inlen = int(inlen_send)
+                _record_seen(seen, "txqs_min_inline", MLX5_INLEN_TO_MIN_INLINE.get(inlen, f"inlen_send={inlen}"))
+                _record_seen(seen, "sq_db_nc", doorbell)
+    if stack == "linux" and "enable_busy_polling" in requested:
+        _record_seen(seen, "enable_busy_polling", busy_polling)
+    status_path = payload.get("status")
+    if status_path and Path(status_path).is_file():
+        status_data = json.loads(Path(status_path).read_text())
+        if isinstance(status_data, dict) and isinstance(status_data.get("settings"), dict):
+            # ntcp's setter does nothing without its fast path, and ntcp has no function to read the value back.
+            fast_path = (status_data.get("fast_path") or {}).get("supported") is True
+            for name, value in status_data["settings"].items():
+                _record_seen(seen, name, "no fast path" if name == "tx_flush_threshold" and not fast_path else value)
+
+    report = {}
+    failures = []
+    for name in sorted(set(requested) | set(seen)):
+        req = requested.get(name)
+        values = seen.get(name, [])
+        in_force = None if not values else values[0] if len(values) == 1 else values
+        report[name] = dict(requested=req, in_force=in_force)
+        if name not in requested:
+            continue
+        if not values:
+            failures.append(f"{name}: requested {req!r}, missing")
+        elif len(values) > 1:
+            failures.append(f"{name}: requested {req!r}, contradictory values {values!r}")
+        elif not _setting_matches(name, req, values[0]):
+            failures.append(f"{name}: requested {req!r}, in_force {values[0]!r}")
+
+    encoded = json.dumps(report, indent=1) + "\n"
+    _write_readable(workdir / f"{app}_settings.json", encoded)
+    sys.stdout.write(encoded)
+    if failures:
+        text = "\n".join(failures)
+        if len(text) + 1 > SETTINGS_STDERR_LIMIT:
+            text = text[:SETTINGS_STDERR_LIMIT - 4] + "..."
+        sys.stderr.write(text + "\n")
+        return 1
+    return 0
+
+
 _HELPERS = {
     "setup-modules": _helper_setup_modules,
     "cleanup-modules": _helper_cleanup_modules,
@@ -644,17 +841,19 @@ _HELPERS = {
     "wait-exec": _helper_wait_exec,
     "linux-retransmits": _helper_linux_retransmits,
     "cleanup-leftovers": _helper_cleanup_leftovers,
+    "read-settings": _helper_read_settings,
+    "check-settings": _helper_check_settings,
 }
 
 
 def run_helper(cmd, payload_json):
     try:
         require(cmd in _HELPERS, f"unknown helper {cmd!r}")
-        _HELPERS[cmd](json.loads(payload_json))
+        status = _HELPERS[cmd](json.loads(payload_json))
     except (StackError, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         print(f"stackbench-plan helper {cmd}: {error}", file=sys.stderr)
         return 1
-    return 0
+    return 0 if status is None else status
 
 
 def main(cell, root="/", *, delegate=None, recorder=False, tools=None):

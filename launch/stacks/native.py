@@ -41,10 +41,11 @@ from pathlib import Path
 import re
 import time
 
-from . import (CLIENT_ADDRESS, DPDK, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, HUGEPAGE_MOUNTS, MTU, NICS,
-               NTCP_NO_AUTOCORK, NTCP_OWNER_RESIDENCE, OWNERS_ON_EAL_LCORES, PREFIX, REQUIREMENTS, SERVER_ADDRESS, SERVER_PCI, STACKS, StackError, cpu_list,
-               cpu_ranges, daemon_cpus, diagnostic as stack_diagnostic, helper_count, known, native_owners, require,
-               requirements as declared_requirements, roles, supported_owners)
+from . import (CLIENT_ADDRESS, DPDK, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, HUGEPAGE_MOUNTS, MTU,
+               NICS, NTCP_NO_AUTOCORK, NTCP_OWNER_RESIDENCE, OWNERS_ON_EAL_LCORES, PREFIX, REQUIREMENTS, SERVER_ADDRESS,
+               SERVER_PCI, STACKS, StackError, cpu_list, cpu_ranges, daemon_cpus, diagnostic as stack_diagnostic,
+               eal_device, helper_count, known, native_owners, require, requirements as declared_requirements, roles,
+               supported_owners)
 
 # mTCP finds its port by interface name, address and MAC: a dummy interface of
 # this name in the discovery namespace carries them while DPDK owns the VF.
@@ -186,6 +187,14 @@ NTCP_EVENT_BUCKETS = {"1": (1, 1), "2": (2, 2), "3": (3, 3), "4": (4, 4), "5-8":
                       "17+": (17, None)}
 NTCP_RECEIVE_BUCKETS = {"0": (0, 0), "1": (1, 1), "2-3": (2, 3), "4-7": (4, 7), "8-15": (8, 15), "16-31": (16, 31),
                         "32-64": (32, 64)}
+# Added to received_per_drive only when work_budget_receive exceeds 64.
+NTCP_RECEIVE_BUCKETS_WIDE = NTCP_RECEIVE_BUCKETS | {"65-128": (65, 128)}
+
+
+def ntcp_receive_buckets(work_budget_receive=64):
+    """The received_per_drive buckets for <work_budget_receive>: the seven buckets up to 64 by default,
+    and '65-128' only when work_budget_receive exceeds 64."""
+    return NTCP_RECEIVE_BUCKETS_WIDE if work_budget_receive > 64 else NTCP_RECEIVE_BUCKETS
 NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "aborts",
                     "wait_ns", "spin_ns", "clock_reads", "drives_flush", "drives_service", "polls_empty", "run_ns",
                     "send_buffer_locks", "receive_buffer_locks", "buffer_refusals", "readable_after_flush_only",
@@ -289,6 +298,7 @@ NTCP_MAX_CONNECTIONS = 1024
 # authors' pools, which hold every packet of its 512 KiB each way per connection many times over (stack_ix.py).
 IX_MAXIMUM_FLOW = 1024
 IX_BUFFERED_FLOWS = 64
+IX_BATCH = 64
 # mTCP's streams per core (its configuration's max_concurrency) and their send and receive buffers (max_num_buffers),
 # both its authors' default (mtcp/src/config.c).
 MTCP_MAX_CONCURRENCY = 10000
@@ -523,6 +533,8 @@ class Server:
     # runs in its discovery namespace. Elsewhere EAL is told the one port: probing an mlx5 port takes its traffic
     # from the kernel, the control port's too.
     guest: bool = False
+    # Requested tuning settings (meta.json): empty when nothing was requested.
+    settings: dict = field(default_factory=dict)
 
     @property
     def network(self):
@@ -556,15 +568,16 @@ def same_device(pci, other):
     return pci.rpartition(".")[0] == other.rpartition(".")[0]
 
 
-def check_eal_devices(argv, pci, what, devargs=None, control=None):
+def check_eal_devices(argv, pci, what, devargs=None, control=None, *, driver=None, settings=None,
+                      include_nic_devargs=False):
     """Refuses an EAL argument vector <argv> (<what> names it) that does not give EAL exactly one
     device, the PCI address <pci>: one `-a <pci>[,devargs]`, as a separate argument, and no other
     option that picks devices (EAL_DEVICE_SHORT, EAL_DEVICE_LONG, abbreviated or with an attached
     value). EAL without -a probes every device it finds; on a bifurcated mlx5 port a DPDK process
-    takes the port's traffic from the kernel. With <devargs> (a site's NIC's, stacks.NICS; "" for
-    none) the -a value must be exactly <pci> with them. With <control> (the PCI address of the node's
-    control port, which carries its ssh) no argument may name any function of that device, nor may
-    <pci> be one. Returns the -a value."""
+    takes the port's traffic from the kernel. With <driver>/<settings> (checked via eal_device()) or
+    <devargs> (a site's NIC's, stacks.NICS; "" for none) the -a value must match exactly. With
+    <control> (the PCI address of the node's control port, which carries its ssh) no argument may
+    name any function of that device, nor may <pci> be one. Returns the -a value."""
     require(PCI_ADDRESS.fullmatch(pci or ""), f"{what}: {pci!r} is not a PCI address")
     args, devices, forbidden = list(argv), [], []
     require(all(isinstance(arg, str) for arg in args), f"{what}: {args!r} is not a list of strings")
@@ -592,8 +605,13 @@ def check_eal_devices(argv, pci, what, devargs=None, control=None):
     require(len(devices) == 1, f"{what}: {len(devices)} -a arguments {devices}, not exactly one -a {pci}")
     device = devices[0].partition(",")[0]
     require(device == pci, f"{what}: EAL may probe {device!r}, not {pci}")
-    if devargs is not None:
+    if driver is not None or settings is not None:
+        expected = eal_device(pci, driver, settings, include_nic_devargs=include_nic_devargs)
+    elif devargs is not None:
         expected = f"{pci},{devargs}" if devargs else pci
+    else:
+        expected = None
+    if expected is not None:
         require(devices[0] == expected, f"{what}: -a {devices[0]!r}, not {expected!r} (the NIC's device arguments)")
     return devices[0]
 
@@ -887,17 +905,18 @@ def render(stack, server, out, paths, port, requirements=(), diagnostic=None):
                       vpp_tcp_timers=settings.get("tcp"), backend_libs=runtime,
                       address=f"{server.address}/{server.prefix}")
 
+    tuning = server.settings
     if stack == "ix":
         # The device with the NIC's arguments, as ntcp's: IX hands the string to EAL's -a as it is (dp/core/cfg.c
         # add_dev(), dpdk.c dpdk_init()).
-        devargs = NICS[server.driver]["devargs"] if server.driver is not None else ""
-        device = f"{server.pci},{devargs}" if devargs else server.pci
+        device = eal_device(server.pci, server.driver, tuning, include_nic_devargs=True)
         flows, buffer = ix_tables(server.connections, server.buffers, server.fixed)
+        batch = tuning.get("batch", IX_BATCH)
         config = write("ix.cfg", f'''host_addr="{server.address}/{server.prefix}"
 gateway_addr="{server.peer}"
 devices="{device}"
 cpu=[{cpus}]
-batch=64
+batch={batch}
 loader_path="/lib64/ld-linux-x86-64.so.2"
 mtu={server.mtu}
 rx_descriptor=1024
@@ -909,6 +928,7 @@ maximum_flow={flows}
         native.ix = dict(config=values, tcp=ix_tcp(buffer))
         native.args = ["--config", config]
     elif stack == "mtcp":
+        device = eal_device(server.pci, server.driver, tuning)
         max_concurrency, max_num_buffers, buffer = mtcp_tables(server.connections, server.buffers)
         config = write("mtcp.conf", f'''io = dpdk
 num_cores = {workers}
@@ -925,17 +945,21 @@ tx_descriptor = 1024
 tcp_timeout = 30
 tcp_timewait = 0
 stat_print = {MTCP_PORT}
-''' + ("" if server.guest else f"eal_allow = {server.pci}\n"))
+''' + ("" if server.guest else f"eal_allow = {device}\n"))
         native.args = ["--mtcp-config", config]
         native.namespace = MTCP_NAMESPACE if server.guest else None
     elif stack == "iip":
-        native.args = ["-l", cpus, "--main-lcore", str(target[0]), "-a", server.pci, "--iova-mode", "pa",
+        device = eal_device(server.pci, server.driver, tuning)
+        native.args = ["-l", cpus, "--main-lcore", str(target[0]), "-a", device, "--iova-mode", "pa",
                        "--", "-a", f"0,{server.address}", "-e", "0"]
         # MTU is iip's own (RTE_ETHER_MTU); -m sets port MTU and TSO size, not the TCP path MTU (1360).
         native.args += ([] if server.mtu == MTU else ["-m", str(server.mtu)])
         # The receive window: 64 KiB for the four small applications. Sending keeps its 7 slots, and more than 1 MiB
         # (SPDK's 32 MiB) takes effect in iip-fixed alone (frameworks/socket-mux/src/iip.c mux_init()).
         native.env.update({} if server.buffers is None else dict(IIP_SOCKET_BUFFERS=str(server.buffers)))
+        for name in ("receive_budget", "receive_gap_ns"):
+            if name in tuning:
+                native.env[f"SB_SET_{name.upper()}"] = str(tuning[name])
     elif stack == "seastar":
         require(server.guest or server.memory, f"seastar needs its server's memory: {SEASTAR_MEMORY} is the guest's")
         require(server.mtu <= SEASTAR_MTU_MAX, f"seastar runs at an MTU of up to {SEASTAR_MTU_MAX}, whose frames fit "
@@ -948,12 +972,13 @@ stat_print = {MTCP_PORT}
         # Without --hugepages it copies each frame. LRO is on by default: the card would merge segments before its ring
         # of 1,024 packets. So are pause frames in both directions, which every stack's port has off (T9 in
         # stacks/linux/CHANGES.md): it sets them on the port itself, whatever the host had.
+        device = eal_device(server.pci, server.driver, tuning)
         native.args = ["--reactor-backend", "linux-aio", "--network-stack", "native", "--dpdk-pmd", "--lro", "off",
                        "--hw-fc", "off", "--dhcp", "0",
                        "--host-ipv4-addr", server.address, "--gw-ipv4-addr", server.peer,
                        "--netmask-ipv4-addr", str(server.network.netmask), "--smp", str(workers), "--cpuset", cpus,
                        "--memory", server.memory or SEASTAR_MEMORY,
-                       "--mtu", str(server.mtu), *([] if server.guest else ["--dpdk-allow", server.pci])]
+                       "--mtu", str(server.mtu), *([] if server.guest else ["--dpdk-allow", device])]
         if server.fixed:
             native.args += ["--hugepages", HUGEPAGE_MOUNTS[2048]]
             # It finds the mlx5 driver's rte_pmd_mlx5_rx_mempool_register_range() with dlsym(RTLD_DEFAULT) (src/net/dpdk.cc
@@ -961,6 +986,9 @@ stat_print = {MTCP_PORT}
             native.env["LD_PRELOAD"] = f"{paths['custom_dpdk']}/lib/librte_net_mlx5.so"
             if server.buffers:
                 native.args += ["--tcpv4-buffer-size", str(server.buffers)]
+        for name in ("force_poll_cadence", "native_send_queue_space"):
+            if name in tuning:
+                native.env[f"SB_SET_{name.upper()}"] = str(tuning[name])
     elif stack == "fstack":
         # One buffer per frame: scatter would leave only 128 jumbo frames in the 1,024-descriptor ring.
         jumbo = ("", "") if server.mtu == MTU else (f"mtu_enable=1\nmax_mtu={server.mtu}\nmbuf_mode=large\n",
@@ -974,6 +1002,9 @@ stat_print = {MTCP_PORT}
             # it: with more, tcp_mss() rounds both buffers up to whole segments, and with the scale of 9 that 16 MiB
             # give, every ACK rounds the window up to 512 bytes (tcp_output.c), so that small segments never fill it.
             sendspace, recvspace, auto, maxsockbuf = buffers, buffers, 0, buffers * 9 // 8
+        # F-Stack splits allow= at commas (lib/ff_config.c), so devargs move into extra_eal_args=--allow=<device>.
+        device = eal_device(server.pci, server.driver, tuning)
+        allow = f"allow={server.pci}" if device == server.pci else f"extra_eal_args=--allow={device}"
         # Both F-Stack versions deliberately keep the authors' default 100 µs send timer (pkt_tx_delay=100).
         config = write("fstack.ini", f'''[dpdk]
 lcore_mask={1 << target[0]:x}
@@ -991,7 +1022,7 @@ symmetric_rss=0
 port_list=0
 nb_vdev=0
 nb_bond=0
-allow={server.pci}
+{allow}
 {jumbo[0]}[pcap]
 enable=0
 snaplen=96
@@ -1053,16 +1084,19 @@ net.inet.tcp.hpts.maxsleep=51200
         # (scripts/config-templates/baremetal-config-template.yaml) and their own MSS, 1,450 at any MTU. An ARP table,
         # even an empty one, is what turns ARP on.
         require(server.mac, "demikernel's configuration names the port's MAC address, which is not known")
+        device = eal_device(server.pci, server.driver, tuning)
         inetstack = dict(mtu=server.mtu, enable_jumbo_frames=str(server.mtu != MTU).lower(),
                          udp_checksum_offload="false", tcp_checksum_offload="false", arp_table="{}",
                          arp_request_retries=5, arp_request_timeout=20, arp_cache_ttl=15) \
             | catnip_sizes(server.buffers, server.connections, server.fixed)
         config = write("catnip.yaml", f'demikernel:\n  local_ipv4_addr: "{server.address}"\n'
                        f'  local_link_addr: "{server.mac}"\ndpdk:\n  eal_init: '
-                       f'["stackbench", "-l", "{target[0]}", "-n", "4", "-a", "{server.pci}", '
+                       f'["stackbench", "-l", "{target[0]}", "-n", "4", "-a", "{device}", '
                        f'"--proc-type=auto", "--file-prefix={out.name}"]\ninetstack_config:\n'
                        + "".join(f"  {name}: {value}\n" for name, value in inetstack.items()))
         native.env.update(LIBOS="catnip", CONFIG_PATH=config)
+        if "tx_limit" in tuning:
+            native.env["SB_SET_TX_LIMIT"] = str(tuning["tx_limit"])
     elif stack == "ntcp":
         # The owners share the one server address, one port queue each. The shim's status writer runs on
         # the observer CPU (stacks/ntcp/src/config.rs "housekeeping_cpus"), never an owner's: the server is
@@ -1072,6 +1106,13 @@ net.inet.tcp.hpts.maxsleep=51200
         native.residence = diagnostic == NTCP_OWNER_RESIDENCE
         shim = settings.get("shim", {})
         native.lcores = shim.get("lcores", NTCP_LCORES)
+        if server.driver is not None:
+            device = eal_device(server.pci, server.driver, tuning, include_nic_devargs=True)
+            nic_config = dict(devargs=device.partition(",")[2], eal_args=list(NICS[server.driver]["eal_args"]))
+        else:
+            nic_config = {}
+        ntcp_tuning = {name: tuning[name] for name in ("receive_gap_ns", "receive_budget", "work_budget_receive",
+                                                       "tx_flush_threshold") if name in tuning}
         config = write("ntcp.json", json.dumps(dict(
             io="dpdk", pci=server.pci, address=server.address, owners=workers, prefix_len=server.prefix,
             gateway=server.peer, mtu=server.mtu, cpus=target, housekeeping_cpus=list(server.housekeeping),
@@ -1082,10 +1123,12 @@ net.inet.tcp.hpts.maxsleep=51200
             | ({} if server.buffers is None else
                dict(send_capacity=server.buffers, receive_capacity=server.buffers) if server.buffers == 64 << 10 else
                dict(rmem_max=server.buffers, wmem_max=server.buffers // 2))
-            | (dict(devargs=NICS[server.driver]["devargs"], eal_args=list(NICS[server.driver]["eal_args"]))
-               if server.driver is not None else {})
-            | shim) + "\n")
+            | nic_config
+            | shim
+            | (dict(settings=ntcp_tuning) if ntcp_tuning else {})) + "\n")
         native.env["NTCP_MUX_CONFIG"] = config
+        if "flush_bytes" in tuning:
+            native.env["SB_SET_FLUSH_BYTES"] = str(tuning["flush_bytes"])
     elif stack == "gvisor":
         native.env.update(GOMAXPROCS=str(workers), GVISOR_INTERFACE=server.interface,
                           GVISOR_ADDRESS=f"{server.address}/{server.prefix}", GVISOR_GATEWAY=server.peer)
@@ -1096,16 +1139,24 @@ net.inet.tcp.hpts.maxsleep=51200
             # The small applications ask for no receive buffer; the peer may fill half of it.
             if server.buffers == 64 << 10:
                 native.env["GVISOR_RECEIVE_BUFFER"] = str(2 * server.buffers)
+        for name in ("yield_cadence", "qdisc", "packet_buf_size"):
+            if name in tuning:
+                native.env[f"SB_SET_{name.upper()}"] = str(tuning[name])
+        if "gogc" in tuning:
+            native.env["GOGC"] = str(tuning["gogc"])
     elif stack == "tas":
         require(server.mtu == MTU, f"tas runs at MTU {MTU}, not {server.mtu}")
         buffer = tas_buffer(server.buffers, server.fixed)
+        device = eal_device(server.pci, server.driver, tuning)
         native.daemon = daemon([f"{runtime}/bin/tas-dp", f"--ip-addr={server.address}/{server.prefix}",
                                 f"--fp-cores-max={workers}", "--nic-rx-descriptor=1024", "--nic-tx-descriptor=1024",
                                 "--tcp-link-bw=25", f"--shm-len={tas_shared_gib(server.connections, buffer) << 30}",
                                 f"--tcp-rxbuf-len={buffer}", f"--tcp-txbuf-len={buffer}",
-                                "--dpdk-extra=-a", "--dpdk-extra=" + server.pci, "--dpdk-extra=--socket-mem=1024",
+                                "--dpdk-extra=-a", "--dpdk-extra=" + device, "--dpdk-extra=--socket-mem=1024",
                                 "--dpdk-extra=-l", "--dpdk-extra=" + cpu_list(server.daemon),
                                 f"--dpdk-extra=--main-lcore={server.daemon[0]}"])
+        if "max_events_per_poll" in tuning:
+            native.env["SB_SET_MAX_EVENTS_PER_POLL"] = str(tuning["max_events_per_poll"])
     elif stack == "caladan":
         config = write("runtime.config", f"host_addr {server.address}\nhost_netmask {server.network.netmask}\n"
                        f"host_gateway {server.peer}\n"
@@ -1113,11 +1164,15 @@ net.inet.tcp.hpts.maxsleep=51200
                        + "runtime_priority lc\nlog_level 5\n"
                        # MTU is the runtime's own (ETH_DEFAULT_MTU)
                        + ("" if server.mtu == MTU else f"host_mtu {server.mtu}\n")
-                       + ("enable_directpath qs\n" if server.directpath else ""))
+                       + ("enable_directpath qs\n" if server.directpath else "")
+                       + (f"runtime_spinning_kthreads {tuning['runtime_spinning_kthreads']}\n"
+                          if "runtime_spinning_kthreads" in tuning else ""))
         native.args = ["--config", config]
         # The original's is a constant (TCP_DEFAULT_WIN); what a connection sends has no limit of its own.
         if server.fixed and server.buffers is not None:
             native.env["CALADAN_RECEIVE_WINDOW"] = str(server.buffers)
+        if "flush_bytes" in tuning:
+            native.env["SB_SET_FLUSH_BYTES"] = str(tuning["flush_bytes"])
         # iokerneld's control and dataplane threads take the lowest CPUs of the list, the guest's daemon's; elsewhere
         # they are named, or the application's CPU becomes the control thread's.
         named = [] if server.guest else ["iokcores", ":".join(map(str, server.daemon))]
@@ -1150,10 +1205,19 @@ net.inet.tcp.hpts.maxsleep=51200
             segment = VPP_SEGMENT + BUFFERED_PER_CONNECTION * server.connections * 2 * buffers
             fifos = (f"  rx-fifo-size {buffers}\n  tx-fifo-size {buffers}\n"
                      f"  segment-size {segment}\n")
+        device = eal_device(server.pci, server.driver, tuning)
+        devargs = device.partition(",")[2]
+        devargs_opt = f" devargs {devargs}" if devargs else ""
+        no_multi_seg = tuning.get("no_multi_seg", "off")
+        require(no_multi_seg == "off" or server.mtu == MTU,
+                f"vpp: no_multi_seg={no_multi_seg!r} runs at MTU {MTU}, not {server.mtu}")
+        dpdk_extra = ("" if no_multi_seg == "off"
+                      else " no-multi-seg" if no_multi_seg == "no-multi-seg"
+                      else " no-multi-seg enable-mbuf-fast-free")
         startup = write("startup.conf", f'''unix {{ nodaemon runtime-dir /run/vpp log {out}/vpp.log cli-listen {out}/cli.sock }}
 cpu {{ main-core {server.daemon[0]} corelist-workers {cpu_list(server.daemon[1:])} }}
 plugins {{ path {runtime}/lib/vpp_plugins plugin dpdk_plugin.so {{ enable }} }}
-dpdk {{ dev {server.pci} {{ name native0 num-rx-queues {workers} num-tx-queues {workers}{ring_options} }} }}
+dpdk {{ dev {server.pci} {{ name native0 num-rx-queues {workers} num-tx-queues {workers}{ring_options}{devargs_opt} }}{dpdk_extra} }}
 session {{ enable }}
 ''' + tail)
         native.env["VCL_CONFIG"] = write("vcl.conf", "vcl {\n  app-socket-api " + VPP_APP_SOCKET + "\n" + fifos + "}\n")
@@ -1165,6 +1229,8 @@ session {{ enable }}
             slots=server.slots)) + "\n")
     else:
         require(stack == "linux", f"no native configuration for {stack!r}")
+        if tuning.get("enable_busy_polling") == "on":
+            native.args = ["--enable-busy-polling"]
     return native
 
 
@@ -1344,8 +1410,10 @@ def socket_buffers(status, kernel):
 def receive_buffer_locks(status, token):
     """{owner: the sockets whose receive buffer SO_RCVBUF locked} of the owners of <status> whose snapshot
     answers <token> (shim counts' receive_buffer_locks)."""
-    return {member["owner"]: shim_counts(member["snapshot"]["shim"], f"ntcp owner {member['owner']}'s snapshot")
-            ["receive_buffer_locks"] for member in owners_of(status)
+    budget = (status.get("settings") or {}).get("work_budget_receive", 64)
+    return {member["owner"]: shim_counts(member["snapshot"]["shim"], f"ntcp owner {member['owner']}'s snapshot",
+                                         work_budget_receive=budget)["receive_buffer_locks"]
+            for member in owners_of(status)
             if token is not None and member["snapshot"] and member["snapshot"]["token"] == token}
 
 
@@ -1574,19 +1642,19 @@ NTCP_TX_COPY_REASONS = ("head_room", "segment_limit", "not_dma_backed")
 NTCP_TX_COPIED = ("packets", "bytes")
 
 
-def shim_counts(shim, whose):
+def shim_counts(shim, whose, work_budget_receive=64):
     """<shim>, the shim counts of an owner (<whose>, for errors) in a status, checked: dict(<each of
     NTCP_SHIM_COUNTS>, events_per_wait={<each bucket of NTCP_EVENT_BUCKETS>: count},
-    received_per_drive={<each bucket of NTCP_RECEIVE_BUCKETS>: count}), every count a non-negative integer,
-    epoll_waits the sum of the events buckets, spin_ns at most wait_ns, clock_reads at least the drives (each reads
-    the clock for its tick), polls_empty at most drives_service and
+    received_per_drive={<each bucket of ntcp_receive_buckets(work_budget_receive)>: count}), every count a
+    non-negative integer, epoll_waits the sum of the events buckets, spin_ns at most wait_ns, clock_reads at
+    least the drives (each reads the clock for its tick), polls_empty at most drives_service and
     the received buckets' "0", which they sum to at most drives_service. They are recorded, never judged."""
     # The residence diagnostic's record beside them is residence_record()'s, the connections
     # shim_connections()'. A DPDK owner's "tx" is its queue's TX (NTCP_SHIM_TX, stacks/ntcp/src/status.rs tx()),
     # checked for its keys, its types and the sums status.rs names (its bins sum to burst_calls, and n times each
     # to packets_accepted, both wrapping as ntcp's u64 counts do; bin 0 is zero_bursts), and its "copied" for its
     # reasons and their counts, recorded, never judged.
-    histograms = NTCP_SHIM_HISTOGRAMS
+    histograms = NTCP_SHIM_HISTOGRAMS | {"received_per_drive": ntcp_receive_buckets(work_budget_receive)}
     require(isinstance(shim, dict)
             and set(shim) - {"residence", "connections", "tx"} == {*NTCP_SHIM_COUNTS, *histograms},
             f"{whose}: shim counts {shim!r} are not {[*NTCP_SHIM_COUNTS, *histograms]}")
@@ -1696,17 +1764,18 @@ def transport_errors(connections, whose):
 
 def received_per_drive(received, buckets):
     """The full drives of <buckets> (received_per_drive's counts or their growth, {bucket of
-    NTCP_RECEIVE_BUCKETS: drives}) that received <received> frames from the backend (ntcp's counter
-    "received", or its growth, over the same span): the drives, those that received any (`nonempty`), the
-    frames, the frames per nonempty drive (None without one) and each bucket's share of the drives (None
+    NTCP_RECEIVE_BUCKETS or NTCP_RECEIVE_BUCKETS_WIDE: drives}) that received <received> frames from the backend
+    (ntcp's counter "received", or its growth, over the same span): the drives, those that received any (`nonempty`),
+    the frames, the frames per nonempty drive (None without one) and each bucket's share of the drives (None
     without one). Counts that went back (a note already) leave the shares and the mean unknown."""
     drives = sum(buckets.values())
     nonempty = drives - buckets["0"]
     known = received >= 0 and all(count >= 0 for count in buckets.values())
+    expected = NTCP_RECEIVE_BUCKETS_WIDE if "65-128" in buckets else NTCP_RECEIVE_BUCKETS
     return dict(drives=drives, nonempty=nonempty, received=received,
                 received_per_nonempty_drive=received / nonempty if known and nonempty else None,
                 shares={bucket: buckets[bucket] / drives if known and drives else None
-                        for bucket in NTCP_RECEIVE_BUCKETS})
+                        for bucket in expected})
 
 
 def events_at_least(events_per_wait, least):

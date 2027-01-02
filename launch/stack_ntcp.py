@@ -81,7 +81,8 @@ class Ntcp(Stack):
     def host(self, given, native):
         nic = given["nic"]
         # the live tests' guard: EAL may probe this one port, never the control NIC
-        check_eal_devices(eal_argv(native.to_json()), nic["pci"], "ntcp's EAL arguments", NICS[nic["driver"]]["devargs"])
+        check_eal_devices(eal_argv(native.to_json()), nic["pci"], "ntcp's EAL arguments",
+                          driver=nic["driver"], settings=given.get("tuning"), include_nic_devargs=True)
         housekeeping = json.loads(written(native, "ntcp.json"))["housekeeping_cpus"]
         return dpdk_host(given, [EAL_RUNTIME]) | dict(retransmits=[
             sys.executable, "-IBc", COUNT, native.status, cpu_list(housekeeping), *MODULES],

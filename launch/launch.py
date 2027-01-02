@@ -145,6 +145,22 @@ def cell_buffers(name, buffers):
     return buffers
 
 
+def _split_stack(cell, given, stack):
+    """Split given['stack'] into today's stack.settings and validated meta.json tuning settings."""
+    name = cell["stack"]
+    raw_stack = given["stack"]
+    require(type(raw_stack) is dict, f"stack is {json.dumps(raw_stack)}, not an object")
+    known_tuning = stacks.stack_settings(name)
+    stack_opts = {k: v for k, v in raw_stack.items() if k not in known_tuning}
+    tuning_opts = {k: v for k, v in raw_stack.items() if k in known_tuning}
+    checked_stack = settings(stack_opts, stack.settings, "stack")
+    nic = given.get("nic")
+    driver = nic.get("driver") if isinstance(nic, dict) else None
+    checked_tuning = stacks.validate_settings(name, cell["app"], cell.get("fixed", False), tuning_opts,
+                                              driver=driver, what="stack")
+    return checked_stack, checked_tuning
+
+
 def prepare_sizing(cell, given, app=None, stack=None):
     """Validate app/stack settings and compute buffer sizing plus application and stack hugepage additions."""
     name = cell["stack"]
@@ -155,9 +171,10 @@ def prepare_sizing(cell, given, app=None, stack=None):
     app.port, app.connections = given["port"], given["connections"]
     app_opts = {k: v for k, v in given["app"].items() if k != "record"}
     checked_app = settings(app_opts, APP_SETTINGS | app.settings, "app")
-    checked_stack = settings(given["stack"], stack.settings, "stack")
+    checked_stack, checked_tuning = _split_stack(cell, given, stack)
     buffers = cell_buffers(name, app.buffers)
-    sized = dict(given, app=checked_app, stack=checked_stack, buffers=buffers, fixed=cell.get("fixed", False))
+    sized = dict(given, app=checked_app, stack=checked_stack, tuning=checked_tuning, buffers=buffers,
+                 fixed=cell.get("fixed", False))
     own = app.hugepages(name, sized, checked_app["threads"])
     more = stack.hugepages(sized)
     return app, stack, sized, own, more
@@ -182,7 +199,7 @@ def launch(cell, text, root=Path("/"), *, privileged_daemon=None):
     given = read(text)
     app.port, app.connections = given["port"], given["connections"]
     given["app"] = settings(given["app"], APP_SETTINGS | app.settings, "app")
-    given["stack"] = settings(given["stack"], stack.settings, "stack")
+    given["stack"], given["tuning"] = _split_stack(cell, given, stack)
     buffers = cell_buffers(name, app.buffers)
     given["buffers"], given["data"], given["root"] = buffers, cell.get("data"), root
     given["fixed"] = cell.get("fixed", False)
@@ -204,7 +221,8 @@ def launch(cell, text, root=Path("/"), *, privileged_daemon=None):
     # peers[0]: every client is on the server's link, so a stack that insists on a gateway sends nothing through it
     server = native.Server(address=given["address"], peer=given["peers"][0], prefix=given["prefix"], pci=nic["pci"],
                            interface=nic["interface"], driver=nic["driver"], mtu=given["mtu"],
-                           connections=given["connections"], buffers=buffers, **roles, **stack.server(given))
+                           connections=given["connections"], buffers=buffers, settings=given["tuning"],
+                           **roles, **stack.server(given))
     configured = native.render(name, server, given["dir"], cell["paths"], given["port"], app.requirements)
     argv = app.command(cell["variant"], given, len(cpus), configured.args, cpus if stack.app_pins else ())
     if stack.writes_here:
@@ -219,7 +237,7 @@ def launch(cell, text, root=Path("/"), *, privileged_daemon=None):
         app_settings["buffers"] = f"{buffers} to receive only" if name == "iip" else buffers
     host["settings"] = {
         group: {key: dict(value=value, source="passed") for key, value in values.items()}
-        for group, values in (("app", app_settings), ("stack", given["stack"]))
+        for group, values in (("app", app_settings), ("stack", given["stack"] | given["tuning"]))
     }
     host["settings"]["app"] |= {key: dict(value=value, source="read") for key, value in seen.items()}
     leftovers = [*host.get("leftovers", ()), *app.leftovers]
