@@ -14,6 +14,8 @@
 //!
 //! SB_MARKS_HUGE=1 (with SB_MARKS) maps the mark buffer on 2 MiB transparent huge pages,
 //! prints AnonHugePages from /proc/self/smaps, and fails if the whole buffer is not huge.
+//! SB_MARKS_NT=1 (with SB_MARKS_HUGE=1, without SB_MARK_STRETCH or nonzero SB_EXTRA_MARKS)
+//! stages 8 words in one 64-byte line and streams each full line out with non-temporal stores.
 //!
 //! SB_BURST_TIMES=1 (without SB_MARKS) prints per-burst-size RDTSC totals.
 
@@ -472,6 +474,52 @@ unsafe fn store_word(at: *mut u64, word: u64) {
     }
 }
 
+#[repr(C, align(64))]
+struct NtStage([u64; 8]);
+
+#[inline(always)]
+unsafe fn stream_line(to: *mut u64, from: *const u64) {
+    // SAFETY: `from` is 64-byte aligned (`NtStage`), `to` is 64-byte aligned
+    // (2 MiB-aligned mapping + multiples of 8 u64s, or trailing PROT_NONE guard page).
+    // On AVX targets (e.g. Broadwell), use VEX-encoded 128-bit `vmovntdq` rather than
+    // Rust's `_mm_stream_si128`, which emits legacy SSE `movntdq` and would stall on
+    // AVX-SSE transitions in a binary that uses YMM registers.
+    #[cfg(target_feature = "avx")]
+    unsafe {
+        core::arch::asm!(
+            "vmovdqa {t0}, [{from}]",
+            "vmovdqa {t1}, [{from} + 16]",
+            "vmovdqa {t2}, [{from} + 32]",
+            "vmovdqa {t3}, [{from} + 48]",
+            "vmovntdq [{to}], {t0}",
+            "vmovntdq [{to} + 16], {t1}",
+            "vmovntdq [{to} + 32], {t2}",
+            "vmovntdq [{to} + 48], {t3}",
+            from = in(reg) from,
+            to = in(reg) to,
+            t0 = out(xmm_reg) _,
+            t1 = out(xmm_reg) _,
+            t2 = out(xmm_reg) _,
+            t3 = out(xmm_reg) _,
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(not(target_feature = "avx"))]
+    unsafe {
+        use core::arch::x86_64::{__m128i, _mm_load_si128, _mm_stream_si128};
+        let src = from.cast::<__m128i>();
+        let dst = to.cast::<__m128i>();
+        let v0 = _mm_load_si128(src);
+        let v1 = _mm_load_si128(src.add(1));
+        let v2 = _mm_load_si128(src.add(2));
+        let v3 = _mm_load_si128(src.add(3));
+        _mm_stream_si128(dst, v0);
+        _mm_stream_si128(dst.add(1), v1);
+        _mm_stream_si128(dst.add(2), v2);
+        _mm_stream_si128(dst.add(3), v3);
+    }
+}
+
 fn write_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let mut file = File::create(path)?;
     let written = write(&mut file);
@@ -517,7 +565,10 @@ pub struct Recorder {
     /// SB_MARKS. A cell of its own on the heap: ntcp-io-dpdk and mtd advance it too, during
     /// and between calls, and its address never changes. Never null itself.
     cursor: *mut *mut u64,
+    /// Points to `Stream::nt_stage` when SB_MARKS_NT=1; null otherwise.
+    nt_stage: *mut u64,
     mode: Mode,
+    nt_len: u8,
     stream: Option<Box<Stream>>,
     burst_times: Option<(*mut BurstTimes, u64)>,
 }
@@ -527,7 +578,9 @@ impl Default for Recorder {
         Self {
             switch_at: u64::MAX,
             cursor: NO_WORDS.as_ptr(),
+            nt_stage: std::ptr::null_mut(),
             mode: Mode::Off,
+            nt_len: 0,
             stream: None,
             burst_times: None,
         }
@@ -536,6 +589,7 @@ impl Default for Recorder {
 
 struct Stream {
     cursor: *mut *mut u64,
+    _nt_stage: Option<Box<NtStage>>,
     stretch: Option<Stretch>,
     words: *mut u64,
     map_base: *mut libc::c_void,
@@ -603,6 +657,14 @@ impl Recorder {
                 return Err(io::Error::other(why));
             }
         };
+        let nt = match std::env::var("SB_MARKS_NT").as_deref() {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok("1") => true,
+            other => {
+                let why = format!("SB_MARKS_NT is {other:?}, not 1");
+                return Err(io::Error::other(why));
+            }
+        };
         let path = std::env::var_os("SB_MARKS");
         if burst_times && path.is_some() {
             let why = format!("SB_BURST_TIMES=1 cannot be used with SB_MARKS={path:?}");
@@ -610,6 +672,18 @@ impl Recorder {
         }
         if huge && path.is_none() {
             let why = "SB_MARKS_HUGE=1 needs SB_MARKS";
+            return Err(io::Error::other(why));
+        }
+        if nt && !huge {
+            let why = "SB_MARKS_NT=1 needs SB_MARKS_HUGE=1";
+            return Err(io::Error::other(why));
+        }
+        if nt && stretch.is_some() {
+            let why = "SB_MARKS_NT=1 cannot be used with SB_MARK_STRETCH";
+            return Err(io::Error::other(why));
+        }
+        if nt && extra != 0 {
+            let why = format!("SB_MARKS_NT=1 requires SB_EXTRA_MARKS=0, not {extra}");
             return Err(io::Error::other(why));
         }
         if stretch.is_some() && burst_times {
@@ -653,7 +727,7 @@ impl Recorder {
         if config.io != crate::config::Io::Dpdk || config.owners != 1 {
             return Err(io::Error::other("SB_MARKS needs one DPDK owner"));
         }
-        let mut recorder = Self::open(hz, config.address, path.into(), BYTES, stretch, huge)?;
+        let mut recorder = Self::open(hz, config.address, path.into(), BYTES, stretch, huge, nt)?;
         recorder.stream.as_mut().expect("a new recording").extra = extra;
         Ok(recorder)
     }
@@ -685,10 +759,25 @@ impl Recorder {
         bytes: usize,
         stretch_cfg: Option<StretchConfig>,
         huge: bool,
+        nt: bool,
     ) -> io::Result<Self> {
         let mapping = map_prefaulted(bytes, huge)?;
+        let (nt_stage_box, nt_stage) = if nt {
+            let mut stage = Box::new(NtStage([0; 8]));
+            let ptr = stage.0.as_mut_ptr();
+            assert_eq!(
+                ptr as usize % 64,
+                0,
+                "poll-record: NtStage not 64-byte aligned"
+            );
+            eprintln!("ntcp: poll-record store=nt line_bytes=64");
+            (Some(stage), ptr)
+        } else {
+            (None, std::ptr::null_mut())
+        };
         let mut stream = Box::new(Stream {
             cursor: std::ptr::null_mut(),
+            _nt_stage: nt_stage_box,
             stretch: None,
             words: mapping.words,
             map_base: mapping.base,
@@ -748,7 +837,9 @@ impl Recorder {
         Ok(Self {
             switch_at,
             cursor,
+            nt_stage,
             mode,
+            nt_len: 0,
             stream: Some(stream),
             burst_times: None,
         })
@@ -756,7 +847,7 @@ impl Recorder {
 
     #[cfg(test)]
     fn new(hz: u64, address: Ipv4Addr, path: PathBuf) -> io::Result<Self> {
-        Self::open(hz, address, path, BYTES, None, false)
+        Self::open(hz, address, path, BYTES, None, false, false)
     }
 
     pub fn accept(&mut self, fd: usize, local: SocketAddrV4, peer: SocketAddrV4) {
@@ -800,6 +891,56 @@ impl Recorder {
             store_word(cur, word);
             *self.cursor = cur.wrapping_add(1);
         }
+    }
+
+    #[inline(always)]
+    fn store_nt(&mut self, cur: *mut u64, word: u64) {
+        // SAFETY: `nt_stage` points to `Stream::nt_stage` (64-byte aligned, 8 u64s);
+        // `nt_len < 8`; `cur` is 64-byte aligned in the 2 MiB-aligned mapping (or at
+        // the trailing PROT_NONE guard page when full, where `stream_line` faults
+        // before `*self.cursor` advances).
+        unsafe {
+            let len = usize::from(self.nt_len);
+            *self.nt_stage.add(len) = word;
+            let next = len + 1;
+            if next == 8 {
+                stream_line(cur, self.nt_stage);
+                *self.cursor = cur.wrapping_add(8);
+                self.nt_len = 0;
+            } else {
+                self.nt_len = next as u8;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn emit_word(&mut self, cur: *mut u64, word: u64) {
+        if self.nt_stage.is_null() {
+            self.store_at(cur, word);
+        } else {
+            self.store_nt(cur, word);
+        }
+    }
+
+    fn flush_nt(&mut self) {
+        if self.nt_stage.is_null() {
+            return;
+        }
+        let cur = self.cur();
+        let len = usize::from(self.nt_len);
+        if !cur.is_null() && len != 0 {
+            // SAFETY: `cur` is the next slot (or guard page at capacity);
+            // `nt_stage[..len]` holds the remaining staged words.
+            unsafe {
+                for i in 0..len {
+                    store_word(cur.add(i), *self.nt_stage.add(i));
+                }
+                *self.cursor = cur.wrapping_add(len);
+            }
+            self.nt_len = 0;
+        }
+        // SAFETY: make all prior non-temporal stores visible before reading `s.words`.
+        unsafe { core::arch::x86_64::_mm_sfence() };
     }
 
     #[inline(always)]
@@ -912,12 +1053,13 @@ impl Recorder {
 
     #[inline(always)]
     pub fn round(&mut self, before: *mut u64, now: u64, received: usize) {
-        if self.cur().is_null() {
+        let cur = self.cur();
+        if cur.is_null() {
             return;
         }
         let word = io_word(now, 0, 0, received);
         if self.mode == Mode::Marks {
-            self.append_word(word);
+            self.emit_word(cur, word);
             return;
         }
         self.insert_at(before, word);
@@ -944,7 +1086,7 @@ impl Recorder {
         if self.mode == Mode::Marks && total == 0 {
             return;
         }
-        self.store_at(cur, io_word(now(), 1, fd, total));
+        self.emit_word(cur, io_word(now(), 1, fd, total));
     }
 
     #[inline(always)]
@@ -965,7 +1107,7 @@ impl Recorder {
         match self.mode {
             Mode::Marks => {
                 if let Some(total) = bytes {
-                    self.store_at(cur, io_word(now, 2, fd, total));
+                    self.emit_word(cur, io_word(now, 2, fd, total));
                 }
             }
             Mode::Least => {
@@ -1118,6 +1260,7 @@ impl Recorder {
             }
             return checked;
         }
+        self.flush_nt();
         let Some((s, words)) = self.recorded() else {
             return Ok(());
         };
@@ -1643,7 +1786,8 @@ fn test_stretch(set: StretchSet) -> Recorder {
 #[cfg(test)]
 fn test_open(hz: u64, config: StretchConfig, path: PathBuf) -> Recorder {
     let server: SocketAddrV4 = "192.0.2.1:2117".parse().unwrap();
-    let mut r = Recorder::open(hz, *server.ip(), path, PAGE * 4, Some(config), false).unwrap();
+    let mut r =
+        Recorder::open(hz, *server.ip(), path, PAGE * 4, Some(config), false, false).unwrap();
     r.accept(5, server, "192.0.2.2:4660".parse().unwrap());
     r
 }
@@ -1911,9 +2055,9 @@ AnonHugePages:         0 kB
     assert!(parse_smaps_anon_huge_kb(sample, 0x7f00_0020_1000, HUGE_PAGE).is_err());
     assert!(map_prefaulted(PAGE, true).is_err());
 
-    let thp_enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
-        .is_ok_and(|s| !s.contains("[never]"));
-    if !thp_enabled {
+    let thp_disabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+        .is_ok_and(|s| s.contains("[never]"));
+    if thp_disabled {
         return;
     }
     let server: SocketAddrV4 = "192.0.2.1:2117".parse().unwrap();
@@ -1926,6 +2070,7 @@ AnonHugePages:         0 kB
         2 * HUGE_PAGE,
         None,
         true,
+        false,
     )
     .unwrap();
     assert_eq!(huge.stream.as_ref().unwrap().words as usize % HUGE_PAGE, 0);
@@ -1945,4 +2090,69 @@ AnonHugePages:         0 kB
         out
     };
     assert_eq!(dump(&huge), dump(&plain));
+}
+
+#[test]
+fn marks_nt_streams_full_lines_and_flushes_tail_identically() {
+    let thp_disabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+        .is_ok_and(|s| s.contains("[never]"));
+    if thp_disabled {
+        return;
+    }
+    let server: SocketAddrV4 = "192.0.2.1:2117".parse().unwrap();
+    let peer: SocketAddrV4 = "192.0.2.2:4660".parse().unwrap();
+    // Both an exact multiple of 8 words (16) and a partial tail (19 = 2 lines + 3).
+    for rounds in [5usize, 6usize] {
+        let mut huge = Recorder::open(
+            3_000_000_000,
+            *server.ip(),
+            PathBuf::new(),
+            2 * HUGE_PAGE,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+        let mut nt = Recorder::open(
+            3_000_000_000,
+            *server.ip(),
+            PathBuf::new(),
+            2 * HUGE_PAGE,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        let t0 = 10_000u64;
+        for r in [&mut huge, &mut nt] {
+            r.stream.as_mut().unwrap().start = [t0 - 1, 100];
+            r.accept(5, server, peer);
+            let mut t = t0;
+            for i in 0..rounds {
+                r.round(r.cursor_now(), t, 1);
+                r.read(|| t + 1, 5, 20 + i);
+                r.write(t + 2, 5, Some(10 + i));
+                t += 3;
+            }
+            if rounds == 5 {
+                // 5 * 3 + 1 = 16 words: exact multiple of one 64-byte line.
+                r.round(r.cursor_now(), t, 1);
+            } else {
+                // 6 * 3 + 1 = 19 words: two full 64-byte lines plus 3 tail words.
+                r.round(r.cursor_now(), t, 1);
+            }
+        }
+        assert_eq!(nt.nt_len, if rounds == 5 { 0 } else { 3 });
+        nt.flush_nt();
+        assert_eq!(nt.nt_len, 0);
+        let expected_frames = (rounds + 1) as u64;
+        let dump = |r: &Recorder| {
+            let (s, w) = r.recorded().unwrap();
+            let h = s.header(w, [t0 + 100, 200], expected_frames).unwrap();
+            let mut out = Vec::new();
+            s.dump(&mut out, &h, w).unwrap();
+            out
+        };
+        assert_eq!(dump(&nt), dump(&huge));
+    }
 }
