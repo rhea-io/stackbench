@@ -27,7 +27,9 @@ keep anything:
   "stamps-set": "marks-set" beside LOADER (1 recorder CPU) and no sniffer; SB_ARRIVALS=/dev/null logs the NIC receive
     time of each frame with data, writing to /dev/null.
   "keep-stamps": "keep-set" with SB_ARRIVALS=<dir>/arrivals.bin, also writing arrivals.bin to <dir>.
-SB_EXTRA_MARKS tells the server that number, 0 in its "discard" and "marks-only". "off", "keep", "sniff-only",
+  "off-uncompressed": "off", whose port gets the device argument rxq_cqe_comp_en=0. mlx5 writes a full completion per
+    received frame then, as it does with the receive times of "stamps-set".
+SB_EXTRA_MARKS tells the server that number, 0 in its "discard" and "marks-only". "off*", "keep", "sniff-only",
 "stretch-*", "burst-times", "*-set" and "keep-stamps" don't set it.
 The server and the stack's daemon are the same programs on the same CPUs in each. The server takes one thread.
 Where another thread than the server's polls the NIC (POLLERS), it stamps the receive bursts into the shared memory
@@ -257,6 +259,11 @@ def launch(launcher, stack, sniffer, text, meta_path=None, loader=None, app=None
 
     cell, nic = json.loads(started.stdout), given["nic"]
     server = cell["processes"][-1]
+    if measured is not None and "devargs" in measured:
+        path = Path(server["env"]["NTCP_MUX_CONFIG"])
+        config = json.loads(path.read_text())
+        config["devargs"] += "," + measured["devargs"]
+        path.write_text(json.dumps(config) + "\n")
     if marks:
         server["env"]["SB_MARKS"] = output("marks.bin")
         server["stop_timeout_s"] = STOP_TIMEOUT_S
