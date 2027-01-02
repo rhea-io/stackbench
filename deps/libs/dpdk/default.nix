@@ -72,6 +72,7 @@ selectedStdenv.mkDerivation {
       ./patches/packed-indirect-id.patch
       ./patches/vfio-user-map-capacity-26.03.patch
       ./patches/mlx5-rx-mempool-range-26.03.patch
+      ./patches/mlx5-print-in-force.patch
     ];
 
   # disable all hardening and enable native binary for performance benchmarking

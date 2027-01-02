@@ -1,0 +1,239 @@
+Print what an mlx5 port really uses once it has started: CQE compression of the created CQ, the Tx inline length and
+the doorbell mapping obtained. The device arguments only show the request.
+
+--- a/drivers/common/mlx5/mlx5_common.c
++++ b/drivers/common/mlx5/mlx5_common.c
+@@ -1343,17 +1343,22 @@
+  *
+  * @param [in] cdev
+  *   Pointer to mlx5 device structure to perform allocation on its context.
++ * @param [out] map_type
++ *   Optional pointer to receive the obtained UAR mapping type.
+  *
+  * @return
+  *   UAR object pointer on success, NULL otherwise and rte_errno is set.
+  */
+ static void *
+-mlx5_devx_alloc_uar(struct mlx5_common_device *cdev)
++mlx5_devx_alloc_uar(struct mlx5_common_device *cdev,
++		    enum mlx5_uar_map_type *map_type)
+ {
+ 	void *uar;
+ 	uint32_t retry, uar_mapping;
+ 	void *base_addr;
+ 
++	if (map_type != NULL)
++		*map_type = MLX5_UAR_MAP_UNKNOWN;
+ 	for (retry = 0; retry < MLX5_ALLOC_UAR_RETRY; ++retry) {
+ #ifdef MLX5DV_UAR_ALLOC_TYPE_NC
+ 		/* Control the mapping type according to the settings. */
+@@ -1394,8 +1399,15 @@
+ 			goto exit;
+ 		}
+ 		base_addr = mlx5_os_get_devx_uar_base_addr(uar);
+-		if (base_addr)
++		if (base_addr) {
++#ifdef MLX5DV_UAR_ALLOC_TYPE_NC
++			if (map_type != NULL)
++				*map_type =
++					(uar_mapping == MLX5DV_UAR_ALLOC_TYPE_NC) ?
++					MLX5_UAR_MAP_NC : MLX5_UAR_MAP_BF;
++#endif
+ 			break;
++		}
+ 		/*
+ 		 * The UARs are allocated by rdma_core within the
+ 		 * IB device context, on context closure all UARs
+@@ -1434,13 +1446,14 @@
+ 	const size_t page_size = rte_mem_page_size();
+ 	void *base_addr;
+ 	void *uar_obj;
++	enum mlx5_uar_map_type map_type = MLX5_UAR_MAP_UNKNOWN;
+ 
+ 	if (page_size == (size_t)-1) {
+ 		DRV_LOG(ERR, "Failed to get mem page size");
+ 		rte_errno = ENOMEM;
+ 		return -1;
+ 	}
+-	uar_obj = mlx5_devx_alloc_uar(cdev);
++	uar_obj = mlx5_devx_alloc_uar(cdev, &map_type);
+ 	if (uar_obj == NULL || mlx5_os_get_devx_uar_reg_addr(uar_obj) == NULL) {
+ 		rte_errno = errno;
+ 		DRV_LOG(ERR, "Failed to allocate UAR.");
+@@ -1450,6 +1463,9 @@
+ 	uar_mmap_offset = mlx5_os_get_devx_uar_mmap_offset(uar_obj);
+ 	base_addr = mlx5_os_get_devx_uar_base_addr(uar_obj);
+ 	uar->dbnc = mlx5_db_map_type_get(uar_mmap_offset, page_size);
++	if (map_type == MLX5_UAR_MAP_UNKNOWN && uar->dbnc)
++		map_type = MLX5_UAR_MAP_NC;
++	uar->map_type = map_type;
+ 	uar->bf_db.db = mlx5_os_get_devx_uar_reg_addr(uar_obj);
+ 	uar->cq_db.db = RTE_PTR_ADD(base_addr, MLX5_CQ_DOORBELL);
+ #ifndef RTE_ARCH_64
+--- a/drivers/common/mlx5/mlx5_common.h
++++ b/drivers/common/mlx5/mlx5_common.h
+@@ -402,12 +402,20 @@
+ #endif /* RTE_ARCH_64 */
+ };
+ 
++/* Obtained DevX UAR mapping type. */
++enum mlx5_uar_map_type {
++	MLX5_UAR_MAP_UNKNOWN = 0,
++	MLX5_UAR_MAP_BF,
++	MLX5_UAR_MAP_NC,
++};
++
+ /* DevX UAR control structure. */
+ struct mlx5_uar {
+ 	struct mlx5_uar_data bf_db; /* UAR data for Blueflame register. */
+ 	struct mlx5_uar_data cq_db; /* UAR data for CQ arm db register. */
+ 	void *obj; /* DevX UAR object. */
+ 	bool dbnc; /* Doorbell mapped to non-cached region. */
++	enum mlx5_uar_map_type map_type; /* Obtained UAR mapping type. */
+ #ifndef RTE_ARCH_64
+ 	rte_spinlock_t bf_sl;
+ 	rte_spinlock_t cq_sl;
+--- a/drivers/net/mlx5/linux/mlx5_verbs.c
++++ b/drivers/net/mlx5/linux/mlx5_verbs.c
+@@ -155,6 +155,7 @@
+ 		struct ibv_cq_init_attr_ex ibv;
+ 		struct mlx5dv_cq_init_attr mlx5;
+ 	} cq_attr;
++	struct ibv_cq *cq;
+ 
+ 	cq_attr.ibv = (struct ibv_cq_init_attr_ex){
+ 		.cqe = cqe_n,
+@@ -202,10 +203,14 @@
+ 		cq_attr.mlx5.flags |= MLX5DV_CQ_INIT_ATTR_FLAGS_CQE_PAD;
+ 	}
+ #endif
+-	return mlx5_glue->cq_ex_to_cq(mlx5_glue->dv_create_cq
++	cq = mlx5_glue->cq_ex_to_cq(mlx5_glue->dv_create_cq
+ 							   (priv->sh->cdev->ctx,
+ 							    &cq_attr.ibv,
+ 							    &cq_attr.mlx5));
++	if (cq != NULL)
++		rxq_ctrl->cqe_comp_en = !!(cq_attr.mlx5.comp_mask &
++				MLX5DV_CQ_INIT_ATTR_MASK_COMPRESSED_CQE);
++	return cq;
+ }
+ 
+ /**
+@@ -440,6 +445,7 @@
+ 	if (rxq_obj->ibv_channel)
+ 		claim_zero(mlx5_glue->destroy_comp_channel
+ 							(rxq_obj->ibv_channel));
++	rxq->ctrl->cqe_comp_en = 0;
+ 	rxq->ctrl->started = false;
+ }
+ 
+--- a/drivers/net/mlx5/mlx5_devx.c
++++ b/drivers/net/mlx5/mlx5_devx.c
+@@ -265,6 +265,7 @@
+ 			rxq_obj->devx_channel = NULL;
+ 		}
+ 	}
++	rxq->ctrl->cqe_comp_en = 0;
+ 	rxq->ctrl->started = false;
+ }
+ 
+@@ -526,6 +527,7 @@
+ 			return -ret;
+ 		}
+ 	}
++	rxq_ctrl->cqe_comp_en = !!cq_attr.cqe_comp_en;
+ 	return 0;
+ }
+ 
+--- a/drivers/net/mlx5/mlx5_rx.h
++++ b/drivers/net/mlx5/mlx5_rx.h
+@@ -189,6 +189,7 @@
+ 	uint16_t share_qid; /* Shared RxQ ID in group. */
+ 	unsigned int started:1; /* Whether (shared) RXQ has been started. */
+ 	unsigned int irq:1; /* Whether IRQ is enabled. */
++	unsigned int cqe_comp_en:1; /* Whether CQ was created with CQE compression. */
+ 	uint32_t flow_tunnels_n[MLX5_FLOW_TUNNEL]; /* Tunnels counters. */
+ 	uint32_t wqn; /* WQ number. */
+ 	uint32_t rxseg_n; /* Number of split segment descriptions. */
+--- a/drivers/net/mlx5/mlx5_trigger.c
++++ b/drivers/net/mlx5/mlx5_trigger.c
+@@ -3,6 +3,7 @@
+  * Copyright 2015 Mellanox Technologies, Ltd
+  */
+ 
++#include <stdio.h>
+ #include <unistd.h>
+ 
+ #include <rte_ether.h>
+@@ -1232,6 +1233,63 @@
+ 	(dev)->data->dev_started = 0;		\
+ } while (0)
+ 
++static void
++mlx5_print_in_force(struct rte_eth_dev *dev)
++{
++	struct mlx5_priv *priv;
++	struct mlx5_rxq_ctrl *rxq_ctrl = NULL;
++	struct mlx5_txq_data *txq_data = NULL;
++	const char *doorbell = "unknown";
++	unsigned int i;
++
++	if (dev == NULL || dev->data == NULL)
++		return;
++	priv = dev->data->dev_private;
++	if (priv == NULL || priv->sh == NULL || priv->sh->cdev == NULL)
++		return;
++	if (priv->rxq_privs != NULL) {
++		for (i = 0; i < priv->rxqs_n; ++i) {
++			struct mlx5_rxq_priv *rxq = (*priv->rxq_privs)[i];
++
++			if (rxq != NULL && rxq->ctrl != NULL &&
++			    !rxq->ctrl->is_hairpin && rxq->ctrl->started) {
++				rxq_ctrl = rxq->ctrl;
++				break;
++			}
++		}
++	}
++	if (priv->txqs != NULL) {
++		for (i = 0; i < priv->txqs_n; ++i) {
++			struct mlx5_txq_data *txd = (*priv->txqs)[i];
++			struct mlx5_txq_ctrl *txc;
++
++			if (txd == NULL)
++				continue;
++			txc = container_of(txd, struct mlx5_txq_ctrl, txq);
++			if (!txc->is_hairpin && txc->obj != NULL) {
++				txq_data = txd;
++				break;
++			}
++		}
++	}
++	if (rxq_ctrl == NULL || txq_data == NULL)
++		return;
++	if (mlx5_devx_obj_ops_en(priv->sh)) {
++		if (priv->sh->tx_uar.map_type == MLX5_UAR_MAP_BF)
++			doorbell = "bf";
++		else if (priv->sh->tx_uar.map_type == MLX5_UAR_MAP_NC)
++			doorbell = "nc";
++	} else if (txq_data->db_nc) {
++		doorbell = "nc";
++	}
++	fprintf(stderr,
++		"sb: mlx5 port=%u cqe_comp_en=%u inlen_send=%u doorbell=%s\n",
++		(unsigned int)dev->data->port_id,
++		(unsigned int)rxq_ctrl->cqe_comp_en,
++		(unsigned int)txq_data->inlen_send,
++		doorbell);
++}
++
+ /**
+  * DPDK callback to start the device.
+  *
+@@ -1484,6 +1542,7 @@
+ 	if (rte_intr_fd_get(priv->sh->intr_handle_devx) >= 0)
+ 		priv->sh->port[priv->dev_port - 1].devx_ih_port_id =
+ 					(uint32_t)dev->data->port_id;
++	mlx5_print_in_force(dev);
+ 	return 0;
+ stop_default:
+ 	mlx5_flow_stop_default(dev);
